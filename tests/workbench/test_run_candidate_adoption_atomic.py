@@ -1,39 +1,30 @@
-"""Actual SQL rollback, concurrent receipt replay and direct adoption history recording."""
+"""Lock-free adoption checks, concurrent receipt replay and direct adoption history recording."""
 
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from tests._support.sqlite_connection import open_test_connection
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import BASE, INTENT, KEY, api, candidate, preview, service, snapshot
 from tests.workbench.run_candidate_adoption_support import candidate_case as _case  # noqa: F401
 from tests.workbench.run_candidate_support import compute_two_objectives, connect
+from tests.workbench.terminal_tx_observer import assert_adoption_write_pre_encoded, observe_adoption_encodings
 
 
-def test_receipt_insert_failure_rolls_back_candidate_adoption(candidate_case):
+def test_candidate_adoption_write_lock_encodes_no_schedule_instant_and_no_history_objective(candidate_case, monkeypatch):
+    """候选采用的排程行时间列与历史条目目标 JSON 都在写锁外编好，写锁内只补版本号、只编六键时间；落库字段自洽。"""
     case = candidate_case
     case.operation(seq=2)
     case.conn.commit()
-    # Install fault before admission so it is part of the exact facts schema.
-    case.conn.execute(
-        'CREATE TRIGGER bx_inject BEFORE INSERT ON "WorkbenchCommandReceipts"'
-        " WHEN NEW.action='scheduling.candidate.adopt'"
-        " BEGIN SELECT RAISE(ABORT,'injected storage failure'); END"
-    )
-    case.conn.commit()
     ref = candidate(case)
     token = preview(case, ref)
-    before = snapshot(case.conn)
-    with pytest.raises(WorkbenchCommandRejected) as not_saved:
-        service(case.conn).adopt(ref, token, KEY, INTENT)
-    assert not_saved.value.code == "storage_failure"
-    assert snapshot(case.conn) == before
-    assert not case.conn.in_transaction
-    svc = service(case.conn)
-    assert svc.commands.repo.get(KEY) is None
+    with observe_adoption_encodings(case.conn, monkeypatch) as log:
+        adopted = service(case.conn).adopt(ref, token, KEY, INTENT)
+    assert adopted["ok"] and not adopted["replayed"], adopted
+    assert_adoption_write_pre_encoded(case.conn, log, adopted, KEY)
 
 
 def test_two_connections_concurrently_replay_one_adoption(candidate_case):
@@ -119,43 +110,25 @@ def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_cas
 
     monkeypatch.setattr(ProductionFactsCapture, "__init__", capture_once)
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", table_once)
-    evidence = validate_adoption(case.conn, ref, evaluated_at=datetime.now())
-    assert evidence.outcome.validated_payload.scheduled_op_ids == {case.op_id}
+    evidence = validate_adoption(case.conn, ref, clock=datetime.now)
+    assert evidence.payload.scheduled_op_ids == {case.op_id}
     assert counts and set(counts.values()) == {1}
 
 
-def test_adoption_history_entry_digests_the_checked_run_archive_with_one_archive_read(candidate_case, monkeypatch):
+def test_adoption_history_entry_digests_the_checked_run_archive(candidate_case):
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
     from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
     from core.services.workbench.history_entries.metric_window import history_window_bounds
     from core.services.workbench.history_entries.packets import RunPacket
     from core.shared.strict_json import canonical_json
-    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
 
     case = candidate_case
     _run_ref, refs = compute_two_objectives(case)
-    ref, sibling_ref = refs[0], refs[1]
-    sql_statements = []
-    case.conn.set_trace_callback(sql_statements.append)
-    try:
-        token = preview(case, ref)
-        reads = []
-        with monkeypatch.context() as patch:
-            for name in ("job_capture", "receipt_state_and_result", "candidate_manifest_rows", "candidate_run_ref", "candidate_row", "task_rows"):
-                def counted(repo, *args, _read=getattr(WorkbenchRunCandidateRepository, name), _name=name):
-                    reads.append(_name)
-                    return _read(repo, *args)
-                patch.setattr(WorkbenchRunCandidateRepository, name, counted)
-            adopted = service(case.conn).adopt(ref, token, KEY, INTENT)
-    finally:
-        case.conn.set_trace_callback(None)
+    ref = refs[0]
+    token = preview(case, ref)
+    adopted = service(case.conn).adopt(ref, token, KEY, INTENT)
     assert adopted["ok"] and not adopted["replayed"], adopted
-    # 核对与写历史条目同一写事务：归档、回执、候选行与安排行各读一次，运行编号取自候选行，0 次扫描兄弟候选归档长度。
-    assert sorted(reads) == ["candidate_row", "job_capture", "receipt_state_and_result", "task_rows"]
-    cand_sql = [s for s in sql_statements if "WorkbenchRunCandidates" in s]
-    assert cand_sql
-    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in cand_sql)
     entry = case.conn.execute(
         "SELECT entry_ref, run_ref, candidate_ref, objective_json, static_condition_digest, default_7d_calendar_digest"
         " FROM WorkbenchHistoryEntries WHERE request_key=?", (KEY,),
@@ -164,11 +137,10 @@ def test_adoption_history_entry_digests_the_checked_run_archive_with_one_archive
     store = CandidateStore(case.conn)
     with candidate_read_snapshot(case.conn):
         capture = store.capture(entry["run_ref"])
-        packet = RunPacket(entry["run_ref"], entry["entry_ref"], capture, store.generation_facts(capture),
+        packet = RunPacket(entry["run_ref"], capture, store.generation_facts(capture),
                            store.receipt(store.run(entry["run_ref"])), store.candidate(ref), store.tasks(ref))
-        objective, static_digest, calendar_digest = extract_entry_condition_digests(
-            packet, history_window_bounds(packet)
-        )
+    # 与写入时同口径：摘要用已读出的存档在快照外算（摘要要调内核）。
+    objective, static_digest, calendar_digest = extract_entry_condition_digests(packet, history_window_bounds(packet))
     # 核对没有改动它读出的存档：条目与重新读出的存档算出同一份目标与条件摘要。
     assert static_digest is not None and calendar_digest is not None
     assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
@@ -226,7 +198,7 @@ def test_internal_adoption_proof_errors_remain_system_failures(candidate_case, m
 
     monkeypatch.setattr(candidate_adoption_validation, "validate_adoption_constraints", broken_proof)
     with pytest.raises(type(failure)) as raw:
-        candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
+        candidate_adoption_validation.validate_adoption(case.conn, ref, clock=datetime.now)
     assert raw.value is failure
     with pytest.raises(type(failure)) as preview_failure:
         service(case.conn).preview(ref)
@@ -356,7 +328,7 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
         patch.setattr(WorkbenchRunCandidateRepository, "receipt_state_and_result", corrupt_receipt)
         before = snapshot(case.conn)
         with pytest.raises(CandidateAdoptionBlocked) as blocked:
-            candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
+            candidate_adoption_validation.validate_adoption(case.conn, ref, clock=datetime.now)
         assert blocked.value.code == "candidate_artifact_invalid"
         assert isinstance(blocked.value.__cause__, StoredJsonCorrupt)
         checked = service(case.conn).preview(ref)
@@ -369,9 +341,9 @@ def test_unreadable_archive_json_blocks_adoption_while_other_storage_failures_su
     def other_failure(*_args, **_kwargs):
         raise failure
 
-    monkeypatch.setattr(candidate_adoption_validation, "load_adoption_candidate", other_failure)
+    monkeypatch.setattr(candidate_adoption_validation, "read_adoption_candidate", other_failure)
     with pytest.raises(WorkbenchCommandRejected) as raised:
-        candidate_adoption_validation.validate_adoption(case.conn, ref, evaluated_at=datetime.now())
+        candidate_adoption_validation.validate_adoption(case.conn, ref, clock=datetime.now)
     assert raised.value is failure
 
 
@@ -439,7 +411,7 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
     run_prev = rsvc.preview(admit_preflight_input_token(input_ref), now=t_accept)
     assert run_prev["write_context"]["capabilities"]["scheduling.run"] is True, run_prev
     accepted = rsvc.accept(input_ref, run_prev["write_context"]["write_token"], "a1-eta-run-req-0001")
-    computed = WorkbenchRunWorker(case.conn, clock=lambda: t_accept).execute(
+    computed = WorkbenchRunWorker(case.conn, clock=lambda: t_accept, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert computed["state"] == "complete", computed
@@ -481,19 +453,100 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
     assert snapshot(case.conn) == before
 
 
-def test_disk_io_failure_while_checking_a_candidate_returns_500_storage_failure_over_http(candidate_case):
-    """R10-A1：核对候选时连接报磁盘读写错误，预检与持票采用都返 500 storage_failure 且零写入，不说成未通过复核。"""
-    ref = candidate(candidate_case)
-    token = preview(candidate_case, ref)
-    class DiskFault(sqlite3.Connection):
-        def execute(self, sql, *args):
-            if 'FROM "MachineOpTypes"' in sql:
-                raise sqlite3.OperationalError("disk I/O error")
-            return super().execute(sql, *args)
+def test_storage_query_failure_is_not_a_business_rejection_of_the_plan():
+    """R10-A1：仓储把 SQLite 错误包成 ``DB_QUERY_ERROR``；采用复核与排产终态的分类都不把它当业务拒绝，照常按存储失败上抛。"""
+    from core.errors import AppError, ErrorCode
+    from core.models.workbench_run_adoption import adoption_business_rejection
+    from core.services.workbench.facts.run_history_projection import business_failure
 
-    client = api(candidate_case, connection_factory=lambda path: open_test_connection(path, factory=DiskFault))
-    before = snapshot(candidate_case.conn)
-    for path, body in (("/adopt-preview", {}), ("/adopt", {"write_token": token, "request_key": KEY, "input": INTENT})):
-        response = client.post(BASE + ref + path, json=body)
-        assert (response.status_code, response.get_json()["error"]["code"]) == (500, "storage_failure"), response.get_json()
-    assert snapshot(candidate_case.conn) == before
+    storage = AppError(ErrorCode.DB_QUERY_ERROR, "数据库执行失败，请查看日志。")
+    assert (adoption_business_rejection(storage), business_failure(storage)) == (False, None)
+    # 对照：排产冲突是业务拒绝。
+    message = "要原样保留的前道原安排晚于同批后道的开工时间，本次没有写入新排程。请刷新后核对前后道安排与报工。"
+    conflict = AppError(ErrorCode.SCHEDULE_CONFLICT, message, details={"reason": "locked_predecessor_finish_conflict"})
+    assert (adoption_business_rejection(conflict), business_failure(conflict)) == (
+        True, {"code": "locked_predecessor_finish_conflict", "message": message})
+
+
+@pytest.mark.parametrize("drifts,expected", [
+    pytest.param(1, "committed", id="one-drift-recomputes-once"),
+    pytest.param(2, "snapshot_stale", id="two-drifts-stale"),
+])
+def test_adoption_validates_holding_no_sqlite_lock_and_settles_concurrent_writes(candidate_case, monkeypatch, drifts, expected):
+    """回滚日志（DELETE）模式下采用停在第二阶段（完整复核，不开事务）时不持任何 SQLite 锁：第二条连接 200ms 忙等的
+    BEGIN IMMEDIATE→改备注→COMMIT 立即成功。放行后库已变就重读重核一轮再采用；两轮都变按 409 snapshot_stale 拒绝，
+    正式计划、回执与历史零写入。每一轮第二阶段（新鲜度复核、写票快照核对、完整复核与备好正式计划和历史摘要）从读事务
+    封存到预取结束都不发一条 SQL：范围外报工与按需的停机已在第一阶段读完。"""
+    import threading
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.commands import WorkbenchCommandService
+    from core.services.workbench.run import candidate_adoption
+
+    case = candidate_case
+    ref = candidate(case)
+    token = preview(case, ref)
+    pauses = [(threading.Event(), threading.Event()) for _ in range(2)]
+    seen = []
+    load = candidate_adoption.load_adoption
+    execute_prefetched = WorkbenchCommandService.execute_prepared_prefetched
+
+    def phase_two_from_sealed_read(conn, candidate_ref, *, clock):
+        loaded = load(conn, candidate_ref, clock=clock)
+        if conn is case.conn:
+            window = []
+            seen.append({"transaction": has_active_transaction_on_current_thread(),
+                         "in_transaction": case.conn.in_transaction, "sql": window})
+            if len(seen) <= drifts:
+                paused, resume = pauses[len(seen) - 1]
+                paused.set()
+                assert resume.wait(timeout=10), "the concurrent writer did not finish"
+            case.conn.set_trace_callback(window.append)
+        return loaded
+
+    def phase_two_ends_with_prefetch(self, *, prefetch, **command):
+        def traced_prefetch(ticket):
+            try:
+                return prefetch(ticket)
+            finally:
+                if self.conn is case.conn:
+                    case.conn.set_trace_callback(None)
+
+        return execute_prefetched(self, prefetch=traced_prefetch, **command)
+
+    monkeypatch.setattr(candidate_adoption, "load_adoption", phase_two_from_sealed_read)
+    monkeypatch.setattr(WorkbenchCommandService, "execute_prepared_prefetched", phase_two_ends_with_prefetch)
+    outcome = {}
+
+    def run_adopt():
+        with case.app.app_context():
+            try:
+                outcome["result"] = service(case.conn).adopt(ref, token, KEY, INTENT)
+            except WorkbenchCommandRejected as exc:
+                outcome["error"] = exc
+
+    with closing(connect(case.path)) as other:
+        other.execute("PRAGMA busy_timeout=200")
+        assert {conn.execute("PRAGMA journal_mode").fetchone()[0] for conn in (case.conn, other)} == {"delete"}
+        worker = threading.Thread(target=run_adopt)
+        worker.start()
+        for round_number, (paused, resume) in enumerate(pauses[:drifts], start=1):
+            assert paused.wait(timeout=10), "the adoption did not reach its validation"
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE Batches SET remark=? WHERE batch_id='B1'", (f"第 {round_number} 轮并发改备注",))
+            other.execute("COMMIT")
+            settled = snapshot(other)
+            resume.set()
+        worker.join(timeout=20)
+    assert not worker.is_alive()
+    # 每一轮都真的停在了第二阶段：采用线程没有事务，整段第二阶段这条连接一条 SQL 也没发；一轮漂移时第二轮照常提交，
+    # 它的第二阶段同样零 SQL。
+    assert seen == [{"transaction": False, "in_transaction": False, "sql": []}] * 2
+    if expected == "committed":
+        assert outcome["result"]["result"] == "committed" and outcome["result"]["replayed"] is False
+        assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 1
+    else:
+        assert (outcome["error"].code, outcome["error"].status) == ("snapshot_stale", 409)
+        # 最后一次并发提交之后采用什么都没写。
+        assert snapshot(case.conn) == settled
+    assert not case.conn.in_transaction

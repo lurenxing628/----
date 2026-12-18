@@ -5612,6 +5612,7 @@ async function main() {
       source: 'internal', machine_ref: 'm'.repeat(48), operator_ref: 'o'.repeat(48),
       start: '2026-09-09T08:00:00', end: '2026-09-09T10:00:00',
       original: { machine_ref: 'm'.repeat(48), operator_ref: 'o'.repeat(48), start: '2026-09-10T08:00:00', end: '2026-09-10T10:00:00' },
+      changed: false, change_kind: 'unchanged', machine_change_pending: false,
       hours: { setup_hours: 0, unit_hours: 1, total_hours: 3, basis: 'effective_processing_hours' },
       predecessor_refs: [], predecessor_operation_refs: [], issues: [], data_gaps: [],
       edit_context: { can_change: false, blocked_reasons: [] },
@@ -5829,7 +5830,7 @@ async function main() {
     }).text;
     assert(trialCsv.includes('对比基准预计完工 / 报工确认完工') && trialCsv.includes('试调预计完工 / 报工确认完工'));
     // 文本就是文本：纯数字批号与公式前缀的文本加一撇，数量、工时按数写；时刻把 T 换成空格并保留小数秒；是否写“是 / 否”。
-    assert(trialCsv.includes(',"\'2609","\'=件二",3,"普通","2026-09-08","2026-09-10 10:00:00.250000","2026-09-10 10:00:00.250000",0,0,"是","否","预计按期","无变化或提前",'), trialCsv);
+    assert(trialCsv.includes(',"\'2609","\'=件二",3,"普通","2026-09-08","2026-09-10 10:00:00.250000","2026-09-10 10:00:00.250000",0,0,"是","否",1,0,"预计按期","无变化或提前",'), trialCsv);
     // R2-A04：已退出本次试调的 reference_only 批次（after=null, op_changes_state='unavailable'），
     // TrialResults 批次对比表显示「已退出本次试调」/「不适用」，TrialExport.csv 的试调完工/超期/提前量/工序调整/换设备均为空单元格（绝不写「否」）。
     const exitedImpact = {
@@ -5898,6 +5899,8 @@ async function main() {
     assert.equal(csvCol('预计完工提前（小时，负数为延后）'), '', 'R2-A04: 退出批次提前量为空单元格');
     assert.equal(csvCol('工序调整'), '', 'R2-A04: 退出批次工序调整必须为空单元格，绝不写成「否」');
     assert.equal(csvCol('换设备'), '', 'R2-A04: 退出批次换设备必须为空单元格，绝不写成「否」');
+    assert.equal(csvCol('调整工序数'), '', 'P8-B5: 退出批次调整工序数为空单元格，绝不写成 0');
+    assert.equal(csvCol('换设备工序数'), '', 'P8-B5: 退出批次换设备工序数为空单元格，绝不写成 0');
     assert.equal(csvCol('交付风险'), '已退出本次试调');
     assert.equal(csvCol('试调工序安排'), '已退出本次试调');
     assert.equal(csvCol('试调已安排部分预计完工'), '', 'R2-A04: 退出批次试调部分完工为空单元格');

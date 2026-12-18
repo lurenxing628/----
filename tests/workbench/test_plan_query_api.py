@@ -3,7 +3,9 @@
 from contextlib import nullcontext
 from datetime import datetime
 
+from core.models.duration import HOUR_US
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.plan_read_support import (  # noqa: F401
     NIGHT_END,
     NIGHT_START,
@@ -44,9 +46,9 @@ def test_workspace_real_night_interval_and_real_full_projections(plan_api):
 
 def test_occupancy_leads_with_the_calendar_limit_it_could_not_read_under(plan_api, monkeypatch):
     """班表因设备人员与日期组合超限读不出时，负荷占用先说明这条具体原因，不只剩各安排的“算不出产能”。"""
-    from core.services.workbench.plan import calendar
+    from core.services.workbench.facts import calendar_facts
 
-    monkeypatch.setattr(calendar, "MAX_POLICY_CELLS", 0)
+    monkeypatch.setattr(calendar_facts, "MAX_POLICY_CELLS", 0)
     ref = plan_api.ref()
     workspace = plan_api.read("/" + ref + "/workspace")
     projections = workspace["data"]["projections"]
@@ -62,9 +64,9 @@ def test_frozen_seed_segments_serve_capacity_and_baseline_without_live_reports(c
     """版本读取（工作区、日历负荷、原安排对照）统一读版本冻结分段，不查活表报工、不受报工条数上限限制。"""
     case = candidate_case
     add_pair(case, "M2", "O2")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    case.operation("B2", seq=1, unit_hours=1.0, machine_id="M2", operator_id="O2")
+    case.operation("B2", seq=1, unit_us=HOUR_US, machine_id="M2", operator_id="O2")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", start_date=DAY))
@@ -93,7 +95,7 @@ def test_frozen_seed_segments_serve_capacity_and_baseline_without_live_reports(c
             key=f"seed-limit-run-v{index}",
             settings=case.settings(*batches, start_date=DAY, completed_policy="preserve_actuals"),
         )
-        run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         assert run is not None and run["state"] == "complete", run
         latest = _adopt(adopter, run["candidates"][0]["candidate_ref"], f"seed-limit-adopt-v{index}")
     case.conn.commit()
@@ -137,10 +139,10 @@ def test_task_pages_share_the_first_screens_frozen_occupancy_segments(candidate_
     case = candidate_case
     add_pair(case, "M2", "O2")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    op_b2_1 = case.operation("B2", seq=1, unit_hours=0.5, machine_id="M2", operator_id="O1")
-    case.operation("B2", seq=2, unit_hours=1.0, machine_id="M2", operator_id="O2")
+    op_b2_1 = case.operation("B2", seq=1, unit_us=HOUR_US // 2, machine_id="M2", operator_id="O1")
+    case.operation("B2", seq=2, unit_us=HOUR_US, machine_id="M2", operator_id="O2")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", "B2", start_date=DAY))
@@ -157,7 +159,7 @@ def test_task_pages_share_the_first_screens_frozen_occupancy_segments(candidate_
         assert outcome["result"] == "committed", outcome
     accepted = case.accept(key="seed-pages-run-0002",
                            settings=case.settings("B1", "B2", start_date=DAY, completed_policy="preserve_actuals"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     v2 = _adopt(adopter, run["candidates"][0]["candidate_ref"], "seed-pages-adopt-v2")
     case.conn.commit()
@@ -180,10 +182,10 @@ def test_occupancy_resource_task_refs_order_by_earliest_clipped_fragment_on_that
     """跨设备多段实占种子 A 在 M1 08:00、M2 14:00，任务 B 在 M2 10:00 时，M2 的 task_refs[0] 必为 B 而非整道更早开工的 A。"""
     case = candidate_case
     add_pair(case, "M2", "O2")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    op_b2_1 = case.operation("B2", seq=1, unit_hours=0.5, machine_id="M2", operator_id="O2")
-    op_b2_2 = case.operation("B2", seq=2, unit_hours=0.5, machine_id="M2", operator_id="O2")
+    op_b2_1 = case.operation("B2", seq=1, unit_us=HOUR_US // 2, machine_id="M2", operator_id="O2")
+    op_b2_2 = case.operation("B2", seq=2, unit_us=HOUR_US // 2, machine_id="M2", operator_id="O2")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", "B2", start_date=DAY))
@@ -213,7 +215,7 @@ def test_occupancy_resource_task_refs_order_by_earliest_clipped_fragment_on_that
         key="occ-order-run-v2",
         settings=case.settings("B1", "B2", start_date=DAY, completed_policy="preserve_actuals"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     v2 = _adopt(adopter, run["candidates"][0]["candidate_ref"], "occ-order-adopt-v2")
     case.conn.commit()
@@ -232,9 +234,14 @@ def test_occupancy_resource_task_refs_order_by_earliest_clipped_fragment_on_that
         assert by_resource["operator", o2]["task_refs"] == [task_b, task_b2, task_a]
 
 
-def test_tasks_page_uses_narrow_window_scan_and_limits_wide_join_to_current_page(plan_api):
-    """独立续页请求先扫描 6 列窄表定总数、跨度、游标锚点与执行种子，仅对合法当页执行 (start_us, id) 索引起跳 LIMIT 联查（0 OFFSET、0 临时排序）；页码越界 0 次宽表联查。"""
+def test_tasks_page_cursor_pages_by_start_and_id_and_out_of_range_page_skips_wide_join(plan_api):
+    """独立续页请求按 (start_us, id) 游标分页不重不漏，当页真实发出的联查走 (start_us, id) 索引起跳（0 临时排序）、在 SQL
+    里按页 LIMIT；页码越界 0 次宽表联查。"""
     from tests.workbench.plan_read_support import add_tasks
+
+    def wide_page_reads():
+        texts = ((sql, " ".join(sql.split()).upper()) for sql in plan_api.statements)
+        return [sql for sql, text in texts if "FROM SCHEDULE S" in text and "S.MACHINE_LABEL" in text]
 
     with plan_api.db() as conn:
         add_tasks(conn, 2, start="2026-09-10T08:00:00", end="2026-09-10T09:00:00")
@@ -250,36 +257,20 @@ def test_tasks_page_uses_narrow_window_scan_and_limits_wide_join_to_current_page
         assert page_res["data"]["task_count"] == 3
         assert len(page_res["data"]["tasks"]) == 1
         assert page_res["data"]["tasks"] == [ws["data"]["tasks"][page_no - 1]]
-        sql_page = [" ".join(sql.split()).upper() for sql in plan_api.statements]
-        narrow_scans = [
-            sql for sql in sql_page
-            if "SELECT S.ID, S.OPERATION_REF, S.SOURCE, S.BASIS_KIND, S.START_US, S.END_US FROM SCHEDULE S" in sql
-            and "LEFT JOIN" not in sql
-        ]
-        wide_reads = [sql for sql in sql_page if "FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql]
-        assert len(narrow_scans) == 1
-        assert len(wide_reads) == 1
-        assert "LEFT JOIN MACHINES" not in wide_reads[0] and "LEFT JOIN OPERATORS" not in wide_reads[0]
-        assert "(S.START_US, S.ID) >= (" in wide_reads[0]
-        assert "LIMIT 1" in wide_reads[0] and "OFFSET" not in wide_reads[0]
-
-    with plan_api.db() as conn:
-        plan_rows = [
-            row[3]
-            for row in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT s.id FROM Schedule s "
-                "WHERE s.version = ? AND (s.start_us, s.id) >= (?, ?) "
-                "ORDER BY s.start_us ASC, s.id ASC LIMIT ?",
-                (3, 0, 1, 1),
-            )
-        ]
-    assert any("idx_schedule_version_page (version=? AND start_us>?)" in row for row in plan_rows), plan_rows
-    assert not any("TEMP B-TREE" in row.upper() for row in plan_rows), plan_rows
+        # trace 记下的是代入了参数的真实语句；它非空，下面越界页的“零宽表联查”才不是空跑。
+        page_reads = wide_page_reads()
+        assert page_reads, plan_api.statements
+        with plan_api.db() as conn:
+            for sql in page_reads:
+                plan_rows = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql)]
+                assert any("idx_schedule_version_page (version=? AND start_us>?)" in row for row in plan_rows), plan_rows
+                assert not any("TEMP B-TREE" in row.upper() for row in plan_rows), plan_rows
+                # 第 2 页游标之后还有 2 行：数据库自己只吐出 size=1 行，才说明 LIMIT 下推在 SQL 里。
+                assert len(conn.execute(sql).fetchall()) == 1, sql
 
     plan_api.statements.clear()
     assert_error(plan_api.get("/" + ref + "/tasks", snapshot_ref=token, page=99, size=1), "invalid_input", status=400)
-    sql_oob = [" ".join(sql.split()).upper() for sql in plan_api.statements]
-    assert not any("FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql for sql in sql_oob)
+    assert wide_page_reads() == []
 
 
 def test_plan_export_expands_multi_segment_execution_seeds(candidate_case):
@@ -293,7 +284,7 @@ def test_plan_export_expands_multi_segment_execution_seeds(candidate_case):
     case = candidate_case
     add_pair(case, "M2", "O2")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", start_date=DAY))
@@ -321,7 +312,7 @@ def test_plan_export_expands_multi_segment_execution_seeds(candidate_case):
         key="seed-export-run-v2",
         settings=case.settings("B1", start_date=DAY, completed_policy="preserve_actuals"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     v2 = _adopt(adopter, run["candidates"][0]["candidate_ref"], "seed-export-adopt-v2")
     case.conn.commit()

@@ -76,26 +76,16 @@ def _close_temp_log_handlers(root: str) -> None:
         if isinstance(logger, logging.Logger)
     )
     for logger in loggers:
-        for handler in list(getattr(logger, "handlers", [])):
-            handler_id = id(handler)
-            handler_path = getattr(handler, "baseFilename", "")
-            try:
-                handler_path_norm = os.path.normcase(os.path.abspath(handler_path)) if handler_path else ""
-            except Exception:
-                handler_path_norm = ""
-            if not handler_path_norm.startswith(temp_root):
+        for handler in list(logger.handlers):
+            if not isinstance(handler, logging.FileHandler):
                 continue
-            try:
-                logger.removeHandler(handler)
-            except Exception:
-                pass
-            if handler_id in handled:
+            if not os.path.normcase(handler.baseFilename).startswith(temp_root):
                 continue
-            handled.add(handler_id)
-            try:
-                handler.close()
-            except Exception:
-                pass
+            logger.removeHandler(handler)
+            if id(handler) in handled:
+                continue
+            handled.add(id(handler))
+            handler.close()
 
 
 def _render_report(

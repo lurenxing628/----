@@ -93,10 +93,10 @@ def test_all_operations_require_known_completion_quantities(candidate_case, oper
     for key, op_id in ids.items():
         piece = key[1] if len(key) == 3 else key[0]
         target_qty = 1 if piece is not None else 3
-        setup_hours, unit_hours = case.conn.execute(
-            "SELECT setup_hours, unit_hours FROM BatchOperations WHERE id=?", (op_id,)
+        setup_us, unit_us = case.conn.execute(
+            "SELECT setup_us, unit_us FROM BatchOperations WHERE id=?", (op_id,)
         ).fetchone()
-        end = cursor + timedelta(hours=setup_hours + unit_hours * target_qty)
+        end = cursor + timedelta(microseconds=setup_us + unit_us * target_qty)
         plan_rows.append({
             "op_id": op_id,
             "machine_id": "M1",

@@ -14,6 +14,7 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
@@ -22,6 +23,7 @@ from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import batch_route_client, delete_batch, post, withdraw_batch
 from tests.workbench.process_commands_support import source_input
 from tests.workbench.resource_entity_support import WRITE_NOW, run_resource
@@ -55,7 +57,7 @@ def _operation_ref(case, op_id):
 
 def _candidate(case, key, *batch_ids, **settings):
     accepted = case.accept(key="archive-trial-run-" + key, settings=case.settings(*batch_ids, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     return run["candidates"][0]["candidate_ref"]
 
 
@@ -418,13 +420,13 @@ def test_a05_exited_official_cards_keep_published_quantity_across_internal_exter
     # B1：自制整批 seq=10 + 外协整批 seq=2（原量 3）；BP：分件批次原量 3（分件卡发布目标 1）；B2：留在场内。
     external_operation(case)
     case.batch("BP", quantity=3)
-    bp_whole = case.operation("BP", seq=10, machine_id="M2", operator_id="O2", unit_hours=0.25)
+    bp_whole = case.operation("BP", seq=10, machine_id="M2", operator_id="O2", unit_us=HOUR_US // 4)
     bp_pieces = [
-        case.operation("BP", seq=20, piece_id=piece, op_code=f"BP-{piece}", machine_id="M2", operator_id="O2", unit_hours=0.25)
+        case.operation("BP", seq=20, piece_id=piece, op_code=f"BP-{piece}", machine_id="M2", operator_id="O2", unit_us=HOUR_US // 4)
         for piece in ("item-A", "item-B", "item-C")
     ]
     case.batch("B2", quantity=3)
-    case.operation("B2", machine_id="M3", operator_id="O3", unit_hours=0.5)
+    case.operation("B2", machine_id="M3", operator_id="O3", unit_us=HOUR_US // 2)
     if mode == "deleted":
         # deleted 场景让 B1 同时覆盖自制整批、外协整批与分件工序。
         split(case)

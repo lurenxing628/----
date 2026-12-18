@@ -20,7 +20,8 @@ from tests.workbench.trial_support import connect, read_scenario, snapshot
 def workspace(conn, ref):
     svc = WorkbenchPlanQueryService(conn)
     with svc.read_snapshot() as context:
-        return svc.workspace(context, PlanReadScope(ref))[0]
+        loaded = svc.workspace(context, PlanReadScope(ref))
+    return loaded.project()
 
 
 def test_common_piece_chain_preserves_raw_source_saved_scene_and_receipts(trial_case):

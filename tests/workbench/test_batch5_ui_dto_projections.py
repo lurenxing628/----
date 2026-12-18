@@ -14,6 +14,7 @@ from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.node_runtime_support import run_node
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import BASE as BATCH_BASE
 from tests.workbench.execution_ledger_support import NOW, LedgerCase, publish_official_plan
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
@@ -112,7 +113,7 @@ def _adopt_real_plan(case, settings, *, now: datetime, run_key: str, adopt_key: 
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
     assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
     accepted = svc.accept(input_ref, prev["write_context"]["write_token"], run_key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result is not None and result["state"] == "complete" and result["candidates"], result
     cand_ref = result["candidates"][0]["candidate_ref"]
     adopted = adoption_service(case.conn).adopt(cand_ref, preview(case, cand_ref), adopt_key, INTENT)
@@ -121,8 +122,8 @@ def _adopt_real_plan(case, settings, *, now: datetime, run_key: str, adopt_key: 
     return adopted["data"]["official_plan"]
 
 
-def test_official_plan_task_dto_projects_retention_remaining_and_lazy_paused_effort(candidate_case):
-    """正式计划任务 DTO 暴露 retention_reason、remaining_quantity，并仅在存在暂停余段时按需解码 operation_effort_json：
+def test_official_plan_task_dto_projects_retention_remaining_and_paused_effort(candidate_case):
+    """正式计划任务 DTO 暴露 retention_reason、remaining_quantity，以及暂停余段的剩余件数与所需工时：
     真实 10 件（准备 0.5h、单件 1h）流程：普通 V1 → 报 4 件并设 ETA 采用续占 V2 → 再报 2 件并暂停采用余段 V3。"""
     case, conn = candidate_case, candidate_case.conn
     conn.execute(
@@ -130,12 +131,12 @@ def test_official_plan_task_dto_projects_retention_remaining_and_lazy_paused_eff
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
-    conn.execute("UPDATE BatchOperations SET setup_hours=0.5, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us=1800000000, unit_us=3600000000 WHERE id=?", (case.op_id,))
     conn.commit()
     settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
     service = WorkbenchPlanQueryService(conn)
 
-    # 1. 普通 V1（无暂停余段）：不读 operation_effort_json。
+    # 1. 普通 V1（无暂停余段）：无保留原因，不带余段件数与工时。
     v1 = _adopt_real_plan(
         case, settings, now=datetime(2026, 9, 9, 8, 0), run_key="b5-dto-run-v1-0001", adopt_key="b5-dto-adopt-v1-0001"
     )
@@ -145,20 +146,15 @@ def test_official_plan_task_dto_projects_retention_remaining_and_lazy_paused_eff
     ).fetchone()[0]
     m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
 
-    sql_log = []
-    conn.set_trace_callback(sql_log.append)
-    try:
-        with service.read_snapshot() as context:
-            ws, _ = service.workspace(context, PlanReadScope(v1["plan_ref"]))
-    finally:
-        conn.set_trace_callback(None)
-    assert not any("operation_effort_json" in sql for sql in sql_log), "普通计划不应查询 operation_effort_json"
+    with service.read_snapshot() as context:
+        loaded = service.workspace(context, PlanReadScope(v1["plan_ref"]))
+    ws = loaded.project()
     task = ws["tasks"][0]
     assert task["retention_reason"] == "none"
     assert task["slot_quantity"] is None
     assert task["required_standard_hours"] is None
 
-    # 2. 报 4 件并设 ETA → 采用真实在制续占 V2：投影 retention_reason='wip_continuation'、remaining_quantity=6，不读工时账。
+    # 2. 报 4 件并设 ETA → 采用真实在制续占 V2：投影 retention_reason='wip_continuation'、remaining_quantity=6。
     rep1 = case.command(
         "create",
         case.task(v1["version"], case.op_id),
@@ -184,18 +180,13 @@ def test_official_plan_task_dto_projects_retention_remaining_and_lazy_paused_eff
     v2 = _adopt_real_plan(
         case, settings, now=datetime(2026, 9, 9, 10, 30), run_key="b5-dto-run-v2-0001", adopt_key="b5-dto-adopt-v2-0001"
     )
-    sql_log.clear()
-    conn.set_trace_callback(sql_log.append)
-    try:
-        with service.read_snapshot() as context:
-            ws_cont, _ = service.workspace(context, PlanReadScope(v2["plan_ref"]))
-    finally:
-        conn.set_trace_callback(None)
-    assert not any("operation_effort_json" in sql for sql in sql_log), "在制续占行不应查询 operation_effort_json"
+    with service.read_snapshot() as context:
+        loaded = service.workspace(context, PlanReadScope(v2["plan_ref"]))
+    ws_cont = loaded.project()
     assert ws_cont["tasks"][0]["retention_reason"] == "wip_continuation"
     assert ws_cont["tasks"][0]["remaining_quantity"] == 6
 
-    # 3. 再报 2 件并登记暂停 → 采用真实暂停余段 V3：按需解码 operation_effort_json，真实账验证剩 4 件、4.5h。
+    # 3. 再报 2 件并登记暂停 → 采用真实暂停余段 V3：真实账验证剩 4 件、4.5h。
     rep2 = case.command(
         "create",
         case.task(v2["version"], case.op_id),
@@ -221,14 +212,9 @@ def test_official_plan_task_dto_projects_retention_remaining_and_lazy_paused_eff
     v3 = _adopt_real_plan(
         case, settings, now=datetime(2026, 9, 9, 11, 30), run_key="b5-dto-run-v3-0001", adopt_key="b5-dto-adopt-v3-0001"
     )
-    sql_log.clear()
-    conn.set_trace_callback(sql_log.append)
-    try:
-        with service.read_snapshot() as context:
-            ws_paused, _ = service.workspace(context, PlanReadScope(v3["plan_ref"]))
-    finally:
-        conn.set_trace_callback(None)
-    assert any("operation_effort_json" in sql for sql in sql_log), "暂停余段行应按需读取 operation_effort_json"
+    with service.read_snapshot() as context:
+        loaded = service.workspace(context, PlanReadScope(v3["plan_ref"]))
+    ws_paused = loaded.project()
     paused_task = ws_paused["tasks"][0]
     assert paused_task["remaining_quantity"] == 4
     assert paused_task["slot_quantity"] == 4

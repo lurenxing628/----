@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 
-from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.models.duration import HOUR_US
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.trial_support import (
     create,
@@ -60,12 +60,12 @@ def test_trial_resource_options_match_preflight_checks_and_keep_invalid_current_
 
     # 按工艺模板建第 1 道 T1（自制）、第 2 道 T2（自制）、第 3 道 T_EXT（纯外协）
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',1,'T1','Turning','internal',0,1), ('P1',2,'T2','Milling','internal',0,1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',1,'T1','Turning','internal',0,3600000000), ('P1',2,'T2','Milling','internal',0,3600000000)"
     )
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,setup_hours,unit_hours) "
-        "VALUES ('P1',3,'T_EXT','Plating','external','S1',1,0,0)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,setup_us,unit_us) "
+        "VALUES ('P1',3,'T_EXT','Plating','external','S1',86400000000,0,0)"
     )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
@@ -135,8 +135,8 @@ def test_trial_resource_options_match_preflight_checks_and_keep_invalid_current_
     }
 
     # 与 PreflightChecks.resources() 逐对一致
-    with ledger_read_snapshot(case.conn) as ledger:
-        checks = PreflightFacts(case.conn, ledger=ledger).checks()
+    with LivePreflightFacts.open(case.conn) as facts:
+        checks = facts.checks()
     by_type = draft["resources"]["machines_by_op_type"]
     by_type_machine = draft["resources"]["operators_by_op_type_machine"]
     for op_type_id, op_type_ref in (("T1", t1_ref), ("T2", t2_ref)):
@@ -205,7 +205,7 @@ def test_authorized_operators_preserve_catalog_order_and_keep_empty_machine_key(
     # O2 仅声明 T1 技能，因此 M2 虽有授权人员 O2，但对 T2 没有任何合格人员
     case.conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,skills_declared) VALUES ('O2',1)")
     case.conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O2','T1')")
-    op_t2 = case.operation("B1", seq=2, op_type_id="T2", machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op_t2 = case.operation("B1", seq=2, op_type_id="T2", machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -216,8 +216,8 @@ def test_authorized_operators_preserve_catalog_order_and_keep_empty_machine_key(
     )
     case.conn.commit()
 
-    with ledger_read_snapshot(case.conn) as ledger:
-        checks = PreflightFacts(case.conn, ledger=ledger).checks()
+    with LivePreflightFacts.open(case.conn) as facts:
+        checks = facts.checks()
     catalog_order = list(checks.catalogs["operator"])
     assert checks.authorized_operators_for_machine("M1") == tuple(
         oid for oid in catalog_order if oid in {"O0", "O1", "O2", "O3"}

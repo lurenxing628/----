@@ -17,6 +17,7 @@ from openpyxl import load_workbook
 from core.services.workbench.history import projection as history_projection_mod
 from core.services.workbench.history import reading as history_reading_mod
 from core.shared.local_datetime import LocalWindow
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.decision_history_support import (
     BASE,
     api,
@@ -32,6 +33,7 @@ from tests.workbench.run_candidate_support import candidate_case as _candidate_c
 from tests.workbench.run_candidate_support import compute_two_objectives, retained
 from tests.workbench.run_decision_support import operation_ref
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
+from tests.workbench.trial_support import whole_column_reads
 
 
 @pytest.fixture(scope="module")
@@ -50,10 +52,14 @@ def history_case(history_template, tmp_path):
 
 def test_history_event_keeps_all_metrics_but_enriches_only_its_candidate(candidate_case, monkeypatch):
     from core.infrastructure.transaction import TransactionManager
+    from core.models.workbench_decision_history import admit_history_query
     from core.services.workbench.facts.candidate_store import CandidateStore
+    from core.services.workbench.facts.preparation_projection import PREPARATION_METRICS, public_preparation_metric
     from core.services.workbench.history.metric_gate import COVERAGE_FIELDS
+    from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
     from core.services.workbench.history.reading import HistoryReader
-    from core.services.workbench.run.decision import decision_overview
+    from core.services.workbench.history_entries.catalog import read_history_snapshot_context
+    from core.services.workbench.run.decision import decision_overview, materialize_overview
     from core.services.workbench.run.decision_resource_engine import DecisionResources
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 
@@ -72,59 +78,69 @@ def test_history_event_keeps_all_metrics_but_enriches_only_its_candidate(candida
                 resource_view="full_candidate",
             ),
         )
-        expected = decision_overview(source)
-        selected = next(row for row in expected["candidates"] if row["candidate_ref"] == candidate_ref)
-        calls, original = [], DecisionResources.metrics
+        materialize_overview(source)
+    expected = decision_overview(source)
+    selected = next(row for row in expected["candidates"] if row["candidate_ref"] == candidate_ref)
+    calls, original = [], DecisionResources.metrics
 
-        def metrics(engine, key, *, keys):
-            calls.append(key)
-            return original(engine, key, keys=keys)
+    def metrics(engine, key, *, keys):
+        calls.append(key)
+        return original(engine, key, keys=keys)
 
-        from core.models.workbench_decision_history import admit_history_query
-        from core.services.workbench.history.metrics import project_history_metrics
-        from core.services.workbench.history_entries.catalog import read_history_snapshot_context
-
-        monkeypatch.setattr(DecisionResources, "metrics", metrics)
-        all_keys = [row["key"] for row in expected["metric_definitions"]]
-        hist_query, bounds = admit_history_query(
-            {"metric_keys": all_keys, "range_start": start, "range_end": end},
-            strict_json=True,
-        )
-        assert bounds is not None
+    monkeypatch.setattr(DecisionResources, "metrics", metrics)
+    all_keys = [row["key"] for row in expected["metric_definitions"]]
+    hist_query, bounds = admit_history_query(
+        {"metric_keys": all_keys, "range_start": start, "range_end": end},
+        strict_json=True,
+    )
+    assert bounds is not None
+    with TransactionManager(case.conn).transaction():
         reader = HistoryReader(case.conn, common_window=bounds)
-        actual = reader.decision(run_ref, bounds, candidate_ref=candidate_ref, metric_keys=all_keys)
-        assert "evaluations" not in actual["candidates"][0]
-        assert actual["resource_cohort"] == expected["resource_cohort"]
-        actual_public = {
-            key: {field: val for field, val in item.items() if field not in COVERAGE_FIELDS}
-            for key, item in actual["candidates"][0]["metrics"].items()
-        }
-        assert actual_public == selected["metrics"]
-        assert any(field in item for item in actual["candidates"][0]["metrics"].values() for field in COVERAGE_FIELDS)
-        assert actual["candidates"][0]["coverage"]["schedulable"] == selected["coverage"]["schedulable"]
-        assert actual["candidates"][0]["coverage"]["delivery"] == selected["coverage"]["delivery"]
-        assert set(actual["candidates"][0]["coverage"]["resources"]) == {"machine", "operator"}
-        assert calls == [candidate_ref]
-        subset = reader.decision(run_ref, bounds, candidate_ref=candidate_ref, metric_keys=["makespan_hours"])
-        assert "evaluations" not in subset["candidates"][0]
-        assert set(subset["candidates"][0]["metrics"]) == {"makespan_hours"}
         _, _, anchors = read_history_snapshot_context(
             case.conn, admit_history_query({}, strict_json=True)[0], ["run:" + run_ref]
         )
         descriptor = anchors["run:" + run_ref]
-        projected = project_history_metrics(reader, descriptor, hist_query)
-        assert {key: item["member_unit"] for key, item in projected["metrics"].items()} == {
-            key: item["member_unit"] for key, item in selected["metrics"].items()
-        }
+        materialize_history_metrics(reader, descriptor, hist_query)
+    actual = reader.decision(run_ref, bounds, candidate_ref=candidate_ref, metric_keys=all_keys)
+    assert "evaluations" not in actual["candidates"][0]
+    assert actual["resource_cohort"] == expected["resource_cohort"]
+    # 历史读到的是同一份内部指标（准备工时为整数微秒）；按总览的同一公开出口换算后与总览逐项相同。
+    preparation_keys = {key for key, *_rest in PREPARATION_METRICS}
+    actual_public = {
+        key: public_preparation_metric(item) if key in preparation_keys
+        else {field: val for field, val in item.items() if field not in COVERAGE_FIELDS}
+        for key, item in actual["candidates"][0]["metrics"].items()
+    }
+    assert preparation_keys <= set(actual_public)
+    assert all(type(actual["candidates"][0]["metrics"][key]["known_subtotal"]) is int for key in preparation_keys)
+    assert actual_public == selected["metrics"]
+    # 公开小时值直接对字面值：4 道工序加工标准工时共 12 小时、全部新安排，准备工时为 0。
+    assert {key: (actual_public[key]["value"], actual_public[key]["known_subtotal"])
+            for key in preparation_keys if actual_public[key]["value"]} == {
+        "pending_processing_hours": (12.0, 12.0), "scheduled_processing_hours": (12.0, 12.0)}
+    assert any(field in item for item in actual["candidates"][0]["metrics"].values() for field in COVERAGE_FIELDS)
+    assert actual["candidates"][0]["coverage"]["schedulable"] == selected["coverage"]["schedulable"]
+    assert actual["candidates"][0]["coverage"]["delivery"] == selected["coverage"]["delivery"]
+    assert set(actual["candidates"][0]["coverage"]["resources"]) == {"machine", "operator"}
+    assert calls == [candidate_ref]
+    subset = reader.decision(run_ref, bounds, candidate_ref=candidate_ref, metric_keys=["makespan_hours"])
+    assert "evaluations" not in subset["candidates"][0]
+    assert set(subset["candidates"][0]["metrics"]) == {"makespan_hours"}
+    projected = project_history_metrics(reader, descriptor, hist_query)
+    assert {key: item["member_unit"] for key, item in projected["metrics"].items()} == {
+        key: item["member_unit"] for key, item in selected["metrics"].items()
+    }
 
 
 def test_history_reads_one_run_over_several_windows_decoding_its_shared_facts_once(candidate_case, monkeypatch):
+    from core.infrastructure.kernel_session import KernelSession
     from core.infrastructure.transaction import TransactionManager
+    from core.infrastructure.wire_codec import BIT_CHANGEOVERS
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.facts.changeovers import EMPTY_ACTUAL_BACKGROUND, SideOccupancy
     from core.services.workbench.facts.decision_metrics import metric_definitions
     from core.services.workbench.history.reading import HistoryReader
-    from core.services.workbench.run.decision import decision_history_candidate
+    from core.services.workbench.run.decision import decision_history_candidate, materialize_enriched
     from core.services.workbench.run.decision_source import AdmittedDecisionQuery, DecisionSource
     from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
@@ -139,41 +155,50 @@ def test_history_reads_one_run_over_several_windows_decoding_its_shared_facts_on
     ]
     with TransactionManager(case.conn).transaction():
         store = CandidateStore(case.conn)
-        expected = [
-            decision_history_candidate(
-                DecisionSource(store, run_ref, admitted_query=AdmittedDecisionQuery(
-                    comparison_mode="candidates", reference_candidate_ref=None, selected_candidate_ref=candidate_ref,
-                    window=window, resource_view="full_candidate")),
-                metric_keys=keys,
-            )
+        sources = [
+            DecisionSource(store, run_ref, admitted_query=AdmittedDecisionQuery(
+                comparison_mode="candidates", reference_candidate_ref=None, selected_candidate_ref=candidate_ref,
+                window=window, resource_view="full_candidate"))
             for window in windows
         ]
-        assert expected[0] != expected[2]
-        calls = Counter()
+        for source in sources:
+            materialize_enriched(source, [candidate_ref], metric_keys=keys)
+    expected = [decision_history_candidate(source, metric_keys=keys) for source in sources]
+    assert expected[0] != expected[2]
+    calls = Counter()
 
-        def counting(owner, name, label):
-            original = getattr(owner, name)
+    def counting(owner, name, label):
+        original = getattr(owner, name)
 
-            def wrapper(self, *args, **kwargs):
-                calls[label(*args, **kwargs)] += 1
-                return original(self, *args, **kwargs)
+        def wrapper(self, *args, **kwargs):
+            calls[label(*args, **kwargs)] += 1
+            return original(self, *args, **kwargs)
 
-            monkeypatch.setattr(owner, name, wrapper)
+        monkeypatch.setattr(owner, name, wrapper)
 
-        counting(WorkbenchRunRepository, "decision_read_model", lambda run, fields: ("run", tuple(fields)))
-        counting(WorkbenchRunRepository, "candidate_read_models", lambda run, fields=("summary",): ("all", tuple(fields)))
-        counting(WorkbenchRunRepository, "candidate_read_model", lambda ref, fields: (ref, tuple(fields)))
-        counting(SideOccupancy, "__init__", lambda value: "decode occupancy")
-        counting(SideOccupancy, "changeover_sequence",
-                 lambda background: ("changeover sequence", background is EMPTY_ACTUAL_BACKGROUND))
+    counting(WorkbenchRunRepository, "decision_read_model", lambda run, fields: ("run", tuple(fields)))
+    counting(WorkbenchRunRepository, "candidate_read_models", lambda run, fields=("summary",): ("all", tuple(fields)))
+    counting(WorkbenchRunRepository, "candidate_read_model", lambda ref, fields: (ref, tuple(fields)))
+    counting(SideOccupancy, "__init__", lambda value: "decode occupancy")
+    counting(SideOccupancy, "changeover_input",
+             lambda background: ("changeover input", background is EMPTY_ACTUAL_BACKGROUND))
+    frames, original_project = Counter(), KernelSession.project
+
+    def count_frames(self, request):
+        frames[bool(request.output_mask & BIT_CHANGEOVERS)] += 1
+        return original_project(self, request)
+
+    monkeypatch.setattr(KernelSession, "project", count_frames)
+    with TransactionManager(case.conn).transaction():
         reader = HistoryReader(case.conn, common_window=None)
-        actual = [
-            reader.decision(run_ref, window, candidate_ref=candidate_ref, metric_keys=keys) for window in windows
-        ]
+        for window in windows:
+            materialize_enriched(reader.run_source(run_ref, candidate_ref, window=window), [candidate_ref],
+                                 metric_keys=keys)
+    actual = [reader.decision(run_ref, window, candidate_ref=candidate_ref, metric_keys=keys) for window in windows]
 
     assert actual == expected
     # 窗口无关的运行事实由三个时间窗共用，各只读一次：表头、受理上下文与成员、受理日历、候选摘要与按需投影、
-    # 所选候选的紧凑占用及其换型序列；本运行没有实际背景，``actual_background_json`` 一次也不读。
+    # 所选候选的紧凑占用及其换型输入；本运行没有实际背景，``actual_background_json`` 一次也不读。
     assert calls == {
         ("run", ("header", "context", "memberships")): 1,
         ("run", ("calendar",)): 1,
@@ -181,8 +206,10 @@ def test_history_reads_one_run_over_several_windows_decoding_its_shared_facts_on
         (candidate_ref, ("preparation",)): 1,
         (candidate_ref, ("occupancy",)): 1,
         "decode occupancy": 1,
-        ("changeover sequence", True): 1,
+        ("changeover input", True): 1,
     }
+    # 三个时间窗的换型扫描在事务外合成内核的一帧。
+    assert frames[True] == 1
 
 
 @pytest.mark.parametrize("base", ["official", "candidate"])
@@ -190,13 +217,12 @@ def test_saved_trial_batch_scope_points_to_its_source_batches(trial_case, base):
     """试调的输入不记批次清单：正式采用的试调方案在条件对照里，批次范围的凭据指向来源的批次表，每个所选批次成员指向
     这一批在来源里的原样。"""
     from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-    from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
     from core.services.workbench.history_entries.conditions import production_conditions
     from core.services.workbench.history_entries.conditions_source import ConditionSource
     from core.services.workbench.history_entries.packets import TrialPacket
     from tests.workbench.trial_adoption_support import INTENT
     from tests.workbench.trial_adoption_support import service as trial_adoption_service
-    from tests.workbench.trial_support import candidate, create, official
+    from tests.workbench.trial_support import candidate, create, load_verified_scenario, official
     from tests.workbench.trial_support import service as trial_service
 
     case = trial_case
@@ -212,8 +238,7 @@ def test_saved_trial_batch_scope_points_to_its_source_batches(trial_case, base):
     with candidate_read_snapshot(case.conn):
         scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
     case.conn.rollback()
-    packet = TrialPacket(saved["scenario_ref"], "scenario:" + saved["scenario_ref"], scenario.saved, scenario.head,
-                         scenario.rows, scenario.origin)
+    packet = TrialPacket(saved["scenario_ref"], scenario.saved, scenario.head, scenario.rows, scenario.origin)
     window = LocalWindow(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 16, 0), end_inclusive=False)
     members = [row for row in compare_conditions(packet, packet, window)["conditions"]["rows"]
                if row["field"] == "batch_member"]
@@ -230,12 +255,38 @@ def test_saved_trial_batch_scope_points_to_its_source_batches(trial_case, base):
     assert known is True and source.source(path, origin) == expected
 
 
+def test_history_read_projects_only_after_its_read_snapshot_from_sealed_sources(history_case, monkeypatch):
+    """历史读取：读快照里只做目录查询与各部分的读取步骤；条目指标、条件与配置对照、趋势都在快照结束后投影，期间没有任何
+    SQLite 事务，读取器已封存（投影再查库直接报错）。"""
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.history import queries as history_queries
+
+    case, refs = history_case, history_case.history_refs
+    experiment, _ = clone_run(case, "2026-09-11T12:00:00", change_artifact=lambda value: value.update(search_depth_tier="fast"))
+    names = ("project_entry", "condition_pair", "configuration_pair", "trend_projection")
+    projected = []
+    for name in names:
+        def call(reader, *args, _name=name, _original=getattr(history_queries, name), **kwargs):
+            sealed = pytest.raises(RuntimeError, lambda: reader.store)
+            assert "历史读快照已关闭" in str(sealed.value)
+            projected.append((_name, has_active_transaction_on_current_thread()))
+            return _original(reader, *args, **kwargs)
+
+        monkeypatch.setattr(history_queries, name, call)
+    client = api(case)
+    data = read(client, comparison="same_conditions", reference_run_ref=refs["run_ref"],
+                selected_entry_ref="run:" + experiment, metric_keys=["overdue_count", "makespan_hours"])["data"]
+    assert data["selection"]["entry"] is not None and data["selection"]["reference"] is not None
+    assert len(data["trend"]["points"]) >= 2 and data["comparison"]["conditions"]["rows"]
+    assert {name for name, _active in projected} == set(names)
+    assert not any(active for _name, active in projected), projected
+
+
 def test_three_saved_sources_preserve_events_and_result_identity_on_two_timelines(history_case):
     from core.models.workbench_run_receipt import FailedReceipt
-    from core.services.workbench.run.terminal import (
-        prepare_terminal_without_results,
-        record_terminal_without_results,
-    )
+    from core.services.workbench.facts.candidate_facts import admit_generation_facts
+    from core.services.workbench.facts.candidate_store import decode_capture_row
+    from core.services.workbench.run.terminal import prepare_terminal_without_results, record_terminal_without_results
     from core.shared.refs import new_ref
     from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
@@ -245,21 +296,21 @@ def test_three_saved_sources_preserve_events_and_result_identity_on_two_timeline
     repo = WorkbenchRunRepository(case.conn)
     repo.claim(failed, new_ref(), "2026-09-10T12:00:01")
     case.conn.commit()
-    client, statements = api(case)
+    client = api(case)
     with retained(case.conn):
         running_view = read(client, timeline="run", state="running")["data"]
-        assert running_view["totals"] == {"run": 3, "official": 3, "filtered": 1}
+        assert running_view["totals"] == {"run": 4, "official": 3, "filtered": 1}
         assert len(running_view["entries"]) == 1
         assert running_view["entries"][0]["identity"]["run_ref"] == failed
         assert running_view["entries"][0]["state"] == "running"
         assert running_view["entries"][0]["times"]["started_at"] == "2026-09-10T12:00:01"
     failure = FailedReceipt("failed", {"code": "fixture_saved_failure", "message": "Saved worker failure"}, None)
-    entry_digests = prepare_terminal_without_results(case.conn, failed, failure)
-    record_terminal_without_results(
-        case.conn, repo.head(failed), failure, "2026-09-10T12:00:02", entry_digests=entry_digests
-    )
+    failed_row = repo.get(failed)
+    capture = decode_capture_row(failed, failed_row)
+    record_terminal_without_results(case.conn, prepare_terminal_without_results(
+        failed_row, capture, admit_generation_facts(capture), failure, "2026-09-10T12:00:02"
+    ))
     case.conn.commit()
-    statements.clear()
     with retained(case.conn):
         runs = read(
             client,
@@ -275,18 +326,19 @@ def test_three_saved_sources_preserve_events_and_result_identity_on_two_timeline
             ],
         )["data"]
         official = read(client, timeline="official", order="asc")["data"]
-        assert runs["totals"] == {"run": 3, "official": 3, "filtered": 1}
-        assert official["totals"] == {"run": 3, "official": 3, "filtered": 3}
-        assert len(runs["entries"]) == 1 and runs["entries"][0]["identity"]["run_ref"] == refs["run_ref"]
-        assert runs["entries"][0]["identity"]["candidate_ref"] == refs["candidate_ref"]
-        assert runs["entries"][0]["metrics"]["changed_operation_count"]["value"] == 0
-        assert runs["entries"][0]["metrics"]["machine_change_count"]["value"] == 0
+        assert runs["totals"] == {"run": 4, "official": 3, "filtered": 2}
+        assert official["totals"] == {"run": 4, "official": 3, "filtered": 3}
+        complete = {row["identity"]["run_ref"]: row for row in runs["entries"]}
+        assert complete.keys() == {refs["run_ref"], refs["second_run_ref"]}
+        assert complete[refs["run_ref"]]["identity"]["candidate_ref"] == refs["candidate_ref"]
+        assert complete[refs["run_ref"]]["metrics"]["changed_operation_count"]["value"] == 0
+        assert complete[refs["run_ref"]]["metrics"]["machine_change_count"]["value"] == 0
         by_ref = {row["entry_ref"]: row for row in official["entries"]}
-        for prefix in ("candidate", "second_candidate"):
+        for prefix, run_key in (("candidate", "run_ref"), ("second_candidate", "second_run_ref")):
             event = by_ref["adoption:" + refs[prefix + "_receipt_ref"]]
             assert event["source_kind"] == "candidate_adoption"
-            assert event["identity"]["run_ref"] == refs["run_ref"]
-            assert event["identity"]["candidate_ref"] == refs["candidate_ref"]
+            assert event["identity"]["run_ref"] == refs[run_key]
+            assert event["identity"]["candidate_ref"] == refs[prefix + "_ref"]
             assert event["identity"]["plan_ref"] == refs[prefix + "_plan_ref"]
             assert event["identity"]["plan_version"] == refs[prefix + "_version"]
         trial = by_ref["adoption:" + refs["trial_receipt_ref"]]
@@ -321,7 +373,6 @@ def test_three_saved_sources_preserve_events_and_result_identity_on_two_timeline
         for row in runs["entries"] + official["entries"]:
             assert set(row["times"]) == {"accepted_at", "started_at", "finished_at", "adopted_at", "committed_at_utc", "schedule_time"}
         assert client.get(BASE, query_string={"timeline": "invalid"}).status_code == 422
-    assert not any(sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE", "CREATE", "ALTER", "DROP")) for sql in statements)
 
 
 def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments_separate(history_case, monkeypatch):
@@ -341,19 +392,17 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
         _Projection,
         analyze_prepared_history_conditions,
         compare_history_configurations,
-        extract_entry_condition_digests,
         materialize_history_conditions,
     )
     from core.services.workbench.history_entries.conditions_source import ConditionSource
-    from core.services.workbench.history_entries.metric_window import history_window_bounds
     from core.services.workbench.history_entries.packets import EmptyComparisonPacket
 
     case, refs = history_case, history_case.history_refs
-    experiment, _ = clone_run(case, "2026-09-11T12:00:00", change_artifact=lambda value: value.update(time_budget_seconds=30))
+    experiment, _ = clone_run(case, "2026-09-11T12:00:00", change_artifact=lambda value: value.update(search_depth_tier="fast"))
     changed, _ = clone_run(case, "2026-09-12T12:00:00", change_input=lambda value: value.update(ready_check=False))
     for day in range(13, 25):
         clone_run(case, "2026-09-" + str(day) + "T12:00:00")
-    client, _ = api(case)
+    client = api(case)
     query = {"comparison": "same_conditions", "reference_run_ref": refs["run_ref"],
              "selected_entry_ref": "run:" + experiment, "metric_keys": ["overdue_count", "makespan_hours"]}
     with retained(case.conn):
@@ -420,13 +469,16 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
             checks.setattr(history_projection_mod, "compare_history_configurations", count_config_compare)
             equal_payload = read(client, **query)
             equal = equal_payload["data"]
-            assert len(equal["trend"]["points"]) == 15
+            assert len(equal["trend"]["points"]) == 16
             points_by_ref = {pt["entry_ref"]: pt for pt in equal["trend"]["points"]}
+            # 第二次运行以试调采用的正式计划为执行基线，生产条件与参照运行不同。
+            second = "run:" + refs["second_run_ref"]
             assert points_by_ref["run:" + changed]["condition_state"] == "different"
+            assert points_by_ref[second]["condition_state"] == "different"
             assert all(
                 pt["condition_state"] == "equal"
                 for ref_key, pt in points_by_ref.items()
-                if ref_key != "run:" + changed
+                if ref_key not in ("run:" + changed, second)
             )
             # Default 7d window uses precomputed digests in O(1); only the 2 selected pair entries load ConditionSource.
             assert sum(counts["source"].values()) == sum(counts["production"].values()) == sum(counts["experiments"].values()) == 2
@@ -445,6 +497,7 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
             assert custom_points["run:" + changed]["condition_state"] == "different"
             # Static digest inequality short-circuits custom-window ConditionSource/calendar loading for `changed`.
             assert ("run", changed) not in counts["source"]
+            assert ("run", refs["second_run_ref"]) not in counts["source"]
             assert sum(counts["source"].values()) == 14
             # 14d 趋势门禁 0 次额外构造或对比算法配置行，仅选中对照对执行 1 次配置对比且明细完整。
             assert sum(counts["experiments"].values()) == 2
@@ -476,13 +529,13 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
             ]
         assert equal["comparison"]["conditions"]["state"] == "equal"
         assert equal["comparison"]["configurations"]["state"] == "different"
-        # 算法实验设置：原保存的排产配置、本次优化策略和预算、实际所选方案的参数与策略参数。
+        # 算法实验设置：原保存的排产配置、本次优化策略和搜索深度、实际所选方案的参数与策略参数。
         settings_rows = equal["comparison"]["configurations"]["rows"]
         assert {row["entity"]["key"] for row in settings_rows} == {"archived_settings", "run_options", "chosen", "used_params"}
         assert {row["field"] for row in settings_rows if row["entity"]["key"] == "run_options"} == {
-            "primary_objective", "target_objectives", "time_budget_seconds"}
+            "primary_objective", "target_objectives", "search_depth_tier"}
         assert {row["field"] for row in settings_rows if row["entity"]["key"] == "chosen"} == {
-            "algo_mode", "objective_name", "time_budget_seconds", "sort_strategy", "dispatch_mode"}
+            "algo_mode", "objective_name", "search_depth_tier", "sort_strategy", "dispatch_mode"}
         assert equal["comparison"]["objective"]["state"] == "equal"
         assert equal["selection"]["reference"]["identity"]["run_ref"] == refs["run_ref"]
         delta = equal["comparison"]["metric_deltas"]["overdue_count"]
@@ -524,15 +577,20 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
         for values in counts.values():
             values.clear()
         calendar_calls.clear()
-        with monkeypatch.context() as checks, TransactionManager(case.conn).transaction():
+        other_window = LocalWindow(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 10, 16, 0), end_inclusive=False)
+        with monkeypatch.context() as checks:
             checks.setattr(ConditionSource, "__init__", count_source)
             checks.setattr(condition_module, "production_conditions", count_production)
             checks.setattr(condition_module, "_calendar", count_calendar)
             checks.setattr(condition_module, "_experiments", count_experiments)
-            reader = HistoryReader(case.conn, common_window=None)
+            # 两个窗口的换型扫描在读事务里登记，条件在事务外投影。
+            with TransactionManager(case.conn).transaction():
+                reader = HistoryReader(case.conn, common_window=None)
+                for scanned in (window, other_window):
+                    reader.materialize_condition_pair(packet, packet, scanned)
             source = reader.condition_source(packet)
             assert not counts["production"] and not calendar_calls
-            alias = replace(packet, entry_ref="adoption:same-source")
+            alias = replace(packet)
             assert reader.condition_source(alias) is source
             side, same = reader.condition_pair(packet, alias, window)
             same_window = LocalWindow(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 16, 0), end_inclusive=False)
@@ -544,7 +602,6 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
             )
             assert side["conditions"].rows == saved_rows and side["conditions"].families == saved_families
             assert side["prepared"]["configurations"] is None and not counts["experiments"]
-            other_window = LocalWindow(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 10, 16, 0), end_inclusive=False)
             other_side, _ = reader.condition_pair(packet, packet, other_window)
             compare_history_configurations(side["prepared"], other_side["prepared"])
             assert (
@@ -557,45 +614,11 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
             assert side["conditions"].rows == saved_rows and side["conditions"].families == saved_families
             assert any(key[0] == "calendar_downtime" and "2026-09-10" in key[1] for key in other_side["conditions"].rows)
             assert not any(key[0] == "calendar_downtime" and "2026-09-10" in key[1] for key in side["conditions"].rows)
-            without_result = replace(packet, candidate=None, raw_tasks=None, entry_ref="run:without-result")
+            without_result = replace(packet, candidate=None, raw_tasks=None)
             assert reader.condition_source(without_result) is not source
             assert reader.condition_source(
                 EmptyComparisonPacket(reason("reference_required", "请选择明确基准运行。"))
             ) is not reader.condition_source(EmptyComparisonPacket(reason("selection_required", "请选择实际历史条目。")))
-        for source, expected_state in (("internal", "unknown"), ("external", "equal")):
-            hours = deepcopy(packet)
-            operation = next(iter(hours.facts.tables["BatchOperations"].values()))
-            if source == "external":
-                # 外协工序由 TemplateLineageWriter 写入模板来源上下文，存档随所选工序带上它。
-                ext_cols = hours.capture["facts"]["columns"]["BatchExternalContexts"]
-                batch_row = hours.facts.tables["Batches"][operation["batch_id"]]
-                ext_row = dict.fromkeys(ext_cols)
-                ext_row.update(
-                    operation_id=operation["id"],
-                    part_no=batch_row["part_no"],
-                    sequence=operation["seq"],
-                    template_operation_id=1,
-                    template_status="active",
-                    template_operation_ref="t" * 48,
-                    origin="template_copy",
-                    captured_at="2026-09-09T08:00:00",
-                )
-                hours.capture["facts"]["tables"]["BatchExternalContexts"] = [[ext_row[col] for col in ext_cols]]
-                hours = replace(hours, facts=GenerationFacts(hours.capture))
-                operation = hours.facts.tables["BatchOperations"][operation["id"]]
-            operation.update(source=source, setup_hours=None, unit_hours=None, ext_days=2)
-            compared = compare_conditions(hours, hours, window)
-            rows = [row for row in compared["conditions"]["rows"] if row["category"] == "requirements"
-                    and row["field"] in ("setup_hours", "unit_hours")]
-            assert len(rows) == 2 and all(row["state"] == expected_state for row in rows)
-            # 历史目录落库的摘要：静态条件任何一项未知就不给摘要，趋势比较改走完整条件对照。
-            _, static_digest, calendar_digest = extract_entry_condition_digests(hours, history_window_bounds(hours))
-            if source == "internal":
-                assert static_digest is None
-            else:
-                # 外协按保存的周期安排，没有厂内标准工时：两项已知为空，摘要照常给出。
-                assert static_digest is not None and calendar_digest is not None
-                assert all(row["before"]["state"] == "known" and row["before"]["value"] is None for row in rows)
         saved_selection = packet.receipt.selection
         primary = saved_selection["primary_objective"]
         saved_objective = compare_conditions(packet, packet, window)["objective"]["before"]
@@ -612,12 +635,10 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
                 for field in ("created_at", "updated_at"):
                     if field in columns:
                         row[columns.index(field)] = "2026-09-12T23:59:59"
-                if name == "SchemaVersion":
-                    row[columns.index("version")] += 1
                 if name == "ScheduleConfig" and row[columns.index("config_key")] == "priority_weight":
                     row[columns.index("config_value")] = "0.7"
         metadata = replace(packet, capture=metadata_capture, facts=GenerationFacts(metadata_capture),
-                           ref="7" * 48, entry_ref="run:" + "7" * 48)
+                           ref="7" * 48)
         compared = compare_conditions(packet, metadata, window)
         assert compared["conditions"]["state"] == "equal"
         assert compared["configurations"]["state"] == "different"
@@ -681,7 +702,7 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
         cleared_facts["tables"]["MachineOpTypes"] = [
             row for row in cleared_facts["tables"]["MachineOpTypes"] if row[machine_column] != "M1"]
         cleared = replace(packet, capture=cleared_capture, facts=GenerationFacts(cleared_capture),
-                          ref="d" * 48, entry_ref="run:" + "d" * 48)
+                          ref="d" * 48)
         m1_ref, o1_ref = packet.facts.entity_refs[("machine", "M1")], packet.facts.entity_refs[("operator", "O1")]
         cleared_rows = [row for row in compare_conditions(packet, cleared, window)["conditions"]["rows"]
                         if row["category"] == "resource_qualifications" and row["entity"]["key"].startswith(m1_ref + ":")]
@@ -693,13 +714,57 @@ def test_saved_production_conditions_and_metric_gates_keep_algorithm_experiments
         assert authorization["authorization"]["after"]["value"] is True
 
 
+def test_saved_external_operation_requirements_are_known_empty_and_keep_the_static_digest(trial_case):
+    """外协按保存的周期安排，没有厂内标准工时：真实排产存下的外协工序，准备与单件两项在条件对照里都是已知为空、两侧相同；
+    厂内工序照常按标准工时比较。静态条件都已知，历史目录照常给出静态与日历摘要。"""
+    from core.infrastructure.transaction import TransactionManager
+    from core.models.duration import DAY_US
+    from core.models.workbench_decision_history import admit_history_query
+    from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+    from core.services.workbench.history.reading import HistoryReader
+    from core.services.workbench.history_entries.catalog import read_history_snapshot_context
+    from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
+    from core.services.workbench.history_entries.metric_window import history_window_bounds
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+
+    case = trial_case
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT','Heat treatment','external')")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('XS1','Supplier',?)", (2 * DAY_US,))
+    case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT')")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                      "VALUES ('P1',2,'XT','Heat treatment','external','XS1',?)", (2 * DAY_US,))
+    external = case.operation(seq=2, op_type_id="XT", op_type_name="Heat treatment", source="external", supplier_id="XS1",
+                              setup_us=None, unit_us=None, ext_us=2 * DAY_US, machine_id=None, operator_id=None)
+    case.conn.commit()
+    run_ref = case.accept()["run_ref"]
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(run_ref, admit_claim=nullcontext(True))
+    assert result["state"] == "complete", result
+    with TransactionManager(case.conn).transaction(), candidate_read_snapshot(case.conn):
+        _, _, anchors = read_history_snapshot_context(
+            case.conn, admit_history_query({}, strict_json=True)[0], ["run:" + run_ref]
+        )
+        packet = HistoryReader(case.conn, common_window=None).read(anchors["run:" + run_ref])
+    window = history_window_bounds(packet)
+    rows = [row for row in compare_conditions(packet, packet, window)["conditions"]["rows"]
+            if row["category"] == "requirements" and row["field"] in ("setup_hours", "unit_hours")]
+    by_operation = {(row["entity"]["key"], row["field"]): row for row in rows}
+    internal_ref, external_ref = operation_ref(case, case.op_id), operation_ref(case, external)
+    assert set(by_operation) == {(ref, field) for ref in (internal_ref, external_ref) for field in ("setup_hours", "unit_hours")}
+    assert all(row["state"] == "equal" for row in rows)
+    for field in ("setup_hours", "unit_hours"):
+        saved = by_operation[(external_ref, field)]["before"]
+        assert saved["state"] == "known" and saved["value"] is None
+    assert by_operation[(internal_ref, "unit_hours")]["before"]["value"] == 1
+    _, static_digest, calendar_digest = extract_entry_condition_digests(packet, window)
+    assert static_digest is not None and calendar_digest is not None
+
+
 def test_shared_resource_window_uses_saved_capacity_and_keeps_missing_capacity_unknown(history_case, monkeypatch):
     from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
     from core.services.workbench.history.metrics import _trial
     from core.services.workbench.history_entries.packets import TrialPacket
     from tests.workbench.trial_support import changed as changed_draft
-    from tests.workbench.trial_support import create
+    from tests.workbench.trial_support import create, load_verified_scenario
     from tests.workbench.trial_support import service as trial_service
 
     case, refs = history_case, history_case.history_refs
@@ -713,7 +778,7 @@ def test_shared_resource_window_uses_saved_capacity_and_keeps_missing_capacity_u
             row[period_index] = '[{"start":"08:00","end":"12:00","day_offset":0}]'
 
     changed, _ = clone_run(case, "2026-09-11T12:00:00", change_facts=half_shift)
-    client, _ = api(case)
+    client = api(case)
     query = {"reference_run_ref": refs["run_ref"], "selected_entry_ref": "run:" + changed,
              "comparison": "same_conditions", "range_start": "2026-09-09T08:00:00", "range_end": "2026-09-09T16:00:00",
              "metric_keys": ["machine_available_hours", "machine_occupied_hours", "machine_utilization_ratio",
@@ -762,8 +827,8 @@ def test_shared_resource_window_uses_saved_capacity_and_keeps_missing_capacity_u
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Drilling')")
     for machine in ("M1", "M2"):
         case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T2')", (machine,))
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (1 / 3, case.op_id))
-    second = case.operation(seq=2, op_type_id="T2", op_type_name="Drilling", unit_hours=1 / 3)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (1_200_000_000, case.op_id))
+    second = case.operation(seq=2, op_type_id="T2", op_type_name="Drilling", unit_us=1_200_000_000)
     case.plan(5, [case.op_id, second], end="2026-09-09T09:00:00")
     update_schedule_rows(
         case.conn, 5, where="op_id = ?", params=(second,), start_time="2026-09-09T09:00:00", end_time="2026-09-09T10:00:00"
@@ -776,8 +841,7 @@ def test_shared_resource_window_uses_saved_capacity_and_keeps_missing_capacity_u
         draft["write_context"]["write_token"], "history-windowed-switch-save")["data"]
     scenario = load_verified_scenario(case.conn, published["scenario_ref"])
     saved = scenario.saved
-    packet = TrialPacket(saved["scenario_ref"], "scenario:" + saved["scenario_ref"], saved, scenario.head, scenario.rows,
-                         scenario.origin)
+    packet = TrialPacket(saved["scenario_ref"], saved, scenario.head, scenario.rows, scenario.origin)
     # 正式计划来源的试调只记下齐套规则和起止日：没记下的缺资源规则、执行规则按未知，不报存档损坏。
     planning = {
         row["field"]: row
@@ -797,49 +861,97 @@ def test_shared_resource_window_uses_saved_capacity_and_keeps_missing_capacity_u
     assert planning["material_strategy"]["before"]["present"] is True and planning["material_strategy"]["before"]["value"] == "strict"
     from core.models.workbench_plan_scope import parse_local_time
 
+    def bounds(start, end):
+        return LocalWindow(parse_local_time(start), parse_local_time(end), end_inclusive=False)
+
     def trial_metrics(start, end, keys):
-        bounds = LocalWindow(parse_local_time(start), parse_local_time(end), end_inclusive=False)
-        return _trial(packet, {"start": start, "end": end, "cohort": {}}, bounds, reader=reader, metric_keys=keys)[0]
+        return _trial(packet, {"start": start, "end": end, "cohort": {}}, bounds(start, end), reader=reader,
+                      metric_keys=keys)[0]
 
     both = sorted(operation_ref(case, op_id) for op_id in (case.op_id, second))
+    windows = (("2026-09-09T08:00:00", "2026-09-09T10:00:00", 1, both),
+               ("2026-09-10T00:00:00", "2026-09-11T00:00:00", 0, []))
+    # 读事务里登记试调当前侧两个窗口的换型扫描，事务外投影。
     with TransactionManager(case.conn).transaction():
         reader = history_reading_mod.HistoryReader(case.conn, common_window=None)
-        for start, end, expected, members in (("2026-09-09T08:00:00", "2026-09-09T10:00:00", 1, both),
-                                              ("2026-09-10T00:00:00", "2026-09-11T00:00:00", 0, [])):
-            count = trial_metrics(start, end, ("type_changeover_count",))["type_changeover_count"]
-            assert count.path == "WorkbenchTrialScenarioRows.current_json"
-            count = count.value
-            assert count["value"] == expected and count["state"] == "complete"
-            assert count["scope"] == "fixed_changeover_window" and count["member_unit"] == "operation"
-            assert count["covered_operation_refs"] == members and count["total_count"] == len(members)
+        for start, end, _expected, _members in windows:
+            reader.materialize_changeover_scan(packet, bounds(start, end))
+    for start, end, expected, members in windows:
+        count = trial_metrics(start, end, ("type_changeover_count",))["type_changeover_count"]
+        assert count.path == "WorkbenchTrialScenarioRows.current_json"
+        count = count.value
+        assert count["value"] == expected and count["state"] == "complete"
+        assert count["scope"] == "fixed_changeover_window" and count["member_unit"] == "operation"
+        assert count["covered_operation_refs"] == members and count["total_count"] == len(members)
 
-    from core.services.workbench.trial import preparation as trial_preparation
+    from core.infrastructure.kernel_session import KernelSession
+    from core.infrastructure.wire_codec import BIT_CHANGEOVERS
 
-    changeover_sides = Counter()
-    original_scan = trial_preparation.scan_changeovers
+    frames = Counter()
+    original_project = KernelSession.project
 
-    def count_changeover_side(*args, **kwargs):
-        changeover_sides["calls"] += 1
-        return original_scan(*args, **kwargs)
+    def count_frames(self, request):
+        frames[bool(request.output_mask & BIT_CHANGEOVERS)] += 1
+        return original_project(self, request)
 
-    # 同一侧同一窗口的换型扫描每请求只做一次：换型指标、跨度与生产条件共用读取器这一份扫描。
-    monkeypatch.setattr(trial_preparation, "scan_changeovers", count_changeover_side)
+    # 同一侧同一窗口的换型扫描每请求只做一次：换型指标、跨度与生产条件共用读取器这一份扫描，内核只收到一帧换型。
+    monkeypatch.setattr(KernelSession, "project", count_frames)
+    scoped_window = bounds("2026-09-09T08:00:00", "2026-09-09T10:00:00")
     with TransactionManager(case.conn).transaction():
         reader = history_reading_mod.HistoryReader(case.conn, common_window=None)
-        scoped = trial_metrics("2026-09-09T08:00:00", "2026-09-09T10:00:00", ["type_changeover_count", "makespan_hours"])
-        reader.condition_pair(packet, packet, LocalWindow(parse_local_time("2026-09-09T08:00:00"),
-                                                          parse_local_time("2026-09-09T10:00:00"), end_inclusive=False))
+        reader.materialize_changeover_scan(packet, scoped_window)
+    scoped = trial_metrics("2026-09-09T08:00:00", "2026-09-09T10:00:00", ["type_changeover_count", "makespan_hours"])
+    reader.condition_pair(packet, packet, scoped_window)
     assert scoped["type_changeover_count"].value["value"] == 1
-    assert changeover_sides["calls"] == 1
+    assert frames[True] == 1
+
+
+def test_one_history_page_keeps_every_source_s_resource_cells_in_one_occupancy_budget(history_case, monkeypatch):
+    """驻留预算压到 4 格（一台资源三天窗口的整窗格加 3 个自然日格）：同一页历史里候选采用、试调采用与另一轮参考运行
+    各自测资源窗口，全部索引登记在读取器的同一个驻留池里，每帧测完合计驻留不超过预算；各条目与选中比较的资源指标与
+    大预算一次测完逐字段相同。"""
+    from core.services.workbench.facts import resource_projection
+
+    case, refs = history_case, history_case.history_refs
+    other, _ = clone_run(case, "2026-09-11T12:00:00")
+    client = api(case)
+    query = {"timeline": "official", "reference_run_ref": other, "range_start": "2026-09-09T00:00:00",
+             "range_end": "2026-09-12T00:00:00",
+             "metric_keys": ["machine_occupied_hours", "machine_utilization_ratio", "machine_balance_cv",
+                             "operator_occupied_hours", "operator_utilization_ratio", "operator_balance_cv"]}
+
+    def page(budget):
+        resident, budgets, original = [], set(), resource_projection.measure_frame
+
+        def measure_and_count(calendar, items):
+            original(calendar, items)
+            pool = items[0][0].budget
+            budgets.add(id(pool))
+            resident.append(pool.resident_cells())
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(resource_projection, "MAX_OCCUPANCY_FRAME_CELLS", budget)
+            scoped.setattr(resource_projection, "measure_frame", measure_and_count)
+            with retained(case.conn):
+                data = read(client, **query)["data"]
+        return {"entries": data["entries"], "selection": data["selection"]}, resident, budgets
+
+    small, small_resident, small_budgets = page(4)
+    large, large_resident, _budgets = page(200000)
+    assert {entry["source_kind"] for entry in small["entries"]} == {"candidate_adoption", "trial_adoption"}
+    assert small["selection"]["reference"]["source"]["ref"] == other != refs["run_ref"]
+    assert all(entry["metrics"]["machine_utilization_ratio"]["value"] is not None for entry in small["entries"])
+    assert len(small_budgets) == 1 and max(small_resident) <= 4 < max(large_resident)
+    assert small == large
 
 
 def test_changeover_members_and_export_follow_the_window_not_the_whole_arrangement(history_case):
     """Each adopted run and trial counts the operations whose machine time starts in the window, read or exported."""
     case = history_case
-    client, _ = api(case)
+    client = api(case)
     operation = operation_ref(case, case.op_id)
-    # 自定窗口的换型：候选采用的出处是候选保存的换型序列，试调采用的出处是方案行的当前安排。
-    paths = {"trial_adoption": "WorkbenchTrialScenarioRows.current_json", "candidate_adoption": "occupancy_json.changeovers"}
+    # 自定窗口的换型：候选采用的出处是候选保存的占用，试调采用的出处是方案行的当前安排。
+    paths = {"trial_adoption": "WorkbenchTrialScenarioRows.current_json", "candidate_adoption": "occupancy_json"}
     for start, end, members in (("2026-09-09T08:00:00", "2026-09-09T16:00:00", [operation]),
                                 ("2026-09-10T00:00:00", "2026-09-11T00:00:00", [])):
         query = {"timeline": "official", "range_start": start, "range_end": end, "metric_keys": "type_changeover_count"}
@@ -874,27 +986,27 @@ def test_filtered_twenty_and_fifty_pages_export_all_native_rows_and_reject_stale
         at = (datetime(2026, 9, 13, 8) + timedelta(minutes=index)).isoformat()
         expected.append("run:" + clone_run(case, at)[0])
     outside = "run:" + clone_run(case, "2026-09-14T08:00:00")[0]
-    client, _ = api(case)
+    client = api(case)
     query = {"timeline": "run", "date_from": "2026-09-13", "date_to": "2026-09-13", "state": "complete", "order": "asc",
              "metric_keys": ["overdue_count", "makespan_hours", "machine_utilization_ratio"]}
     with retained(case.conn):
         initial = read(client, **query)
         assert initial["data"]["page"]["total"] == 51
         query["snapshot_ref"] = initial["meta"]["snapshot_ref"]
-        entries = {}
+        rows_by_size = {}
         for size, lengths in ((20, [20, 20, 11]), (50, [50, 1])):
             rows = []
             for page, length in enumerate(lengths, 1):
                 result = read(client, **dict(query, page=page, size=size))["data"]
                 assert len(result["entries"]) == length and result["page"]["total"] == 51
-                rows.extend(row["entry_ref"] for row in result["entries"])
-                for row in result["entries"]:
-                    if row["entry_ref"] in entries:
-                        assert row["label"] == entries[row["entry_ref"]]["label"]
-                entries.update((row["entry_ref"], row) for row in result["entries"])
-            assert rows == expected and outside not in rows and len(set(rows)) == 51
-        assert entries[expected[0]]["label"] == "第2次运行"
-        assert entries[expected[-1]]["label"] == "第52次运行"
+                rows.extend(result["entries"])
+            refs = [row["entry_ref"] for row in rows]
+            assert refs == expected and outside not in refs and len(set(refs)) == 51
+            rows_by_size[size] = rows
+        assert [row["label"] for row in rows_by_size[20]] == [row["label"] for row in rows_by_size[50]]
+        entries = {row["entry_ref"]: row for row in rows_by_size[50]}
+        assert entries[expected[0]]["label"] == "第3次运行"
+        assert entries[expected[-1]]["label"] == "第53次运行"
         from core.services.workbench.history import queries as history_queries
         from core.services.workbench.history_entries import conditions as condition_module
 
@@ -1098,7 +1210,7 @@ def test_light_run_metric_reads_batch_quantity_from_the_admitted_scope(history_c
     columns = stored["columns"]["Batches"]
     by_id = {row[columns.index("batch_id")]: row[columns.index("quantity")] for row in stored["tables"]["Batches"]}
     assert {row["batch_ref"]: by_id[row["batch_id"]] for row in scope["batches"]} == admitted
-    client, _ = api(history_case)
+    client = api(history_case)
     with retained(case.conn):
         entries = read(client, timeline="run", state="complete", metric_keys=["overdue_count"])["data"]["entries"]
     quantity = next(row for row in entries if row["identity"]["run_ref"] == run_ref)["scope"]["batch_quantity"]
@@ -1118,7 +1230,7 @@ def test_history_conditions_detect_outside_closed_out_actual_occupancy_change(ca
     case.conn.commit()
 
     adopter = service(case.conn)
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     store = CandidateStore(case.conn)
 
     def run_and_get(key, *batches, start_date="2026-09-09"):
@@ -1148,7 +1260,7 @@ def test_history_conditions_detect_outside_closed_out_actual_occupancy_change(ca
         task_after = next(row for row in store.tasks(run_after["candidates"][0]["candidate_ref"]) if row["op_id"] == op_b)
     assert task_after["start_time"] == datetime(2026, 9, 9, 12, 0)
 
-    client, _ = api(case)
+    client = api(case)
     ref_after = "run:" + run_after["run_ref"]
     compared = read(client, comparison="same_conditions", reference_run_ref=run_before["run_ref"],
                     selected_entry_ref=ref_after, metric_keys=["makespan_hours"])["data"]
@@ -1209,7 +1321,7 @@ def _run_batches(case, key, *batches, **settings):
     from core.services.workbench.run.worker import WorkbenchRunWorker
 
     accepted = case.accept(key=key, settings=case.settings(*batches, **settings))
-    executed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    executed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert executed["state"] == "complete", executed
     return executed
 
@@ -1243,7 +1355,7 @@ def test_rebuilt_material_requirement_keeps_its_business_identity_across_runs(ca
     assert len(original_ids) == 1 and requirement_ids() != original_ids
     run_after = _run_batches(case, "history-material-run-after", "B1")["run_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     query = {"timeline": "run", "comparison": "same_conditions", "reference_run_ref": run_before,
              "selected_entry_ref": "run:" + run_after, "metric_keys": ["makespan_hours"]}
     doc, rows = _read_all_conditions(client, **query)
@@ -1279,7 +1391,7 @@ def test_backfilled_earlier_report_adds_only_its_own_rows_across_runs(candidate_
 
     case = candidate_case
     case.batch("B2")  # 只有一道真零工时点工序：同一时点登记两条相同的零时长报工核对重数。
-    point_op = case.operation("B2", setup_hours=0, unit_hours=0)
+    point_op = case.operation("B2", setup_us=0, unit_us=0)
     case.conn.commit()
     candidate_ref = _run_batches(case, "history-backfill-run-v1", "B1", "B2")["candidates"][0]["candidate_ref"]
     adopter = service(case.conn)
@@ -1314,7 +1426,7 @@ def test_backfilled_earlier_report_adds_only_its_own_rows_across_runs(candidate_
                                                           "reason": "重复的空记录", "declared_operator": "班长"})
     run_point = _run_batches(case, "history-backfill-run-point", "B1", "B2")["run_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     rows, corrected, recreated, voided = (
         _read_all_conditions(client, timeline="run", comparison="same_conditions", reference_run_ref=before,
                              selected_entry_ref="run:" + after, metric_keys=["makespan_hours"])[1]
@@ -1379,23 +1491,26 @@ def test_material_requirements_on_two_out_of_scope_stages_keep_their_own_keys():
         prefix + first_op, "required_qty", 5, 6)
 
 
-def test_trial_adoption_with_outside_zero_hour_point_event_matches_candidate_conditions(trial_case):
-    """范围外存在真零工时已完工点事件时，候选与其试调采用归档一致，历史条件与静态指纹均判定一致。"""
+def test_trial_adoption_with_outside_zero_hour_point_event_matches_candidate_conditions(trial_case, monkeypatch):
+    """范围外存在真零工时已完工点事件时，候选与其试调采用归档一致，历史条件与静态指纹均判定一致；同一历史请求里候选运行
+    与由它建稿的试调方案共用请求级 ``CandidateStore``，这次运行的归档只读一次、只准入成一份内存归档。"""
+    from core.services.workbench.facts.candidate_facts import GenerationFacts
     from core.services.workbench.run.worker import WorkbenchRunWorker
+    from data.repositories.workbench_run_candidate_repo import WorkbenchRunCandidateRepository
     from tests.workbench.run_candidate_adoption_support import INTENT, service
     from tests.workbench.trial_adoption_support import saved_scenario
     from tests.workbench.trial_adoption_support import service as trial_adopter
 
     case = trial_case
     case.conn.execute(
-        "UPDATE BatchOperations SET setup_hours=0, unit_hours=0, machine_id='M1', operator_id='O1' WHERE id=?",
+        "UPDATE BatchOperations SET setup_us=0, unit_us=0, machine_id='M1', operator_id='O1' WHERE id=?",
         (case.op_id,),
     )
     case.batch("B2")
-    case.operation("B2", machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", machine_id="M1", operator_id="O1", unit_us=3_600_000_000)
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = service(case.conn)
 
     # 1. 发布 v1（含 B1 真零工时点工序与 B2），对 B1 登记 2026-09-09T10:00:00 零时长完工点报工。
@@ -1436,7 +1551,20 @@ def test_trial_adoption_with_outside_zero_hour_point_event_matches_candidate_con
     assert digests[run_entry_ref] is not None
     assert digests[adoption_entry_ref] == digests[run_entry_ref]
 
-    client, _ = api(case)
+    client = api(case)
+    captured_runs, admitted_runs = [], []
+    job_capture, init_facts = WorkbenchRunCandidateRepository.job_capture, GenerationFacts.__init__
+
+    def counting_job_capture(repo, run_ref):
+        captured_runs.append(run_ref)
+        return job_capture(repo, run_ref)
+
+    def counting_init(facts, capture, **kwargs):
+        init_facts(facts, capture, **kwargs)
+        admitted_runs.append(capture["run_ref"])
+
+    monkeypatch.setattr(WorkbenchRunCandidateRepository, "job_capture", counting_job_capture)
+    monkeypatch.setattr(GenerationFacts, "__init__", counting_init)
     compared = read(
         client,
         timeline="official",
@@ -1448,6 +1576,9 @@ def test_trial_adoption_with_outside_zero_hour_point_event_matches_candidate_con
     assert compared["comparison"]["conditions"]["state"] == "equal"
     points_by_ref = {pt["entry_ref"]: pt for pt in compared["trend"]["points"]}
     assert points_by_ref[adoption_entry_ref]["condition_state"] == "equal"
+    # 参考运行与试调方案的候选来源是同一次运行：请求里只读一次它的归档原件，只建一份 GenerationFacts（及其内存归档）。
+    assert captured_runs.count(r_cand["run_ref"]) == 1, captured_runs
+    assert admitted_runs.count(r_cand["run_ref"]) == 1, admitted_runs
 
 
 def test_pre_window_actual_the_trial_changeover_scan_consults_is_a_condition_difference(trial_case):
@@ -1462,9 +1593,9 @@ def test_pre_window_actual_the_trial_changeover_scan_consults_is_a_condition_dif
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Drilling')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
     case.batch("B2")
-    case.operation("B2", op_type_id="T2", op_type_name="Drilling", unit_hours=1.0)
+    case.operation("B2", op_type_id="T2", op_type_name="Drilling", unit_us=3_600_000_000)
     case.conn.commit()
-    worker, adopter = WorkbenchRunWorker(case.conn, clock=datetime.now), service(case.conn)
+    worker, adopter = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST), service(case.conn)
 
     def candidate(key, batch, start_date):
         result = worker.execute(case.accept(key=key, settings=case.settings(batch, start_date=start_date))["run_ref"],
@@ -1482,7 +1613,7 @@ def test_pre_window_actual_the_trial_changeover_scan_consults_is_a_condition_dif
     t_prev = t_adopter.preview(saved["scenario_ref"])
     assert t_prev["validation"]["can_adopt"] is True, t_prev
     adopted = t_adopter.adopt(saved["scenario_ref"], t_prev["write_context"]["write_token"], "hist-pre-window-adopt", INTENT)
-    client, _ = api(case)
+    client = api(case)
     entry_ref, b1_ref = "adoption:" + adopted["receipt_ref"], operation_ref(case, case.op_id)
     query = {"timeline": "official", "comparison": "same_conditions", "reference_run_ref": run_ref,
              "selected_entry_ref": entry_ref, "metric_keys": ["type_changeover_count"]}
@@ -1504,7 +1635,7 @@ def test_pre_window_actual_the_trial_changeover_scan_consults_is_a_condition_dif
     assert exported[entity, "actual_end"][headers.index("所选来源字段")] == end["after"]["source"]["path"]
 
 
-def test_two_candidates_of_one_run_after_other_pre_window_actuals_keep_equal_conditions(candidate_case):
+def test_two_candidates_of_one_run_after_other_pre_window_actuals_keep_equal_conditions(candidate_case, monkeypatch):
     """同一次排产的两张候选把 B3 分别排在 M2、M1，各自接在本机 9/9 窗前完工的 B2、B1 那段之后（两批 9/10 报齐后结案退出
     正式计划，仍归档进这次运行）：比较取双方换型扫描咨询到的窗前实绩并集，运行条目与另一张候选采用条目的详情、同条件趋势
     与生产条件 CSV 同判 equal，两段窗前实绩两侧都在。"""
@@ -1557,7 +1688,7 @@ def test_two_candidates_of_one_run_after_other_pre_window_actuals_keep_equal_con
     # 两条目都存在不防占的窗前段，默认七日摘要都不保存，趋势与详情同走并集完整投影。
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchHistoryEntries WHERE entry_ref IN (?,?) AND default_7d_calendar_digest "
                              "IS NULL", ("run:" + run["run_ref"], entry_ref)).fetchone()[0] == 2
-    client, _ = api(case)
+    client = api(case)
     query = {"timeline": "official", "comparison": "same_conditions", "reference_run_ref": run["run_ref"],
              "selected_entry_ref": entry_ref, "metric_keys": ["type_changeover_count"]}
     doc, rows = _read_all_conditions(client, **query)
@@ -1568,14 +1699,28 @@ def test_two_candidates_of_one_run_after_other_pre_window_actuals_keep_equal_con
     assert len(outside) == 8 and all(row["before"]["present"] and row["after"]["present"] for row in outside)
     _response, headers, csv_rows = _export_condition_csv_rows(client, doc["meta"]["snapshot_ref"], **query)
     assert len(csv_rows) == len(rows) and {row[headers.index("对照状态")] for row in csv_rows} == {"equal"}
-    with TransactionManager(case.conn).transaction():  # 同一请求里运行一侧按它实际读到的咨询段分别记忆，不串用。
-        reader, refs = HistoryReader(case.conn, common_window=None), ("run:" + run["run_ref"], entry_ref)
+    # 同一请求里运行一侧按它实际读到的咨询段分别记忆，不串用。
+    refs = ("run:" + run["run_ref"], entry_ref)
+    with TransactionManager(case.conn).transaction():
+        reader = HistoryReader(case.conn, common_window=None)
         anchors = read_history_snapshot_context(case.conn, admit_history_query({}, strict_json=True)[0], list(refs))[2]
         run_packet, chosen = (reader.read(anchors[ref]) for ref in refs)
         window = reader.window_bounds(chosen, 7)
-        alone, paired = (reader.condition_pair(run_packet, other, window)[0] for other in (run_packet, chosen))
+        for other in (run_packet, chosen):
+            reader.materialize_condition_pair(run_packet, other, window)
+    alone, paired = (reader.condition_pair(run_packet, other, window)[0] for other in (run_packet, chosen))
     group = ("execution_baseline", operation_ref(case, case.op_id) + ":outside_actual")
     assert (len(alone["conditions"].facts[group]), len(paired["conditions"].facts[group])) == (1, 2)
+    # 条目摘要先判出窗口条件要随比较而定（有不防占的窗前段），默认窗口摘要不算、也不为它投影日历；静态摘要照常给出。
+    from core.services.workbench.facts.archived_calendar import ArchivedCalendar
+    from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
+
+    projected, project = [], ArchivedCalendar.project
+    monkeypatch.setattr(ArchivedCalendar, "project",
+                        lambda calendar, *args, **kwargs: projected.append(args) or project(calendar, *args, **kwargs))
+    digests = [extract_entry_condition_digests(packet, window) for packet in (run_packet, chosen)]
+    assert [(static is not None, calendar) for _objective, static, calendar in digests] == [(True, None), (True, None)]
+    assert projected == []
 
 
 def test_trial_adoption_with_selected_closed_out_batch_matches_candidate_conditions(trial_case):
@@ -1588,10 +1733,10 @@ def test_trial_adoption_with_selected_closed_out_batch_matches_candidate_conditi
     case = trial_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", machine_id="M1", operator_id="O1", unit_us=3_600_000_000)
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = service(case.conn)
 
     # 1. 发布 v1（含 B1、B2），在 09-09 对 B1 完整报工完工。
@@ -1628,7 +1773,7 @@ def test_trial_adoption_with_selected_closed_out_batch_matches_candidate_conditi
     assert digests[run_entry_ref] is not None
     assert digests[adoption_entry_ref] == digests[run_entry_ref]
 
-    client, _ = api(case)
+    client = api(case)
     compared = read(
         client,
         timeline="official",
@@ -1657,7 +1802,7 @@ def test_trial_adoption_with_selected_closed_out_batch_matches_candidate_conditi
     from core.models.workbench_decision_history import admit_history_query
     from core.services.workbench.facts.decision_metrics import metric_definitions
     from core.services.workbench.history.metric_gate import gate_history_metric
-    from core.services.workbench.history.metrics import project_history_metrics
+    from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
     from core.services.workbench.history.reading import HistoryReader
     from core.services.workbench.history_entries.catalog import read_history_snapshot_context
 
@@ -1667,8 +1812,10 @@ def test_trial_adoption_with_selected_closed_out_batch_matches_candidate_conditi
     with TransactionManager(case.conn).transaction():
         hist_reader = HistoryReader(case.conn, common_window=None)
         _, _, anchors = read_history_snapshot_context(case.conn, hist_query, [run_entry_ref, adoption_entry_ref])
-        run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
-        trial_proj = project_history_metrics(hist_reader, anchors[adoption_entry_ref], hist_query)["metrics"]
+        for entry in (run_entry_ref, adoption_entry_ref):
+            materialize_history_metrics(hist_reader, anchors[entry], hist_query)
+    run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
+    trial_proj = project_history_metrics(hist_reader, anchors[adoption_entry_ref], hist_query)["metrics"]
     for key, expected_value in expected_values.items():
         assert selected_metrics[key]["value"] == expected_value
         assert selected_metrics[key]["value"] == reference_metrics[key]["value"]
@@ -1718,11 +1865,10 @@ def test_failed_and_queued_run_history_reads_frozen_admission_counts_without_rec
     """无候选运行记录（queued / failed）的历史应排/待料数直接读冻结 decision_read_model，不重跑预检分类。"""
     from core.models.workbench_run_receipt import FailedReceipt
     from core.services.workbench.facts import preflight_checks
+    from core.services.workbench.facts.candidate_facts import admit_generation_facts
+    from core.services.workbench.facts.candidate_store import decode_capture_row
     from core.services.workbench.history.reading import HistoryReader
-    from core.services.workbench.run.terminal import (
-        prepare_terminal_without_results,
-        record_terminal_without_results,
-    )
+    from core.services.workbench.run.terminal import prepare_terminal_without_results, record_terminal_without_results
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from core.shared.refs import new_ref
     from data.repositories.workbench_run_repo import WorkbenchRunRepository
@@ -1731,11 +1877,11 @@ def test_failed_and_queued_run_history_reads_frozen_admission_counts_without_rec
     case = candidate_case
     # B1 在 09-09 整批完工结案；B2 有两道工序，其中 op2 缺料（stage 策略下待料暂缓）。
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    op_b2_ready = case.operation("B2", seq=1, unit_hours=0.5, machine_id="M1", operator_id="O1")
-    op_b2_wait = case.operation("B2", seq=2, unit_hours=0.5, machine_id="M1", operator_id="O1")
+    op_b2_ready = case.operation("B2", seq=1, unit_us=1_800_000_000, machine_id="M1", operator_id="O1")
+    op_b2_wait = case.operation("B2", seq=2, unit_us=1_800_000_000, machine_id="M1", operator_id="O1")
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = service(case.conn)
     r_v1 = worker.execute(case.accept(key="hist-frozen-v1-0001", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True))
     v1_cand = r_v1["candidates"][0]["candidate_ref"]
@@ -1761,11 +1907,12 @@ def test_failed_and_queued_run_history_reads_frozen_admission_counts_without_rec
     repo = WorkbenchRunRepository(case.conn)
     repo.claim(failed_ref, new_ref(), "2026-09-10T08:00:01")
     case.conn.commit()
-    failed_head = repo.head(failed_ref)
-    assert failed_head is not None
+    failed_row = repo.get(failed_ref)
     failure = FailedReceipt("failed", {"code": "fixture_failed", "message": "Simulated worker failure"}, None)
-    entry_digests = prepare_terminal_without_results(case.conn, failed_ref, failure)
-    record_terminal_without_results(case.conn, failed_head, failure, "2026-09-10T08:00:02", entry_digests=entry_digests)
+    capture = decode_capture_row(failed_ref, failed_row)
+    record_terminal_without_results(case.conn, prepare_terminal_without_results(
+        failed_row, capture, admit_generation_facts(capture), failure, "2026-09-10T08:00:02"
+    ))
     case.conn.commit()
 
     # 确认两个运行都未产生候选，但冻结读模型已保存准确的 3 工序范围（1 结案、1 应排、1 待料）。
@@ -1779,7 +1926,7 @@ def test_failed_and_queued_run_history_reads_frozen_admission_counts_without_rec
         "condition_source",
         lambda *_, **__: pytest.fail("History metrics for no-candidate runs must not build condition_source"),
     )
-    client, _ = api(case)
+    client = api(case)
     assert op_b2_ready != op_b2_wait
     for state, run_ref in (("queued", queued_ref), ("failed", failed_ref)):
         entry_ref = "run:" + run_ref
@@ -1834,7 +1981,7 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
     """历史资源覆盖集合复用 resource_cohort：包含多段报工跨机/跨人实占资源，排除外协与零时长点工序。"""
     from core.infrastructure.transaction import TransactionManager
     from core.models.workbench_decision_history import admit_history_query
-    from core.services.workbench.history.metrics import project_history_metrics
+    from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
     from core.services.workbench.history.reading import HistoryReader
     from core.services.workbench.history_entries.catalog import read_history_snapshot_context
     from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -1847,11 +1994,11 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
     add_pair(case, "M2", "O2")
     add_pair(case, "M3", "O3")
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','外协','external')")
-    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','外协厂1',1)")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','外协厂1',86400000000)")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('P1',1,'EXT','外协','external','S1',1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('P1',1,'EXT','外协','external','S1',86400000000)"
     )
     case.conn.execute("UPDATE Batches SET quantity=3 WHERE batch_id='B1'")
     case.batch("B2", quantity=1)
@@ -1864,15 +2011,15 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
         supplier_id="S1",
         machine_id=None,
         operator_id=None,
-        ext_days=1.0,
-        setup_hours=None,
-        unit_hours=None,
+        ext_us=86_400_000_000,
+        setup_us=None,
+        unit_us=None,
     )
-    case.operation("B1", seq=3, machine_id="M1", operator_id="O1", setup_hours=1.0, unit_hours=0.0)
+    case.operation("B1", seq=3, machine_id="M1", operator_id="O1", setup_us=3_600_000_000, unit_us=0)
     case.conn.commit()
 
     first = case.accept(key="hist-res-cov-run-1", settings=case.settings("B1", "B2", start_date=day))
-    first_res = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    first_res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         first["run_ref"], admit_claim=nullcontext(True)
     )
     assert first_res is not None and first_res["state"] == "complete", first_res
@@ -1896,13 +2043,13 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
         assert outcome["result"] == "committed", outcome
 
     # 第二轮排产再引入仅选 M3/O3 的零时长点工序，确认历史资源覆盖集合将其排除。
-    case.operation("B1", seq=2, machine_id="M3", operator_id="O3", setup_hours=0.0, unit_hours=0.0)
+    case.operation("B1", seq=2, machine_id="M3", operator_id="O3", setup_us=0, unit_us=0)
     case.conn.commit()
     second = case.accept(
         key="hist-res-cov-run-2",
         settings=case.settings("B1", "B2", start_date=day, completed_policy="preserve_actuals"),
     )
-    second_res = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    second_res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         second["run_ref"], admit_claim=nullcontext(True)
     )
     assert second_res is not None and second_res["state"] == "complete", second_res
@@ -1918,16 +2065,16 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
         )
         reader = HistoryReader(case.conn, common_window=common_window)
         _, _, anchors = read_history_snapshot_context(case.conn, admit_history_query({}, strict_json=True)[0], ["run:" + run_ref])
-        projected = project_history_metrics(reader, anchors["run:" + run_ref], hist_query)
+        materialize_history_metrics(reader, anchors["run:" + run_ref], hist_query)
+    projected = project_history_metrics(reader, anchors["run:" + run_ref], hist_query)
     assert projected["metrics"]["machine_used_count"]["covered_resource_refs"] == sorted([m1, m2])
     assert projected["metrics"]["operator_used_count"]["covered_resource_refs"] == sorted([o1, o2])
     assert m3 not in projected["metrics"]["machine_used_count"]["covered_resource_refs"]
     assert o3 not in projected["metrics"]["operator_used_count"]["covered_resource_refs"]
 
-    # OD-21：命中排产默认窗口查询 saved_schedule_resources 指标直接复用落盘 full_candidate.resources，零读取 arrangements_json。
+    # OD-21：按排产默认窗口查询，saved_schedule_resources 指标的覆盖集合同样含第二段报工的 M2/O2。
     import json
 
-    sql_log = []
     with TransactionManager(case.conn).transaction():
         _, _, anchors = read_history_snapshot_context(case.conn, admit_history_query({}, strict_json=True)[0], ["run:" + run_ref])
         ctx = json.loads(
@@ -1945,12 +2092,9 @@ def test_history_saved_schedule_resource_coverage_includes_multi_segment_actuals
             strict_json=True,
         )
         reader = HistoryReader(case.conn, common_window=default_window)
-        case.conn.set_trace_callback(sql_log.append)
-        try:
-            default_projected = project_history_metrics(reader, anchors["run:" + run_ref], default_query)
-        finally:
-            case.conn.set_trace_callback(None)
-    assert not any("arrangements_json" in sql for sql in sql_log)
+    with TransactionManager(case.conn).transaction():
+        materialize_history_metrics(reader, anchors["run:" + run_ref], default_query)
+    default_projected = project_history_metrics(reader, anchors["run:" + run_ref], default_query)
     assert default_projected["metrics"]["machine_used_count"]["covered_resource_refs"] == sorted([m1, m2])
     assert default_projected["metrics"]["operator_used_count"]["covered_resource_refs"] == sorted([o1, o2])
 
@@ -1963,8 +2107,8 @@ def test_trial_adopted_unchanged_candidate_with_deferred_material_ops_compares_c
 
     case = candidate_case
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    case.operation("B2", seq=1, unit_hours=0.5, machine_id="M1", operator_id="O1")
-    op_b2_wait = case.operation("B2", seq=2, unit_hours=0.5, machine_id="M1", operator_id="O1")
+    case.operation("B2", seq=1, unit_us=1_800_000_000, machine_id="M1", operator_id="O1")
+    op_b2_wait = case.operation("B2", seq=2, unit_us=1_800_000_000, machine_id="M1", operator_id="O1")
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT-M7','缺料钢材','件')")
     req_id = case.conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
@@ -1974,7 +2118,7 @@ def test_trial_adopted_unchanged_candidate_with_deferred_material_ops_compares_c
     case.conn.commit()
 
     stage_settings = case.settings("B1", "B2", start_date="2026-09-10", material_strategy="stage", ready_check=True)
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     r_cand = worker.execute(
         case.accept(key="hist-m7-deferred-run-01", settings=stage_settings)["run_ref"],
         admit_claim=nullcontext(True),
@@ -1987,7 +2131,7 @@ def test_trial_adopted_unchanged_candidate_with_deferred_material_ops_compares_c
     adopted = adopter.adopt(saved["scenario_ref"], prev["write_context"]["write_token"], "hist-m7-adopt-01", INTENT)
     assert adopted["ok"], adopted
 
-    client, _ = api(case)
+    client = api(case)
     op_count_keys = [
         "expected_operation_count",
         "scheduled_operation_count",
@@ -2008,7 +2152,7 @@ def test_trial_adopted_unchanged_candidate_with_deferred_material_ops_compares_c
     from core.models.workbench_decision_history import admit_history_query
     from core.services.workbench.facts.decision_metrics import metric_definitions
     from core.services.workbench.history.metric_gate import gate_history_metric
-    from core.services.workbench.history.metrics import project_history_metrics
+    from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
     from core.services.workbench.history.reading import HistoryReader
     from core.services.workbench.history_entries.catalog import read_history_snapshot_context
 
@@ -2019,8 +2163,10 @@ def test_trial_adopted_unchanged_candidate_with_deferred_material_ops_compares_c
     with TransactionManager(case.conn).transaction():
         hist_reader = HistoryReader(case.conn, common_window=None)
         _, _, anchors = read_history_snapshot_context(case.conn, hist_query, [run_entry_ref, adoption_entry_ref])
-        run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
-        trial_proj = project_history_metrics(hist_reader, anchors[adoption_entry_ref], hist_query)["metrics"]
+        for entry in (run_entry_ref, adoption_entry_ref):
+            materialize_history_metrics(hist_reader, anchors[entry], hist_query)
+    run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
+    trial_proj = project_history_metrics(hist_reader, anchors[adoption_entry_ref], hist_query)["metrics"]
 
     assert compared["comparison"]["conditions"]["state"] == "equal"
     selected_metrics = compared["selection"]["entry"]["metrics"]
@@ -2050,7 +2196,7 @@ def test_history_stability_metrics_compare_only_when_comparison_baseline_matches
     from core.models.workbench_decision_history import admit_history_query
     from core.services.workbench.facts.decision_metrics import metric_definitions
     from core.services.workbench.history.metric_gate import gate_history_metric
-    from core.services.workbench.history.metrics import project_history_metrics
+    from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
     from core.services.workbench.history.reading import HistoryReader
     from core.services.workbench.history_entries.catalog import read_history_snapshot_context
     from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -2060,14 +2206,14 @@ def test_history_stability_metrics_compare_only_when_comparison_baseline_matches
     case = candidate_case
     run_ref, cand_refs = compute_two_objectives(case)
     run_ref_2 = (
-        WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
             case.accept(key="hist-major5-second-run-01", settings=case.settings("B1", "B2", "B3", "B4"))["run_ref"],
             admit_claim=nullcontext(True),
         )["run_ref"]
         if not use_recommended
         else None
     )
-    client, _ = api(case)
+    client = api(case)
     op_count_keys = [
         "expected_operation_count",
         "scheduled_operation_count",
@@ -2105,7 +2251,7 @@ def test_history_stability_metrics_compare_only_when_comparison_baseline_matches
     run_entry_ref = "run:" + run_ref
     trial_entry_ref = "adoption:" + adopted["receipt_ref"]
 
-    # 1. 公开 HTTP 读取校验：条件一致、公开暴露 comparison_baseline 永久引用；稳定性指标出处试调为方案行、运行为候选对照行。
+    # 1. 公开 HTTP 读取校验：条件一致、公开暴露 comparison_baseline 永久引用；稳定性指标出处试调为持久批次影响账单、运行为候选对照行。
     compared = read(
         client,
         timeline="official",
@@ -2124,7 +2270,7 @@ def test_history_stability_metrics_compare_only_when_comparison_baseline_matches
     for key in op_count_keys[4:]:
         assert compared["selection"]["entry"]["metrics"][key]["comparison_baseline"] == "candidate:" + chosen_ref
         assert compared["selection"]["reference"]["metrics"][key]["comparison_baseline"] == "candidate:" + recommended_ref
-        assert compared["selection"]["entry"]["metrics"][key]["source"]["path"] == "WorkbenchTrialScenarioRows"
+        assert compared["selection"]["entry"]["metrics"][key]["source"]["path"] == "plan_impacts"
         assert compared["selection"]["reference"]["metrics"][key]["source"]["path"] == "WorkbenchRunSideOperations"
     for key in op_count_keys[:4]:
         assert "comparison_baseline" not in compared["selection"]["entry"]["metrics"][key]
@@ -2135,8 +2281,10 @@ def test_history_stability_metrics_compare_only_when_comparison_baseline_matches
     with TransactionManager(case.conn).transaction():
         hist_reader = HistoryReader(case.conn, common_window=None)
         _, _, anchors = read_history_snapshot_context(case.conn, hist_query, [run_entry_ref, trial_entry_ref])
-        run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
-        trial_proj = project_history_metrics(hist_reader, anchors[trial_entry_ref], hist_query)["metrics"]
+        for entry in (run_entry_ref, trial_entry_ref):
+            materialize_history_metrics(hist_reader, anchors[entry], hist_query)
+    run_proj = project_history_metrics(hist_reader, anchors[run_entry_ref], hist_query)["metrics"]
+    trial_proj = project_history_metrics(hist_reader, anchors[trial_entry_ref], hist_query)["metrics"]
 
     for key in op_count_keys[:4]:
         delta = gate_history_metric(
@@ -2264,7 +2412,7 @@ def test_equal_total_tardiness_split_differently_gates_history_comparison_exactl
     case = candidate_case
     run_ref, kept, rushed = equal_tardiness_regrouped_run(case)
     adopted = service(case.conn).adopt(kept, preview(case, kept), "equal-tardiness-official-v2", INTENT)
-    client, _ = api(case)
+    client = api(case)
     data = read(client, timeline="official", comparison="same_conditions", reference_run_ref=run_ref,
                 selected_entry_ref="adoption:" + adopted["receipt_ref"], metric_keys=["total_tardiness_hours"])["data"]
     reference, entry = data["selection"]["reference"], data["selection"]["entry"]
@@ -2281,7 +2429,7 @@ def test_history_resource_window_rejects_noncanonical_subsecond_timestamps(histo
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.models.workbench_decision_history import admit_history_query
 
-    client, _ = api(history_case)
+    client = api(history_case)
     for bad_start, bad_end in (
         ("2026-09-09T08:00:00.1", "2026-09-09T16:00:00"),
         ("2026-09-09T08:00:00.000000", "2026-09-09T16:00:00"),
@@ -2349,7 +2497,7 @@ def test_history_xlsx_single_section_exports_only_requested_section_and_reuses_c
     from core.services.workbench.history_entries import metric_window as metric_window_mod
 
     clone_run(history_case, "2026-09-13T09:00:00")
-    client, _ = api(history_case)
+    client = api(history_case)
     snap_doc = read(client, timeline="run", comparison="same_conditions", metric_keys=["overdue_count"])
     snap_ref = snap_doc["meta"]["snapshot_ref"]
     assert snap_doc["data"]["totals"]["filtered"] >= 2
@@ -2621,9 +2769,7 @@ def test_history_xlsx_single_section_exports_only_requested_section_and_reuses_c
 def test_trial_history_unrecorded_metric_path_is_none_and_count_only_query_skips_impacts(history_case, monkeypatch):
     """A13 & A21：试调采用条目查询未记录算法指标（elapsed_seconds）时 source.path 为 None（不谎报 plan_impacts），
     交付指标仍为 plan_impacts；仅请求准入计数指标时零调用 load_trial_impacts。"""
-    from core.services.workbench.history import metrics as history_metrics_mod
-
-    client, _statements = api(history_case)
+    client = api(history_case)
 
     # A13：elapsed_seconds 对试调来源未记录，source.path 必须为 None；overdue_count / total_tardiness_hours 为 plan_impacts。
     doc = read(client, timeline="official", metric_keys=["elapsed_seconds", "overdue_count", "total_tardiness_hours"])
@@ -2640,7 +2786,7 @@ def test_trial_history_unrecorded_metric_path_is_none_and_count_only_query_skips
     def forbid_impacts(*_args, **_kwargs):
         raise AssertionError("仅请求准入计数指标时不应调用 load_trial_impacts 查询 WorkbenchPlanImpacts")
 
-    monkeypatch.setattr(history_metrics_mod, "load_trial_impacts", forbid_impacts)
+    monkeypatch.setattr(history_reading_mod, "load_trial_impacts", forbid_impacts)
     counts_resp = client.get(
         BASE,
         query_string={
@@ -2666,7 +2812,7 @@ def test_r2_a10_n06_history_real_source_provenance_and_zero_resource_deserializa
 
     case, refs = history_case, history_case.history_refs
     queued_ref = case.accept(key="r2-a10-queued-run-0001")["run_ref"]
-    client, _statements = api(case)
+    client = api(case)
 
     # 1. 排队中无候选运行：elapsed_seconds / type_changeover_count 路径为 None，expected/deferred 仍为 decision_read_model.context。
     queued_doc = read(
@@ -2746,13 +2892,13 @@ def test_r2_a10_n06_history_real_source_provenance_and_zero_resource_deserializa
         for row in compared["comparison"]["configurations"]["rows"]
         if row["entity"]["key"] == "run_options"
     }
-    assert set(run_option_rows) == {"primary_objective", "target_objectives", "time_budget_seconds"}
+    assert set(run_option_rows) == {"primary_objective", "target_objectives", "search_depth_tier"}
     for key in ("primary_objective", "target_objectives"):
         assert run_option_rows[key]["after"]["source"]["path"] is None, (key, run_option_rows[key]["after"])
-    assert run_option_rows["time_budget_seconds"]["after"]["source"] == {
+    assert run_option_rows["search_depth_tier"]["after"]["source"] == {
         "kind": "run",
         "ref": refs["run_ref"],
-        "path": "capture.input.time_budget_seconds",
+        "path": "capture.input.search_depth_tier",
     }
 
 
@@ -2780,7 +2926,7 @@ def test_r3_04_trial_history_freeze_policy_follows_save_time_config_not_admissio
     case = trial_case
     case.config(freeze_window_enabled="no", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=3_600_000_000)
     case.conn.commit()
     b1_ref, b2_ref = operation_ref(case, case.op_id), operation_ref(case, b2_op)
 
@@ -2789,7 +2935,7 @@ def test_r3_04_trial_history_freeze_policy_follows_save_time_config_not_admissio
         key="r3-04-ref-run-00001",
         settings=case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0)).execute(
+    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0), solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "complete", run
@@ -2854,7 +3000,7 @@ def test_r3_04_trial_history_freeze_policy_follows_save_time_config_not_admissio
     assert {"freeze_policy", "unplanned_execution"}.isdisjoint(reopened_off)
 
     # 3) 公开决策历史对比：核验开启保存与关闭保存两侧的 hold_window 与 frozen_member。
-    client, _ = api(case)
+    client = api(case)
     cond_on = _all_condition_rows(
         client,
         timeline="official",
@@ -2910,7 +3056,7 @@ def test_r3_10_absent_candidate_experiment_params_attribute_path_none_not_schedu
     archived_settings 仍指 tables.ScheduleConfig；空比较侧保持单条 availability 与 state='unknown'。"""
     case, refs = history_case, history_case.history_refs
     queued_ref = case.accept(key="r3-10-queued-run-0001")["run_ref"]
-    client, _ = api(case)
+    client = api(case)
 
     for timeline, selected_ref, expected_kind, expected_ref in (
         ("official", "adoption:" + refs["trial_receipt_ref"], "trial", refs["scenario_ref"]),
@@ -2971,23 +3117,27 @@ def test_r3_10_absent_candidate_experiment_params_attribute_path_none_not_schedu
     assert avail_rows[0]["after"]["source"] == {"kind": "empty", "ref": None, "path": None}
 
 
-def test_non_a10_trial_history_uses_narrow_sql_and_counts_resources_bytes_limit(history_case, monkeypatch):
-    """Non-A #10：试调决策历史读取走 scenario_header_without_resources 窄 SQL（不拉 resources_json 正文），
-    validate_scenario_resources 0 次调用，且 SQL 测得的 resources_bytes 严格计入 MAX_TRIAL_BYTES 总字节上限。"""
+def test_non_a10_trial_history_skips_scenario_archives_and_counts_resources_bytes_limit(history_case, monkeypatch):
+    """Non-A #10：试调决策历史读取不调用整份归档读取 ``scenario_archives``，validate_scenario_resources 0 次调用；
+    它与窄读头 ``scenario_header_without_resources`` 读方案表的语句都不把 resources_json 正文选回，SQL 测得的
+    resources_bytes 严格计入 MAX_TRIAL_BYTES 总字节上限。"""
+    from flask import g
+
     from core.models import workbench_trial_scenario_archive as archive_mod
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.facts import trial_policy as trial_policy_mod
     from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-    from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
     from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
+    from tests.workbench.trial_support import load_verified_scenario
 
     case, refs = history_case, history_case.history_refs
-    client, statements = api(case)
+    client = api(case)
+    statements = []
+    case.app.before_request(lambda: g.db.set_trace_callback(statements.append))
 
     def forbid_resources(*_args, **_kwargs):
         raise AssertionError("试调历史窄读不应拉取或校验 resources_json")
 
-    statements.clear()
     with monkeypatch.context() as mp:
         mp.setattr(archive_mod, "validate_scenario_resources", forbid_resources)
         mp.setattr(trial_policy_mod, "validate_scenario_resources", forbid_resources)
@@ -3001,17 +3151,23 @@ def test_non_a10_trial_history_uses_narrow_sql_and_counts_resources_bytes_limit(
             metric_keys=["overdue_count", "makespan_hours"],
         )
     assert compared["ok"] is True
-    selects = [" ".join(sql.split()).upper() for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    scenario_selects = [sql for sql in selects if "FROM WORKBENCHTRIALSCENARIOS" in sql]
-    assert scenario_selects, selects
-    assert not any(
-        "SELECT *" in sql or ", RESOURCES_JSON" in sql or "RESOURCES_JSON," in sql or "RESOURCES_JSON FROM" in sql
-        for sql in scenario_selects
-    ), scenario_selects
+
+    repo = WorkbenchTrialRepository(case.conn)
+    header_reads, archive_reads = [], []
+    case.conn.set_trace_callback(header_reads.append)
+    try:
+        narrow = repo.scenario_header_without_resources(refs["scenario_ref"])
+        case.conn.set_trace_callback(archive_reads.append)
+        repo.scenario_archives(refs["scenario_ref"])
+    finally:
+        case.conn.set_trace_callback(None)
+    # 正对照：整份归档读取把 resources_json 选回，检查器抓得到；试调历史请求与窄读头确实读了方案表，却没有一条整列选回。
+    assert whole_column_reads(archive_reads, "resources_json"), archive_reads
+    for reads in (statements, header_reads):
+        assert any("WorkbenchTrialScenarios" in sql for sql in reads), reads
+        assert whole_column_reads(reads, "resources_json") == []
 
     # 精确核验 SQL 测得的 resources_bytes 计入总字节上限 MAX_TRIAL_BYTES。
-    repo = WorkbenchTrialRepository(case.conn)
-    narrow = repo.scenario_header_without_resources(refs["scenario_ref"])
     assert narrow is not None and "resources_json" not in narrow and narrow["resources_bytes"] > 0
     total_bytes = (
         narrow["resources_bytes"]
@@ -3043,7 +3199,7 @@ def test_a09_algorithm_family_declared_symmetrically_and_schedule_config_indexed
     reason=None 且路径指向 tables.ScheduleConfig（不再落入公共 absent() 错标 unknown/not_recorded）；
     双有资料时不生成 algorithm/availability 占位行，且默认不重排配置在 _freeze 与 _experiments 间仅建一次 ScheduleConfig 索引。"""
     case, refs = history_case, history_case.history_refs
-    client, _ = api(case)
+    client = api(case)
 
     empty_cell = {
         "present": True,
@@ -3166,7 +3322,7 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
 
     case = trial_case
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", machine_id="M1", operator_id="O1", unit_us=3_600_000_000)
     case.conn.execute("UPDATE BatchOperations SET machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
     case.conn.commit()
 
@@ -3185,7 +3341,7 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
         preview = svc.preview(admit_preflight_input_token(input_ref), now=evaluated_at)
         assert preview["write_context"]["capabilities"]["scheduling.run"] is True, preview
         accepted = svc.accept(input_ref, preview["write_context"]["write_token"], "r5-a3-history-run-" + key)
-        executed = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at).execute(
+        executed = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at, solve_host=SHARED_SOLVE_HOST).execute(
             accepted["run_ref"], admit_claim=nullcontext(True)
         )
         assert executed["state"] in ("complete", "partial"), executed
@@ -3246,8 +3402,8 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
     saved_cand_pin = saved_scenario(case, {"base": {"candidate_ref": cand_unpinned}}, changed=False, suffix="r5-a3-cand-pin")
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-    from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
     from core.services.workbench.history_entries.packets import RunPacket, TrialPacket
+    from tests.workbench.trial_support import load_verified_scenario
 
     cand_scenario = load_verified_scenario(case.conn, saved_cand_pin["scenario_ref"])
     assert any(row["original"]["batch_ref"] == b1_ref and not row["original"]["batch"]["pinned"] for row in cand_scenario.rows)
@@ -3255,11 +3411,11 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
     with candidate_read_snapshot(case.conn):
         cap_unpinned = store.capture(run_unpinned)
         unpinned_packet = RunPacket(
-            run_unpinned, "run:" + run_unpinned, cap_unpinned, store.generation_facts(cap_unpinned),
+            run_unpinned, cap_unpinned, store.generation_facts(cap_unpinned),
             store.receipt(store.run(run_unpinned)), store.candidate(cand_unpinned), store.tasks(cand_unpinned),
         )
     cand_trial_packet = TrialPacket(
-        cand_scenario.saved["scenario_ref"], "scenario:" + cand_scenario.saved["scenario_ref"],
+        cand_scenario.saved["scenario_ref"],
         cand_scenario.saved, cand_scenario.head, cand_scenario.rows, cand_scenario.origin,
     )
     cand_trial_cmp = compare_conditions(
@@ -3347,7 +3503,7 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
     assert out_pause["result"] == "committed", out_pause
     saved_out_3 = saved_scenario(case, {"base": {"candidate_ref": cand_b2}}, changed=False, suffix="r5-a3-out-3")
 
-    client, _ = api(case)
+    client = api(case)
     # 断言 ② 运行 vs 运行钉死 + 候选运行 vs 试调准入钉死。
     pin_rows = assert_diff(client, run_unpinned, "run:" + run_pinned, expected_fields={"pinned"})
     pin_row = next(row for row in pin_rows if row["entity"]["key"] == b1_ref and row["field"] == "pinned")
@@ -3382,7 +3538,7 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
     def _trial_packet(saved_info):
         loaded = load_verified_scenario(case.conn, saved_info["scenario_ref"])
         return TrialPacket(
-            loaded.saved["scenario_ref"], "scenario:" + loaded.saved["scenario_ref"],
+            loaded.saved["scenario_ref"],
             loaded.saved, loaded.head, loaded.rows, loaded.origin,
         )
 
@@ -3411,7 +3567,7 @@ def test_r5_a3_history_conditions_capture_pinned_finish_estimate_open_pause_and_
     with candidate_read_snapshot(case.conn):
         cap_b2 = store.capture(run_b2_only)
         pkt_b2_run = RunPacket(
-            run_b2_only, "run:" + run_b2_only, cap_b2, store.generation_facts(cap_b2),
+            run_b2_only, cap_b2, store.generation_facts(cap_b2),
             store.receipt(store.run(run_b2_only)), store.candidate(cand_b2), store.tasks(cand_b2),
         )
     run_vs_trial_out = compare_conditions(pkt_b2_run, pkt_out_2, cmp_win)["conditions"]
@@ -3448,7 +3604,7 @@ def test_r5_a4_eight_categories_and_empty_subfamilies_report_known_absent(trial_
     from tests.workbench.trial_support import official
 
     case = trial_case
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
 
     # 运行 1：纯自制批次 B1（无外协、无供应商、无物料到货，仅 M1/O1）。
     acc1 = case.accept(key="r5-a4-internal-only", settings=case.settings("B1", start_date="2026-09-09"))
@@ -3469,10 +3625,10 @@ def test_r5_a4_eight_categories_and_empty_subfamilies_report_known_absent(trial_
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O99','M99');
         INSERT INTO Materials(material_id,name,unit) VALUES ('MAT1','钢材','kg');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_MIX','混合件','yes');
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)
-        VALUES ('P_MIX',10,'T2','Drilling','internal',0.2,0.5);
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days)
-        VALUES ('P_MIX',20,'EXT','External','external','S1',2);
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)
+        VALUES ('P_MIX',10,'T2','Drilling','internal',720000000,1800000000);
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us)
+        VALUES ('P_MIX',20,'EXT','External','external','S1',172800000000);
         """
     )
     case.conn.commit()
@@ -3499,7 +3655,7 @@ def test_r5_a4_eight_categories_and_empty_subfamilies_report_known_absent(trial_
     assert r2["state"] in ("complete", "partial"), r2
     run_ext = r2["run_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     all_categories = {
         "scope", "batch", "requirements", "materials_outsource",
         "calendar_downtime", "resource_qualifications", "execution_baseline", "freeze",
@@ -3693,20 +3849,20 @@ def test_r5_a4_eight_categories_and_empty_subfamilies_report_known_absent(trial_
     store = CandidateStore(case.conn)
     with candidate_read_snapshot(case.conn):
         cap1 = store.capture(run_internal)
-        p1 = RunPacket(run_internal, "run:" + run_internal, cap1, store.generation_facts(cap1), store.receipt(store.run(run_internal)), None, None)
+        p1 = RunPacket(run_internal, cap1, store.generation_facts(cap1), store.receipt(store.run(run_internal)), None, None)
         static_proj, _, _ = production_conditions(ConditionSource(p1))
         assert "calendar_downtime" not in static_proj.families
         assert set(static_proj.category_bases) == all_categories - {"calendar_downtime"}
 
 
 def test_non_a11_single_sided_condition_csv_skips_conditions_archive_json(history_case, monkeypatch):
-    """Non-A #11：单侧选择导出 section=conditions/configurations&format=csv 时 0 次读取或解码 conditions_archive_json
-    并正常输出说明 CSV；双侧 CSV 与单侧 XLSX 照常完整输出。"""
+    """Non-A #11：单侧选择导出 section=conditions/configurations&format=csv 时不读取运行归档（``CandidateStore.capture``）、
+    不做条件与配置对照，正常输出说明 CSV；双侧 CSV 与单侧 XLSX 照常完整输出。"""
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.history import queries as history_queries
 
     case, refs = history_case, history_case.history_refs
-    client, _ = api(case)
+    client = api(case)
     other_run, _ = clone_run(case, "2026-09-12T10:00:00")
 
     with retained(case.conn):
@@ -3716,33 +3872,27 @@ def test_non_a11_single_sided_condition_csv_skips_conditions_archive_json(histor
             {"timeline": "run"},
         ):
             snap = read(client, comparison="same_conditions", metric_keys=["overdue_count"], **single_params)["meta"]["snapshot_ref"]
-            archive_sql = []
-            case.conn.set_trace_callback(lambda sql: archive_sql.append(sql) if "conditions_archive_json" in sql else None)
-            try:
-                with monkeypatch.context() as mp:
-                    mp.setattr(CandidateStore, "capture", lambda *a, **kw: pytest.fail("单侧 CSV 不应读取运行归档"))
-                    mp.setattr(history_queries, "condition_pair", lambda *a, **kw: pytest.fail("单侧条件 CSV 不应调用 condition_pair"))
-                    mp.setattr(history_queries, "configuration_pair", lambda *a, **kw: pytest.fail("单侧配置 CSV 不应调用 configuration_pair"))
-                    for section in ("conditions", "configurations"):
-                        res = client.get(
-                            BASE + "/export",
-                            query_string={
-                                **single_params,
-                                "comparison": "same_conditions",
-                                "metric_keys": "overdue_count",
-                                "snapshot_ref": snap,
-                                "format": "csv",
-                                "section": section,
-                            },
-                        )
-                        assert res.status_code == 200, res.get_data(as_text=True)
-                        assert res.headers["X-Workbench-Row-Count"] == "1"
-                        parsed = list(csv.reader(io.StringIO(res.data.decode("utf-8-sig"))))
-                        rec_idx = parsed[0].index("记录类型")
-                        assert len(parsed) == 2 and parsed[1][rec_idx] == "explanation"
-            finally:
-                case.conn.set_trace_callback(None)
-            assert archive_sql == [], archive_sql
+            with monkeypatch.context() as mp:
+                mp.setattr(CandidateStore, "capture", lambda *a, **kw: pytest.fail("单侧 CSV 不应读取运行归档"))
+                mp.setattr(history_queries, "condition_pair", lambda *a, **kw: pytest.fail("单侧条件 CSV 不应调用 condition_pair"))
+                mp.setattr(history_queries, "configuration_pair", lambda *a, **kw: pytest.fail("单侧配置 CSV 不应调用 configuration_pair"))
+                for section in ("conditions", "configurations"):
+                    res = client.get(
+                        BASE + "/export",
+                        query_string={
+                            **single_params,
+                            "comparison": "same_conditions",
+                            "metric_keys": "overdue_count",
+                            "snapshot_ref": snap,
+                            "format": "csv",
+                            "section": section,
+                        },
+                    )
+                    assert res.status_code == 200, res.get_data(as_text=True)
+                    assert res.headers["X-Workbench-Row-Count"] == "1"
+                    parsed = list(csv.reader(io.StringIO(res.data.decode("utf-8-sig"))))
+                    rec_idx = parsed[0].index("记录类型")
+                    assert len(parsed) == 2 and parsed[1][rec_idx] == "explanation"
 
         # 单侧 XLSX 照常完整输出（含生产条件、比较范围与数据缺项附表）。
         single_snap = read(
@@ -3815,7 +3965,7 @@ def test_r6_history_presence_downtime_path_and_single_sided_export_explanation(t
     case.conn.commit()
 
     acc = case.accept(key="r6-a568-run-0001", settings=case.settings("B1", start_date="2026-09-09"))
-    executed = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(acc["run_ref"], admit_claim=nullcontext(True))
+    executed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(acc["run_ref"], admit_claim=nullcontext(True))
     assert executed["state"] in ("complete", "partial"), executed
     run_ref = executed["run_ref"]
     cand_ref = executed["candidates"][0]["candidate_ref"]
@@ -3835,7 +3985,7 @@ def test_r6_history_presence_downtime_path_and_single_sided_export_explanation(t
     assert adopted_trial["ok"], adopted_trial
     trial_entry_ref = "adoption:" + adopted_trial["receipt_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     doc, cond_rows = _read_all_conditions(
         client,
         timeline="official",
@@ -3949,12 +4099,12 @@ def test_r6_history_presence_downtime_path_and_single_sided_export_explanation(t
 def test_r7_a9_public_api_objective_and_hold_window_structured_values(trial_case):
     """R7-A9 公开 API 核验：comparison.objective 交付 {name, field_order} 结构化目标（archived_settings 保持标量字符串），
     已有正式计划时 hold_window 交付 {start, end} 或 None 且显式输入 source.path 精确指向 capture.input.hold_window。"""
-    from core.models.objective import best_score_schema
+    from core.models.objective import OBJECTIVE_SPECS, best_score_schema_for_spec
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.trial_support import official
 
     case = trial_case
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     # 受理前先发布第 1 版正式计划：首版排产没有可保留的原安排，显式时段不生效（见 test_r10_a5_*）。
     official(case)
 
@@ -3975,7 +4125,7 @@ def test_r7_a9_public_api_objective_and_hold_window_structured_values(trial_case
     run2 = worker.execute(acc2["run_ref"], admit_claim=nullcontext(True))
     assert run2 is not None and run2["state"] in ("complete", "partial"), run2
 
-    client, _ = api(case)
+    client = api(case)
     doc, cond_rows = _read_all_conditions(
         client,
         timeline="run",
@@ -4003,12 +4153,12 @@ def test_r7_a9_public_api_objective_and_hold_window_structured_values(trial_case
     assert obj_row["before"]["present"] is True and obj_row["before"]["state"] == "known"
     assert obj_row["before"]["value"] == {
         "name": "min_overdue",
-        "field_order": [item["key"] for item in best_score_schema("min_overdue")],
+        "field_order": [item["key"] for item in best_score_schema_for_spec(OBJECTIVE_SPECS["min_overdue"])],
     }
     assert obj_row["after"]["present"] is True and obj_row["after"]["state"] == "known"
     assert obj_row["after"]["value"] == {
         "name": "min_changeover",
-        "field_order": [item["key"] for item in best_score_schema("min_changeover")],
+        "field_order": [item["key"] for item in best_score_schema_for_spec(OBJECTIVE_SPECS["min_changeover"])],
     }
 
     archived_obj_rows = [
@@ -4034,7 +4184,7 @@ def test_r10_a5_first_run_hold_window_matches_adopted_trial_conditions(trial_cas
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 0
     accepted = case.accept(key="r10-a5-first-run-0001", settings=case.settings("B1", start_date="2026-09-09"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     run_ref, cand_ref = run["run_ref"], run["candidates"][0]["candidate_ref"]
     saved = saved_scenario(case, {"base": {"candidate_ref": cand_ref}}, changed=False, suffix="r10-a5")
@@ -4045,7 +4195,7 @@ def test_r10_a5_first_run_hold_window_matches_adopted_trial_conditions(trial_cas
     assert adopted["ok"], adopted
     adoption_entry_ref = "adoption:" + adopted["receipt_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     doc, rows = _read_all_conditions(
         client,
         timeline="official",

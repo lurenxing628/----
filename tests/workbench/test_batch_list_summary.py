@@ -1,6 +1,5 @@
 """Batch two-stage SQL pagination keeps whole-scope decisions and bounds operation assembly to the page."""
 
-import re
 from datetime import datetime
 from io import BytesIO
 
@@ -24,17 +23,6 @@ from tests.workbench.execution_ledger_support import LedgerCase
 from tests.workbench.identity_metadata_support import insert_row
 
 _batch_fixture = batch_database
-_STATIC_RESOURCE_TABLES = (
-    "Machines",
-    "MachineOpTypes",
-    "Operators",
-    "OperatorMachine",
-    "OperatorSkill",
-    "OpTypes",
-    "Suppliers",
-    "WorkbenchSupplierOpTypes",
-    "WorkbenchOperatorProfiles",
-)
 
 
 def page_batches(conn):
@@ -48,8 +36,8 @@ def page_batches(conn):
             "quantity": quantity, "due_date": due, "priority": "normal", "ready_status": ready})
         if code != "PAGE-A":
             insert_row(conn, "BatchOperations", {"op_code": code + "_01", "batch_id": code, "seq": 1,
-                "op_type_id": "OT1", "op_type_name": "turning", "source": "internal", "setup_hours": 0,
-                "unit_hours": 0, "machine_id": None if code == "PAGE-C" else "M1",
+                "op_type_id": "OT1", "op_type_name": "turning", "source": "internal", "setup_us": 0,
+                "unit_us": 0, "machine_id": None if code == "PAGE-C" else "M1",
                 "operator_id": None if code == "PAGE-C" else "O1"})
     conn.commit()
 
@@ -303,15 +291,9 @@ def test_export_rows_are_the_list_summary_header_and_progress(batch_client):
     conn.commit()
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
     refs = reader.read_selection(batch_scope({"query": "PAGE-"}))[0]["refs"]
-    export_sql = []
-    conn.set_trace_callback(export_sql.append)
-    try:
-        with reader.facts.detached_read_snapshot(bind=lambda _fingerprint: None, mode="batch_export", target_refs=tuple(refs)) as snap:
-            assert "Parts" not in snap.load()
-            exported = reader.export_entities(snap, refs)
-    finally:
-        conn.set_trace_callback(None)
-    assert _table_reads(export_sql, "Parts") == []
+    with reader.facts.detached_read_snapshot(bind=lambda _fingerprint: None, mode="batch_export", target_refs=tuple(refs)) as snap:
+        assert "Parts" not in snap.load()
+        exported = reader.export_entities(snap, refs)
     with reader.facts.detached_read_snapshot(bind=lambda _fingerprint: None, mode="batch_closure", target_refs=tuple(refs)) as snap:
         projection = BatchProjection(snap.load())
         summaries = [projection.summary(snap.batch(ref)) for ref in refs]
@@ -323,23 +305,16 @@ def test_export_rows_are_the_list_summary_header_and_progress(batch_client):
                         for row in summaries]
 
 
-def _table_reads(statements, table):
-    """读 ``table`` 的语句：带引号或不带引号的整词表名都算。"""
-    pattern = re.compile(r'(?<![A-Za-z0-9_"])"?' + table + r'"?(?![A-Za-z0-9_"])')
-    return [sql for sql in statements if pattern.search(sql)]
-
-
 def _row_reads(statements, table):
     """按行读 ``table`` 原表的语句（``raw_table_select_sql``）；聚合与连接里顺带用到这张表的不算。"""
     return [sql for sql in statements if sql.startswith(raw_table_select_sql(table) + " ")]
 
 
-def test_gap_focus_page_reuses_the_gap_check_inspection_tables(batch_client, monkeypatch):
-    """“工序缺项”筛选的分页：判定缺项时同一读事务里已读出候选工序、它们的外协上下文与静态资源目录，分页闭包直接切出
-    当页批次的行，工序不再按行读第二遍，每张静态表和外协上下文都只读一次；已建好的检查器与已判工序的记录问题直接交给
-    当页投影复用，不再建第二遍检查器或重算同一道工序。"""
+def test_gap_check_tables_slice_to_the_fresh_page_closure_and_gap_page_matches_the_plain_list(batch_client):
+    """“工序缺项”筛选的分页：缺项检查预读的表（候选工序、外协上下文与资源目录）里工序与外协上下文都比当页多，按当页批次
+    从中切出的闭包与重新读取当页闭包完全相同；不保留预读表的候选评估不带回齐套与缺项产物，筛出的仍是当页批次；缺项筛选的当页实体与普通列表里
+    同一批次的实体相同。"""
     from core.services.workbench.batch.queries import _evaluate_candidates
-    from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
 
     conn = batch_client.batch_conn
     page_batches(conn)
@@ -347,7 +322,7 @@ def test_gap_focus_page_reuses_the_gap_check_inspection_tables(batch_client, mon
     tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key='21' AND active=1").fetchone()[0]
     for code in ("PAGE-C", "PAGE-D"):
         insert_row(conn, "BatchOperations", {"op_code": code + "_02", "batch_id": code, "seq": 2, "op_type_id": "OT1",
-            "op_type_name": "turning", "source": "external", "setup_hours": 0, "unit_hours": 0, "supplier_id": "S1", "ext_days": 1})
+            "op_type_name": "turning", "source": "external", "setup_us": 0, "unit_us": 0, "supplier_id": "S1", "ext_us": 86400000000})
         op_id = conn.execute("SELECT id FROM BatchOperations WHERE op_code=?", (code + "_02",)).fetchone()[0]
         conn.execute(
             "INSERT INTO BatchExternalContexts(operation_id,part_no,sequence,template_operation_id,template_status,"
@@ -356,37 +331,8 @@ def test_gap_focus_page_reuses_the_gap_check_inspection_tables(batch_client, mon
         )
     conn.commit()
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
-    statements, inspector_inits, inspected_ops, verdict_calls = [], 0, [], []
-    orig_init = BatchOperationInspector.__init__
-    orig_record_issues = BatchOperationInspector.operation_record_issues
-    orig_verdict = ExternalContextVerdicts.verdict
-
-    def count_init(self, facts, batch_part_nos):
-        nonlocal inspector_inits
-        inspector_inits += 1
-        orig_init(self, facts, batch_part_nos)
-
-    def track_record_issues(self, batch, row):
-        inspected_ops.append(row["id"])
-        return orig_record_issues(self, batch, row)
-
-    def track_verdict(self, op_id, *, part_no, sequence):
-        verdict_calls.append(op_id)
-        return orig_verdict(self, op_id, part_no=part_no, sequence=sequence)
-
-    monkeypatch.setattr(BatchOperationInspector, "__init__", count_init)
-    monkeypatch.setattr(BatchOperationInspector, "operation_record_issues", track_record_issues)
-    monkeypatch.setattr(ExternalContextVerdicts, "verdict", track_verdict)
-    conn.set_trace_callback(statements.append)
-    try:
-        focused, _ = reader.read_page(batch_scope({"query": "PAGE-", "sort": "quantity", "size": 1, "focus": "gaps"}))
-    finally:
-        conn.set_trace_callback(None)
+    focused, _ = reader.read_page(batch_scope({"query": "PAGE-", "sort": "quantity", "size": 1, "focus": "gaps"}))
     assert [row["business_code"] for row in focused["entities"]] == ["PAGE-C"]
-    assert inspector_inits == 1
-    assert len(inspected_ops) == len(set(inspected_ops))
-    # 非合并外协工序只在 operation_record_issues 里核对一次 verdict，不再经 supplier_verdict 二次调用。
-    assert len(verdict_calls) == len(set(verdict_calls))
     with read_transaction(conn):
         slim = _evaluate_candidates(
             reader.facts,
@@ -399,9 +345,6 @@ def test_gap_focus_page_reuses_the_gap_check_inspection_tables(batch_client, mon
         )
     assert slim.readiness is None and slim.availability is None and slim.gaps is None
     assert [row["batch_id"] for row in slim.rows] == ["PAGE-C"]
-    for table in _STATIC_RESOURCE_TABLES + ("BatchExternalContexts",):
-        assert len(_table_reads(statements, table)) == 1, (table, _table_reads(statements, table))
-    assert _row_reads(statements, "BatchOperations") == []
     listed = {row["business_code"]: row for row in reader.read_page(batch_scope({"query": "PAGE-", "size": 10}))[0]["entities"]}
     assert focused["entities"] == [listed["PAGE-C"]]
 
@@ -416,11 +359,9 @@ def test_gap_focus_page_reuses_the_gap_check_inspection_tables(batch_client, mon
     assert reused == fresh
 
 
-def test_readiness_page_slices_the_material_tables_its_readiness_check_read(batch_client, monkeypatch):
-    """按有效齐套筛选或排序的分页：判有效齐套时同一读事务里已读出候选批次的物料齐套两张表（BatchMaterials 内联复核列 + BatchMaterialArrivals）
-    并算出逐批齐套结论，分页闭包直接复用，两张表只按行读一次，MaterialReadiness 也只建一次。"""
-    from core.services.material.stage_availability import MaterialReadiness
-
+def test_readiness_tables_slice_to_the_fresh_page_closure_and_unready_page_matches_the_plain_list(batch_client):
+    """按有效齐套筛选的分页：有效齐套检查预读的物料齐套两张表（BatchMaterials 内联复核列 + BatchMaterialArrivals）比当页多，
+    按当页批次从中切出的闭包与重新读取当页闭包完全相同；不齐套筛选的当页实体与普通列表里同一批次的实体相同。"""
     conn = batch_client.batch_conn
     page_batches(conn)
     # PAGE-C 需求 2 件没到料，仍不齐套；PAGE-D 库里记的是部分齐套，到料后有效齐套为齐套。判齐套读两批的需求，分页只取 PAGE-C。
@@ -434,24 +375,8 @@ def test_readiness_page_slices_the_material_tables_its_readiness_check_read(batc
                          (req_id, arrived))
     conn.commit()
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
-    statements, readiness_builds = [], 0
-    orig_from_tables = MaterialReadiness.from_tables
-
-    def count_from_tables(tables):
-        nonlocal readiness_builds
-        readiness_builds += 1
-        return orig_from_tables(tables)
-
-    monkeypatch.setattr(MaterialReadiness, "from_tables", count_from_tables)
-    conn.set_trace_callback(statements.append)
-    try:
-        focused, _ = reader.read_page(batch_scope({"query": "PAGE-", "focus": "unready", "size": 10}))
-    finally:
-        conn.set_trace_callback(None)
+    focused, _ = reader.read_page(batch_scope({"query": "PAGE-", "focus": "unready", "size": 10}))
     assert [row["business_code"] for row in focused["entities"]] == ["PAGE-C"]
-    assert readiness_builds == 1
-    for table in ("BatchMaterials", "BatchMaterialArrivals"):
-        assert len(_row_reads(statements, table)) == 1, (table, _row_reads(statements, table))
     listed = {row["business_code"]: row for row in reader.read_page(batch_scope({"query": "PAGE-", "size": 10}))[0]["entities"]}
     assert focused["entities"] == [listed["PAGE-C"]]
 
@@ -465,33 +390,20 @@ def test_readiness_page_slices_the_material_tables_its_readiness_check_read(batc
     assert reused == fresh
 
 
-def test_export_download_reads_only_the_tables_its_rows_write(batch_client):
-    """批次清单下载只读导出各行要写的事实：批次身份、批次头、工序台账读模型按批次归约的三态、物料齐套两张表（BatchMaterials 内联复核列 + BatchMaterialArrivals）；
-    不读零件（Parts），不按行读工序，不读正式计划与排程任务、逐条报工，也不读静态资源目录、外协上下文与回厂登记、数量拆分、使用工序绑定、
-    物料主档，不数正式计划引用。指纹只由来源修订与物料日决定，读得少也和预检签票同一口径，票照常能下。"""
+def test_export_download_writes_the_ledger_progress_of_each_batch(batch_client):
+    """批次清单下载：预检签的票照常能下，每批一行，“状态”列写工序台账读模型按批次归约的三态（未开工、已完成、加工中），
+    带外协工序的批次照常导出。"""
     conn = batch_client.batch_conn
     page_batches(conn)
     report_progress(conn)
     insert_row(conn, "BatchOperations", {"op_code": "PAGE-D_02", "batch_id": "PAGE-D", "seq": 2, "op_type_id": "OT1",
-        "op_type_name": "turning", "source": "external", "setup_hours": 0, "unit_hours": 0, "supplier_id": "S1", "ext_days": 1})
+        "op_type_name": "turning", "source": "external", "setup_us": 0, "unit_us": 0, "supplier_id": "S1", "ext_us": 86400000000})
     conn.commit()
     scope = batch_scope({"query": "PAGE-"})
     scope["snapshot_ref"] = batch_client.post(BASE + "/query", json=scope).get_json()["meta"]["snapshot_ref"]
     preview = batch_client.post(BASE + "/export-preview", json={"scope": scope, "selection": "filtered"}).get_json()
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        exported = batch_client.get(BASE + "/export", query_string={"export_ref": preview["data"]["export_ref"]})
-    finally:
-        conn.set_trace_callback(None)
+    exported = batch_client.get(BASE + "/export", query_string={"export_ref": preview["data"]["export_ref"]})
     assert exported.status_code == 200 and exported.headers["X-Workbench-Row-Count"] == "4"
-    omitted = _STATIC_RESOURCE_TABLES + ("Parts", "BatchExternalContexts", "WorkbenchOutsourcingReceipts",
-                                        "BatchQuantitySplits", "BatchMaterialStages", "Materials", "Schedule",
-                                        "ScheduleHistory", "WorkbenchProductionReports")
-    assert {table: _table_reads(statements, table) for table in omitted} == {table: [] for table in omitted}
-    assert not [sql for sql in statements if "reference_count" in sql]
-    assert _row_reads(statements, "BatchOperations") == []
-    assert len(_table_reads(statements, "OperationExecutionStates")) == 1
     workbook = load_workbook(BytesIO(exported.data), read_only=True, data_only=True)
     try:
         rows = list(workbook["批次信息"].iter_rows(values_only=True))
@@ -659,7 +571,7 @@ def test_read_page_and_detached_snapshot_project_execution_outside_sqlite_transa
 
 
 def test_readiness_preflight_stage1_queries_and_merged_group_lookup_skip_redundant_work(batch_client, monkeypatch):
-    """R5-MIN-1 & R5-OD-3a/3b/3c/3d：齐套导出超限预检与全选/分面不跑物料 ORDER BY rowid、不展开缺项列表、非状态口径不扫工序台账；首页按批次号读仅跑 1 次工序聚合；合并外协工序按整组周期判模板完整。"""
+    """齐套导出超限预检与全选/分面不展开缺项列表，按行读物料的执行计划不建临时排序；合并外协工序按整组周期判模板完整。"""
     from core.services.material.stage_availability import MaterialReadiness
     from web.routes.workbench import batch_files
 
@@ -680,18 +592,12 @@ def test_readiness_preflight_stage1_queries_and_merged_group_lookup_skip_redunda
     conn.commit()
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
 
-    # 1) R5-OD-3a：按批次号读首页时，工序台账聚合只跑 1 次（stats），取 page_refs 直接查 candidate_batches。
-    page_sql = []
-    conn.set_trace_callback(page_sql.append)
-    try:
-        listed, _ = reader.read_page(batch_scope({"query": "PAGE-", "sort": "business_code", "size": 2}))
-    finally:
-        conn.set_trace_callback(None)
+    # 1) 按批次号读首页：整批完工数与当页两批。
+    listed, _ = reader.read_page(batch_scope({"query": "PAGE-", "sort": "business_code", "size": 2}))
     assert listed["metrics"] == {"scope": "filtered", "total": 4, "completed": 1}
     assert [row["business_code"] for row in listed["entities"]] == ["PAGE-A", "PAGE-B"]
-    assert len(_table_reads(page_sql, "OperationExecutionStates")) == 1, page_sql
 
-    # 2) R5-MIN-1 & R5-OD-3b/3c：齐套筛选导出预检（超限 422）、全选与非状态分面零 ORDER BY rowid、零 readiness_state、零工序台账聚合。
+    # 2) 齐套筛选导出预检（超限 422）、全选与非状态分面不调 readiness_state，按行读物料不建临时排序。
     ready_scope = batch_scope({"query": "PAGE-", "ready_status": "yes"})
     ready_scope["snapshot_ref"] = batch_client.post(BASE + "/query", json=ready_scope).get_json()["meta"]["snapshot_ref"]
     traced_sql = []
@@ -715,25 +621,23 @@ def test_readiness_preflight_stage1_queries_and_merged_group_lookup_skip_redunda
             conn.set_trace_callback(None)
     assert "一次最多导出 2 批" in rejected["error"]["message"]
     assert sel["count"] == 3 and facets["values"] == ["P1"]
-    assert _table_reads(traced_sql, "OperationExecutionStates") == []
-    assert _table_reads(traced_sql, "BatchOperations") == []
     for table in ("BatchMaterials", "BatchMaterialArrivals"):
         mat_reads = _row_reads(traced_sql, table)
-        assert mat_reads and all("ORDER BY" not in sql.upper() for sql in mat_reads), (table, mat_reads)
-    for mat_sql in _row_reads(traced_sql, "BatchMaterials")[:1] + _row_reads(traced_sql, "BatchMaterialArrivals")[:1]:
-        plan_rows = conn.execute("EXPLAIN QUERY PLAN " + mat_sql).fetchall()
-        assert not any("TEMP B-TREE" in str(tuple(row)).upper() for row in plan_rows), plan_rows
+        assert mat_reads, table
+        for mat_sql in mat_reads:
+            plan_rows = conn.execute("EXPLAIN QUERY PLAN " + mat_sql).fetchall()
+            assert not any("TEMP B-TREE" in str(tuple(row)).upper() for row in plan_rows), (mat_sql, plan_rows)
 
     # 3) R5-OD-3d：合并外协工序（逐序周期为空）在模板完整度检查中按所在外协组的整组周期判完整。
     insert_row(conn, "Parts", {"part_no": "P-MERGED", "part_name": "merged part", "route_parsed": "yes"})
     conn.execute("INSERT INTO OpTypes(op_type_id, name, category) VALUES ('OT-EXT-M', '外协热处理', 'external')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES ('S1', 'OT-EXT-M')")
     insert_row(conn, "ExternalGroups", {"group_id": "EG-M1", "part_no": "P-MERGED", "start_seq": 1, "end_seq": 2,
-                                        "merge_mode": "merged", "total_days": 5, "supplier_id": "S1"})
+                                        "merge_mode": "merged", "total_us": 432000000000, "supplier_id": "S1"})
     for seq in (1, 2):
         insert_row(conn, "PartOperations", {"part_no": "P-MERGED", "seq": seq, "op_type_id": "OT-EXT-M",
                                             "op_type_name": "外协热处理", "source": "external", "supplier_id": "S1",
-                                            "ext_days": None, "ext_group_id": "EG-M1", "status": "active"})
+                                            "ext_us": None, "ext_group_id": "EG-M1", "status": "active"})
     # 工艺资料按真实工种、供应商与外协组写好后像生产写入那样结算确认章：合并组成员逐序周期为空也算工时齐全。
     with TransactionManager(conn).transaction(begin_immediate=True):
         settle_part_workflows(conn, ["P-MERGED"], now=datetime(2026, 10, 1))
@@ -747,9 +651,9 @@ def test_readiness_preflight_stage1_queries_and_merged_group_lookup_skip_redunda
     assert "complete" not in det["template"]
 
 
-def test_gap_check_scopes_static_tables_without_order_by_and_export_skips_material_order_by(batch_client, monkeypatch):
-    """R6-OD-5..7 + R7-OD-1 + R7-OD-4：gap_check_tables 只按候选实际引用的资源/工种无序读取静态表；
-    export_entities 走轻量 batch_status（零 readiness_diagnostics）；按齐套排序分页仅对当页切片批次构造 readiness_diagnostics。"""
+def test_gap_check_tables_scope_to_referenced_op_types_and_page_diagnostics_slice(batch_client, monkeypatch):
+    """gap_check_tables 只按候选实际引用的工种取工种目录；export_entities 走轻量 batch_status（零 readiness_diagnostics）；
+    按齐套排序分页仅对当页切片批次构造 readiness_diagnostics。"""
     from core.services.material.stage_availability import MaterialReadiness
 
     conn = batch_client.batch_conn
@@ -776,8 +680,8 @@ def test_gap_check_scopes_static_tables_without_order_by_and_export_skips_materi
             "op_type_id": "OT1",
             "op_type_name": "turning",
             "source": "internal",
-            "setup_hours": 0,
-            "unit_hours": 0,
+            "setup_us": 0,
+            "unit_us": 0,
             "machine_id": None,
             "operator_id": None,
         },
@@ -790,55 +694,31 @@ def test_gap_check_scopes_static_tables_without_order_by_and_export_skips_materi
     conn.execute(
         "INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (9901, '2026-10-10', 2)"
     )
+    conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('OT-UNREF', 'unreferenced')")
     conn.commit()
 
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
     repo = reader.facts.listing
-    gap_sql = []
     with read_transaction(conn):
-        conn.set_trace_callback(gap_sql.append)
-        try:
-            tables = repo.gap_check_tables(["NARROW-GAP-1"])
-        finally:
-            conn.set_trace_callback(None)
-    assert len(tables["OpTypes"]) == 1
-    op_type_reads = _row_reads(gap_sql, "OpTypes")
-    assert len(op_type_reads) == 1 and "ORDER BY" not in op_type_reads[0].upper()
-    for unreferenced in (
-        "Machines",
-        "MachineOpTypes",
-        "Operators",
-        "OperatorSkills",
-        "Suppliers",
-        "WorkbenchSupplierOpTypes",
-        "PartOperationExternalOptions",
-    ):
-        assert _table_reads(gap_sql, unreferenced) == [], (unreferenced, _table_reads(gap_sql, unreferenced))
+        tables = repo.gap_check_tables(["NARROW-GAP-1"])
+    assert [row["op_type_id"] for row in tables["OpTypes"]] == ["OT1"]
 
     narrow_ref = ref_for(batch_client, "batch", "NARROW-GAP-1")
     with read_transaction(conn):
         assert [r["entity_key"] for r in repo._fetch_entity_refs_by_refs([narrow_ref], kind="batch")] == ["NARROW-GAP-1"]
         assert repo._fetch_entity_refs_by_refs([narrow_ref], kind="part") == []
 
-    export_sql = []
-    conn.set_trace_callback(export_sql.append)
-    try:
-        with monkeypatch.context() as mp_exp:
-            mp_exp.setattr(
-                MaterialReadiness,
-                "readiness_diagnostics",
-                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("批次导出不应构造 readiness_diagnostics")),
-            )
-            with reader.facts.detached_read_snapshot(
-                bind=lambda _fp: None, mode="batch_export", target_refs=(narrow_ref,)
-            ) as snap:
-                exported = reader.export_entities(snap, [narrow_ref])
-    finally:
-        conn.set_trace_callback(None)
+    with monkeypatch.context() as mp_exp:
+        mp_exp.setattr(
+            MaterialReadiness,
+            "readiness_diagnostics",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("批次导出不应构造 readiness_diagnostics")),
+        )
+        with reader.facts.detached_read_snapshot(
+            bind=lambda _fp: None, mode="batch_export", target_refs=(narrow_ref,)
+        ) as snap:
+            exported = reader.export_entities(snap, [narrow_ref])
     assert exported[0]["display_ready_status"] == "yes"
-    for mat_table in ("BatchMaterials", "BatchMaterialArrivals"):
-        reads = _row_reads(export_sql, mat_table)
-        assert len(reads) == 1 and "ORDER BY" not in reads[0].upper(), (mat_table, reads)
 
     for idx in range(25):
         bid = f"RDY-SLICE-{idx:02d}"

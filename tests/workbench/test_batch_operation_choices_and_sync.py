@@ -1,6 +1,7 @@
 """批次资源选择与工序：建批与逐道改工序的资源选项，按留存的技能、授权与供应商绑定判资格，
 按模板同步工序的预览排序与确认。"""
 
+import re
 from datetime import datetime
 
 from tests.workbench.batch_support import (
@@ -12,6 +13,7 @@ from tests.workbench.batch_support import (
     post,
     ref_for,
 )
+from tests.workbench.test_batch_read_admission import traced_get
 from tests.workbench.trial_support import settle_part_template
 
 _batch_fixture = batch_database
@@ -21,13 +23,12 @@ def test_batch_creation_choices_read_only_base_catalogs(batch_client):
     from core.services.workbench.batch.queries import WorkbenchBatchQueryService
 
     client, conn = batch_client, batch_client.batch_conn
-    changes, trace = conn.total_changes, []
-    conn.set_trace_callback(trace.append)
-    try:
-        response = client.get(BASE + "/choices")
-    finally:
-        conn.set_trace_callback(None)
+    changes = conn.total_changes
+    response, reads = traced_get(client, BASE + "/choices", {})
     assert response.status_code == 200, response.get_json()
+    # 建批目录只读零件、设备、人员、供应商、人机授权及其身份，不读工序能力、批次或来源修订。
+    tables = {table for sql in reads for table in re.findall(r'\b(?:FROM|JOIN)\s+"?(\w+)"?', sql, re.IGNORECASE)}
+    assert tables == {"Parts", "Machines", "Operators", "Suppliers", "OperatorMachine", "WorkbenchEntityRefs"}, reads
     result = response.get_json()
     choices = result["data"]
     assert set(choices) == {"parts", "machines", "operators", "suppliers", "authorizations"}
@@ -39,36 +40,29 @@ def test_batch_creation_choices_read_only_base_catalogs(batch_client):
     # 候选资源只供填表，不续读也不据此保存，所以不签读票。
     assert result["meta"]["snapshot_ref"] is None and result["meta"]["as_of"]
     assert conn.total_changes == changes
-    reads = [sql for sql in trace if sql.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 5, reads
-    assert all(any('"' + table + '"' in sql for table in (
-        "Parts", "Machines", "Operators", "Suppliers", "OperatorMachine")) for sql in reads)
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
     assert reader.choices_catalog() == choices
     assert conn.total_changes == changes
 
 
-def test_operation_choices_admit_both_refs_and_read_no_source_revisions(batch_client):
-    client, conn = batch_client, batch_client.batch_conn
+def test_operation_choices_admit_both_refs_and_issue_no_read_ticket(batch_client):
+    client = batch_client
     batch_ref = ref_for(client)
     operation_ref = detail(client)["data"]["operations"][0]["ref"]
-    # 带了参数就要同时给出合法的批次与工序编号；只给一半或给空串都在读库前拒绝。
+    # 带了参数就要同时给出合法的批次与工序编号；只给一半或给空串都在读库前拒绝（同一请求连接上零 SELECT）。
     for query in ({"operation_ref": ""}, {"batch_ref": batch_ref}, {"operation_ref": operation_ref},
                   {"batch_ref": batch_ref, "operation_ref": ""}, {"batch_ref": "", "operation_ref": operation_ref},
                   {"batch_ref": batch_ref, "operation_ref": "not-a-ref"}):
-        assert_error(client.get(BASE + "/choices", query_string=query), "invalid_input", 400)
-    trace = []
-    conn.set_trace_callback(trace.append)
-    try:
-        response = client.get(BASE + "/choices", query_string={"batch_ref": batch_ref, "operation_ref": operation_ref})
-    finally:
-        conn.set_trace_callback(None)
+        rejected, reads = traced_get(client, BASE + "/choices", query)
+        assert_error(rejected, "invalid_input", 400)
+        assert reads == [], (query, reads)
+    # 正对照：两个编号都合法时，同一探针记下这次请求的读库。
+    response, reads = traced_get(client, BASE + "/choices", {"batch_ref": batch_ref, "operation_ref": operation_ref})
     assert response.status_code == 200, response.get_json()
+    assert reads
     data = response.get_json()["data"]
     assert set(data) == {"parts", "machines", "operators", "suppliers", "authorizations"}
     assert response.get_json()["meta"]["snapshot_ref"] is None
-    # 候选资源不签读票，也就不读来源修订、不拼读快照指纹。
-    assert not any("WorkbenchSourceRevisions" in sql for sql in trace), trace
 
 
 def test_batch_qualification_uses_captured_skills_authorizations_and_supplier_bindings(batch_client, monkeypatch):
@@ -109,15 +103,15 @@ def test_batch_qualification_uses_captured_skills_authorizations_and_supplier_bi
     assert {'machine_ref': ref_for(client, 'machine', 'M1'), 'operator_ref': ref_for(client, 'operator', 'O1')} not in choices['authorizations']
     response = post(client, 'operation_update', {'operation_ref': operation_ref, 'fields': {'unit_hours': 3}}, key='captured-skills-update-003')
     assert response.status_code >= 400 and '未被配置为可操作设备' in response.get_json()['error']['message']
-    conn.execute("UPDATE BatchOperations SET source='external',machine_id=NULL,operator_id=NULL,supplier_id='S1',ext_days=1 WHERE batch_id='FREE-001'")
+    conn.execute("UPDATE BatchOperations SET source='external',machine_id=NULL,operator_id=NULL,supplier_id='S1',ext_us=86400000000 WHERE batch_id='FREE-001'")
     free_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0]
     tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key='21' AND active=1").fetchone()[0]
     grp_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='EG1' AND active=1").fetchone()[0]
     conn.execute(
         "INSERT OR REPLACE INTO BatchExternalContexts(operation_id,part_no,sequence,template_operation_id,template_status,"
-        "group_id,start_sequence,end_sequence,merge_mode,total_days,supplier_id,group_ref,"
+        "group_id,start_sequence,end_sequence,merge_mode,total_us,supplier_id,group_ref,"
         "template_operation_ref,origin,captured_at) "
-        "VALUES (?,'P1',1,21,'active','EG1',1,1,'separate',1.25,'S1',?,?,'template_copy','2026-10-01 00:00:00')",
+        "VALUES (?,'P1',1,21,'active','EG1',1,1,'separate',108000000000,'S1',?,?,'template_copy','2026-10-01 00:00:00')",
         (free_op_id, grp_ref, tpl_ref),
     )
     conn.commit()
@@ -130,28 +124,31 @@ def test_batch_qualification_uses_captured_skills_authorizations_and_supplier_bi
     assert next(row for row in choices['suppliers'] if row['business_code'] == 'S1')['eligible']
     response = post(client, 'operation_update', {'operation_ref': operation_ref, 'fields': {'external_days': 3}}, key='captured-supplier-update-001')
     assert response.status_code == 200, response.get_json()
-    # 批次工序的本序周期与工艺、供应商同一值域：(0, 36500] 天，100 年本身收，再多半天、零、负数、是否、文本都拒。
-    for index, value in enumerate((0, -1, 36500.5, True, '3')):
+    # 批次工序的本序周期与工艺、供应商同一值域：(0, 36500] 天，100 年本身收，再多半天、零、负数都拒；是否、文本不是数字。
+    cycle_range = '外协周期必须大于 0 天且不超过 36500 天（100 年）。'
+    refusals = ((0, cycle_range), (-1, cycle_range), (36500.5, cycle_range),
+                (True, '外协周期必须填数字。'), ('3', '外协周期必须填数字。'))
+    for index, (value, message) in enumerate(refusals):
         refused = post(client, 'operation_update', {'operation_ref': operation_ref, 'fields': {'external_days': value}},
                        key='captured-supplier-update-cycle-' + str(index))
         assert refused.status_code == 422, refused.get_json()
-        assert refused.get_json()['error']['message'] == '外协周期必须大于 0 天且不超过 36500 天（100 年）。'
+        assert refused.get_json()['error']['message'] == message
     century = post(client, 'operation_update', {'operation_ref': operation_ref, 'fields': {'external_days': 36500}},
                    key='captured-supplier-update-cycle-century')
     assert century.status_code == 200, century.get_json()
-    assert conn.execute("SELECT ext_days FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0] == 36500
+    assert conn.execute("SELECT ext_us FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0] == 36500 * 86_400_000_000
     restored = post(client, 'operation_update', {'operation_ref': operation_ref, 'fields': {'external_days': 3}},
                     key='captured-supplier-update-cycle-restored')
     assert restored.status_code == 200, restored.get_json()
     # 通过合法的合并外协组工艺模板同步，验证合并外协组下等值保存归为 unchanged 且禁止逐道改周期。
     conn.execute("UPDATE Suppliers SET status='active' WHERE supplier_id='S1'")
     conn.execute(
-        "UPDATE PartOperations SET source='external', supplier_id='S1', ext_days=NULL, ext_group_id='EG1' "
+        "UPDATE PartOperations SET source='external', supplier_id='S1', ext_us=NULL, ext_group_id='EG1' "
         "WHERE part_no='P1' AND seq=1"
     )
     conn.execute(
         "UPDATE ExternalGroups SET part_no='P1', start_seq=1, end_seq=1, merge_mode='merged', "
-        "total_days=4, supplier_id='S1' WHERE group_id='EG1'"
+        "total_us=345600000000, supplier_id='S1' WHERE group_id='EG1'"
     )
     settle_part_template(conn)
     conn.commit()
@@ -221,7 +218,7 @@ def test_sync_confirm_applies_templates_without_rebuilding_preview(batch_client,
     from core.services.workbench.batch import operations
 
     client, conn = batch_client, batch_client.batch_conn
-    conn.execute("UPDATE PartOperations SET source='internal',supplier_id=NULL,ext_group_id=NULL,setup_hours=0,unit_hours=1 WHERE part_no='P1'")
+    conn.execute("UPDATE PartOperations SET source='internal',supplier_id=NULL,ext_group_id=NULL,setup_us=0,unit_us=3600000000 WHERE part_no='P1'")
     settle_part_template(conn)
     conn.commit()
     context = detail(client)
@@ -246,15 +243,15 @@ def test_sync_preview_orders_sequences_and_external_groups_by_int_value(batch_cl
         UPDATE OpTypes SET category='both' WHERE op_type_id='OT1';
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','OT1');
         INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('P-INT','整数工序号','int-route','no');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) VALUES
-            ('EG-HI','P-INT',100,100,'separate',NULL,'S1'),('EG-LO','P-INT',20,99,'merged',6,'S1');
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id,
-            setup_hours,unit_hours) VALUES
-            ('P-INT',100,'OT1','ext-high','external','S1',3,'EG-HI',0,0),
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) VALUES
+            ('EG-HI','P-INT',100,100,'separate',NULL,'S1'),('EG-LO','P-INT',20,99,'merged',518400000000,'S1');
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id,
+            setup_us,unit_us) VALUES
+            ('P-INT',100,'OT1','ext-high','external','S1',259200000000,'EG-HI',0,0),
             ('P-INT',28,'OT1','ext-step','external','S1',NULL,'EG-LO',0,0),
             ('P-INT',20,'OT1','ext-step','external','S1',NULL,'EG-LO',0,0),
-            ('P-INT',10,'OT1','milling','internal',NULL,NULL,NULL,0.5,1),
-            ('P-INT',2,'OT1','turning','internal',NULL,NULL,NULL,0,1);
+            ('P-INT',10,'OT1','milling','internal',NULL,NULL,NULL,1800000000,3600000000),
+            ('P-INT',2,'OT1','turning','internal',NULL,NULL,NULL,0,3600000000);
     """)
     response = post(client, "create", {"business_code": "INT-001", "part_ref": ref_for(client, "part", "P-INT"), "fields": {
         "quantity": 3, "due_date": "2026-10-20", "priority": "normal", "ready_status": "yes", "ready_date": None,
@@ -290,7 +287,7 @@ def test_sync_preview_orders_sequences_and_external_groups_by_int_value(batch_cl
 
 
 def test_merged_external_group_template_sync_repreview_reports_unchanged(batch_client):
-    """合并外协工序模板同步后立即重预检，两道都是保留（不因遗留 ext_days 误报变更）。"""
+    """合并外协工序模板同步后立即重预检，两道都是保留（不因遗留逐序外协周期误报变更）。"""
     from tests.workbench.identity_metadata_support import insert_row
 
     client, conn = batch_client, batch_client.batch_conn
@@ -298,7 +295,7 @@ def test_merged_external_group_template_sync_repreview_reports_unchanged(batch_c
     conn.execute("UPDATE Suppliers SET status='active' WHERE supplier_id='S1'")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES ('S1', 'OT1')")
     conn.execute(
-        "UPDATE PartOperations SET source='external', supplier_id='S1', ext_days=1.0, ext_group_id='EG1' "
+        "UPDATE PartOperations SET source='external', supplier_id='S1', ext_us=86400000000, ext_group_id='EG1' "
         "WHERE part_no='P1' AND seq=1"
     )
     insert_row(
@@ -311,14 +308,14 @@ def test_merged_external_group_template_sync_repreview_reports_unchanged(batch_c
             op_type_name="turning",
             source="external",
             supplier_id="S1",
-            ext_days=1.0,
+            ext_us=86400000000,
             ext_group_id="EG1",
             status="active",
         ),
     )
     conn.execute(
         "UPDATE ExternalGroups SET part_no='P1', start_seq=1, end_seq=2, merge_mode='merged', "
-        "total_days=4.5, supplier_id='S1' WHERE group_id='EG1'"
+        "total_us=388800000000, supplier_id='S1' WHERE group_id='EG1'"
     )
     settle_part_template(conn)
     conn.commit()

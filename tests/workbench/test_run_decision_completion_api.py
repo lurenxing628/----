@@ -7,15 +7,21 @@ from types import SimpleNamespace
 
 from openpyxl import load_workbook
 
+from core.models.duration import HOUR_US
 from core.models.workbench_terms import PREPARATION_ALLOCATION_LABELS
 from core.services.workbench.facts.completion_scope import project_completion_summary
-from core.services.workbench.run.decision_completion_queries import completion_batches, normalize_completion_filters
-from tests.workbench.run_candidate_support import BASE, api, compute, install_representatives
+from core.services.workbench.run.decision_completion_queries import (
+    completion_batches,
+    normalize_completion_filters,
+    read_completion_page,
+)
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests.workbench.run_candidate_support import BASE, api, compute, compute_two_objectives
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_decision_support import operation_ref
 from tests.workbench.test_completion_scope import batch_item
 from tests.workbench.test_run_decision_api import decision
-from tests.workbench.test_run_decision_impact_api import detail, many_batches
+from tests.workbench.test_run_decision_impact_api import detail
 
 RUN, FIRST, SECOND = (format(number, "048x") for number in range(1, 4))
 
@@ -57,13 +63,13 @@ def test_partial_completion_anchor_and_remaining_export_exclude_arranged_prefixe
     case = candidate_case
     # Eleven hours of real work in one eight-hour shift: the candidate completes B1 and leaves both B2 operations.
     case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2,unit_hours=3 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000,unit_us=10800000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1, due_date="2026-09-10")
-    first_b2 = case.operation("B2", unit_hours=4)
-    second_b2 = case.operation("B2", seq=2, unit_hours=2)
+    first_b2 = case.operation("B2", unit_us=4 * HOUR_US)
+    second_b2 = case.operation("B2", seq=2, unit_us=2 * HOUR_US)
     case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
     run_ref, refs = compute(case, case.settings("B1", "B2", end_date="2026-09-09"))
-    client, _ = api(case)
+    client = api(case)
     anchor = refs[0]
     query = {"selected_candidate_ref": anchor, "reference_candidate_ref": anchor}
     overview = decision(client, run_ref, **query)["data"]
@@ -145,12 +151,17 @@ def test_partial_completion_anchor_and_remaining_export_exclude_arranged_prefixe
     assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
 
 
-def test_completion_batches_api_paginates_all_members_under_one_snapshot(candidate_case, monkeypatch):
+def test_completion_batches_api_paginates_all_members_under_one_snapshot(candidate_case):
     case = candidate_case
-    # Several current representatives keep the completion-anchor snapshot rejection contract.
-    install_representatives(monkeypatch, 3)
-    run_ref, refs, codes = many_batches(case)
-    client, _ = api(case)
+    # 两张真实代表方案（交期与切换的取舍）带 23 个小批次：完成度分页跨两页，换一张代表方案的续读票被拒。
+    fillers = [f"F{index:02d}" for index in range(1, 24)]
+    for code in fillers:
+        case.batch(code)
+        case.operation(code, unit_us=HOUR_US // 20)
+    case.conn.commit()
+    run_ref, refs = compute_two_objectives(case, *fillers)
+    codes = ["B1", "B2", "B3", "B4", *fillers]
+    client = api(case)
     query = {"selected_candidate_ref": refs[0], "reference_candidate_ref": refs[-2],
              "completion_filter": "complete", "sort": "batch_id", "order": "asc"}
     first = detail(client, run_ref, "completion-batches", **query)
@@ -190,8 +201,8 @@ def test_unknown_arranged_batch_has_no_invented_remaining_work():
     ref = format(101, "048x")
     unknown = [batch_item(ref, batch_issues=("no_admission_baseline",))]
     deliveries, pending = {FIRST: unknown, SECOND: unknown}, {FIRST: [], SECOND: []}
-    known = completion_batches(completion_source(deliveries, pending, FIRST),
-                               normalize_completion_filters(completion_filter="unknown"))
+    source, filters = completion_source(deliveries, pending, FIRST), normalize_completion_filters(completion_filter="unknown")
+    known = completion_batches(source, filters, read_completion_page(source, filters))
     assert known["source"]["available"] is True and known["page"]["total"] == 1
     item = known["items"][0]
     assert item["completion_state"] == "unknown" and item["schedule_complete"] is False
@@ -209,7 +220,7 @@ def test_completion_batches_distinguishes_closed_out_batches_and_supports_closed
     case = candidate_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
 
     adopter = service(case.conn)
@@ -222,13 +233,13 @@ def test_completion_batches_distinguishes_closed_out_batches_and_supports_closed
     )
 
     accepted = case.accept(key="completion-closeout-run-02", settings=case.settings("B1", "B2", start_date="2026-09-10"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result is not None
     run_ref = result["run_ref"]
     anchor = result["candidates"][0]["candidate_ref"]
     b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
 
-    client, _ = api(case)
+    client = api(case)
     query = {"selected_candidate_ref": anchor, "comparison_mode": "admission_official"}
     all_data = detail(client, run_ref, "completion-batches", **query)["data"]
     assert all_data["summary"]["complete_batch_count"] == 1

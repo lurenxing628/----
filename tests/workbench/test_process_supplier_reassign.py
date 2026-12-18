@@ -66,13 +66,13 @@ def _seed_reassign_catalog(api) -> dict:
             ],
         )
         conn.executemany(
-            "INSERT INTO Suppliers(supplier_id, name, default_days, status) VALUES (?, ?, ?, ?)",
+            "INSERT INTO Suppliers(supplier_id, name, default_ext_us, status) VALUES (?, ?, ?, ?)",
             [
-                ("SUP-OLD", "旧外协厂", 5.0, "active"),
-                ("SUP-NEW", "新外协厂", 2.5, "active"),
-                ("SUP-OTHER", "他家外协厂", 4.0, "active"),
-                ("SUP-OFF", "停用外协厂", 3.0, "inactive"),
-                ("SUP-PENDING", "待复核外协厂", 3.0, "active"),
+                ("SUP-OLD", "旧外协厂", 432000000000, "active"),
+                ("SUP-NEW", "新外协厂", 216000000000, "active"),
+                ("SUP-OTHER", "他家外协厂", 345600000000, "active"),
+                ("SUP-OFF", "停用外协厂", 259200000000, "inactive"),
+                ("SUP-PENDING", "待复核外协厂", 259200000000, "active"),
             ],
         )
         conn.executemany(
@@ -198,36 +198,36 @@ def test_reassign_single_operations_keeps_days_settles_stamps_and_leaves_batches
         )
         conn.execute("INSERT INTO Parts(part_no, part_name, route_raw, route_parsed) VALUES ('RS-OP-1', '单序件', '10车削 20渗碳热处理', 'yes')")
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours, status) "
-            "VALUES ('RS-OP-1', 10, 'PROC-IN', '车削', 'internal', 0.5, 0.25, 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_us, unit_us, status) "
+            "VALUES ('RS-OP-1', 10, 'PROC-IN', '车削', 'internal', 1800000000, 900000000, 'active')"
         )
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
-            "VALUES ('RS-OP-1', 20, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 4.5, 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
+            "VALUES ('RS-OP-1', 20, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 388800000000, 'active')"
         )
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
-            "VALUES ('RS-OP-1', 30, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OTHER', 3.0, 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
+            "VALUES ('RS-OP-1', 30, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OTHER', 259200000000, 'active')"
         )
         # 历史已删外协工序不应被改派
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
-            "VALUES ('RS-OP-1', 40, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 7.0, 'deleted')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
+            "VALUES ('RS-OP-1', 40, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 604800000000, 'deleted')"
         )
         # 一条归属 separate 外协组的外协工序也应按逐序改派
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) "
+            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) "
             "VALUES ('SEP-G1', 'RS-OP-1', 50, 50, 'separate', NULL, NULL)"
         )
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, ext_group_id, status) "
-            "VALUES ('RS-OP-1', 50, 'EX-COAT', '发黑处理', 'external', 'SUP-OLD', 6.5, 'SEP-G1', 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, ext_group_id, status) "
+            "VALUES ('RS-OP-1', 50, 'EX-COAT', '发黑处理', 'external', 'SUP-OLD', 561600000000, 'SEP-G1', 'active')"
         )
         # 已有批次及其冻结外协上下文
         conn.execute("INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date) VALUES ('B-RS-1', 'RS-OP-1', '单序件', 10, '2026-12-01')")
         cur = conn.execute(
-            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, supplier_id, ext_days) "
-            "VALUES ('B-RS-1-20', 'B-RS-1', 20, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 4.5)"
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, supplier_id, ext_us) "
+            "VALUES ('B-RS-1-20', 'B-RS-1', 20, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 388800000000)"
         )
         batch_op_id = cur.lastrowid
         conn.execute(
@@ -296,9 +296,9 @@ def test_reassign_single_operations_keeps_days_settles_stamps_and_leaves_batches
         }
         part = dict(conn.execute("SELECT * FROM Parts WHERE part_no='RS-OP-1'").fetchone())
         sep_group = dict(conn.execute("SELECT * FROM ExternalGroups WHERE group_id='SEP-G1'").fetchone())
-    assert ops[20]["supplier_id"] == "SUP-NEW" and ops[20]["ext_days"] == 4.5
-    assert ops[50]["supplier_id"] == "SUP-NEW" and ops[50]["ext_days"] == 6.5
-    assert ops[30]["supplier_id"] == "SUP-OTHER" and ops[30]["ext_days"] == 3.0
+    assert ops[20]["supplier_id"] == "SUP-NEW" and ops[20]["ext_us"] == 388800000000
+    assert ops[50]["supplier_id"] == "SUP-NEW" and ops[50]["ext_us"] == 561600000000
+    assert ops[30]["supplier_id"] == "SUP-OTHER" and ops[30]["ext_us"] == 259200000000
     assert ops[40]["supplier_id"] == "SUP-OLD" and ops[40]["status"] == "deleted"
     assert sep_group["supplier_id"] is None and sep_group["merge_mode"] == "separate"
     assert part["route_confirmed_at"] == settled_before["RS-OP-1"].stamps["route_confirmed_at"]
@@ -322,8 +322,8 @@ def test_reassign_merged_groups_all_capable_vs_partial_incapable_and_mixed_skips
             "VALUES ('RS-MG-OK', '整段可改派', '20渗碳热处理25外圆精磨30发黑处理', 'yes')"
         )
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) "
-            "VALUES ('G-SEED', 'RS-MG-OK', 20, 30, 'merged', 6.0, 'SUP-OLD')"
+            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) "
+            "VALUES ('G-SEED', 'RS-MG-OK', 20, 30, 'merged', 518400000000, 'SUP-OLD')"
         )
         conn.executemany(
             "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_group_id, status) "
@@ -337,16 +337,16 @@ def test_reassign_merged_groups_all_capable_vs_partial_incapable_and_mixed_skips
         # 零件 B：合并段 G-BLOCK（10 渗碳热处理 + 20 外圆精磨，新供应商不承接外圆精磨 → 整段跳过）+ 逐序 30 外圆精磨（不承接 → 跳过）
         conn.execute("INSERT INTO Parts(part_no, part_name, route_parsed) VALUES ('RS-MG-SKIP', '整段受阻件', 'yes')")
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) "
-            "VALUES ('G-BLOCK', 'RS-MG-SKIP', 10, 20, 'merged', 8.0, 'SUP-OLD')"
+            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) "
+            "VALUES ('G-BLOCK', 'RS-MG-SKIP', 10, 20, 'merged', 691200000000, 'SUP-OLD')"
         )
         conn.executemany(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, ext_group_id, status) "
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, ext_group_id, status) "
             "VALUES ('RS-MG-SKIP', ?, ?, ?, 'external', 'SUP-OLD', ?, ?, 'active')",
             [
                 (10, "EX-HEAT", "渗碳热处理", None, "G-BLOCK"),
                 (20, "EX-GRIND", "外圆精磨", None, "G-BLOCK"),
-                (30, "EX-GRIND", "外圆精磨", 2.0, None),
+                (30, "EX-GRIND", "外圆精磨", 172800000000, None),
             ],
         )
         conn.commit()
@@ -415,20 +415,20 @@ def test_reassign_merged_groups_all_capable_vs_partial_incapable_and_mixed_skips
         skip_ops = {r["seq"]: dict(r) for r in conn.execute("SELECT * FROM PartOperations WHERE part_no='RS-MG-SKIP'")}
         part_ok = dict(conn.execute("SELECT * FROM Parts WHERE part_no='RS-MG-OK'").fetchone())
     # G-OK 整段改派且周期保持，已脱段的历史工序不动，原本已齐全的三章时刻不翻转
-    assert g_ok["supplier_id"] == "SUP-NEW" and g_ok["total_days"] == 6.0
+    assert g_ok["supplier_id"] == "SUP-NEW" and g_ok["total_us"] == 518400000000
     assert ok_ops[20]["supplier_id"] == "SUP-NEW" and ok_ops[30]["supplier_id"] == "SUP-NEW"
     assert ok_ops[25] == history
     assert part_ok["hours_confirmed_at"] == part_ok_before["hours_confirmed_at"]
     # G-BLOCK 与 30 序原封不动
-    assert g_block["supplier_id"] == "SUP-OLD" and g_block["total_days"] == 8.0
+    assert g_block["supplier_id"] == "SUP-OLD" and g_block["total_us"] == 691200000000
     assert all(skip_ops[seq]["supplier_id"] == "SUP-OLD" for seq in (10, 20, 30))
 
 
 @pytest.mark.parametrize(
     "mutation,code",
     [
-        ("UPDATE PartOperations SET ext_days=9.0 WHERE part_no='RS-STALE' AND seq=10", "stale_write"),
-        ("UPDATE Suppliers SET default_days=9.5 WHERE supplier_id='SUP-NEW'", "stale_write"),
+        ("UPDATE PartOperations SET ext_us=777600000000 WHERE part_no='RS-STALE' AND seq=10", "stale_write"),
+        ("UPDATE Suppliers SET default_ext_us=820800000000 WHERE supplier_id='SUP-NEW'", "stale_write"),
         ("DELETE FROM WorkbenchSupplierOpTypes WHERE supplier_id='SUP-NEW' AND op_type_id='EX-HEAT'", "stale_write"),
         ("UPDATE Suppliers SET status='inactive' WHERE supplier_id='SUP-NEW'", "constraint_conflict"),
     ],
@@ -439,8 +439,8 @@ def test_reassign_confirm_rejects_stale_or_deactivated_changes_atomically(collec
     with api.database() as conn:
         conn.execute("INSERT INTO Parts(part_no, part_name, route_parsed) VALUES ('RS-STALE', '防并发件', 'yes')")
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
-            "VALUES ('RS-STALE', 10, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 3.0, 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
+            "VALUES ('RS-STALE', 10, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', 259200000000, 'active')"
         )
         conn.commit()
     part_ref = api.ref(code="RS-STALE")
@@ -459,13 +459,13 @@ def test_reassign_rejected_missing_part_and_unchanged_all_skipped(collection_api
     with api.database() as conn:
         conn.execute("INSERT INTO Parts(part_no, part_name, route_parsed) VALUES ('RS-ONLY-SKIP', '全跳过件', 'yes')")
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
-            "VALUES ('RS-ONLY-SKIP', 10, 'EX-GRIND', '外圆精磨', 'external', 'SUP-OLD', 3.0, 'active')"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
+            "VALUES ('RS-ONLY-SKIP', 10, 'EX-GRIND', '外圆精磨', 'external', 'SUP-OLD', 259200000000, 'active')"
         )
-        # 停用 SUP-OLD，再测一件 ext_days 留空的件：改派后周期仍留空，仅盖归属章、不盖工时章
+        # 停用 SUP-OLD，再测一件 ext_us 留空的件：改派后周期仍留空，仅盖归属章、不盖工时章
         conn.execute("INSERT INTO Parts(part_no, part_name, route_parsed) VALUES ('RS-NULL-DAYS', '空周期件', 'yes')")
         conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, status) "
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, status) "
             "VALUES ('RS-NULL-DAYS', 10, 'EX-HEAT', '渗碳热处理', 'external', 'SUP-OLD', NULL, 'active')"
         )
         conn.execute("UPDATE Suppliers SET status='inactive' WHERE supplier_id='SUP-OLD'")
@@ -492,7 +492,7 @@ def test_reassign_rejected_missing_part_and_unchanged_all_skipped(collection_api
     res = success(api.send("reassign-supplier-confirm", _confirm_body(skip_preview)))
     assert res["result"] == "unchanged" and res["data"]["updated_part_count"] == 0 and res["data"]["summary"]["unchanged"] == 1
 
-    # 3) ext_days 留空时改派保持 NULL（不填新商默认周期），结算器仅盖归属章、不盖工时章
+    # 3) ext_us 留空时改派保持 NULL（不填新商默认周期），结算器仅盖归属章、不盖工时章
     null_preview = success(
         api.send("reassign-supplier-preview", _preview_body(api, [null_ref], sups["SUP-OLD"], sups["SUP-NEW"]))
     )["data"]
@@ -501,6 +501,6 @@ def test_reassign_rejected_missing_part_and_unchanged_all_skipped(collection_api
     with api.database() as conn:
         op = dict(conn.execute("SELECT * FROM PartOperations WHERE part_no='RS-NULL-DAYS' AND seq=10").fetchone())
         part = dict(conn.execute("SELECT * FROM Parts WHERE part_no='RS-NULL-DAYS'").fetchone())
-    assert op["supplier_id"] == "SUP-NEW" and op["ext_days"] is None
+    assert op["supplier_id"] == "SUP-NEW" and op["ext_us"] is None
     assert part["source_confirmed_at"] is not None and part["hours_confirmed_at"] is None
     assert op["source_confirmed_at"] is not None and op["hours_confirmed_at"] is None

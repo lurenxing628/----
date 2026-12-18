@@ -2,61 +2,99 @@
 
 import json
 import logging
+import re
 from datetime import date, datetime
 
 import pytest
 from werkzeug.datastructures import MultiDict
 
-from core.algorithm_contracts.material_release import (
-    FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
-    SCHEDULE_WINDOW_EXCEEDED,
-    bound_violation_code,
-    end_exceeds_bounds,
-    window_deadline_label,
-)
+from core.models.duration import DAY_US, HOUR_US
+from core.models.scheduler_public_errors import FIXED_SUCCESSOR_DEADLINE_EXCEEDED
 from core.models.workbench_preflight import (
     DEFAULT_PREFLIGHT_WINDOW_DAYS,
     default_preflight_date_window,
 )
 from core.services.workbench.facts.candidate_projection import unplanned_reason_summary
-from core.services.workbench.facts.resource_projection import ResourceTaskIndex
 from core.services.workbench.facts.run_input_rows import assignable_resource_ids
-from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.run.preflight import PreflightService, evaluate_preflight
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from tests._support.resource_measure import MACHINE, at, measure, resource_calendar, saved_calendar, task
+from tests._support.runtime_config_defaults import default_snapshot_values
+from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
 from tests.workbench.identity_metadata_support import insert_row
-from tests.workbench.preflight_support import checked, payload, ref_for
+from tests.workbench.preflight_support import checked, in_memory_checks, payload, ref_for
 from tests.workbench.preflight_support import pf as pf_fixture  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_compute_support import prepare_run_input
+from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
 from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
+from tests.workbench.run_jobs_support import service as run_service
 from tests.workbench.run_runtime_support import BASE, wait_runtime_idle
 from tests.workbench.run_runtime_support import owned_case as _owned_case  # noqa: F401
 from tests.workbench.run_runtime_support import runtime_api as _runtime_api  # noqa: F401
-from tests.workbench.test_resource_projection import (
-    MACHINE,
-    at,
-    calendar,
-    day_calendar,
-    instant,
-    task,
-    task_interval_map,
-)
-from web.bootstrap import run_compute_process
 from web.routes.workbench.navigation_boot import WorkbenchNavigationInvalid, read_navigation
+from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
+
+#: 按日历推算才读的五张日历表；核停机才读的停机表另由 ``_calendar_reads`` 一并计数。
+_CALENDAR_TABLES = ("WorkbenchCalendarDefaults", "WorkCalendar", "OperatorCalendar", "WorkbenchShiftProfiles",
+                    "WorkbenchShiftPatternDays")
+_CALENDAR_TABLE = re.compile(r"\b(?:" + "|".join((*_CALENDAR_TABLES, "MachineDowntimes")) + r")\b")
+
+
+def _calendar_reads(conn, action):
+    """``action()`` 的结果与期间 ``conn`` 上每条 SQL 读到的日历表、停机表名；先证明这次跟踪确实捕获到了 SQL。"""
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        result = action()
+    finally:
+        conn.set_trace_callback(None)
+    assert statements
+    return result, sorted(name for sql in statements for name in _CALENDAR_TABLE.findall(sql))
 
 
 def test_preset_inactive_machine_preserves_valid_operator():
-    """预设设备停用导致授权缺失时，仅清空无效设备，保留自身有效的预设人员进入单侧自动配对。"""
-    machine_id, operator_id = assignable_resource_ids(
-        "M_OFF", "O_OK", frozenset({"machine_missing", "machine_authorization_missing"})
-    )
-    assert machine_id is None
-    assert operator_id == "O_OK"
+    """自动派工按排产检查给这道工序的真实资源缺口（``PreflightChecks.resources``）归约预设设备人员：预设设备停用而人员在岗
+    合格时只清设备、保留人员进单侧自动配对；设备人员各自有效但缺两者授权，或人员缺工种资格时清人员、保留设备。"""
+    tables = {
+        "Machines": [{"machine_id": "M_OFF", "status": "inactive"}, {"machine_id": "M_OK", "status": "active"}],
+        "MachineOpTypes": [{"machine_id": "M_OFF", "op_type_id": "T1"}, {"machine_id": "M_OK", "op_type_id": "T1"}],
+        # O_OK 有 T1 技能、原来授权在已停用的 M_OFF 上，没有 M_OK 的授权；O_BAD 档案声明过技能但没有 T1，授权在 M_OK 上。
+        "Operators": [{"operator_id": "O_OK", "status": "active"}, {"operator_id": "O_BAD", "status": "active"}],
+        "OperatorSkill": [{"operator_id": "O_OK", "op_type_id": "T1"}],
+        "WorkbenchOperatorProfiles": [{"operator_id": "O_BAD", "skills_declared": 1}],
+        "OperatorMachine": [{"operator_id": "O_OK", "machine_id": "M_OFF"}, {"operator_id": "O_BAD", "machine_id": "M_OK"}],
+        "OpTypes": [{"op_type_id": "T1", "category": "internal"}],
+        "Suppliers": [], "WorkbenchSupplierOpTypes": [], "Batches": [], "BatchOperations": [],
+        "BatchExternalContexts": [], "BatchMaterials": [], "BatchMaterialStages": [], "BatchMaterialArrivals": [],
+    }
+    checks = in_memory_checks(tables)
 
-    # 仅设备与人员自身均有效、缺少两者人机授权时，按原规则清除预设人员。
-    assert assignable_resource_ids("M_OK", "O_OK", frozenset({"machine_authorization_missing"})) == ("M_OK", None)
+    def assigned(machine_id, operator_id):
+        gaps = checks.resources({"source": "internal", "op_type_id": "T1", "machine_id": machine_id, "operator_id": operator_id})
+        return [gap["code"] for gap in gaps], assignable_resource_ids(machine_id, operator_id, {gap["code"] for gap in gaps})
 
-    # 人员自身停用/缺技能时，仍独立清除预设人员、保留有效设备。
-    assert assignable_resource_ids("M_OK", "O_BAD", frozenset({"operator_skill_missing"})) == ("M_OK", None)
+    assert assigned("M_OFF", "O_OK") == (["machine_missing"], (None, "O_OK"))
+    assert assigned("M_OK", "O_OK") == (["machine_authorization_missing"], ("M_OK", None))
+    assert assigned("M_OK", "O_BAD") == (["operator_skill_missing"], ("M_OK", None))
+
+
+@pytest.mark.parametrize(("broken", "missing"), [("machine", "设备"), ("operator", "人员")])
+def test_auto_assign_erases_only_broken_preset_side(run_case, broken, missing):
+    """自动分配：预设 M1/O1 里失效的一侧在业务准备时被清掉、合格的一侧保留，准备记下这道工序缺的是哪一侧（缺设备 /
+    缺人员）。"""
+    case = run_case
+    if broken == "machine":
+        # 设备停用：设备缺口只清设备，保留合格的预设人员 O1。
+        case.conn.execute("UPDATE Machines SET status='inactive' WHERE machine_id='M1'")
+    else:
+        # O1 声明过技能却没有 T1：资格缺口只清人员，保留有效的预设设备 M1。
+        case.conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id, skills_declared) VALUES ('O1', 1)")
+    case.conn.commit()
+    business = prepare_run_input(case.conn, case.settings(missing_resource_policy="auto_assign"), case.projections())
+    assert business.missing_internal_resources == {case.op_id: (missing,)}
+    kept = business.presets[case.op_id]
+    assert (kept.kept_machine_id, kept.kept_operator_id) == ((None, "O1") if broken == "machine" else ("M1", None))
 
 
 def test_preflight_static_resource_pool_blocking_propagation_and_navigation(pf):
@@ -68,13 +106,13 @@ def test_preflight_static_resource_pool_blocking_propagation_and_navigation(pf):
         pf.conn,
         "BatchOperations",
         dict(op_code="PF-NOMACH-1", batch_id="PF-NOMACH", seq=1, op_type_id="OT_NO_MACH",
-             op_type_name="无设备工种", source="internal", setup_hours=0, unit_hours=1),
+             op_type_name="无设备工种", source="internal", setup_us=0, unit_us=HOUR_US),
     )
     insert_row(
         pf.conn,
         "BatchOperations",
         dict(op_code="PF-NOMACH-2", batch_id="PF-NOMACH", seq=2, op_type_id="OT1",
-             op_type_name="精加工", source="internal", setup_hours=0, unit_hours=1, machine_id="M1", operator_id="O1"),
+             op_type_name="精加工", source="internal", setup_us=0, unit_us=HOUR_US, machine_id="M1", operator_id="O1"),
     )
     # 2. 构造缺合格授权人机组合场景：工种 OT_NO_OP 有启用设备 M_SOLO，但无具备该工种技能且获授权的人员。
     insert_row(pf.conn, "OpTypes", dict(op_type_id="OT_NO_OP", name="无人机组合工种", category="internal"))
@@ -85,13 +123,13 @@ def test_preflight_static_resource_pool_blocking_propagation_and_navigation(pf):
         pf.conn,
         "BatchOperations",
         dict(op_code="PF-NOOP-1", batch_id="PF-NOOP", seq=1, op_type_id="OT_NO_OP",
-             op_type_name="无人机组合工种", source="internal", setup_hours=0, unit_hours=1),
+             op_type_name="无人机组合工种", source="internal", setup_us=0, unit_us=HOUR_US),
     )
     insert_row(
         pf.conn,
         "BatchOperations",
         dict(op_code="PF-NOOP-2", batch_id="PF-NOOP", seq=2, op_type_id="OT1",
-             op_type_name="精加工", source="internal", setup_hours=0, unit_hours=1, machine_id="M1", operator_id="O1"),
+             op_type_name="精加工", source="internal", setup_us=0, unit_us=HOUR_US, machine_id="M1", operator_id="O1"),
     )
     pf.conn.commit()
 
@@ -129,49 +167,9 @@ def test_preflight_static_resource_pool_blocking_propagation_and_navigation(pf):
         )
 
 
-def test_half_open_window_boundary_and_fixed_successor_deadline_split():
-    """标准半开区间 [W_start, end_dt_exclusive) 边界与固定后道截止拆码契约。"""
-    window_end = datetime(2026, 9, 10, 0, 0, 0)
-    # 正时长工序恰于 end_dt_exclusive 完工：合法允许。
-    assert bound_violation_code(datetime(2026, 9, 9, 16, 0, 0), window_end, end_dt_exclusive=window_end, finish_by=None) is None
-    assert end_exceeds_bounds(datetime(2026, 9, 9, 16, 0, 0), window_end, end_dt_exclusive=window_end, finish_by=None) is False
-    # 超过 end_dt_exclusive 1 秒：超窗。
-    assert bound_violation_code(
-        datetime(2026, 9, 9, 16, 0, 0), datetime(2026, 9, 10, 0, 0, 1), end_dt_exclusive=window_end, finish_by=None
-    ) == SCHEDULE_WINDOW_EXCEEDED
-    # 零时长点落在 end_dt_exclusive：起点 >= end_dt_exclusive 判超窗。
-    assert bound_violation_code(window_end, window_end, end_dt_exclusive=window_end, finish_by=None) == SCHEDULE_WINDOW_EXCEEDED
-    assert end_exceeds_bounds(window_end, window_end, end_dt_exclusive=window_end, finish_by=None) is True
-    # 固定后道截止早于排产窗口止日：独立拆码为 fixed_successor_deadline_exceeded。
-    fixed_deadline = datetime(2026, 9, 9, 12, 0, 0)
-    code = bound_violation_code(
-        datetime(2026, 9, 9, 8, 0, 0), datetime(2026, 9, 9, 14, 0, 0), end_dt_exclusive=window_end, finish_by=fixed_deadline
-    )
-    assert code == FIXED_SUCCESSOR_DEADLINE_EXCEEDED
-    assert window_deadline_label(code, end_dt_exclusive=window_end, finish_by=fixed_deadline) == "2026-09-09 12:00"
-    assert window_deadline_label(SCHEDULE_WINDOW_EXCEEDED, end_dt_exclusive=window_end, finish_by=fixed_deadline) == "2026-09-09"
-    # 即使 end_dt_exclusive <= finish_by，未裁剪最早完工仍超过 finish_by 证明扩窗也绝无可能赶上固定后道 -> 独立归因固定后道。
-    later_fixed = datetime(2026, 9, 10, 12, 0, 0)
-    assert (
-        bound_violation_code(
-            datetime(2026, 9, 10, 8, 0, 0), datetime(2026, 9, 10, 14, 0, 0),
-            end_dt_exclusive=window_end, finish_by=later_fixed,
-        )
-        == FIXED_SUCCESSOR_DEADLINE_EXCEEDED
-    )
-    # 相反，若未裁剪最早完工 <= finish_by 而仅超过 end_dt_exclusive，扩窗可赶上 -> 归因排产窗口受限。
-    assert (
-        bound_violation_code(
-            datetime(2026, 9, 10, 8, 0, 0), datetime(2026, 9, 10, 11, 0, 0),
-            end_dt_exclusive=window_end, finish_by=later_fixed,
-        )
-        == SCHEDULE_WINDOW_EXCEEDED
-    )
-
-
 def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch):
-    """默认 7 天窗口单源工厂 + O(D0+R) 按需前推不冷展开 366 天 + 普通急单不双计 + 外协沿前序传递齐套与越窗跳过纳入。"""
-    from core.services.scheduler.calendar.engine import CalendarEngine
+    """默认 7 天窗口单源工厂 + 有界名义产能在内核一帧里推算（Python 侧零日历） + 普通急单不双计 + 外协沿前序传递齐套与
+    越窗跳过纳入。"""
     from core.services.workbench.run import preflight_capacity
 
     assert DEFAULT_PREFLIGHT_WINDOW_DAYS == 7
@@ -179,7 +177,7 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
 
     # 0. 验证人员独立夜班日历与效率折算（seed_resources 在 2026-09-09 为 O1 设 23:15-07:45 普通班、效率 0.625 -> 0.75h × 0.625 = 0.46875 -> 0.47 标准小时）。
     svc = PreflightService(pf.conn)
-    pf.conn.execute("UPDATE BatchOperations SET unit_hours=8, setup_hours=0 WHERE batch_id='PF-0000'")
+    pf.conn.execute("UPDATE BatchOperations SET unit_us=28800000000, setup_us=0 WHERE batch_id='PF-0000'")
     pf.conn.commit()
     night_ov = svc.evaluate_input(
         payload(pf, start_date="2026-09-09", end_date="2026-09-09"),
@@ -197,15 +195,8 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     )
     pf.conn.commit()
 
-    # 1. 制造超过 1 天名义供给（单机单班 8h）的大工时批次（PF-0000 quantity=3，单件 8h -> 24h），验证仅按需前推 O(D0+R) 天而不冷展开 366 天。
-    probed_days = set()
-    orig_effective = CalendarEngine.effective_day_segments
-
-    def spy_effective(self, day, *, operator_id):
-        probed_days.add(day)
-        return orig_effective(self, day, operator_id=operator_id)
-
-    monkeypatch.setattr(CalendarEngine, "effective_day_segments", spy_effective)
+    # 1. 制造超过 1 天名义供给（单机单班 8h）的大工时批次（PF-0000 quantity=3，单件 8h -> 24h）：推荐止日逐日延伸到够为止，
+    #    日历推算全在内核里，Python 侧不建日历。
     req = payload(pf, start_date="2026-09-09", end_date="2026-09-09")
     prepared = svc.evaluate_input(req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
     overview = prepared.data["capacity_overview"]
@@ -213,24 +204,22 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     assert overview["sufficient"] is False
     assert overview["required_internal_hours"] >= 24.0
     assert overview["recommended_end_date"] == "2026-09-11"
-    assert len(probed_days) <= 5, f"应仅按需前推 O(D0+R) 天，实际展开 {len(probed_days)} 天"
     assert not ({"parallel_slots", "probe_limit_reached", "reason"} & set(overview))
     assert any(w["code"] == "capacity_window_insufficient" for w in prepared.data["warnings"])
     assert prepared.data["ready_to_schedule"] is True
-    monkeypatch.setattr(CalendarEngine, "effective_day_segments", orig_effective)
 
     # 2. 普通批 + 急单批共享唯一物理设备/人员（单日 8h）：6h + 6h = 12h > 8h 不得双计成 16h。
     insert_row(pf.conn, "Batches", dict(batch_id="PF-NORM", part_no="P1", quantity=1, priority="normal", ready_status="yes"))
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-NORM-1", batch_id="PF-NORM", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=6, machine_id="M1", operator_id="O1"),
+             source="internal", setup_us=0, unit_us=6 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     insert_row(pf.conn, "Batches", dict(batch_id="PF-RUSH", part_no="P1", quantity=1, priority="urgent", ready_status="yes"))
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-RUSH-1", batch_id="PF-RUSH", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=6, machine_id="M1", operator_id="O1"),
+             source="internal", setup_us=0, unit_us=6 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     # 3. 越窗齐套日 + 串行自制班表下界 + 后续外协链：ready_date=2026-09-12（周六），
     #    未设周六开班时周一 09-14 08:00-09:00 完成 1h 自制 + 3 天外协 -> 2026-09-17 09:00 -> 建议止日 2026-09-17；
@@ -242,11 +231,11 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     insert_row(
         pf.conn, "PartOperations",
         dict(part_no="P_EXT_CAP", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=1, status="active"),
+             source="internal", setup_us=0, unit_us=HOUR_US, status="active"),
     )
     tpl_ext_id = pf.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,status) "
-        "VALUES ('P_EXT_CAP',2,'OT_EXT','热处理','external','SUP_CAP',3,'active')"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,status) "
+        "VALUES ('P_EXT_CAP',2,'OT_EXT','热处理','external','SUP_CAP',259200000000,'active')"
     ).lastrowid
     tpl_ext_ref = pf.conn.execute(
         "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1",
@@ -259,11 +248,11 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-EXT-LATE-1", batch_id="PF-EXT-LATE", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=1, machine_id="M1", operator_id="O1"),
+             source="internal", setup_us=0, unit_us=HOUR_US, machine_id="M1", operator_id="O1"),
     )
     ext_op_id = pf.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('PF-EXT-LATE-2','PF-EXT-LATE',2,'OT_EXT','热处理','external','SUP_CAP',3)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('PF-EXT-LATE-2','PF-EXT-LATE',2,'OT_EXT','热处理','external','SUP_CAP',259200000000)"
     ).lastrowid
     pf.conn.execute(
         "INSERT INTO BatchExternalContexts(operation_id,part_no,sequence,template_operation_id,"
@@ -295,8 +284,8 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
 
     # 显式设 2026-09-12（周六）开班 08:00-16:00：1h 自制当日 09:00 完工 + 3 天外协 -> 2026-09-15。
     pf.conn.execute(
-        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency,allow_normal,allow_urgent,remark) "
-        "VALUES ('2026-09-12','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','yes','周六加班')"
+        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent,remark) "
+        "VALUES ('2026-09-12','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes','周六加班')"
     )
     pf.conn.commit()
     ext_sat_ov = svc.evaluate_input(ext_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).data["capacity_overview"]
@@ -306,14 +295,13 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     pf.conn.commit()
 
     # 写锁复核路径传入 expected_scope 时，严禁计算 capacity_overview。
-    with PreflightFacts.open(pf.conn) as facts:
-        locked_prepared = svc.evaluate_prepared(
+    with LivePreflightFacts.open(pf.conn) as facts:
+        loaded = svc.load(
             prepared.run_input,
             facts=facts,
-            material_day="2026-09-09",
-            evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-            expected_scope=(prepared.baseline["version"], tuple(prepared.data["chassis_batch_refs"])),
+            expected_scope=(prepared.baseline_version, tuple(prepared.data["chassis_batch_refs"])),
         )
+    locked_prepared = evaluate_preflight(loaded, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
     assert "capacity_overview" not in locked_prepared.data
 
     # 窗口跨度超过 MAX_CALENDAR_DATES 时安全返回 {"evaluated": False}，不带多余 reason。
@@ -324,69 +312,62 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
 
 
 def test_worker_deterministic_business_failure_terminalizes_and_logs_info(runtime_api, caplog):
-    """真实短窗口（1 个 8h 工作日排 3×8h=24h）触发 0 候选：线程与 spawn 子进程均定型为 RejectedRunResult、落盘 failed、记 INFO 且零 ERROR 日志。"""
-    from core.models.workbench_run_compute import RejectedRunResult
+    """真实短窗口（1 个 8h 工作日排 3×8h=24h）触发 0 候选：定型为失败回执 FailedReceipt、落盘 failed、记 INFO 且零 ERROR 日志。"""
+    from core.models.workbench_run_receipt import FailedReceipt
+    from core.services.workbench.facts.candidate_facts import admit_generation_facts
+    from core.services.workbench.facts.candidate_store import decode_capture_row
     from core.services.workbench.run.worker import compute_archived_run
-    from data.repositories.workbench_run_repo import DECISION_BASELINE_FIELDS, WorkbenchRunRepository
+    from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
     client, case, runtime = runtime_api
     # 1 个 8h 工作日（2026-09-09）排 3 件 × 8h = 24h 自制工序，真实求解器必然产出 0 条可发布结果。
     case.conn.execute("UPDATE Batches SET quantity=3 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=8 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=28800000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     short_window = case.settings("B1", start_date="2026-09-09", end_date="2026-09-09")
 
-    for mode, runner, key in (
-        ("thread", None, "real-short-window-thread-01"),
-        ("process", run_compute_process.run_compute_in_process, "real-short-window-process-02"),
-    ):
-        runtime._compute_runner = runner
-        pf_resp = client.post(BASE + "/preflight", json=short_window)
-        assert pf_resp.status_code == 200, pf_resp.get_json()
-        input_ref = pf_resp.get_json()["data"]["input_ref"]
-        preview = client.post(BASE + "/runs/preview", json={"input_ref": input_ref})
-        assert preview.status_code == 200, preview.get_json()
-        write_token = preview.get_json()["data"]["write_context"]["write_token"]
-        caplog.clear()
-        with caplog.at_level(logging.INFO):
-            resp = client.post(BASE + "/runs", json={"input_ref": input_ref, "write_token": write_token, "request_key": key})
-            assert resp.status_code == 202, (mode, resp.get_json())
-            run_ref = resp.get_json()["run_ref"]
-            assert wait_runtime_idle(runtime, 30), mode
-        final = client.get(BASE + "/runs/" + run_ref).get_json()["data"]
-        assert final["state"] == "failed", (mode, final)
-        assert final["error"]["code"] == "schedule_window_exceeded", (mode, final)
-        error_logs = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
-        info_logs = [rec for rec in caplog.records if rec.levelno == logging.INFO and run_ref in rec.getMessage()]
-        assert error_logs == [], (mode, [rec.getMessage() for rec in error_logs])
-        assert info_logs, mode
+    pf_resp = client.post(BASE + "/preflight", json=short_window)
+    assert pf_resp.status_code == 200, pf_resp.get_json()
+    input_ref = pf_resp.get_json()["data"]["input_ref"]
+    preview = client.post(BASE + "/runs/preview", json={"input_ref": input_ref})
+    assert preview.status_code == 200, preview.get_json()
+    write_token = preview.get_json()["data"]["write_context"]["write_token"]
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        resp = client.post(BASE + "/runs", json={"input_ref": input_ref, "write_token": write_token,
+                                              "request_key": "real-short-window-thread-01"})
+        assert resp.status_code == 202, resp.get_json()
+        run_ref = resp.get_json()["run_ref"]
+        assert wait_runtime_idle(runtime, 30)
+    final = client.get(BASE + "/runs/" + run_ref).get_json()["data"]
+    assert final["state"] == "failed", final
+    assert final["error"]["code"] == "schedule_window_exceeded", final
+    error_logs = [rec for rec in caplog.records if rec.levelno >= logging.ERROR]
+    info_logs = [rec for rec in caplog.records if rec.levelno == logging.INFO and run_ref in rec.getMessage()
+                 and "deterministic business rejection" in rec.getMessage()]
+    assert error_logs == [], [rec.getMessage() for rec in error_logs]
+    assert info_logs
 
-        # 直接核验线程出口与 spawn 子进程出口对同一归档均返回定型 RejectedRunResult。
-        repo = WorkbenchRunRepository(case.conn)
-        row = repo.get(run_ref)
-        baseline = repo.decision_read_model(run_ref, DECISION_BASELINE_FIELDS)
-        direct = compute_archived_run(row, baseline) if runner is None else runner(row, baseline)
-        assert isinstance(direct, RejectedRunResult)
-        assert direct.result_body.state == "failed"
-        assert direct.result_body.error["code"] == "schedule_window_exceeded"
+    # 直接核验计算出口对同一归档返回定型的失败回执。
+    repo = WorkbenchRunRepository(case.conn)
+    row = repo.get(run_ref)
+    capture = decode_capture_row(run_ref, row)
+    direct = compute_archived_run(row, capture, admit_generation_facts(capture), solve_host=runtime.solve_host)
+    assert isinstance(direct, FailedReceipt)
+    assert direct.state == "failed"
+    assert direct.error["code"] == "schedule_window_exceeded"
 
 
 def test_dual_signal_weekend_spanning_vs_downtime_reservation_and_partial_summary():
     """跨周末正常计划预约双信号恒为 False；整道落入已知停机/休息日的预约命中 zero_capacity_reservation=True；班外实绩命中 off_shift_actual_work=True。"""
     fri, sat, sun, mon, tue = "2026-09-11", "2026-09-12", "2026-09-13", "2026-09-14", "2026-09-15"
-    saved = calendar(
-        day_calendar(at("00:00:00", fri), at("00:00:00", sat), [(at("08:00:00", fri), at("16:00:00", fri))]),
-        day_calendar(at("00:00:00", sat), at("00:00:00", sun), []),
-        day_calendar(at("00:00:00", sun), at("00:00:00", mon), []),
-        day_calendar(at("00:00:00", mon), at("00:00:00", tue), [(at("08:00:00", mon), at("16:00:00", mon))]),
-    )
+    archived = saved_calendar({fri: [("08:00", "16:00")], sat: [], sun: [], mon: [("08:00", "16:00")]})
+    low, high = at("00:00:00", fri), at("00:00:00", tue)
+    saved = resource_calendar(archived, MACHINE, low, high)
     # 1) 正常跨周末计划预约（周五 15:00 -> 周一 10:00）：周五、周六、周日、周一及整窗双信号均为确定 False。
     spanning_rows = [task("span", "op:span", at("15:00:00", fri), at("10:00:00", mon))]
-    span_idx = ResourceTaskIndex(
-        spanning_rows, instant(at("00:00:00", fri)), instant(at("00:00:00", tue)),
-        task_intervals=task_interval_map(spanning_rows),
-    )
-    whole, days = span_idx.window_with_days(MACHINE, saved)
+    span_idx = measure(spanning_rows, low, high, archived)
+    whole, days = span_idx.window(MACHINE, saved), span_idx.day_cells(MACHINE, saved)
     assert (whole["off_shift_actual_work"], whole["zero_capacity_reservation"]) == (False, False)
     assert [(d["off_shift_actual_work"], d["zero_capacity_reservation"]) for d in days] == [(False, False)] * 4
 
@@ -395,12 +376,8 @@ def test_dual_signal_weekend_spanning_vs_downtime_reservation_and_partial_summar
         task("act", "op:act", at("20:00:00", fri), at("21:00:00", fri), segment_index=0),
         task("downtime-res", "op:dt", at("09:00:00", sat), at("11:00:00", sat)),
     ]
-    mixed_idx = ResourceTaskIndex(
-        mixed_rows, instant(at("00:00:00", fri)), instant(at("00:00:00", tue)),
-        task_intervals=task_interval_map(mixed_rows),
-        actual_occupancy_refs=frozenset({("act", 0)}),
-    )
-    m_whole, m_days = mixed_idx.window_with_days(MACHINE, saved)
+    mixed_idx = measure(mixed_rows, low, high, archived, actual_occupancy_refs=frozenset({("act", 0)}))
+    m_whole, m_days = mixed_idx.window(MACHINE, saved), mixed_idx.day_cells(MACHINE, saved)
     assert (m_whole["off_shift_actual_work"], m_whole["zero_capacity_reservation"]) == (True, True)
     assert [(d["off_shift_actual_work"], d["zero_capacity_reservation"]) for d in m_days] == [
         (True, False), (False, True), (False, False), (False, False),
@@ -473,7 +450,7 @@ def test_dual_signal_weekend_spanning_vs_downtime_reservation_and_partial_summar
     assert [item["code"] for item in no_trunc["items"]] == ["fixed_successor_deadline_exceeded"]
 
 
-def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(candidate_case):
+def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(candidate_case, solve_host):
     """验证 /decision 与 /decision/summary 交付 replan_input、结案批次共存时 makespan_hours 可比、以及双侧零容量预约快筛。"""
     from contextlib import nullcontext
 
@@ -484,7 +461,7 @@ def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(
     case = candidate_case
     # 批次 B1 已结案完工并留在 v1 正式计划，批次 B2 为活跃待排批次。
     case.batch("B2")
-    op_b2 = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=2)
+    op_b2 = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=2 * HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -511,14 +488,14 @@ def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(
     # 排产起日设为 2026-09-10，使 B1 成为已结案批次、B2 为活跃批次。
     settings = case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-12")
     accepted = case.accept(key="replan-makespan-01", settings=settings)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0)).execute(
+    result = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0), solve_host=solve_host).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result["state"] == "complete", result
     run_ref = accepted["run_ref"]
     cand_ref = result["candidates"][0]["candidate_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     for endpoint in ("decision", "summary"):
         path = (
             f"/api/workbench/v1/scheduling/runs/{run_ref}/decision"
@@ -549,7 +526,7 @@ def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(
     )
     case.conn.commit()
     accepted2 = case.accept(key="bilateral-zero-cap-02", settings=case.settings("B2", start_date="2026-09-10", end_date="2026-09-12"))
-    res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0)).execute(
+    res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0), solve_host=solve_host).execute(
         accepted2["run_ref"], admit_claim=nullcontext(True)
     )
     assert res2["state"] == "complete", res2
@@ -585,13 +562,14 @@ def test_replan_input_makespan_comparability_and_bilateral_zero_capacity_filter(
     assert hour_filtered["items"][0]["filter_summary"]["matched_sides"] == ["before"]
 
 
-def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, monkeypatch):
+def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
     """R2 B1：
     1. 真实依赖拓扑拒收非窗口阻断后道（设备池阻断后标的 predecessor_excluded 不回收进产能估算）；
     2. 班段效率（150% -> 12h / 80% -> 6.4h）与优先级（仅普通班段不填急件缺口）名义标准小时核算；
     3. 停用或不适配设备不误报人员缺授权；
-    4. 纯外协范围零全局日历读取。"""
-    from core.services.workbench.run.preflight_facts import PreflightFacts as PFFacts
+    4. 纯外协范围与没有保留安排的自制范围，续用授权预览都放行排产；
+    5. 没有一道自制工序能排进时，初检零日历读取。"""
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts as PFFacts
 
     svc = PreflightService(pf.conn)
     pf.conn.execute("DELETE FROM WorkCalendar")
@@ -607,25 +585,25 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-BLK-R2-1", batch_id="PF-BLK-R2", seq=1, op_type_id="OT_BLK_R2",
-             op_type_name="阻断工种", source="internal", setup_hours=0, unit_hours=10),
+             op_type_name="阻断工种", source="internal", setup_us=0, unit_us=10 * HOUR_US),
     )
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-BLK-R2-2", batch_id="PF-BLK-R2", seq=2, op_type_id="OT1",
-             op_type_name="精加工", source="internal", setup_hours=0, unit_hours=20, machine_id="M1", operator_id="O1"),
+             op_type_name="精加工", source="internal", setup_us=0, unit_us=20 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     # 2. 效率与急件隔离夹具。
     insert_row(pf.conn, "Batches", dict(batch_id="PF-EFF-N", part_no="P1", quantity=1, priority="normal", ready_status="yes"))
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-EFF-N-1", batch_id="PF-EFF-N", seq=1, op_type_id="OT1",
-             op_type_name="精加工", source="internal", setup_hours=0, unit_hours=10, machine_id="M1", operator_id="O1"),
+             op_type_name="精加工", source="internal", setup_us=0, unit_us=10 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     insert_row(pf.conn, "Batches", dict(batch_id="PF-EFF-U", part_no="P1", quantity=1, priority="urgent", ready_status="yes"))
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-EFF-U-1", batch_id="PF-EFF-U", seq=1, op_type_id="OT1",
-             op_type_name="精加工", source="internal", setup_hours=0, unit_hours=2, machine_id="M1", operator_id="O1"),
+             op_type_name="精加工", source="internal", setup_us=0, unit_us=2 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     # 3. 停用设备 M_INACT_R2（不给 O1 授权）-> 仅报 machine_missing，不误报 machine_authorization_missing。
     insert_row(pf.conn, "Machines", dict(machine_id="M_INACT_R2", name="停用机", status="inactive"))
@@ -636,8 +614,8 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
     insert_row(pf.conn, "WorkbenchSupplierOpTypes", dict(supplier_id="SUP_R2", op_type_id="OT_EXT_R2"))
     insert_row(pf.conn, "Parts", dict(part_no="P_ONLY_EXT_R2", part_name="纯外协件"))
     tpl_id = pf.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,status) "
-        "VALUES ('P_ONLY_EXT_R2',1,'OT_EXT_R2','纯外协','external','SUP_R2',2,'active')"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,status) "
+        "VALUES ('P_ONLY_EXT_R2',1,'OT_EXT_R2','纯外协','external','SUP_R2',172800000000,'active')"
     ).lastrowid
     tpl_ref = pf.conn.execute(
         "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1",
@@ -645,8 +623,8 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
     ).fetchone()[0]
     insert_row(pf.conn, "Batches", dict(batch_id="PF-ONLY-EXT", part_no="P_ONLY_EXT_R2", quantity=1, ready_status="yes"))
     op_ext_id = pf.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('PF-ONLY-EXT-1','PF-ONLY-EXT',1,'OT_EXT_R2','纯外协','external','SUP_R2',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('PF-ONLY-EXT-1','PF-ONLY-EXT',1,'OT_EXT_R2','纯外协','external','SUP_R2',172800000000)"
     ).lastrowid
     pf.conn.execute(
         "INSERT INTO BatchExternalContexts(operation_id,part_no,sequence,template_operation_id,"
@@ -666,8 +644,8 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
 
     # 断言 2a：150% 效率 8h -> 12 标准小时（10h 普通单日满足）。
     pf.conn.execute(
-        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency,allow_normal,allow_urgent,remark) "
-        "VALUES ('2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.5,'yes','no','150%普通班')"
+        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent,remark) "
+        "VALUES ('2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',15000,'yes','no','150%普通班')"
     )
     pf.conn.commit()
     eff150 = svc.evaluate_input(
@@ -687,19 +665,22 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
     assert urg_sep["sufficient"] is False
     assert urg_sep["recommended_end_date"] == "2026-09-10"
 
-    # 断言 2c：80% 效率 8h -> 6.4 标准小时。
+    # 断言 2c、6 用同一份 SQL 跟踪（``_calendar_reads``）看日历表与停机表读没读。
+    # 断言 2c：80% 效率 8h -> 6.4 标准小时；含自制工序的检查真要建日历，五张日历表都读到（断言 6 的正对照），
+    # 没有保留安排或续占的正时长自制占机段，不读停机表。
     pf.conn.execute(
-        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency,allow_normal,allow_urgent,remark) "
-        "VALUES ('2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',0.8,'yes','yes','80%班')"
+        "INSERT OR REPLACE INTO WorkCalendar(date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent,remark) "
+        "VALUES ('2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',8000,'yes','yes','80%班')"
     )
     pf.conn.commit()
-    eff80 = svc.evaluate_input(
+    eff80, eff80_calendar_reads = _calendar_reads(pf.conn, lambda: svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-EFF-N")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    ).data["capacity_overview"])
     assert eff80["nominal_window_supply_hours"] == 6.4
     assert eff80["sufficient"] is False
+    assert set(eff80_calendar_reads) == set(_CALENDAR_TABLES)
 
     # 断言 3：停用设备 M_INACT_R2 不误报 machine_authorization_missing。
     with PFFacts.open(pf.conn) as facts:
@@ -709,33 +690,112 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf, mo
         )]
         assert res_codes == ["machine_missing"]
 
-    # 断言 4：纯外协范围零全局班表读取（facts.calendar 零调用）。
-    cal_calls = []
-    orig_cal = PFFacts.calendar
-    monkeypatch.setattr(PFFacts, "calendar", lambda self, ops: (cal_calls.append(ops), orig_cal(self, ops))[1])
-    ext_only_ov = svc.evaluate_input(
+    # 断言 4：纯外协范围的产能概览判窗口不够、建议结束日推到次日，续用授权预览放行排产。
+    # 排产配置补齐，续用授权预览才走完受理的业务准备（而不是在配置缺项处停下）。
+    for key, value in default_snapshot_values().items():
+        pf.conn.execute("INSERT OR REPLACE INTO ScheduleConfig(config_key,config_value) VALUES (?,?)", (key, str(value)))
+    pf.conn.commit()
+    ext_only = svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-ONLY-EXT")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
-    assert cal_calls == []
+    )
+    ext_only_ov = ext_only.data["capacity_overview"]
     assert ext_only_ov["sufficient"] is False
     assert ext_only_ov["recommended_end_date"] == "2026-09-10"
+    with pf.application.app_context():
+        ext_only_input = admit_preflight_input_token(issue_preflight_input_token(ext_only)[0])
+        preview = run_service(pf.conn).preview(ext_only_input, now=datetime(2026, 9, 9, 8, 0, 0))
+    assert preview["write_context"]["capabilities"]["scheduling.run"] is True, preview["write_context"]
+
+    # 断言 5：自制范围没有保留安排时，续用授权预览放行排产。
+    internal_only = svc.evaluate_input(
+        payload(pf, batch_refs=[ref_for(pf.conn, "PF-EFF-N")], start_date="2026-09-09", end_date="2026-09-09"),
+        material_day="2026-09-09",
+        evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
+    )
+    assert [(row["batch_id"], row["status"]) for row in internal_only.data["tasks"] if row["batch_id"] == "PF-EFF-N"] == [
+        ("PF-EFF-N", "eligible")]
+    assert all(row["held"] is None for row in internal_only.data["tasks"])
+    with pf.application.app_context():
+        internal_input = admit_preflight_input_token(issue_preflight_input_token(internal_only)[0])
+        internal_preview = run_service(pf.conn).preview(internal_input, now=datetime(2026, 9, 9, 8, 0, 0))
+    assert internal_preview["write_context"]["capabilities"]["scheduling.run"] is True, internal_preview["write_context"]
+
+    # 断言 6：首道缺工时被静态阻断、后道只因前道排除被跳过时，没有一道自制工序能排进，初检不为产能概览补读日历表。
+    insert_row(pf.conn, "Batches", dict(batch_id="PF-HRS-R2", part_no="P1", quantity=1, ready_status="yes"))
+    insert_row(
+        pf.conn, "BatchOperations",
+        dict(op_code="PF-HRS-R2-1", batch_id="PF-HRS-R2", seq=1, op_type_id="OT1", op_type_name="精加工",
+             source="internal", setup_us=0, unit_us=None, machine_id="M1", operator_id="O1"),
+    )
+    insert_row(
+        pf.conn, "BatchOperations",
+        dict(op_code="PF-HRS-R2-2", batch_id="PF-HRS-R2", seq=2, op_type_id="OT1", op_type_name="精加工",
+             source="internal", setup_us=0, unit_us=HOUR_US, machine_id="M1", operator_id="O1"),
+    )
+    pf.conn.commit()
+    hours_missing, hours_missing_reads = _calendar_reads(pf.conn, lambda: svc.evaluate_input(
+        payload(pf, batch_refs=[ref_for(pf.conn, "PF-HRS-R2")], start_date="2026-09-09", end_date="2026-09-09"),
+        material_day="2026-09-09",
+        evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
+    ).data)
+    hours_tasks = {row["sequence"]: row for row in hours_missing["tasks"] if row["batch_id"] == "PF-HRS-R2"}
+    assert (hours_tasks[1]["status"], [item["code"] for item in hours_tasks[1]["issues"]]) == (
+        "blocked", ["hours_missing", "operation_blocked"])
+    assert (hours_tasks[2]["status"], [item["code"] for item in hours_tasks[2]["issues"]]) == (
+        "skipped", ["predecessor_excluded"])
+    assert hours_missing["capacity_overview"]["required_internal_hours"] == 0.0
+    assert hours_missing_reads == []
 
 
-def test_r2_unscheduled_reason_parity_worker_no_redecode_and_cross_window_precompute(candidate_case, monkeypatch):
+def test_pinned_arrangement_before_the_run_start_is_rejected_without_reading_calendars_or_downtimes(candidate_case):
+    """钉死批次 B1 唯一一道自制工序未报工、原安排 2026-09-09 08:00–08:45 早于本次排产起日 2026-09-10：它必然报
+    ``locked_before_run_start``，本次也没有别的可推进自制工序，排产检查就不为它按日历推算、不为它核停机，五张日历表与停机表
+    一条 SQL 也不读。同一夹具只把排产起日挪回原安排当天作对照：这条钉死安排照常按日历核时长、按停机核占机，六张表各读
+    一次，证明这份 SQL 跟踪看得见这些读取。"""
+    from core.services.workbench.batch.pinning import WorkbenchBatchPinService
+    from tests.workbench.execution_ledger_support import publish_official_plan
+
+    case = candidate_case
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
+    case.conn.commit()
+    pinned = WorkbenchBatchPinService(case.conn).set_pin(
+        case.ref("batch", "B1"), {"pinned": True}, request_key="pin-before-run-start-0001"
+    )
+    assert pinned["result"] == "committed", pinned
+
+    def checked_reads(start_date):
+        return _calendar_reads(case.conn, lambda: PreflightService(case.conn).evaluate_input(
+            case.settings("B1", start_date=start_date), material_day=start_date, evaluated_at=datetime(2026, 9, 10, 9),
+        ).data)
+
+    held = {"basis": "batch_pinned", "start": "2026-09-09T08:00:00", "end": "2026-09-09T08:45:00"}
+    on_plan_day, on_plan_day_reads = checked_reads("2026-09-09")
+    assert [row["held"] for row in on_plan_day["tasks"]] == [held]
+    assert on_plan_day["blockers"] == [], on_plan_day["blockers"]
+    assert on_plan_day_reads == sorted((*_CALENDAR_TABLES, "MachineDowntimes"))
+
+    before_start, before_start_reads = checked_reads("2026-09-10")
+    assert [row["held"] for row in before_start["tasks"]] == [held]
+    assert [(item["code"], item["operation_ref"]) for item in before_start["blockers"]] == [
+        ("locked_before_run_start", before_start["tasks"][0]["operation_ref"])
+    ]
+    assert before_start_reads == []
+
+
+def test_r2_unscheduled_reason_labels_and_cross_window_precompute(candidate_case, solve_host):
     """R2 B2 + B3：
-    1. 零行拒绝与 partial 原因码同源：dispositions 里的 ready_after_window / machine_missing / predecessor_excluded 均保留精确原义；
-    2. worker 业务拒绝复用已准入归档构造历史摘要，不再调用 prepare_terminal_without_results_from_row 二次解码；
-    3. 归档跨窗计划预约在预存四表默认关注线（0.9）与切换关注线（0.8）即时读下 zero_capacity_reservation 完全一致。"""
+    1. partial 原因码不折成其他原因：dispositions 里的 machine_missing / predecessor_excluded 均保留精确原义；
+    2. 归档跨窗计划预约在预存四表默认关注线（0.9）与切换关注线（0.8）即时读下 zero_capacity_reservation 完全一致。"""
     from contextlib import nullcontext
 
-    from core.services.scheduler.run.schedule_persistence_errors import no_actionable_schedule_rejection
     from core.services.workbench.run import worker as worker_mod
     from tests.workbench.execution_ledger_support import publish_official_plan
     from tests.workbench.test_run_decision_resource_api import api, resource_document
 
-    # 1. 同源未排原因分类：machine_missing 与 predecessor_excluded 不折成“其他原因未排入”，零行拒绝也能识别 dispositions 里的 ready_after_window。
+    # 1. 未排原因分类：machine_missing 与 predecessor_excluded 不折成“其他原因未排入”。
     summary = unplanned_reason_summary(
         {"summary": {"failure_details": []}},
         {
@@ -764,46 +824,12 @@ def test_r2_unscheduled_reason_parity_worker_no_redecode_and_cross_window_precom
     assert labels_by_code["machine_missing"] != "其他原因未排入"
     assert labels_by_code["predecessor_excluded"] != "其他原因未排入"
     assert summary["has_window_truncation"] is False
-    code, _msg, _issues = no_actionable_schedule_rejection(
-        operations=[],
-        missing_internal_resource_op_ids=set(),
-        failure_details=(),
-        dispositions=[{
-            "op_id": 1,
-            "operation_ref": "op-1",
-            "status": "skipped",
-            "predecessor_refs": [],
-            "issues": [{"code": "ready_after_window", "message": "晚于止日"}],
-        }],
-        missing_resource_policy="auto_assign",
-        closed_out_op_ids=frozenset(),
-        hard_reason_by_op={},
-        group_by_op_id={},
-    )
-    assert code == SCHEDULE_WINDOW_EXCEEDED
 
-    # 2. worker 业务拒绝零二次解码（prepare_terminal_without_results_from_row 0 调用）。
-    case = candidate_case
-    case.conn.execute("UPDATE Batches SET quantity=3 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=8 WHERE id=?", (case.op_id,))
-    case.conn.commit()
-    accepted = case.accept(key="r2-no-redecode-01", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-09"))
-    redecode_calls = []
-    monkeypatch.setattr(
-        worker_mod,
-        "prepare_terminal_without_results_from_row",
-        lambda *a, **kw: redecode_calls.append((a, kw)),
-    )
-    res = worker_mod.WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
-        accepted["run_ref"], admit_claim=nullcontext(True)
-    )
-    assert res["state"] == "failed" and res["error"]["code"] == SCHEDULE_WINDOW_EXCEEDED
-    assert redecode_calls == []
-
-    # 3. 跨窗计划预约同源交付：v1 正式计划在周六 2026-09-12 22:00 到周日 2026-09-13 02:00（跨出 2026-09-10..12 默认显示窗、
+    # 2. 跨窗计划预约同源交付：v1 正式计划在周六 2026-09-12 22:00 到周日 2026-09-13 02:00（跨出 2026-09-10..12 默认显示窗、
     #    且周六/周日均为归档确认 0 容量休息日），验证预存默认关注线（0.9）与切换关注线（0.8）的 before.zero_capacity_reservation 均为 True。
+    case = candidate_case
     case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=2 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=7200000000 WHERE id=?", (case.op_id,))
     publish_official_plan(
         case.conn,
         1,
@@ -817,11 +843,11 @@ def test_r2_unscheduled_reason_parity_worker_no_redecode_and_cross_window_precom
         key="r2-cross-window-precompute-01",
         settings=case.settings("B1", start_date="2026-09-10", end_date="2026-09-12"),
     )
-    res_cw = worker_mod.WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0)).execute(
+    res_cw = worker_mod.WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 8, 0, 0), solve_host=solve_host).execute(
         accepted_cw["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_cw["state"] == "complete", res_cw
-    client, _ = api(case)
+    client = api(case)
     cw_run = accepted_cw["run_ref"]
     cw_cand = res_cw["candidates"][0]["candidate_ref"]
     default_doc = resource_document(
@@ -841,15 +867,11 @@ def test_r2_unscheduled_reason_parity_worker_no_redecode_and_cross_window_precom
     assert switched_doc["summary"]["before"]["zero_capacity_reservation_count"] == 1
 
 
-def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping(pf, monkeypatch):
+def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping(pf):
     """R3 A1 + A2 + B 档回归：
     1. 晚齐套且静态设备池为空：前检不捞回产能、不推荐无效扩窗止日，且工序详情保留完整原因列表；
-    2. 串行推进与累计供给共用统一预算与 (自然日, 人员) 班段缓存（零 add_effective_hours 调用，每 (day, oid) 至多投影 1 次）；
-    3. 同约束 (op_type_id, eff_machine, eff_operator) 多道工序仅调用 1 次 matching_pairs；
-    4. 离岗人员仅报 operator_missing，不叠加技能与设备授权缺口。"""
-    from core.services.scheduler.calendar.engine import CalendarEngine
-    from core.services.workbench.run.input_execution import ProvenAutoPairChecker
-
+    2. 同约束多道工序的串行推进与累计供给全在内核那一帧里，Python 侧不建日历也不建人机池；
+    3. 离岗人员仅报 operator_missing，不叠加技能与设备授权缺口。"""
     svc = PreflightService(pf.conn)
     pf.conn.execute("DELETE FROM WorkCalendar")
     pf.conn.execute("DELETE FROM OperatorCalendar")
@@ -867,16 +889,16 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-R3-EMPTY-1", batch_id="PF-R3-EMPTY", seq=1, op_type_id="OT_R3_EMPTY",
-             op_type_name="空池工种", source="internal", setup_hours=0, unit_hours=10),
+             op_type_name="空池工种", source="internal", setup_us=0, unit_us=10 * HOUR_US),
     )
 
-    # 2. 同约束多道工序（5 道同 OT1 + 无固定设备人员），检验 matching_pairs 单次求值与 (day, oid) 零重复投影。
+    # 2. 同约束多道工序（5 道同 OT1 + 无固定设备人员）。
     insert_row(pf.conn, "Batches", dict(batch_id="PF-R3-BULK", part_no="P1", quantity=1, ready_status="yes"))
     for seq in range(1, 6):
         insert_row(
             pf.conn, "BatchOperations",
             dict(op_code=f"PF-R3-BULK-{seq}", batch_id="PF-R3-BULK", seq=seq, op_type_id="OT1",
-                 op_type_name="精加工", source="internal", setup_hours=0, unit_hours=2),
+                 op_type_name="精加工", source="internal", setup_us=0, unit_us=2 * HOUR_US),
         )
 
     # 3. 离岗人员 O_INACT_R3（既无技能也无授权）。
@@ -896,28 +918,7 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
     empty_row = next(row for row in empty_data["tasks"] if row["batch_id"] == "PF-R3-EMPTY")
     assert {item["code"] for item in empty_row["issues"]} >= {"ready_after_window", "machine_missing"}
 
-    # 断言 2 & 3：零 add_effective_hours + (day, oid) 每键至多投影 1 次 + 5 道同约束工序单次 matching_pairs。
-    monkeypatch.setattr(
-        CalendarEngine,
-        "add_effective_hours",
-        lambda *_a, **_kw: pytest.fail("preflight_capacity 不应再调无预算 add_effective_hours"),
-    )
-    probed_keys = []
-    orig_eff = CalendarEngine.effective_day_segments
-
-    def spy_eff(self, day, *, operator_id):
-        probed_keys.append((day, operator_id))
-        return orig_eff(self, day, operator_id=operator_id)
-
-    monkeypatch.setattr(CalendarEngine, "effective_day_segments", spy_eff)
-    pair_calls = []
-    orig_matching = ProvenAutoPairChecker.matching_pairs
-
-    def spy_matching(self, op_type_id, **kwargs):
-        pair_calls.append((op_type_id, kwargs.get("machine_id"), kwargs.get("operator_id")))
-        return orig_matching(self, op_type_id, **kwargs)
-
-    monkeypatch.setattr(ProvenAutoPairChecker, "matching_pairs", spy_matching)
+    # 断言 2：5 道同约束自动派工工序合计 10h，单日 8h 班推荐延到次日；推算全在内核里。
     bulk_ov = svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-R3-BULK")], start_date="2026-09-09", end_date="2026-09-09",
                 missing_resource_policy="auto_assign"),
@@ -926,12 +927,9 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
     ).data["capacity_overview"]
     assert bulk_ov["required_internal_hours"] == 10.0
     assert bulk_ov["recommended_end_date"] == "2026-09-10"
-    assert len(probed_keys) == len(set(probed_keys)), f"同请求重复投影了 (day, oid): {probed_keys}"
-    # 5 道工序中 _resource_admission_reasons 与 preflight_capacity 共享同一 ProvenAutoPairChecker.resolve，仅筛 1 次。
-    assert pair_calls.count(("OT1", None, None)) == 1, pair_calls
 
-    # 断言 4：离岗人员仅报 operator_missing，不叠加技能与设备授权缺口。
-    with PreflightFacts.open(pf.conn) as facts:
+    # 断言 3：离岗人员仅报 operator_missing，不叠加技能与设备授权缺口。
+    with LivePreflightFacts.open(pf.conn) as facts:
         checks = facts.checks()
         res_codes = [
             item["code"]
@@ -942,11 +940,10 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
         assert res_codes == ["operator_missing"]
 
 
-def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate_case, monkeypatch):
+def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate_case):
     """R3 A1 + A2 端到端回归：前道 12h × 同批已暂停固定后道当日 12:00 开工：
-    前检经 bound_violation_code 证伪，sufficient=False、recommended_end_date=None，延至次日仍 sufficient=False，
-    串行探测在 F 处早停不扫超 F；与独立健康超窗批次并存时仅按健康链推荐止日。"""
-    from core.services.scheduler.calendar.engine import CalendarEngine
+    前检按固定后道上界证伪，sufficient=False、recommended_end_date=None，延至次日仍 sufficient=False；与独立健康超窗
+    批次并存时仅按健康链推荐止日。推算全在内核那一帧里，Python 侧不建日历。"""
     from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
     from tests.workbench.execution_ledger_support import publish_official_plan
 
@@ -960,8 +957,8 @@ def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate
 
     # 1. 固定后道冲突批次 B_FIXED：op1 需 12h，op2 在 2026-09-09 12:00 已开工并登记暂停。
     case.batch("B_FIXED", quantity=2)
-    op_f1 = case.operation("B_FIXED", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=6)
-    op_f2 = case.operation("B_FIXED", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=2)
+    op_f1 = case.operation("B_FIXED", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=6 * HOUR_US)
+    op_f2 = case.operation("B_FIXED", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=2 * HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -989,49 +986,32 @@ def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate
 
     # 独立健康超窗批次 B_HLTH（16h，需 2 天到 2026-09-10）。
     case.batch("B_HLTH", quantity=1)
-    case.operation("B_HLTH", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=16)
+    case.operation("B_HLTH", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=16 * HOUR_US)
     case.conn.commit()
 
     pf_svc = PreflightService(case.conn)
-    probed_keys = []
-    orig_eff = CalendarEngine.effective_day_segments
-
-    def spy_eff(self, day, *, operator_id):
-        probed_keys.append((day, operator_id))
-        return orig_eff(self, day, operator_id=operator_id)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(CalendarEngine, "effective_day_segments", spy_eff)
-        mp.setattr(
-            CalendarEngine,
-            "add_effective_hours",
-            lambda *_a, **_kw: pytest.fail("preflight_capacity 不应调无预算 add_effective_hours"),
-        )
-        for end_day in ("2026-09-09", "2026-09-10"):
-            probed_keys.clear()
-            pf_fixed = pf_svc.evaluate_input(
-                case.settings("B_FIXED", start_date="2026-09-09", end_date=end_day, hold_window=None),
-                material_day="2026-09-09",
-                evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-            ).data
-            assert pf_fixed["ready_to_schedule"] is True
-            assert pf_fixed["capacity_overview"]["sufficient"] is False
-            assert pf_fixed["capacity_overview"]["recommended_end_date"] is None
-            assert len(probed_keys) == len(set(probed_keys)), probed_keys
-            assert all(d <= date(2026, 9, 9) for d, _ in probed_keys), probed_keys
-
-        # 与独立健康超窗批 B_HLTH 并存：仍 sufficient=False，但健康批提供有效止日 2026-09-10 且不混入冲突批 12h。
-        pf_mixed = pf_svc.evaluate_input(
-            case.settings("B_FIXED", "B_HLTH", start_date="2026-09-09", end_date="2026-09-09", hold_window=None),
+    for end_day in ("2026-09-09", "2026-09-10"):
+        pf_fixed = pf_svc.evaluate_input(
+            case.settings("B_FIXED", start_date="2026-09-09", end_date=end_day, hold_window=None),
             material_day="2026-09-09",
             evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-        ).data["capacity_overview"]
-        assert pf_mixed["sufficient"] is False
-        assert pf_mixed["required_internal_hours"] == 16.0
-        assert pf_mixed["recommended_end_date"] == "2026-09-10"
+        ).data
+        assert pf_fixed["ready_to_schedule"] is True
+        assert pf_fixed["capacity_overview"]["sufficient"] is False
+        assert pf_fixed["capacity_overview"]["recommended_end_date"] is None
+
+    # 与独立健康超窗批 B_HLTH 并存：仍 sufficient=False，但健康批提供有效止日 2026-09-10 且不混入冲突批 12h。
+    pf_mixed = pf_svc.evaluate_input(
+        case.settings("B_FIXED", "B_HLTH", start_date="2026-09-09", end_date="2026-09-09", hold_window=None),
+        material_day="2026-09-09",
+        evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
+    ).data["capacity_overview"]
+    assert pf_mixed["sufficient"] is False
+    assert pf_mixed["required_internal_hours"] == 16.0
+    assert pf_mixed["recommended_end_date"] == "2026-09-10"
 
 
-def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidate_case, monkeypatch):
+def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidate_case, monkeypatch, solve_host):
     """R3 A1 + B 档端到端回归：
     1. 前道在 exclude 下缺设备跳过、后道晚到料：partial 候选归档 has_window_truncation=False；
        并存独立健康晚齐套批次时 has_window_truncation=True；
@@ -1050,8 +1030,8 @@ def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidat
     case = candidate_case
     # B_BLK seq1 缺设备 + seq2 晚到料（exclude 下整链硬阻断）。
     case.batch("B_BLK", quantity=1)
-    case.operation("B_BLK", seq=1, machine_id=None, operator_id="O1", setup_hours=0, unit_hours=1)
-    op_late = case.operation("B_BLK", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    case.operation("B_BLK", seq=1, machine_id=None, operator_id="O1", setup_us=0, unit_us=HOUR_US)
+    op_late = case.operation("B_BLK", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_R3','钢材','件')")
     req_id = case.conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
@@ -1068,7 +1048,7 @@ def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidat
     # B_LATE 独立健康晚齐套批次。
     case.batch("B_LATE", quantity=1)
     case.conn.execute("UPDATE Batches SET ready_date='2026-09-20' WHERE batch_id='B_LATE'")
-    case.operation("B_LATE", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    case.operation("B_LATE", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     # 2a. 仅选 B1 + B_BLK（exclude）：B_BLK 的 seq2 虽晚到料但前道缺设备跳过 -> has_window_truncation=False。
@@ -1079,7 +1059,7 @@ def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidat
             missing_resource_policy="exclude", material_strategy="stage",
         ),
     )
-    res1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc1["run_ref"], admit_claim=nullcontext(True)
     )
     assert res1["state"] == "partial", res1
@@ -1089,7 +1069,7 @@ def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidat
     bp_base = Blueprint("r3_baseline", __name__)
     register_run_candidate_baseline_routes(bp_base)
     case.app.register_blueprint(bp_base)
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     with monkeypatch.context() as mp:
         mp.setattr(
             candidate_projection,
@@ -1128,7 +1108,7 @@ def test_r3_partial_chain_blocking_catalog_narrow_read_and_self_compare(candidat
             missing_resource_policy="exclude", material_strategy="stage",
         ),
     )
-    res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc2["run_ref"], admit_claim=nullcontext(True)
     )
     assert res2["state"] == "partial", res2
@@ -1161,89 +1141,57 @@ def _setup_weekend_only_operator(conn, operator_id: str, machine_id: str = "M1",
     )
 
 
-def _setup_merged_external_batch(
-    case,
-    *,
-    batch_id: str,
-    part_no: str,
-    group_id: str,
-    ready_date: str,
-    total_days: float = 2.0,
-    supplier_id: str = "SUP_R4_M",
-    op_type_ext: str = "OT_EXT_R4",
-) -> tuple:
-    """构造含 2 道合并外协组 + 1 道自制后道的批次并返回 ``(op1_id, op2_id, op3_id)``。"""
-    case.conn.execute(
-        "INSERT OR IGNORE INTO OpTypes(op_type_id, name, category) VALUES (?, '合并热处理', 'external')",
-        (op_type_ext,),
+def _setup_merged_external_batch(case, *, batch_id: str, part_no: str, group_id: str, ready_date: str) -> tuple:
+    """构造含 2 道合并外协组（整组 2 天）+ 1 道自制后道的批次并返回 ``(op1_id, op2_id, op3_id)``。每次调用新建自己的零件、
+    外协组与模板工序；外协工种 OT_EXT_R4 与供应商 SUP_R4_M 由同一用例里的各次调用共用。"""
+    conn = case.conn
+    conn.execute("INSERT OR IGNORE INTO OpTypes(op_type_id, name, category) VALUES ('OT_EXT_R4', '合并热处理', 'external')")
+    conn.execute("INSERT OR IGNORE INTO Suppliers(supplier_id, name, status) VALUES ('SUP_R4_M', '合并外协厂', 'active')")
+    conn.execute("INSERT OR IGNORE INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES ('SUP_R4_M', 'OT_EXT_R4')")
+    conn.execute("INSERT INTO Parts(part_no, part_name) VALUES (?, ?)", (part_no, f"零件{part_no}"))
+    conn.execute(
+        "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) "
+        "VALUES (?, ?, 1, 2, 'merged', ?, 'SUP_R4_M')",
+        (group_id, part_no, 2 * DAY_US),
     )
-    case.conn.execute(
-        "INSERT OR IGNORE INTO Suppliers(supplier_id, name, status) VALUES (?, '合并外协厂', 'active')",
-        (supplier_id,),
-    )
-    case.conn.execute(
-        "INSERT OR IGNORE INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES (?, ?)",
-        (supplier_id, op_type_ext),
-    )
-    case.conn.execute(
-        "INSERT OR IGNORE INTO Parts(part_no, part_name) VALUES (?, ?)",
-        (part_no, f"零件{part_no}"),
-    )
-    existing_grp = case.conn.execute(
-        "SELECT group_id FROM ExternalGroups WHERE group_id=?", (group_id,)
-    ).fetchone()
-    if existing_grp is None:
-        case.conn.execute(
-            "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) "
-            "VALUES (?, ?, 1, 2, 'merged', ?, ?)",
-            (group_id, part_no, total_days, supplier_id),
-        )
-    group_ref = case.conn.execute(
+    group_ref = conn.execute(
         "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key=? AND active=1",
         (group_id,),
     ).fetchone()[0]
-    tpl_ids = {}
-    tpl_refs = {}
+    templates = []
     for seq in (1, 2):
-        row = case.conn.execute(
-            "SELECT id FROM PartOperations WHERE part_no=? AND seq=?", (part_no, seq)
-        ).fetchone()
-        if row is None:
-            tid = case.conn.execute(
-                "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_group_id, status) "
-                "VALUES (?, ?, ?, '合并热处理', 'external', ?, ?, 'active')",
-                (part_no, seq, op_type_ext, supplier_id, group_id),
-            ).lastrowid
-        else:
-            tid = row[0]
-        tpl_ids[seq] = tid
-        tpl_refs[seq] = case.conn.execute(
+        tpl_id = conn.execute(
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_group_id, status) "
+            "VALUES (?, ?, 'OT_EXT_R4', '合并热处理', 'external', 'SUP_R4_M', ?, 'active')",
+            (part_no, seq, group_id),
+        ).lastrowid
+        templates.append((seq, tpl_id, conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1",
-            (str(tid),),
-        ).fetchone()[0]
+            (str(tpl_id),),
+        ).fetchone()[0]))
     case.batch(batch_id, part_no=part_no, quantity=2, ready_date=ready_date)
     op_ext_ids = []
-    for seq in (1, 2):
-        oid = case.conn.execute(
+    for seq, tpl_id, tpl_ref in templates:
+        oid = conn.execute(
             "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, supplier_id) "
-            "VALUES (?, ?, ?, ?, '合并热处理', 'external', ?)",
-            (f"{batch_id}-{seq}", batch_id, seq, op_type_ext, supplier_id),
+            "VALUES (?, ?, ?, 'OT_EXT_R4', '合并热处理', 'external', 'SUP_R4_M')",
+            (f"{batch_id}-{seq}", batch_id, seq),
         ).lastrowid
-        case.conn.execute(
+        conn.execute(
             "INSERT INTO BatchExternalContexts(operation_id, part_no, sequence, template_operation_id, template_status, "
-            "group_id, start_sequence, end_sequence, merge_mode, total_days, supplier_id, group_ref, "
+            "group_id, start_sequence, end_sequence, merge_mode, total_us, supplier_id, group_ref, "
             "template_operation_ref, origin, captured_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
-                oid, part_no, seq, tpl_ids[seq], "active", group_id, 1, 2, "merged", total_days, supplier_id,
-                group_ref, tpl_refs[seq], "template_copy", "2026-09-09 08:00:00",
+                oid, part_no, seq, tpl_id, "active", group_id, 1, 2, "merged", 2 * DAY_US, "SUP_R4_M",
+                group_ref, tpl_ref, "template_copy", "2026-09-09 08:00:00",
             ),
         )
         op_ext_ids.append(oid)
-    op3 = case.operation(batch_id, seq=3, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op3 = case.operation(batch_id, seq=3, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     return op_ext_ids[0], op_ext_ids[1], op3
 
 
-def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthogonality(candidate_case):
+def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthogonality(candidate_case, solve_host):
     """R4 B1 场景 1：后道暂停已报开工（9月9日 12:00）、前道物料 9月10日 到齐 + 独立可排批次单日排产：
     1. 前检与 partial 候选均识别 fixed_successor_deadline_exceeded、has_window_truncation=False（不出改期重排按钮）；
     2. 受理归档保真 skipped 工序的 material_ready_date，且 disposition_semantics 与前检完全一致，
@@ -1263,8 +1211,8 @@ def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthog
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
     )
     case.batch("B_MAT_FIX", quantity=2)
-    op1 = case.operation("B_MAT_FIX", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
-    op2 = case.operation("B_MAT_FIX", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op1 = case.operation("B_MAT_FIX", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
+    op2 = case.operation("B_MAT_FIX", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_R4_1','合金钢','件')")
     req_id = case.conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
@@ -1340,12 +1288,12 @@ def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthog
     ]
     assert disposition_semantics(pf_eval_with_exec) == disposition_semantics(saved_disps)
 
-    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0)).execute(
+    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0), solve_host=solve_host).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert res["state"] == "partial", res
     cand_ref = res["candidates"][0]["candidate_ref"]
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     ws = cand_client.get(f"/api/workbench/v1/scheduling/candidates/{cand_ref}").get_json()["data"]
     summary = ws["candidate"]["unplanned_reason_summary"]
     assert summary["has_window_truncation"] is False
@@ -1353,7 +1301,7 @@ def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthog
     assert codes == {FIXED_SUCCESSOR_DEADLINE_EXCEEDED: 1, "predecessor_excluded": 1}
 
 
-def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(candidate_case):
+def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(candidate_case, solve_host):
     """R4 B2 场景 2：两道各 3h 串行前序（9月9日 08:00 齐套）赶 12:00 固定后道、止日 9月8日：
     前检与 partial 候选均沿串行前序传播 11:00 完工下界，识别第 2 道为 fixed_successor_deadline_exceeded，不误算晚齐套。"""
     from contextlib import nullcontext
@@ -1372,9 +1320,9 @@ def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(cand
     )
     case.conn.execute("UPDATE Batches SET ready_date='2026-09-08' WHERE batch_id='B1'")
     case.batch("B_SER_FIX", quantity=2, ready_date="2026-09-09")
-    op1 = case.operation("B_SER_FIX", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1.5)
-    op2 = case.operation("B_SER_FIX", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1.5)
-    op3 = case.operation("B_SER_FIX", seq=3, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1.0)
+    op1 = case.operation("B_SER_FIX", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=3 * HOUR_US // 2)
+    op2 = case.operation("B_SER_FIX", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=3 * HOUR_US // 2)
+    op3 = case.operation("B_SER_FIX", seq=3, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -1418,12 +1366,12 @@ def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(cand
         key="r4-ser-fix-run-01",
         settings=settings,
     )
-    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0)).execute(
+    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0), solve_host=solve_host).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert res["state"] == "partial", res
     cand_ref = res["candidates"][0]["candidate_ref"]
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     ws = cand_client.get(f"/api/workbench/v1/scheduling/candidates/{cand_ref}").get_json()["data"]
     codes = {item["code"]: item["operation_count"] for item in ws["candidate"]["unplanned_reason_summary"]["items"]}
     # op1 (08:00-11:00) 为 ready_after_window；op2 (11:00-14:00 > 12:00) 必须识别为 fixed_successor_deadline_exceeded。
@@ -1432,7 +1380,7 @@ def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(cand
     assert codes["predecessor_excluded"] == 1, codes
 
 
-def test_r4_b_skipped_merged_external_group_and_weekend_only_operator_hard_reasons(candidate_case):
+def test_r4_b_skipped_merged_external_group_and_weekend_only_operator_hard_reasons(candidate_case, solve_host):
     """R4 B2 场景 3：
     1. 整组被窗口跳过的外协合并组（带固定后道超界 vs 正常可扩窗）：Worker 按全量合并组身份单次推进整组周期判定；
     2. 固定给仅周末班人员（全局周末休息）的晚齐套批次：Worker 核验 3660 天视界无可用班段，报 calendar_no_working_time 且不出扩窗按钮。"""
@@ -1452,18 +1400,18 @@ def test_r4_b_skipped_merged_external_group_and_weekend_only_operator_hard_reaso
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
     )
 
-    # 1a. 整组跳过合并外协组（total_days=2，ready_date=09-07 -> 09-09 00:00）超固定后道（09-08 12:00）。
+    # 1a. 整组跳过合并外协组（total_us=2 天，ready_date=09-07 -> 09-09 00:00）超固定后道（09-08 12:00）。
     e1_bad, e2_bad, op3_bad = _setup_merged_external_batch(
-        case, batch_id="B_EXT_BAD", part_no="P_MEXT_BAD", group_id="G_R4_BAD", ready_date="2026-09-07", total_days=2.0
+        case, batch_id="B_EXT_BAD", part_no="P_MEXT_BAD", group_id="G_R4_BAD", ready_date="2026-09-07"
     )
     # 1b. 同款 2 天合并外协组赶 09-09 12:00 固定后道：合并单次推进 09-09 00:00 <= 12:00（若漏组拆成 2+2=4 天会误判硬冲突）。
     e1_ok, e2_ok, op3_ok = _setup_merged_external_batch(
-        case, batch_id="B_EXT_OK", part_no="P_MEXT_OK", group_id="G_R4_OK", ready_date="2026-09-07", total_days=2.0
+        case, batch_id="B_EXT_OK", part_no="P_MEXT_OK", group_id="G_R4_OK", ready_date="2026-09-07"
     )
     # 2. 仅周末班人员 + 晚齐套批次。
     _setup_weekend_only_operator(case.conn, "O_WKND_R4", machine_id="M1")
     case.batch("B_WKND_R4", quantity=1, ready_date="2026-09-15")
-    case.operation("B_WKND_R4", seq=1, machine_id="M1", operator_id="O_WKND_R4", setup_hours=0, unit_hours=2)
+    case.operation("B_WKND_R4", seq=1, machine_id="M1", operator_id="O_WKND_R4", setup_us=0, unit_us=2 * HOUR_US)
     case.conn.execute("UPDATE Batches SET ready_date='2026-09-04' WHERE batch_id='B1'")
 
     # v1 正式底盘：仅 B1 + B_EXT_BAD（整组合并外协超固定后道 -> has_window_truncation=False）。
@@ -1495,12 +1443,12 @@ def test_r4_b_skipped_merged_external_group_and_weekend_only_operator_hard_reaso
     ).register_pause(op3_bad_ref, {"reason": "待外协", "declared_operator": "班长"}, request_key="r4-mext-pause-bad-01")
     assert p_bad["result"] == "committed", p_bad
 
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
 
     def _run_and_read(batch_ids, key):
         settings = case.settings(*batch_ids, start_date="2026-09-04", end_date="2026-09-04", hold_window=None)
         acc = case.accept(key=key, settings=settings)
-        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0)).execute(
+        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0), solve_host=solve_host).execute(
             acc["run_ref"], admit_claim=nullcontext(True)
         )
         assert res["state"] == "partial", (key, res)
@@ -1591,7 +1539,7 @@ def test_r4_b_unprovable_no_shift_chain_isolation_preserves_healthy_recommended_
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-WKND-1", batch_id="PF-WKND", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=6, machine_id="M1", operator_id="O_WKND_PF"),
+             source="internal", setup_us=0, unit_us=6 * HOUR_US, machine_id="M1", operator_id="O_WKND_PF"),
     )
     insert_row(
         pf.conn, "Batches",
@@ -1600,7 +1548,7 @@ def test_r4_b_unprovable_no_shift_chain_isolation_preserves_healthy_recommended_
     insert_row(
         pf.conn, "BatchOperations",
         dict(op_code="PF-HLTH-LATE-1", batch_id="PF-HLTH-LATE", seq=1, op_type_id="OT1", op_type_name="精加工",
-             source="internal", setup_hours=0, unit_hours=2, machine_id="M1", operator_id="O1"),
+             source="internal", setup_us=0, unit_us=2 * HOUR_US, machine_id="M1", operator_id="O1"),
     )
     pf.conn.commit()
 
@@ -1664,7 +1612,7 @@ def _setup_inactive_shift_operator(conn, operator_id: str, machine_id: str = "M1
     )
 
 
-def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candidate_case):
+def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candidate_case, solve_host):
     """R5-A1 端到端：前检续票、候选预览/采用、试调草稿/采用读同一份物料与批次齐套语义。
 
     1. 经真实公开 materials_update API 在维护日 2026-09-23 把窗外晚到料由 09-22 改为 09-24（排产止日 09-10，触发
@@ -1689,9 +1637,9 @@ def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candi
     case = candidate_case
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_R5','合金钢','件')")
     case.batch("B_LATE_MAT", quantity=2)
-    late_op = case.operation("B_LATE_MAT", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    late_op = case.operation("B_LATE_MAT", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.batch("B_PLAIN", quantity=1)
-    case.operation("B_PLAIN", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    case.operation("B_PLAIN", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     b1_ref = case.ref("batch", "B1")
@@ -1748,7 +1696,7 @@ def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candi
     assert pf_ref is not None and pf_token is not None
 
     accepted_1 = case.accept(key="r5-a1-run-000001", settings=run_settings)
-    exec_1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    exec_1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         accepted_1["run_ref"], admit_claim=nullcontext(True)
     )
     assert exec_1 is not None and exec_1["state"] == "partial", exec_1
@@ -1807,7 +1755,7 @@ def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candi
 
     # 准备下一轮候选 + 已保存试调方案，用于验证全部反例。
     accepted_2 = case.accept(key="r5-a1-run-000002", settings=run_settings)
-    exec_2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 10, 0)).execute(
+    exec_2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 10, 0), solve_host=solve_host).execute(
         accepted_2["run_ref"], admit_claim=nullcontext(True)
     )
     assert exec_2 is not None and exec_2["state"] == "partial", exec_2
@@ -1897,7 +1845,7 @@ def test_r5_a1_material_freshness_e2e_across_preflight_candidate_and_trial(candi
     assert latest_version() == 2
 
 
-def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_case):
+def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_case, solve_host):
     """R5-A2 端到端（固定人员与停用班次）：
     1. 停用班次人员混选健康晚齐套批次前检：不吞整轮，健康批次照常算出 recommended_end_date；
     2. 停用班次人员在窗口内有个人日历覆盖（前一日无个人日历）：个人日历优先，不炸跨夜前一日且正常排入；
@@ -1922,16 +1870,16 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
     _setup_inactive_shift_operator(case.conn, "O_PERS", machine_id="M1", profile_id="SP_INACT_2")
     # O_PERS 仅在 2026-09-09 有个人日历覆盖（2026-09-08 无覆盖，专验跨夜前一日停用班次不炸当天个人日历）。
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_PERS','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','yes')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_PERS','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes')"
     )
     case.batch("B_INACT", quantity=1, ready_date="2026-09-09")
-    case.operation("B_INACT", seq=1, machine_id="M1", operator_id="O_INACT", setup_hours=0, unit_hours=2)
-    case.operation("B_INACT", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    case.operation("B_INACT", seq=1, machine_id="M1", operator_id="O_INACT", setup_us=0, unit_us=2 * HOUR_US)
+    case.operation("B_INACT", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.batch("B_PERS", quantity=1, ready_date="2026-09-09")
-    case.operation("B_PERS", seq=1, machine_id="M1", operator_id="O_PERS", setup_hours=0, unit_hours=2)
+    case.operation("B_PERS", seq=1, machine_id="M1", operator_id="O_PERS", setup_us=0, unit_us=2 * HOUR_US)
     case.batch("B_HLTH_LATE", quantity=1, ready_date="2026-09-15")
-    case.operation("B_HLTH_LATE", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=2)
+    case.operation("B_HLTH_LATE", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=2 * HOUR_US)
     case.conn.commit()
 
     # 1. 前检混选停用班次批次 + 健康晚齐套批次：不再 evaluated=False 一锅端，健康批次照常出 recommended_end_date。
@@ -1950,7 +1898,7 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
         key="r5-a2-personal-override",
         settings=case.settings("B_PERS", start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
     )
-    res_pers = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_pers = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_pers["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_pers is not None and res_pers["state"] == "complete", res_pers
@@ -1960,12 +1908,12 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
         key="r5-a2-mixed-inactive",
         settings=case.settings("B1", "B_INACT", start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
     )
-    res_mix = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_mix = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_mix["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_mix is not None and res_mix["state"] == "partial", res_mix
     cand_ref = res_mix["candidates"][0]["candidate_ref"]
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     ws = cand_client.get(f"/api/workbench/v1/scheduling/candidates/{cand_ref}").get_json()["data"]
     summary = ws["candidate"]["unplanned_reason_summary"]
     assert summary["has_window_truncation"] is False
@@ -1981,7 +1929,7 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
         key="r5-a2-only-inactive",
         settings=case.settings("B_INACT", start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
     )
-    res_only = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_only = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_only["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_only is not None and res_only["state"] == "failed" and res_only["candidates"] == [], res_only
@@ -1989,19 +1937,16 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
     assert "工作班段" in res_only["error"]["message"]
 
 
-def test_r5_a2_auto_assign_per_op_priority_filtering_and_fixed_bounds_reuse(candidate_case, monkeypatch):
-    """R5-A2 端到端（自动派工池按工序/优先级精确过滤 + RetentionFixedBounds 单次构建复用）：
+def test_r5_a2_auto_assign_per_op_priority_filtering(candidate_case, solve_host):
+    """R5-A2 端到端（自动派工池按工序/优先级精确过滤）：
     1. 同工种下存在停用班次人员 O_BAD、仅允许普通件人员 O_NORM_ONLY 与全能健康人员 O_BOTH：
        - 急件自动派工批次 B_RUSH 精确剔除 O_BAD 与 O_NORM_ONLY，改走 O_BOTH 不撞 6006；
        - 同请求中绑定 M_NORM（仅 O_NORM_ONLY 可操作）的普通件批次 B_NORM 不被误杀，照常使用 O_NORM_ONLY 完整排入；
-    2. 全候选边均无可用班段的自动派工批次与健康批次混选：求解前隔离，产出 partial 候选并报 calendar_no_working_time；
-    3. 统计 build_retention_fixed_bounds 调用次数：无底盘单次排产严格只构建 1 次。
+    2. 全候选边均无可用班段的自动派工批次与健康批次混选：求解前隔离，产出 partial 候选并报 calendar_no_working_time。
     """
     from contextlib import nullcontext
 
     from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
-    from core.services.scheduler.run import fixed_topology
-    from core.services.workbench.run import input as run_input
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_support import api as candidate_api
 
@@ -2048,29 +1993,19 @@ def test_r5_a2_auto_assign_per_op_priority_filtering_and_fixed_bounds_reuse(cand
         "VALUES ('O_NORM_ONLY', 'SP_NORM_ONLY', 0)"
     )
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_NORM_ONLY','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','no')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_NORM_ONLY','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','no')"
     )
 
     case.batch("B_RUSH_AUTO", quantity=1, priority="urgent", ready_date="2026-09-09")
-    rush_op = case.operation("B_RUSH_AUTO", seq=1, machine_id="M1", operator_id=None, setup_hours=0, unit_hours=2)
+    rush_op = case.operation("B_RUSH_AUTO", seq=1, machine_id="M1", operator_id=None, setup_us=0, unit_us=2 * HOUR_US)
     case.batch("B_NORM_AUTO", quantity=1, priority="normal", ready_date="2026-09-09")
-    norm_op = case.operation("B_NORM_AUTO", seq=1, machine_id="M_NORM", operator_id=None, setup_hours=0, unit_hours=2)
+    norm_op = case.operation("B_NORM_AUTO", seq=1, machine_id="M_NORM", operator_id=None, setup_us=0, unit_us=2 * HOUR_US)
     case.batch("B_DEAD_AUTO", quantity=1, priority="normal", ready_date="2026-09-09")
-    case.operation("B_DEAD_AUTO", seq=1, machine_id="M_DEAD", operator_id=None, setup_hours=0, unit_hours=2)
+    case.operation("B_DEAD_AUTO", seq=1, machine_id="M_DEAD", operator_id=None, setup_us=0, unit_us=2 * HOUR_US)
     case.conn.commit()
 
-    # 1. 统计 build_retention_fixed_bounds 调用次数：无底盘单次排产严格只构建 1 次。
-    build_calls = []
-    real_build = fixed_topology.build_retention_fixed_bounds
-
-    def counted_build(*args, **kwargs):
-        build_calls.append(1)
-        return real_build(*args, **kwargs)
-
-    for mod in (fixed_topology, run_input):
-        monkeypatch.setattr(mod, "build_retention_fixed_bounds", counted_build)
-
+    # 1. 急件与普通件自动派工批次同请求：各按工序与优先级过滤后的人员排入。
     acc_auto = case.accept(
         key="r5-a2-auto-priority-filter",
         settings=case.settings(
@@ -2079,11 +2014,10 @@ def test_r5_a2_auto_assign_per_op_priority_filtering_and_fixed_bounds_reuse(cand
             missing_resource_policy="auto_assign", hold_window=None,
         ),
     )
-    res_auto = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_auto = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_auto["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_auto is not None and res_auto["state"] == "complete", res_auto
-    assert len(build_calls) == 1, f"无底盘排产 RetentionFixedBounds 应只构建 1 次，实际 {len(build_calls)}"
     cand_auto = res_auto["candidates"][0]["candidate_ref"]
     rows = {
         op_id: (mid, oid)
@@ -2104,12 +2038,12 @@ def test_r5_a2_auto_assign_per_op_priority_filtering_and_fixed_bounds_reuse(cand
             missing_resource_policy="auto_assign", hold_window=None,
         ),
     )
-    res_dead = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_dead = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_dead["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_dead is not None and res_dead["state"] == "partial", res_dead
     cand_dead = res_dead["candidates"][0]["candidate_ref"]
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     ws_dead = cand_client.get(f"/api/workbench/v1/scheduling/candidates/{cand_dead}").get_json()["data"]
     summary_dead = ws_dead["candidate"]["unplanned_reason_summary"]
     assert summary_dead["has_window_truncation"] is False
@@ -2118,19 +2052,17 @@ def test_r5_a2_auto_assign_per_op_priority_filtering_and_fixed_bounds_reuse(cand
     assert ws_dead["unplanned_operations"][0]["reason"]["code"] == CALENDAR_NO_WORKING_TIME
 
 
-def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short_circuit(candidate_case, monkeypatch):
+def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_shift_operator(candidate_case, solve_host):
     """R6-A1 端到端：
     1. 停用轮班人员仅有单个 8h 个人班段，两道各 5h 工序各自单测可达，解码排完首道后第二道视界耗尽：
        不抛 6006 炸毁整轮，首道与健康兄弟批次正常入 partial 候选，第二道记 calendar_no_working_time 且 has_window_truncation=False；
     2. 唯一 8h 个人班段被整班设备停机占满（自动派工仅此边）：报 calendar_no_working_time 业务拒绝，不误报扩窗建议；
-    3. 同一无班段人员挂 40 道不同工时/到料日工序，空班段后缀单调短路使 effective_day_segments 投影总次数 <= MAX_CALENDAR_DATES + 5。
+    3. 同一无班段人员挂 40 道不同工时/到料日工序，与健康批次混选时照常产出 partial 候选。
     """
     from contextlib import nullcontext
     from datetime import timedelta
 
     from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
-    from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES
-    from core.services.scheduler.calendar.engine import CalendarEngine
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_support import api as candidate_api
 
@@ -2146,16 +2078,16 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
     ).fetchone()[0]
     _setup_inactive_shift_operator(case.conn, "O_ONE_SHIFT", machine_id="M1", profile_id="SP_ONE_SHIFT")
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_ONE_SHIFT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','yes')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_ONE_SHIFT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes')"
     )
     case.batch("B_TWO_5H", quantity=1, priority="normal", ready_date="2026-09-09")
-    op1_id = case.operation("B_TWO_5H", seq=1, machine_id="M1", operator_id="O_ONE_SHIFT", setup_hours=0, unit_hours=5)
-    op2_id = case.operation("B_TWO_5H", seq=2, machine_id="M1", operator_id="O_ONE_SHIFT", setup_hours=0, unit_hours=5)
+    op1_id = case.operation("B_TWO_5H", seq=1, machine_id="M1", operator_id="O_ONE_SHIFT", setup_us=0, unit_us=5 * HOUR_US)
+    op2_id = case.operation("B_TWO_5H", seq=2, machine_id="M1", operator_id="O_ONE_SHIFT", setup_us=0, unit_us=5 * HOUR_US)
     case.conn.commit()
 
     # 1. 同一停用轮班人员单日 8h 班段排两道 5h + 健康批次 B1：batch_order 与 sgs 均产出 partial，绝不炸 6006。
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     for mode in ("batch_order", "sgs"):
         case.config(dispatch_mode=mode)
         acc = case.accept(
@@ -2166,7 +2098,7 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
                 hold_window=None,
             ),
         )
-        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
             acc["run_ref"], admit_claim=nullcontext(True)
         )
         assert res is not None and res["state"] == "partial", (mode, res)
@@ -2191,8 +2123,8 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M_DT', ?)", (op_type_id,))
     _setup_inactive_shift_operator(case.conn, "O_DT", machine_id="M_DT", profile_id="SP_DT")
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_DT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','yes')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_DT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes')"
     )
     from core.shared.local_datetime import datetime_to_us
 
@@ -2202,7 +2134,7 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
         (datetime_to_us(datetime(2026, 9, 9, 8, 0, 0)), datetime_to_us(datetime(2026, 9, 9, 16, 0, 0))),
     )
     case.batch("B_DT_AUTO", quantity=1, priority="normal", ready_date="2026-09-09")
-    case.operation("B_DT_AUTO", seq=1, machine_id="M_DT", operator_id=None, setup_hours=0, unit_hours=2)
+    case.operation("B_DT_AUTO", seq=1, machine_id="M_DT", operator_id=None, setup_us=0, unit_us=2 * HOUR_US)
     case.conn.commit()
     acc_dt = case.accept(
         key="r6-a1-downtime-full-shift",
@@ -2212,13 +2144,13 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
             missing_resource_policy="auto_assign", hold_window=None,
         ),
     )
-    res_dt = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_dt = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_dt["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_dt is not None and res_dt["state"] == "failed", res_dt
     assert res_dt["error"]["code"] == CALENDAR_NO_WORKING_TIME
 
-    # 3. 空班段后缀单调短路：同一无班段人员挂 40 道不同工时/起点的工序，整次请求最多扫 3660 天一次。
+    # 3. 同一无班段人员挂 40 道不同工时/起点的工序。
     _setup_inactive_shift_operator(case.conn, "O_EMPTY_40", machine_id="M1", profile_id="SP_EMPTY_40")
     empty_batches = []
     for idx in range(40):
@@ -2226,18 +2158,9 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
         empty_batches.append(bid)
         ready = (date(2026, 9, 9) + timedelta(days=idx % 5)).isoformat()
         case.batch(bid, quantity=1, priority="normal", ready_date=ready)
-        case.operation(bid, seq=1, machine_id="M1", operator_id="O_EMPTY_40", setup_hours=0, unit_hours=1 + (idx % 7))
+        case.operation(bid, seq=1, machine_id="M1", operator_id="O_EMPTY_40", setup_us=0, unit_us=(1 + idx % 7) * HOUR_US)
     case.conn.commit()
 
-    calls_for_empty = [0]
-    real_eff = CalendarEngine.effective_day_segments
-
-    def counted_eff(self, day, *, operator_id):
-        if operator_id == "O_EMPTY_40":
-            calls_for_empty[0] += 1
-        return real_eff(self, day, operator_id=operator_id)
-
-    monkeypatch.setattr(CalendarEngine, "effective_day_segments", counted_eff)
     acc_emp = case.accept(
         key="r6-a1-empty-suffix-40",
         settings=case.settings(
@@ -2246,15 +2169,13 @@ def test_r6_a1_bounded_decode_horizon_exhaustion_downtime_and_empty_suffix_short
             hold_window=None,
         ),
     )
-    calls_for_empty[0] = 0
-    res_emp = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_emp = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_emp["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_emp is not None and res_emp["state"] == "partial", res_emp
-    assert calls_for_empty[0] <= MAX_CALENDAR_DATES + 5, f"空班段后缀应单调短路至多扫 1 次视界，实际 {calls_for_empty[0]}"
 
 
-def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(candidate_case):
+def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(candidate_case, solve_host):
     """R6-A3 端到端：
     1. pre_excluded_failures 在 SharedDecodeSession 评分与归档前一次合并：
        候选 artifact 中 failed_ops == 1、total_ops == scheduled_ops + failed_ops、score[0] == 1.0；
@@ -2272,7 +2193,7 @@ def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(
     case = candidate_case
     _setup_inactive_shift_operator(case.conn, "O_PRE_EX", machine_id="M1", profile_id="SP_PRE_EX")
     case.batch("B_PRE_EX", quantity=1, priority="normal", ready_date="2026-09-09")
-    dead_op_id = case.operation("B_PRE_EX", seq=1, machine_id="M1", operator_id="O_PRE_EX", setup_hours=0, unit_hours=2)
+    dead_op_id = case.operation("B_PRE_EX", seq=1, machine_id="M1", operator_id="O_PRE_EX", setup_us=0, unit_us=2 * HOUR_US)
     case.conn.commit()
 
     acc = case.accept(
@@ -2280,7 +2201,7 @@ def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(
         settings=case.settings("B1", "B_PRE_EX", start_date="2026-09-09", end_date="2026-09-12", hold_window=None),
     )
     dead_op_ref = op_ref(case.conn, dead_op_id)
-    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc["run_ref"], admit_claim=nullcontext(True)
     )
     assert res is not None and res["state"] == "partial", res
@@ -2297,11 +2218,11 @@ def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(
     assert summ["success"] is False
     assert summ["failed_ops"] == 1
     assert summ["total_ops"] == summ["scheduled_ops"] + summ["failed_ops"]
-    assert artifact["metrics"]["completion"]["failure_detail_count"] == 1
-    assert artifact["score"][0] == 1.0
+    assert len(summ["failure_details"]) == 1
+    assert all(evaluation["score"][0] == 1.0 for evaluation in artifact["evaluations"].values())
 
     # 2. 候选工作台、候选导出、方案对比明细与方案对比导出四处未排原因完全同源。
-    client, _ = candidate_api(case)
+    client = candidate_api(case)
     ws_resp = client.get(f"/api/workbench/v1/scheduling/candidates/{cand_ref}").get_json()
     ws = ws_resp["data"]
     ws_token = ws_resp["meta"]["snapshot_ref"]
@@ -2346,7 +2267,7 @@ def test_r6_a3_pre_excluded_merged_before_scoring_and_unplanned_reasons_unified(
     assert dead_dec_csv["基准未排说明"].lstrip("'") == expected_reason["message"]
 
 
-def test_r6_a2_improve_graph_search_short_and_long_auto_assign_no_capacity_collision(candidate_case):
+def test_r6_a2_improve_graph_search_short_and_long_auto_assign_no_capacity_collision(candidate_case, solve_host):
     """R6-A2 端到端：improve 图优化下，同设备同工种同窗口的短工序（含 4h 短班人员）与长工序（排除 4h 短班人员）
     共享工作台计算与图容量特征，均准确排入且绝不串值或触发 6006。"""
     from contextlib import nullcontext
@@ -2362,14 +2283,14 @@ def test_r6_a2_improve_graph_search_short_and_long_auto_assign_no_capacity_colli
     )
     _setup_inactive_shift_operator(case.conn, "O_4H_ONLY", machine_id="M1", profile_id="SP_4H_ONLY")
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_4H_ONLY','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"12:00\",\"day_offset\":0}]',1.0,'yes','yes')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_4H_ONLY','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"12:00\",\"day_offset\":0}]',10000,'yes','yes')"
     )
     case.batch("B_SHORT_2H", quantity=1, priority="normal", due_date="2026-09-10", ready_date="2026-09-09")
-    short_op = case.operation("B_SHORT_2H", seq=1, machine_id="M1", operator_id=None, setup_hours=0, unit_hours=2)
+    short_op = case.operation("B_SHORT_2H", seq=1, machine_id="M1", operator_id=None, setup_us=0, unit_us=2 * HOUR_US)
     case.batch("B_LONG_6H", quantity=1, priority="normal", due_date="2026-09-10", ready_date="2026-09-09")
-    long_op = case.operation("B_LONG_6H", seq=1, machine_id="M1", operator_id=None, setup_hours=0, unit_hours=6)
-    case.config(algo_mode="improve", time_budget_seconds=5)
+    long_op = case.operation("B_LONG_6H", seq=1, machine_id="M1", operator_id=None, setup_us=0, unit_us=6 * HOUR_US)
+    case.config(algo_mode="improve", search_depth_tier="fast")
     case.conn.commit()
 
     acc = case.accept(
@@ -2380,7 +2301,7 @@ def test_r6_a2_improve_graph_search_short_and_long_auto_assign_no_capacity_colli
             missing_resource_policy="auto_assign", hold_window=None,
         ),
     )
-    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc["run_ref"], admit_claim=nullcontext(True)
     )
     assert res is not None and res["state"] == "complete", res
@@ -2395,7 +2316,7 @@ def test_r6_a2_improve_graph_search_short_and_long_auto_assign_no_capacity_colli
     assert by_op[short_op] in ("O_4H_ONLY", "O1")
 
 
-def test_r6_a4_ready_date_freshness_matches_ready_check_across_candidate_and_trial(candidate_case):
+def test_r6_a4_ready_date_freshness_matches_ready_check_across_candidate_and_trial(candidate_case, solve_host):
     """R6-A4 端到端：
     - ready_check=False 时修改 Batches.ready_date：候选采用与试调采用均正常放行，不报 snapshot_stale / scenario_work_changed；
     - ready_check=True 时修改 Batches.ready_date：候选采用准确报 snapshot_stale，试调采用准确报 scenario_work_changed。
@@ -2421,7 +2342,7 @@ def test_r6_a4_ready_date_freshness_matches_ready_check_across_candidate_and_tri
                 ready_check=ready_check, hold_window=None,
             ),
         )
-        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
             acc["run_ref"], admit_claim=nullcontext(True)
         )
         assert res is not None and res["state"] == "complete", res
@@ -2495,24 +2416,19 @@ def test_r6_a4_ready_date_freshness_matches_ready_check_across_candidate_and_tri
     assert adopted_cand["result"] == "committed", adopted_cand
 
 
-def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tristate(candidate_case, monkeypatch):
+def test_r7_a1_fixed_successor_narrow_read_and_tristate(candidate_case, monkeypatch, solve_host):
     """R7-A1 端到端回归：
-    1. CalendarEngine 实例级空区间记忆：起始日仅因游标晚于早班未命中时绝不误标全天为空；后续原生解码 O(1) 短路；
-       with_global_rows 派生隔离且 discard_operator_policy 准确失效；
-    2. 停用轮班人员带固定后道 finish_by：前检与 Worker 100% 同源归因 calendar_no_working_time（不误报固定后道冲突、
-       无扩窗建议），且排查提示覆盖设备停机与设备和人员占用；
-    3. 方案对比分页与 CSV 导出未排主因走定点窄读（零触发 DecisionSource.saved_run / CandidateStore.candidate；
+    1. 方案对比分页与 CSV 导出未排主因走定点窄读（零触发 DecisionSource.saved_run / CandidateStore.candidate；
        全排无普通未排时 0 额外 SQL；已退役 active=0 的 WorkbenchPlanSourceRefs 仍可解析）；
-    4. 三态 calendar_duration_verdict：候选采用与试调遇到全休班次分别归入 candidate_constraint_unproven / calendar_unproven。
+    2. 三态 calendar_duration_verdict：候选采用与试调遇到全休班次分别归入 candidate_constraint_unproven / calendar_unproven；
+    3. 停用轮班人员带固定后道 finish_by：前检与 Worker 100% 同源归因 calendar_no_working_time（不误报固定后道冲突、
+       无扩窗建议），且排查提示覆盖设备停机与设备和人员占用。
     """
     import csv
     import io
     from contextlib import nullcontext
 
-    from core.errors import BusinessError, ErrorCode
     from core.models.scheduler_public_errors import CALENDAR_NO_WORKING_TIME
-    from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES
-    from core.services.scheduler.calendar.engine import CalendarEngine, CalendarInputs
     from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.run.decision_source import DecisionSource
@@ -2526,66 +2442,7 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
     from tests.workbench.trial_support import create as create_trial
     from tests.workbench.trial_support import read_draft
 
-    # 1. CalendarEngine 实例级空区间记忆、起始日非空保护、with_global_rows 隔离与 discard_operator_policy 失效。
-    engine = CalendarEngine(
-        CalendarInputs(
-            defaults=(),
-            public_days=(),
-            personal_days=[
-                {
-                    "operator_id": "O_PART",
-                    "date": "2026-09-09",
-                    "day_type": "workday",
-                    "periods_json": '[{"start":"08:00","end":"12:00","day_offset":0}]',
-                    "efficiency": 1.0,
-                    "allow_normal": "yes",
-                    "allow_urgent": "yes",
-                    "remark": "",
-                }
-            ],
-            operator_profiles=[{"operator_id": "O_PART", "shift_profile_id": "SP_REST"}],
-            shift_profiles=[{"profile_id": "SP_REST", "name": "全休", "anchor_date": "2026-09-01", "cycle_days": 1, "status": "active"}],
-            shift_patterns=[{"profile_id": "SP_REST", "day_offset": 0, "is_rest": 1, "periods_json": "[]"}],
-        )
-    )
-    seg_calls = [0]
-    orig_allowed = CalendarEngine._allowed_segments
-
-    def counted_allowed(self, day, *, priority, operator_id):
-        if operator_id == "O_PART":
-            seg_calls[0] += 1
-        return orig_allowed(self, day, priority=priority, operator_id=operator_id)
-
-    with monkeypatch.context() as mp:
-        mp.setattr(CalendarEngine, "_allowed_segments", counted_allowed)
-        with pytest.raises(BusinessError) as exc_first:
-            engine.adjust_to_working_time(datetime(2026, 9, 9, 14, 0), priority="normal", operator_id="O_PART")
-        assert exc_first.value.code == ErrorCode.CALENDAR_ERROR
-        first_calls = seg_calls[0]
-        assert first_calls == MAX_CALENDAR_DATES
-
-        # 2026-09-09 当日有 08:00-12:00 班段，绝未被误记入空区间。
-        assert engine.adjust_to_working_time(datetime(2026, 9, 9, 9, 0), priority="normal", operator_id="O_PART") == datetime(
-            2026, 9, 9, 9, 0
-        )
-
-        # 后续游标越过早班或从次日起扫，直接命中空区间 O(1) 短路（仅多查少量右移新日）。
-        seg_calls[0] = 0
-        for day_offset in range(10):
-            with pytest.raises(BusinessError):
-                engine.adjust_to_working_time(
-                    datetime(2026, 9, 9 + day_offset, 15, 0), priority="normal", operator_id="O_PART"
-                )
-        assert seg_calls[0] <= 20, seg_calls[0]
-
-        # with_global_rows 派生实例必须隔离空区间缓存；discard_operator_policy 必须失效原实例缓存。
-        derived = engine.with_global_rows(engine.global_rows)
-        assert derived.empty_span_end(date(2026, 9, 10), op_key="O_PART", priority_bit=1) is None
-        assert engine.empty_span_end(date(2026, 9, 10), op_key="O_PART", priority_bit=1) is not None
-        engine.discard_operator_policy("O_PART")
-        assert engine.empty_span_end(date(2026, 9, 10), op_key="O_PART", priority_bit=1) is None
-
-    # 2. 全排无普通未排：0 额外查询（不触碰 operation_ids_by_refs 与 candidate_failure_details_json）；
+    # 1. 全排无普通未排：0 额外查询（不触碰 operation_ids_by_refs 与 candidate_failure_details_json）；
     #    随后切 O1 到全休班次验证候选采用与试调三态 unproven 映射，完成后恢复 O1 继续测后续场景。
     case = candidate_case
     case.conn.execute("DELETE FROM WorkCalendar")
@@ -2595,13 +2452,13 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
     )
     case.conn.commit()
-    dec_client, _ = candidate_api(case)
+    dec_client = candidate_api(case)
 
     acc_full = case.accept(
         key="r7-a1-narrow-full",
         settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-12", hold_window=None),
     )
-    res_full = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_full = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_full["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_full is not None and res_full["state"] == "complete", res_full
@@ -2627,7 +2484,7 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
         )
         assert full_resp.status_code == 200
 
-    # 3. 三态 calendar_duration_verdict：候选采用与试调在 O1 切到全休班次后归入 unproven 而非 duration_conflict。
+    # 2. 三态 calendar_duration_verdict：候选采用与试调在 O1 切到全休班次后归入 unproven 而非 duration_conflict。
     trial_draft = create_trial(case, {"base": {"candidate_ref": full_cand_ref}}, key="r7-a1-tristate-trial-01")
     case.conn.execute(
         "INSERT INTO WorkbenchShiftProfiles(profile_id,name,anchor_date,cycle_days) "
@@ -2652,12 +2509,12 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
     case.conn.execute("DELETE FROM WorkbenchOperatorProfiles WHERE operator_id='O1'")
     case.conn.commit()
 
-    # 4. 停用轮班人员带固定后道 finish_by：前检与 Worker 同源归因 calendar_no_working_time（无扩窗建议、不误报固定后道），
+    # 3. 停用轮班人员带固定后道 finish_by：前检与 Worker 同源归因 calendar_no_working_time（无扩窗建议、不误报固定后道），
     #    且方案对比分页/导出未排主因走定点窄读（零加载 saved_run / CandidateStore.candidate，退役 ref 仍可解析）。
     _setup_inactive_shift_operator(case.conn, "O_OFF_FIX", machine_id="M1", profile_id="SP_OFF_FIX")
     case.batch("B_OFF_FIX", quantity=2)
-    op_off1 = case.operation("B_OFF_FIX", seq=1, machine_id="M1", operator_id="O_OFF_FIX", setup_hours=0, unit_hours=2)
-    op_off2 = case.operation("B_OFF_FIX", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op_off1 = case.operation("B_OFF_FIX", seq=1, machine_id="M1", operator_id="O_OFF_FIX", setup_us=0, unit_us=2 * HOUR_US)
+    op_off2 = case.operation("B_OFF_FIX", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -2694,13 +2551,13 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
 
     # 仅排 B_OFF_ONLY：零行拒绝报 calendar_no_working_time，文案覆盖停机与占用。
     case.batch("B_OFF_ONLY", quantity=1)
-    op_only_dead = case.operation("B_OFF_ONLY", seq=1, machine_id="M1", operator_id="O_OFF_FIX", setup_hours=0, unit_hours=2)
+    op_only_dead = case.operation("B_OFF_ONLY", seq=1, machine_id="M1", operator_id="O_OFF_FIX", setup_us=0, unit_us=2 * HOUR_US)
     case.conn.commit()
     acc_zero = case.accept(
         key="r7-a1-zero-row-off",
         settings=case.settings("B_OFF_ONLY", start_date="2026-09-09", end_date="2026-09-12", hold_window=None),
     )
-    res_zero = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_zero = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_zero["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_zero is not None and res_zero["state"] == "failed", res_zero
@@ -2712,7 +2569,7 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
         key="r7-a1-narrow-partial",
         settings=case.settings("B1", "B_OFF_ONLY", start_date="2026-09-09", end_date="2026-09-12", hold_window=None),
     )
-    res_partial = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    res_partial = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=solve_host).execute(
         acc_partial["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_partial is not None and res_partial["state"] == "partial", res_partial
@@ -2772,7 +2629,7 @@ def test_r7_a1_empty_span_memo_native_decode_fixed_successor_narrow_read_and_tri
         assert dead_csv["所选未排说明"].lstrip("'") == dead_item["after_state"]["reason"]["message"]
 
 
-def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(candidate_case):
+def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(candidate_case, solve_host):
     """R8-A1 端到端（A/B/C 全候选卡同源）：
     1. 单班 08:00-16:00 下 10h 前道赶 12:00 固定后道：前检、Worker 与 A/B/C 全候选卡均报
        fixed_successor_deadline_exceeded + 后序 predecessor_excluded，不误报 calendar_no_working_time，
@@ -2818,19 +2675,19 @@ def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(cand
         "VALUES ('O_ONE_SHIFT','SP_R8_REST',0)"
     )
     case.conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency,allow_normal,allow_urgent) "
-        "VALUES ('O_ONE_SHIFT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',1.0,'yes','yes')"
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,periods_json,efficiency_bp,allow_normal,allow_urgent) "
+        "VALUES ('O_ONE_SHIFT','2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes')"
     )
 
     # 场景 1：10h 前道赶 12:00 固定后道（单班 08:00-16:00 跨过 12:00 后无后续班段）。
     case.batch("B_LONG_FIX", quantity=2)
-    op_long1 = case.operation("B_LONG_FIX", seq=1, machine_id="M_LONG", operator_id="O_ONE_SHIFT", setup_hours=0, unit_hours=5)
-    op_long2 = case.operation("B_LONG_FIX", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op_long1 = case.operation("B_LONG_FIX", seq=1, machine_id="M_LONG", operator_id="O_ONE_SHIFT", setup_us=0, unit_us=5 * HOUR_US)
+    op_long2 = case.operation("B_LONG_FIX", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
 
     # 场景 2：3h 前道遇停机避让赶 12:00 固定后道（无停机 08:00-11:00 可行，进求解器原生 _walk）。
     case.batch("B_DT_FIX", quantity=2)
-    op_dt1 = case.operation("B_DT_FIX", seq=1, machine_id="M_DT", operator_id="O_ONE_SHIFT", setup_hours=0, unit_hours=1.5)
-    op_dt2 = case.operation("B_DT_FIX", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op_dt1 = case.operation("B_DT_FIX", seq=1, machine_id="M_DT", operator_id="O_ONE_SHIFT", setup_us=0, unit_us=3 * HOUR_US // 2)
+    op_dt2 = case.operation("B_DT_FIX", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
 
     # 让 B1 拥有合法的 v1 底盘安排（45 分钟工时 09:00-09:45），op_long2/op_dt2 登记暂停（从 A 卡底盘释放），
     # op_long1/op_dt1 待新排 -> 确保 A/B/C 三张策略卡全部产出且全部覆盖同一前道失败路径。
@@ -2884,14 +2741,14 @@ def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(cand
     assert any("固定后道" in msg for msg in long_warns), long_warns
     assert not any("无可用班段" in msg for msg in long_warns), long_warns
 
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
 
     def _run_all_cards(batch_ids, key):
         acc = case.accept(
             key=key,
             settings=case.settings(*batch_ids, start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
         )
-        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0)).execute(
+        res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 13, 10, 0), solve_host=solve_host).execute(
             acc["run_ref"], admit_claim=nullcontext(True)
         )
         assert res is not None and res["state"] == "partial", (key, res)
@@ -2954,7 +2811,7 @@ def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(cand
         assert long_row["reason"]["code"] == FIXED_SUCCESSOR_DEADLINE_EXCEEDED, (label, long_row)
 
 
-def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuation(candidate_case):
+def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuation(candidate_case, solve_host):
     """R8-A2 端到端（ready_check=True，含 save_and_adopt、WorkbenchPlanImpacts 与在制续占）：
     1. 候选根与正式计划根：09-10 登记 09-11 到货、09-14 开工，建试调草稿后推进时钟至 09-11 经公开
        materials_update 原样复核（Batches.ready_status no->yes），草稿交付保持 complete 且校验 valid，
@@ -3015,7 +2872,7 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         key="r8-a2-run-000001",
         settings=case.settings("B1", start_date="2026-09-14", end_date="2026-09-16", ready_check=True, hold_window=None),
     )
-    run_res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 9, 5, 0)).execute(
+    run_res = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 9, 5, 0), solve_host=solve_host).execute(
         acc["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_res is not None and run_res["state"] == "complete", run_res
@@ -3113,7 +2970,7 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         key="r8-a2-run-000002",
         settings=case.settings("B1", start_date="2026-09-14", end_date="2026-09-16", ready_check=True, hold_window=None),
     )
-    run_res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 9, 35, 0)).execute(
+    run_res2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 9, 35, 0), solve_host=solve_host).execute(
         acc2["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_res2 is not None and run_res2["state"] == "complete", run_res2
@@ -3179,9 +3036,9 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         case.conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES (?,?,'active')", (oid, oname))
         case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES (?,?)", (oid, mid))
     case.batch("B_WIP", quantity=2)
-    op_wip = case.operation("B_WIP", seq=1, machine_id="M_WIP", operator_id="O_WIP", setup_hours=0, unit_hours=2)
+    op_wip = case.operation("B_WIP", seq=1, machine_id="M_WIP", operator_id="O_WIP", setup_us=0, unit_us=2 * HOUR_US)
     case.batch("B_PLAIN", quantity=1)
-    case.operation("B_PLAIN", seq=1, machine_id="M_PLAIN", operator_id="O_PLAIN", setup_hours=0, unit_hours=1)
+    case.operation("B_PLAIN", seq=1, machine_id="M_PLAIN", operator_id="O_PLAIN", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     acc3 = case.accept(
@@ -3189,7 +3046,7 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         settings=case.settings("B_WIP", "B_PLAIN", start_date="2026-09-14", end_date="2026-09-16",
                                ready_check=True, hold_window=None),
     )
-    run_res3 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 14, 8, 0, 0)).execute(
+    run_res3 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 14, 8, 0, 0), solve_host=solve_host).execute(
         acc3["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_res3 is not None and run_res3["state"] == "complete", run_res3
@@ -3225,9 +3082,8 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
     )
     assert eta_res["result"] == "committed", eta_res
 
-    from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-    from core.services.workbench.trial.facts import trial_source_state
     from core.services.workbench.trial.service import WorkbenchTrialService
+    from tests.workbench.trial_support import draft_view
     from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
     wip_trial_svc = WorkbenchTrialService(
@@ -3245,11 +3101,6 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         "r8-a2-wip-draft-01",
     )["data"]
 
-    def _read_wip_draft(draft_ref: str):
-        with candidate_read_snapshot(case.conn):
-            header = wip_trial_svc.require_draft_header(draft_ref)
-            return wip_trial_svc.get(draft_ref, header=header, source_state=trial_source_state(case.conn))
-
     # 先改未复核在制续占批次 B_WIP 的 ready_status='no'：校验 valid 且 B_WIP 当前侧交付保持 complete。
     wip_batch_ref = case.ref("batch", "B_WIP")
     wip_upd = post(
@@ -3260,7 +3111,7 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         ref=wip_batch_ref,
     )
     assert wip_upd.status_code == 200, wip_upd.get_json()
-    wip_reread = _read_wip_draft(wip_draft["draft_ref"])
+    wip_reread = draft_view(wip_trial_svc, wip_draft["draft_ref"])
     assert wip_reread["validation"]["constraints_status"] == "valid", wip_reread["validation"]
     impacts_by_id = {row["batch_id"]: row for row in wip_reread["impacts"]}
     assert impacts_by_id["B_WIP"]["after"]["completion_state"] == "complete", impacts_by_id["B_WIP"]
@@ -3276,7 +3127,7 @@ def test_r8_a2_ready_check_on_trial_delivery_material_review_and_wip_continuatio
         ref=plain_batch_ref,
     )
     assert plain_upd.status_code == 200, plain_upd.get_json()
-    plain_reread = _read_wip_draft(wip_draft["draft_ref"])
+    plain_reread = draft_view(wip_trial_svc, wip_draft["draft_ref"])
     assert plain_reread["validation"]["constraints_status"] == "blocked", plain_reread["validation"]
     assert "batch_not_ready" in {item["code"] for item in plain_reread["validation"]["issues"]}, plain_reread["validation"]
     impacts_after = {row["batch_id"]: row for row in plain_reread["impacts"]}

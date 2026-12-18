@@ -10,12 +10,14 @@ from urllib.parse import parse_qsl, urlencode
 import pytest
 from werkzeug.datastructures import MultiDict
 
-from core.models.objective import best_score_schema
+from core.models.duration import DAY_US, HOUR_US
+from core.models.objective import OBJECTIVE_SPECS, best_score_schema_for_spec
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL, planned_review_labels
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from tests._support.node_runtime_support import run_node
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import batch_route_client, post
 from tests.workbench.decision_history_support import api, read
 from tests.workbench.identity_metadata_support import insert_row
@@ -45,7 +47,7 @@ RUNTIME_REUSE_CONTRACT = "workbench/runtime_reuse_contract.cjs"
 HISTORY_FLOW_FIELDS = frozenset({
     "actual_start", "actual_end", "completed_quantity", "effective_processing_hours", "reserved_wall_hours",
     "supplier_facts", "frozen_member", "availability", "sort_strategy", "priority_weight", "due_weight", "ready_weight",
-    "dispatch_mode", "dispatch_rule", "algo_mode", "time_budget_seconds", "objective", "graph_analysis_mode",
+    "dispatch_mode", "dispatch_rule", "algo_mode", "search_depth_tier", "objective", "graph_analysis_mode",
     "primary_objective", "target_objectives", "objective_name", "auto_assign_enabled",
 })
 
@@ -60,13 +62,13 @@ def _external_context_keeps_deleted_supplier(case):
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES (?,'EXT')", (code,))
     conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P2','External part')")
     insert_row(conn, "ExternalGroups", dict(group_id="EG", part_no="P2", start_seq=1, end_seq=1, merge_mode="separate",
-                                            total_days=None, supplier_id="S1"))
+                                            total_us=None, supplier_id="S1"))
     insert_row(conn, "PartOperations", dict(part_no="P2", seq=1, op_type_id="EXT", op_type_name="Heat treatment",
-                                            source="external", supplier_id="S1", ext_group_id="EG", ext_days=2,
-                                            setup_hours=None, unit_hours=None, status="active"))
+                                            source="external", supplier_id="S1", ext_group_id="EG", ext_us=2 * DAY_US,
+                                            setup_us=None, unit_us=None, status="active"))
     case.batch("B3", part_no="P2")
     op_id = case.operation("B3", op_type_id="EXT", op_type_name="Heat treatment", source="external", supplier_id="S1",
-                           machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2)
+                           machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US)
     conn.commit()
     settle_part_template(conn, "P2")
     record_template_births(conn, "B3")
@@ -86,7 +88,7 @@ def _external_context_keeps_deleted_supplier(case):
 
 def _run(case, key, *batch_ids, start_date):
     accepted = case.accept(key=key, settings=case.settings(*batch_ids, start_date=start_date, end_date="2026-09-20"))
-    executed = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    executed = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert executed["state"] == "complete", executed
     return executed
 
@@ -98,7 +100,7 @@ def _history_entries(case):
     conn = case.conn
     _external_context_keeps_deleted_supplier(case)
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT1','Steel','kg')")
     requirement = conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,reviewed_batch_quantity,"
@@ -129,10 +131,10 @@ def _history_entries(case):
 
 def history_condition_field_sets(directory):
     """决策历史契约核对的后端字段：真实历史详情（排产对照试调采用、单看这次排产）里生产条件与算法设置两组出现的全部
-    字段，以及两个目标的生产评分顺序（``best_score_schema``）。``directory`` 放这次流程的临时库。"""
+    字段，以及两个目标的生产评分顺序（``best_score_schema_for_spec``）。``directory`` 放这次流程的临时库。"""
     with contextmanager(trial_case.__wrapped__)(directory) as case:
         run_ref, adoption = _history_entries(case)
-        client, _ = api(case)
+        client = api(case)
         fields = set()
         for query in ({"timeline": "official", "reference_run_ref": run_ref, "selected_entry_ref": adoption},
                       {"timeline": "run", "selected_entry_ref": "run:" + run_ref}):
@@ -144,7 +146,7 @@ def history_condition_field_sets(directory):
                 page, more = page + 1, comparison["conditions"]["page"]["has_more"]
     assert HISTORY_FLOW_FIELDS <= fields, sorted(HISTORY_FLOW_FIELDS - fields)
     return {"fields": sorted(fields), "score_schemas": {
-        name: [[part["key"], part["label"]] for part in best_score_schema(name)] for name in ("min_overdue", "min_changeover")}}
+        name: [[part["key"], part["label"]] for part in best_score_schema_for_spec(OBJECTIVE_SPECS[name])] for name in ("min_overdue", "min_changeover")}}
 
 
 def arrangement_executor_labels():

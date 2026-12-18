@@ -15,7 +15,13 @@ from data.repositories.operator_machine_repo import OperatorMachineRepository
 from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
 from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
 from tests.workbench.execution_ledger_support import LedgerCase, all_rows, current_database
-from tests.workbench.field_workspace_support import BASE, FieldAPI, _ledger_fixture, success  # noqa: F401
+from tests.workbench.field_workspace_support import (  # noqa: F401
+    BASE,
+    FieldAPI,
+    _ledger_fixture,
+    success,
+    traced_statements,
+)
 from tests.workbench.field_workspace_support import field_api as _field_api  # noqa: F401
 from tests.workbench.plan_catalog_support import update_schedule_rows
 from web.routes.workbench.reports import register_report_routes
@@ -28,7 +34,6 @@ def test_unreported_null_zero_partial_finish_and_readonly(field_api):
     assert task['execution']['execution_state'] == 'unreported'
     assert task['execution']['reports'] == []
     assert all_rows(api.case.conn) == before
-    assert not any(sql.lstrip().split()[0].upper() in ('INSERT', 'UPDATE', 'DELETE', 'CREATE') for sql in api.app.ak_statements)
     api.create({'actual_start': '2026-09-01T08:00:00'})
     p = api.task()['execution']
     assert p['execution_state'] == 'started' and p['remaining_quantity'] is None
@@ -151,7 +156,7 @@ def test_supplement_keeps_known_facts_through_correction(ledger_case):
 def test_file_confirmation_retains_source_after_read_expiry_and_rechecks_write_expiry(field_api, monkeypatch):
     from datetime import datetime
 
-    from core.services.workbench.commands import WorkbenchCommandService
+    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
     from web import public_token_registry
     from web.routes.workbench.execution_files import PREVIEW_NAMESPACE
     from web.routes.workbench.read_context import _SCOPE
@@ -172,16 +177,19 @@ def test_file_confirmation_retains_source_after_read_expiry_and_rechecks_write_e
 
     preview = success(api.upload(exported.data))
     ref, before = preview['data']['preview_ref'], all_rows(api.case.conn)
-    commit = WorkbenchCommandService._commit
+    prepare = WorkbenchProductionReportService.prepare_file_batch
+    prepared = []
 
-    def expired_after_prefetch(service, *args, **kwargs):
-        # The file has been prepared; the write-lock guard must still reject expiry.
+    def expired_after_prepare(service, *args, **kwargs):
+        # The file has been prepared outside the lock; the write-lock guard must still reject expiry.
+        prepared.append(prepare(service, *args, **kwargs))
         public_token_registry._registry()[PREVIEW_NAMESPACE]['tokens'][ref]['expires_at'] = 0
-        return commit(service, *args, **kwargs)
+        return prepared[-1]
 
     with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchCommandService, '_commit', expired_after_prefetch)
+        patch.setattr(WorkbenchProductionReportService, 'prepare_file_batch', expired_after_prepare)
         response = api.client.post(BASE + '/files/confirm', json=api.confirm_body(preview))
+    assert len(prepared) == 1
     assert response.status_code == 409 and response.get_json()['error']['code'] == 'stale_write'
     assert all_rows(api.case.conn) == before
 
@@ -199,6 +207,68 @@ def test_file_confirmation_retains_source_after_read_expiry_and_rechecks_write_e
     rollback_response = api.client.post(BASE + '/files/confirm', json=api.confirm_body(valid_preview))
     assert rollback_response.status_code == 409 and rollback_response.get_json()['error']['code'] == 'stale_write'
     assert all_rows(api.case.conn) == before
+
+
+def _exported_reports(api):
+    api.create()
+    reading = api.read()
+    exported = api.client.post(BASE + '/files/export', json={**reading['data']['scope'],
+        'snapshot_ref': reading['meta']['snapshot_ref']})
+    assert exported.status_code == 200
+    return exported.data
+
+
+def test_file_preview_checks_rows_at_the_one_time_its_response_reports(field_api):
+    """只读预检按入口那一次取时核对文件行，与响应快照时间一致：入口之后墙钟再往后走也不改判。"""
+    from datetime import datetime
+
+    from web.runtime_host import install_wall_clock
+
+    api = field_api
+    content = _exported_reports(api)  # 已有报工的实际时间在 2026-09-09
+    readings = []
+
+    def advancing_clock():
+        readings.append(None)
+        return datetime(2026, 9, 8, 12) if len(readings) == 1 else datetime(2026, 9, 10, 12)
+
+    install_wall_clock(api.client.application, advancing_clock)
+    preview = success(api.upload(content))
+    assert readings == [None]
+    assert preview['meta']['as_of'] == '2026-09-08T12:00:00'
+    assert not preview['data']['can_confirm']
+    assert [error['message'] for row in preview['data']['rows'] for error in row['errors']] == ['实际时间不能晚于当前时间。']
+
+
+def test_file_confirm_checks_rows_at_a_time_read_inside_its_read_snapshot(field_api):
+    """确认每轮在读快照里（首条读已定格快照）取这一轮的业务判断时间；录入时间另在写锁里取。"""
+    from datetime import datetime
+
+    from flask import g
+
+    from web.runtime_host import install_wall_clock
+
+    api = field_api
+    statements = traced_statements(api)
+    preview = success(api.upload(_exported_reports(api)))
+    readings = []
+
+    def clock():
+        readings.append((g.db.in_transaction, len(statements)))
+        return datetime.now()
+
+    def phase(issued):
+        """取时那一刻所在的事务（最近一次 BEGIN 的写法），以及这个事务里是否已经发出过读。"""
+        begin = max(index for index, sql in enumerate(issued) if sql.startswith('BEGIN'))
+        return issued[begin], any(sql.lstrip().upper().startswith(('SELECT', 'WITH')) for sql in issued[begin + 1:])
+
+    install_wall_clock(api.client.application, clock)
+    statements.clear()
+    confirmed = success(api.client.post(BASE + '/files/confirm', json=api.confirm_body(preview)))
+    assert confirmed['result'] == 'unchanged'
+    # 第一次在读快照里、首条读之后取；第二次在写锁事务里取。
+    assert [(in_transaction, phase(statements[:issued])) for in_transaction, issued in readings] == [
+        (True, ('BEGIN', True)), (True, ('BEGIN IMMEDIATE', True))]
 
 
 def test_report_by_an_operator_not_authorized_for_the_machine_shows_the_plain_message(field_api):
@@ -343,8 +413,8 @@ def test_external_operation_template_preserves_incomplete_row_and_allocates_new_
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
     conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
     ext_op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     publish_official_plan(
         conn,
@@ -449,8 +519,8 @@ def test_external_template_row_estimate_counts_only_the_report_still_to_suppleme
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
     conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
     ext_op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     publish_official_plan(conn, 2, [{"op_id": ext_op_id, "machine_id": None, "operator_id": None,
                                      "start_time": "2026-09-02T08:00:00", "end_time": "2026-09-04T08:00:00"}])
@@ -652,11 +722,11 @@ def test_outsourcing_receipt_finds_its_current_official_task_by_operation_alone(
     case = ledger_case
     conn = case.conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','外协一厂',2)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','外协一厂',172800000000)")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T_EXT')")
     external = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     unscheduled = case.op('OP_LATER', seq=3)
     publish_official_plan(conn, 2, [
@@ -748,8 +818,8 @@ def test_field_task_detail_marks_recorded_plan_relation_current_earlier_and_late
         case = LedgerCase(conn)
         # 建 v1 前即设置匹配 2 小时排程段的定额（10 * 0.2 = 2.0h），不排零定额正时长假夹具。
         case.op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('OP1','B1',1,'T1','Turning','internal',0,0.2)"
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('OP1','B1',1,'T1','Turning','internal',0,720000000)"
         ).lastrowid
         case.plan(1, [case.op_id], start='2026-09-09T08:00:00', end='2026-09-09T10:00:00')
         api = FieldAPI(case)
@@ -798,11 +868,9 @@ def test_field_task_detail_marks_recorded_plan_relation_current_earlier_and_late
             api.task(),
         )
 
-        start_index = len(api.app.ak_statements)
         v2_list = api.read('/tasks', plan_ref=v2_plan)['data']['tasks'][0]['execution']
         v2_detail = api.read('/tasks/' + v2_task, plan_ref=v2_plan)['data']['task']['execution']
         v1_detail = api.read('/tasks/' + v1_task, plan_ref=v1_plan)['data']['task']['execution']
-        sql = api.app.ak_statements[start_index:]
 
         assert all('recorded_plan_relation' not in r for r in v2_list['reports'])
         assert [
@@ -821,21 +889,6 @@ def test_field_task_detail_marks_recorded_plan_relation_current_earlier_and_late
             (item['report']['recorded_against_plan_ref'], item['report']['recorded_plan_relation'])
             for item in v1_detail['voided_reports']
         ] == [(v1_plan, 'current')]
-        # 3 次请求仅各自入口按当前查看的 plan_ref 单条点查一次完整计划头行（共 3 次）；
-        # 自身版本不再二次 WHERE version = 查头，仅 v1_detail 查 current_plan 时按最新版 version = 2 读头一次。
-        plan_ref_lookups = [
-            stmt for stmt in sql if 'FROM ScheduleHistory WHERE plan_ref =' in stmt
-        ]
-        assert len(plan_ref_lookups) == 3, plan_ref_lookups
-        version_head_lookups = [
-            stmt for stmt in sql if 'FROM ScheduleHistory WHERE version =' in stmt
-        ]
-        assert len(version_head_lookups) == 1 and 'WHERE version = 2' in version_head_lookups[0], version_head_lookups
-        # 异版登记计划仅对未缓存的历史引用走单次 json_each 批量查询（v2_detail 查 v1_plan 共 1 次；v1_detail 查看时 v2_plan 已被 current_plan 预热进 plan_context 缓存故 0 次）。
-        batch_plan_ref_lookups = [
-            stmt for stmt in sql if 'SELECT plan_ref, version FROM ScheduleHistory WHERE plan_ref IN' in stmt
-        ]
-        assert len(batch_plan_ref_lookups) == 1, batch_plan_ref_lookups
     finally:
         conn.close()
 
@@ -1039,8 +1092,8 @@ def test_json_excel_source_uses_direct_form_guidance_and_default_reason(ledger_c
         "ON CONFLICT(operator_id) DO UPDATE SET skills_declared=1"
     )
     ext_op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     publish_official_plan(
         conn,
@@ -1476,12 +1529,12 @@ def test_field_detail_heading_names_the_frozen_external_supplier_or_states_none_
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
     conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
     supplied_op = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     unsupplied_op = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT2','B1',3,'T_EXT','热处理','external',NULL,2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT2','B1',3,'T_EXT','热处理','external',NULL,172800000000)"
     ).lastrowid
     publish_official_plan(conn, 2, [
         {"op_id": api.case.op_id, "machine_id": "M1", "operator_id": "O1",

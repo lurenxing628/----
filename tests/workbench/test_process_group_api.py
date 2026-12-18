@@ -48,7 +48,7 @@ def _update_resource_via_api(api, kind, code, payload):
 
 def _keep_backup_supplier(api):
     """全厂至少要留一家可用供应商：另备一家与本零件工序无关的可用供应商，停用工序所用的供应商才不被这条保护拦下。"""
-    api.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S-KEEP','备用外协厂',2,'active')")
+    api.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('PROC-S-KEEP','备用外协厂',172800000000,'active')")
 
 
 @pytest.mark.parametrize("action", ("route_confirm", "source_confirm", "hours_confirm", "groups_confirm"))
@@ -126,12 +126,12 @@ def test_merged_group_ignores_retained_member_days_in_current_diagnostics(stage_
     api.prepare()
     api.confirm("hours_confirm", api.hours())
     # 合并组成员保留着并组前的逐序周期（表约束内的真实旧值），当前诊断和展示都只认整组周期。
-    api.execute("UPDATE PartOperations SET ext_days=9.5 WHERE part_no=? AND source='external'", (PART,))
+    api.execute("UPDATE PartOperations SET ext_us=820800000000 WHERE part_no=? AND source='external'", (PART,))
     entity = api.detail()["data"]
     assert entity["workflow"]["ready"]
     operation = next(row for row in entity["operations"] if row["source"] == "external")
     assert operation["external_days_source"] == "group" and not operation["issues"]
-    assert api.rows("PartOperations", "part_no=? AND source='external'", (PART,))[0]["ext_days"] == 9.5
+    assert api.rows("PartOperations", "part_no=? AND source='external'", (PART,))[0]["ext_us"] == 820800000000
     path = "/api/workbench/v1/entities/batch/" + api.ref("batch", "PROC-B")
     template = success(api.client.get(path))["data"]["template"]
     assert template["ready"] and template["diagnostics"] == [] and "complete" not in template
@@ -169,7 +169,7 @@ def _synced_merged_batch(api, request_key):
 def test_batch_detail_ignores_retained_member_days_of_merged_context(unscheduled_stage_api):
     api = unscheduled_stage_api
     path = _synced_merged_batch(api, "merged-retained-member-days")
-    api.execute("UPDATE BatchOperations SET ext_days=9.5 WHERE batch_id='PROC-B' AND source='external'")
+    api.execute("UPDATE BatchOperations SET ext_us=820800000000 WHERE batch_id='PROC-B' AND source='external'")
     (external,) = [row for row in success(api.client.get(path))["data"]["operations"] if row["source"] == "external"]
     assert external["external_group"]["merge_mode"] == "merged" and external["external_group"]["total_days"] == 6.75
     assert external["external_days"] is None and not external["issues"]
@@ -223,13 +223,13 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     _keep_backup_supplier(api)
     with api.database() as conn:
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S2','另一热处理厂',3.25,'active')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('PROC-S2','另一热处理厂',280800000000,'active')"
         )
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S2','PROC-EX')")
         conn.execute("UPDATE ExternalGroups SET end_seq=21 WHERE group_id='PROC-G'")
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-            "ext_group_id,setup_hours,unit_hours) VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',3.25,'PROC-G',0,0)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+            "ext_group_id,setup_us,unit_us) VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',280800000000,'PROC-G',0,0)"
         )
     members = [row["ref"] for row in api.detail()["data"]["operations"] if row["sequence"] in (20, 21)]
     # 走真实归属提交表单尝试把同一合并段两序设为不同供应商，由生产入口按字段级冲突拒绝。
@@ -260,7 +260,7 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
     assert detail["external_groups"][0]["total_days"] == 8.125
     assert detail["operations"][1]["external_days_source"] == "group"
     assert detail["workflow"]["source"]["state"] == "confirmed" and detail["workflow"]["ready"]
-    assert api.rows("PartOperations", "part_no=? AND seq=20", (PART,))[0]["ext_days"] == 3.25
+    assert api.rows("PartOperations", "part_no=? AND seq=20", (PART,))[0]["ext_us"] == 280800000000
     assert api.confirm("hours_confirm", api.hours())["result"] == "unchanged"
     assert api.detail()["data"]["workflow"]["ready"]
 
@@ -312,7 +312,7 @@ def test_group_preview_command_and_receipt_roundtrip(unscheduled_stage_api):
 
     # separate 组保留默认供应商 PROC-S，但成员工序全部指派给 PROC-S2：
     # 停用 PROC-S 绝不误伤本零件确认；停用成员实际使用的 PROC-S2 才精准回退。
-    api.execute("UPDATE ExternalGroups SET merge_mode='separate',total_days=NULL WHERE group_id='PROC-G'")
+    api.execute("UPDATE ExternalGroups SET merge_mode='separate',total_us=NULL WHERE group_id='PROC-G'")
     source = api.source()
     for row in source["operations"]:
         if row["source"] == "external":
@@ -339,8 +339,8 @@ def test_hours_import_group_total_days_requires_all_group_members_source_confirm
     api.prepare()
     # 新增同组未确认归属的第 21 道外协工序
     api.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-        "VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',3.25,'PROC-G')"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+        "VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',280800000000,'PROC-G')"
     )
     api.execute("UPDATE ExternalGroups SET end_seq=21 WHERE group_id='PROC-G'")
     content = encode_process_file(
@@ -428,8 +428,9 @@ _CYCLE = "外协周期必须大于 0 天且不超过 36500 天（100 年）。"
 
 @pytest.mark.parametrize(("sequence", "key", "value", "message"), [
     (10, "setup_hours", "1", "请输入有效的工时，不能留空。"),
-    (10, "unit_hours", -1, "工时必须是有限非负数。"),
-    (30, "unit_hours", float(1 << 53), "工时超出有效数字范围。"),
+    (10, "unit_hours", -1, "单件工时必须在 0 到 250000 小时之间。"),
+    (30, "unit_hours", 250001, "单件工时必须在 0 到 250000 小时之间。"),
+    (30, "unit_hours", 1e-10, "单件工时不足 1 微秒，请填 0 或更大的数值。"),
 ])
 def test_hours_confirm_rejection_points_at_the_operation_hours_cell(stage_api, sequence, key, value, message):
     api = stage_api
@@ -443,8 +444,23 @@ def test_hours_confirm_rejection_points_at_the_operation_hours_cell(stage_api, s
     assert api.preserved() == before
 
 
+def test_hours_confirm_stores_a_third_of_an_hour_exactly_and_resubmits_it_unchanged(stage_api):
+    """20 分钟录成 1/3 小时精确存成 1_200_000_000 微秒；详情交回的公开小时数原样再提交，判为没有改动。"""
+    api = stage_api
+    api.prepare()
+    payload = api.hours()
+    operation = next(row["ref"] for row in api.detail()["data"]["operations"] if row["sequence"] == 10)
+    next(row for row in payload["operations"] if row["ref"] == operation)["unit_hours"] = 1 / 3
+    assert api.confirm("hours_confirm", payload)["result"] == "committed"
+    assert api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_us"] == 1_200_000_000
+    shown = next(row for row in api.detail()["data"]["operations"] if row["sequence"] == 10)
+    assert shown["unit_hours"] == 0.3333333333333333
+    assert api.confirm("hours_confirm", api.hours())["result"] == "unchanged"
+    assert api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_us"] == 1_200_000_000
+
+
 @pytest.mark.parametrize(("sequence", "field", "value", "message"), [
-    (10, "setup_hours", -1, "工时必须是有限非负数。"),
+    (10, "setup_hours", -1, "换型工时必须在 0 到 250000 小时之间。"),
     (20, "external_days", 0, _CYCLE),
     (10, "external_days", -1, "这一列不适用于当前归属或现有外协组，请核对列值。"),
 ])
@@ -512,8 +528,8 @@ def test_source_preview_projects_affected_outsourcing_groups_and_confirms_discar
     api.prepare("source")
     api.execute("UPDATE ExternalGroups SET end_seq=21 WHERE group_id='PROC-G'")
     api.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-        "VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',3.25,'PROC-G')"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+        "VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',280800000000,'PROC-G')"
     )
     detail = api.detail()["data"]
     internal_op_type_ref = next(row["op_type_ref"] for row in detail["operations"] if row["sequence"] == 10)
@@ -558,13 +574,13 @@ def test_merged_group_reassign_shrink_separate_suppliers_and_part_delete_cascade
     api.prepare("source")
     with api.database() as conn:
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S2','热处理二厂',4.0,'active')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('PROC-S2','热处理二厂',345600000000,'active')"
         )
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S2','PROC-EX')")
         conn.execute("UPDATE ExternalGroups SET end_seq=21 WHERE group_id='PROC-G'")
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-            "ext_group_id,setup_hours,unit_hours) VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',3.25,'PROC-G',0,0)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+            "ext_group_id,setup_us,unit_us) VALUES ('PROC-001',21,'PROC-EX','热处理','external','PROC-S',280800000000,'PROC-G',0,0)"
         )
         conn.commit()
     api.confirm("source_confirm", api.source())
@@ -590,7 +606,7 @@ def test_merged_group_reassign_shrink_separate_suppliers_and_part_delete_cascade
     )
     rows = {row["seq"]: row for row in api.rows("PartOperations", "part_no=? AND status='active'", (PART,))}
     group = api.rows("ExternalGroups", "group_id='PROC-G'")[0]
-    assert (group["supplier_id"], group["total_days"], group["start_seq"], group["end_seq"]) == ("PROC-S2", 7.5, 20, 20)
+    assert (group["supplier_id"], group["total_us"], group["start_seq"], group["end_seq"]) == ("PROC-S2", 648000000000, 20, 20)
     assert (rows[20]["ext_group_id"], rows[20]["supplier_id"]) == ("PROC-G", "PROC-S2")
     assert (rows[21]["ext_group_id"], rows[21]["supplier_id"]) == (None, "PROC-S")
 
@@ -604,7 +620,7 @@ def test_merged_group_reassign_shrink_separate_suppliers_and_part_delete_cascade
     assert api.rows("PartOperations", "part_no=? AND seq=20", (PART,))[0]["supplier_id"] == "PROC-S"
 
     # 3) separate 组允许组内逐序独立不同供应商（seq=20 用 PROC-S，seq=21 用 PROC-S2）。
-    api.execute("UPDATE ExternalGroups SET merge_mode='separate', total_days=NULL, supplier_id=NULL, end_seq=21 WHERE group_id='PROC-G'")
+    api.execute("UPDATE ExternalGroups SET merge_mode='separate', total_us=NULL, supplier_id=NULL, end_seq=21 WHERE group_id='PROC-G'")
     api.execute("UPDATE PartOperations SET ext_group_id='PROC-G', supplier_id='PROC-S2' WHERE part_no=? AND seq=21", (PART,))
     api.confirm("source_confirm", api.source())
     rows = {row["seq"]: row for row in api.rows("PartOperations", "part_no=? AND status='active'", (PART,))}

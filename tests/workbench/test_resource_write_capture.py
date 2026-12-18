@@ -1,5 +1,7 @@
 """Resource commands capture their targets and relations without whole-table reads."""
 
+import re
+
 import pytest
 
 from core.errors import BusinessError
@@ -19,43 +21,38 @@ from tests.workbench.resource_entity_support import (
 
 def test_single_update_reads_a_bounded_number_of_rows_and_keeps_name_uniqueness(resource_conn, monkeypatch):
     conn = resource_conn
-    conn.executemany("INSERT INTO Machines(machine_id,name) VALUES(?,?)", [(f"UNRELATED-{i}", f"machine {i}") for i in range(401)])
-    conn.executemany("INSERT INTO Operators(operator_id,name) VALUES(?,?)", [(f"UNRELATED-{i}", f"operator {i}") for i in range(401)])
-    conn.commit()
-    identity = identity_for(conn, "machine")
     reader = WorkbenchResourceQueryService(conn, "machine")
-    normalized = reader.domain.normalize_input("update", {"label": "changed"})
-    reads, original = [], BaseRepository.fetchall
+    fetched, original = [], BaseRepository.fetchall
 
     def captured(repo, sql, params=None):
         rows = original(repo, sql, params)
-        reads.append((sql, len(rows)))
+        fetched.append(len(rows))
         return rows
 
     monkeypatch.setattr(BaseRepository, "fetchall", captured)
-    with TransactionManager(conn).transaction():
-        preparation = reader.preparation_for("update", normalized, ref=identity.ref)
-        checked = preparation.state("machine", preparation.current("machine", identity).entity_key)
-        outcome = reader.domain.apply_prepared(reader.domain.prepare("update", normalized, checked, preparation), now=WRITE_NOW)
-    assert outcome.result == "committed"
-    assert sum(amount for _sql, amount in reads) < 20
-    assert not any("FROM Operators" in sql for sql, _amount in reads)
-    assert not any("FROM Machines ORDER BY" in sql or "kind IN (" in sql for sql, _amount in reads)
-    reads.clear()
-    single_reads = []
-    orig_fetchone = BaseRepository.fetchone
 
-    def captured_one(repo, sql, params=None):
-        row = orig_fetchone(repo, sql, params)
-        single_reads.append(sql)
-        return row
+    def rows_fetched_by_update(label):
+        identity = identity_for(conn, "machine")
+        normalized = reader.domain.normalize_input("update", {"label": label})
+        fetched.clear()
+        with TransactionManager(conn).transaction():
+            preparation = reader.preparation_for("update", normalized, ref=identity.ref)
+            checked = preparation.state("machine", preparation.current("machine", identity).entity_key)
+            outcome = reader.domain.apply_prepared(reader.domain.prepare("update", normalized, checked, preparation), now=WRITE_NOW)
+        assert outcome.result == "committed"
+        return sum(fetched)
 
-    monkeypatch.setattr(BaseRepository, "fetchone", captured_one)
+    # 同一次单条更新，库里多出 401 台无关设备和 401 个无关人员前后读回的行数不变：只读目标及其关联，不按表规模读。
+    small = rows_fetched_by_update("changed before unrelated rows")
+    conn.executemany("INSERT INTO Machines(machine_id,name) VALUES(?,?)", [(f"UNRELATED-{i}", f"machine {i}") for i in range(401)])
+    conn.executemany("INSERT INTO Operators(operator_id,name) VALUES(?,?)", [(f"UNRELATED-{i}", f"operator {i}") for i in range(401)])
+    conn.commit()
+    large = rows_fetched_by_update("changed after unrelated rows")
+    assert small > 0
+    assert large - small == 0
+    identity = identity_for(conn, "machine")
     with reader.read_snapshot(capture_fingerprint=False) as scope:
         assert scope.detail(identity.ref).identity.entity_key == identity.entity_key
-    assert sum("FROM WorkbenchEntityRefs AS refs CROSS JOIN Machines AS source" in sql for sql in single_reads) == 1
-    assert not any("FROM WorkbenchEntityRefs WHERE active=1 AND ref IN (" in sql for sql, _amount in reads)
-    assert not any("SELECT * FROM Machines WHERE" in sql for sql, _amount in reads)
     with TransactionManager(conn).transaction(), pytest.raises(BusinessError):
         reader = WorkbenchResourceQueryService(conn, "op_type")
         identity = identity_for(conn, "op_type")
@@ -237,7 +234,7 @@ def test_permission_confirm_replaces_or_clears_operator_machines(resource_conn, 
         [("M2",)] if replace else [])
 
 
-def test_selected_relation_export_preview_and_bulk_create_avoid_unbounded_identity_queries(resource_conn):
+def test_selected_relation_export_preview_keeps_the_selection_and_bulk_create_identity_queries_stay_flat(resource_conn):
     from core.services.workbench.resource.files import WorkbenchResourceFileService
     from core.services.workbench.resource.relation_files.files import WorkbenchRelationFileService
     from tests.workbench.resource_file_support import confirm, file_bytes
@@ -246,30 +243,30 @@ def test_selected_relation_export_preview_and_bulk_create_avoid_unbounded_identi
     operator = identity_for(conn, "operator", "O1")
     reader = WorkbenchResourceQueryService(conn, "operator")
     relation_files = WorkbenchRelationFileService(conn, "operator_machine", reader=reader)
-    trace = []
-    conn.set_trace_callback(trace.append)
-    try:
-        with reader.read_snapshot() as scope:
-            arguments, count = relation_files.preview_export(
-                scope, "selected", request=ResourcePageRequest(kind="operator"), selected_refs=[operator.ref])
-    finally:
-        conn.set_trace_callback(None)
-    selects = [sql for sql in trace if sql.lstrip().upper().startswith("SELECT")]
-    assert len(selects) == 3
+    with reader.read_snapshot() as scope:
+        arguments, count = relation_files.preview_export(
+            scope, "selected", request=ResourcePageRequest(kind="operator"), selected_refs=[operator.ref])
     assert arguments["selected_refs"] == [operator.ref] and count == 1
 
-    rows = [(f"OT-BULK-{i:02d}", f"Bulk {i}") for i in range(5)]
-    content = file_bytes(rows, headers=("编号", "名称"))
     file_service = WorkbenchResourceFileService(conn, "op_type")
-    preview = file_service.preview_import(content, file_format="csv", mode="upsert", category="internal")
-    trace.clear()
-    conn.set_trace_callback(trace.append)
-    try:
-        outcome = confirm(conn, "op_type", preview)
-    finally:
-        conn.set_trace_callback(None)
-    assert outcome["result"] == "committed"
-    assert len(outcome["data"]["rows"]) == 5
-    assert all(item["entity_ref"] for item in outcome["data"]["rows"])
-    assert sum("FROM WorkbenchEntityRefs WHERE kind =" in sql and "AND entity_key =" in sql for sql in trace) == 0
-    assert sum("FROM WorkbenchEntityRefs WHERE kind =" in sql and "AND active = 1 AND entity_key IN (" in sql for sql in trace) == 1
+
+    def identity_queries_for_bulk_create(prefix, size):
+        rows = [(f"{prefix}-{i:02d}", f"{prefix} {i}") for i in range(size)]
+        preview = file_service.preview_import(file_bytes(rows, headers=("编号", "名称")), file_format="csv",
+                                              mode="upsert", category="internal")
+        trace = []
+        conn.set_trace_callback(trace.append)
+        try:
+            outcome = confirm(conn, "op_type", preview)
+        finally:
+            conn.set_trace_callback(None)
+        assert outcome["result"] == "committed"
+        assert len(outcome["data"]["rows"]) == size
+        assert all(item["entity_ref"] for item in outcome["data"]["rows"])
+        return sum(1 for sql in trace if sql.lstrip().upper().startswith(("SELECT", "WITH"))
+                   and re.search(r"\bWorkbenchEntityRefs\b", sql, re.IGNORECASE))
+
+    # 批量新建 2 行与 8 行读身份表的 SELECT 条数相同：整批一次查，不逐行查。
+    small = identity_queries_for_bulk_create("OT-BULK-A", 2)
+    large = identity_queries_for_bulk_create("OT-BULK-B", 8)
+    assert small > 0 and large == small, (small, large)

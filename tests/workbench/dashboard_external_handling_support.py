@@ -2,21 +2,11 @@
 
 import pytest
 
-from tests.workbench.dashboard_external_support import storage
-
 
 @pytest.fixture(name="external_handling_case")
 def external_handling_case(external_case):
     with external_case.app.app_context():
         yield external_case
-
-
-def production_storage(conn):
-    return {
-        name: value
-        for name, value in storage(conn).items()
-        if name != "WorkbenchCommandReceipts"
-    }
 
 
 def ledger_counts(conn):

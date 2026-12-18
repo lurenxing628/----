@@ -201,7 +201,7 @@ _CALIBRATION_CHANGES = {
     "material_added": (True, lambda case: _commit(case, "INSERT INTO Materials(material_id,name) VALUES ('MAT','Steel')")),
     # 模板、批次工序与报工都是校准的来源：改了读票必过期。
     "template_hours_changed": (False, lambda case: _commit(
-        case, "UPDATE PartOperations SET unit_hours=2 WHERE id=?", (case.template_id,))),
+        case, "UPDATE PartOperations SET unit_us=7200000000 WHERE id=?", (case.template_id,))),
     "batch_operation_copied": (False, lambda case: create(case, "LATE-COPY")),
     "production_report_corrected": (False, lambda case: _correct_report(case, case.reports[0]["report_ref"])),
 }
@@ -230,10 +230,10 @@ def _report_case(ledger_case, *, downtime=True):
     if downtime:
         conn.execute("INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,status) "
                      "VALUES ('M1','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','active')", (low, high))
-    conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-                 "VALUES ('2026-09-09','workday',1,'yes','yes',?)", (_PERIODS,))
-    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,"
-                 "periods_json) VALUES ('O1','2026-09-08','workday',1,'yes','yes',?)", (_PERIODS,))
+    conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+                 "VALUES ('2026-09-09','workday',10000,'yes','yes',?)", (_PERIODS,))
+    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,"
+                 "periods_json) VALUES ('O1','2026-09-08','workday',10000,'yes','yes',?)", (_PERIODS,))
     conn.execute("INSERT INTO WorkbenchShiftProfiles(profile_id,name,anchor_date,cycle_days) VALUES ('SP','Day shift','2026-09-01',1)")
     conn.execute("INSERT INTO WorkbenchShiftPatternDays(profile_id,day_offset,is_rest,periods_json) VALUES ('SP',0,0,?)",
                  (_PERIODS,))
@@ -281,8 +281,8 @@ def test_each_catalog_report_binds_exactly_the_tables_it_reads(ledger_case, kind
 
 
 def _calendar_changed(case):
-    _commit(case, "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-                  "VALUES ('2026-09-08','workday',1,'yes','yes',?)", (_PERIODS,))
+    _commit(case, "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+                  "VALUES ('2026-09-08','workday',10000,'yes','yes',?)", (_PERIODS,))
 
 
 def _downtime_added(case):
@@ -295,8 +295,8 @@ def _unscheduled_batch_op_added(case):
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_UNSCHED','P1',2)")
     _commit(
         case,
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-UNSCHED-1','B_UNSCHED',1,'T1','Turning','internal',0.0,1.0)",
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-UNSCHED-1','B_UNSCHED',1,'T1','Turning','internal',0,3600000000)",
     )
 
 
@@ -338,8 +338,8 @@ def test_single_batch_operation_insert_update_delete_advances_batch_operations_o
 
     rev0 = read_source_revisions(conn, ("batch_operations",))["batch_operations"]
     cursor = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-SINGLE-BUMP','B1',99,'T1','Turning','internal',0.0,1.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-SINGLE-BUMP','B1',99,'T1','Turning','internal',0,3600000000)"
     )
     op_id = cursor.lastrowid
     conn.commit()
@@ -539,14 +539,11 @@ def test_admitted_execution_scope_reads_only_what_preflight_revisions_watch(ledg
     受理的执行范围是所选批次与上一版正式计划所涉批次的整批结案闭包，加上闭包外仍有报工伸进排产起日之后的非外协
     工序；这里让三类工序都出现（闭包内有更正、有撤销，闭包外有报工），在授权器下真实构造一次。
     """
+    from core.services.execution.ledger_reader import project_loaded_fact_map
     from core.services.workbench.facts.plan_closeout import closeout_scope
-    from core.services.workbench.facts.production_capture import (
-        ProductionFactsCapture,
-        official_baseline,
-        resolve_active_scope,
-    )
-    from core.services.workbench.run.jobs_facts import closure_projections, run_execution_projections
-    from core.services.workbench.run.preflight_facts import PreflightFacts
+    from core.services.workbench.facts.production_capture import resolve_active_scope
+    from core.services.workbench.run.jobs_facts import materialize_closure, run_execution_projections
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
 
     case, conn = ledger_case, ledger_case.conn
     conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',2),('B3','P1',3)")
@@ -565,13 +562,15 @@ def test_admitted_execution_scope_reads_only_what_preflight_revisions_watch(ledg
     case.plan(3, [case.op_id], start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
     batch_refs = [case.ref("batch", "B2")]
     with _columns_read(conn) as reads:
-        capture = ProductionFactsCapture(conn)
-        with PreflightFacts.open(conn, capture=capture) as facts:
-            capture.bind_scope(resolve_active_scope(conn, batch_refs=batch_refs))
-            chassis = facts.active_chassis_scope(official_baseline(capture)["version"])
+        # 与排产检查同序（``PreflightService.load`` → ``evaluate_preflight``）：读事务里读出闭包的原始台账事实，
+        # 读事务封存后再投影、补范围外报工。
+        with LivePreflightFacts.open(conn) as facts:
+            scope = facts.bind_scope(resolve_active_scope(conn, batch_refs=batch_refs))
+            chassis = facts.active_chassis_scope(scope.latest_version or 0)
             closeout_by_batch = closeout_scope(facts.tables["BatchOperations"], {"B2"}, chassis.batch_ids)
-            closure = closure_projections(facts, closeout_by_batch)
-            admitted = run_execution_projections(datetime(2026, 9, 9), closure, facts=facts)
+            loaded = materialize_closure(facts, closeout_by_batch)
+        closure = project_loaded_fact_map(loaded)
+        admitted = run_execution_projections(datetime(2026, 9, 9), closure, facts=facts)
     refs = {op_id: conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 "
                                 "AND source_key=?", (str(op_id),)).fetchone()[0]
             for op_id in (case.op_id, selected_op, outside_op)}
@@ -614,7 +613,7 @@ def _relation_case(ledger_case):
     conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('O2','Op2','active')")
     conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M1')")
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,skills_declared) VALUES ('O2',1)")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('S1','Sup1',3,'active')")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('S1','Sup1',259200000000,'active')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     conn.execute("INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('S1',NULL)")
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)", (_PERIODS,))
@@ -659,8 +658,8 @@ _RELATION_CHANGES = {
         True,
         lambda case: _commit(
             case,
-            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-            "VALUES ('O1','2026-09-10','workday',1,'yes','yes',?)",
+            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+            "VALUES ('O1','2026-09-10','workday',10000,'yes','yes',?)",
             (_PERIODS,),
         ),
     ),
@@ -727,7 +726,7 @@ _ACTUAL_GANTT_COVERED = {"WorkbenchEntityRefs": ("machines", "operators")}
 def _seed_execution_and_actual_gantt_case(ledger_case):
     case, conn = ledger_case, ledger_case.conn
     conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('S1','Sup1',2,'active')")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('S1','Sup1',172800000000,'active')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,skills_declared) VALUES ('O1',1)")
     conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O1','T1')")
@@ -735,7 +734,7 @@ def _seed_execution_and_actual_gantt_case(ledger_case):
     closed_op = case.op("OP_CLOSED", batch="B_CLOSED")
     ext_op = case.op("OP_EXT", batch="B_EXT")
     conn.execute(
-        "UPDATE BatchOperations SET source='external',machine_id=NULL,operator_id=NULL,supplier_id='S1',ext_days=2 "
+        "UPDATE BatchOperations SET source='external',machine_id=NULL,operator_id=NULL,supplier_id='S1',ext_us=172800000000 "
         "WHERE id=?",
         (ext_op,),
     )
@@ -1179,7 +1178,7 @@ def test_initial_outsourcing_registration_advances_dashboard_items_without_stali
         "VALUES ('B_PEND_EXT','MAT_EXT',8,2,'partial',4,0)"
     )
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT1','Heat treatment','external')")
-    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('XS1','Supplier',2)")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('XS1','Supplier',172800000000)")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT1')")
     case.batch("XB1")
     case.operation(
@@ -1191,12 +1190,12 @@ def test_initial_outsourcing_registration_advances_dashboard_items_without_stali
         machine_id=None,
         operator_id=None,
         supplier_id="XS1",
-        setup_hours=0,
-        unit_hours=0,
-        ext_days=2,
+        setup_us=0,
+        unit_us=0,
+        ext_us=172800000000,
     )
     case.batch("B_SELF")
-    case.operation(batch="B_SELF", seq=1, setup_hours=0, unit_hours=1)
+    case.operation(batch="B_SELF", seq=1, setup_us=0, unit_us=3600000000)
     case.conn.commit()
 
     install_wall_clock(case.app, lambda: NOW)
@@ -1406,8 +1405,8 @@ def test_batch_reads_covered_by_narrowed_keys_and_shift_profile_create_keeps_det
     conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_FREE','Steel','kg')")
     conn.execute("UPDATE Parts SET route_parsed='yes' WHERE part_no='P1'")
     conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',1,'T1','Turning','internal',0.0,1.0)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',1,'T1','Turning','internal',0,3600000000)"
     )
     conn.commit()
     with TransactionManager(conn).transaction(begin_immediate=True):
@@ -1418,8 +1417,8 @@ def test_batch_reads_covered_by_narrowed_keys_and_shift_profile_create_keeps_det
         (part_name,),
     )
     conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('B_FREE_01','B_FREE',1,'T1','Turning','internal',0.0,1.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('B_FREE_01','B_FREE',1,'T1','Turning','internal',0,3600000000)"
     )
     trial_support.record_template_births(conn, "B_FREE")
     conn.execute(
@@ -1554,8 +1553,8 @@ def test_same_value_calibration_adoption_does_not_stale_preflight_while_value_ch
         "AND name LIKE 'wb_src_rev_%'"
     ).fetchall() == []
     conn.execute(
-        "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours, status) "
-        "VALUES ('P1', 1, 'T1', 'Turning', 'internal', 0.0, 1.0, 'active')"
+        "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_us, unit_us, status) "
+        "VALUES ('P1', 1, 'T1', 'Turning', 'internal', 0, 3600000000, 'active')"
     )
     conn.commit()
     tpl_ref = conn.execute(
@@ -1576,17 +1575,17 @@ def test_same_value_calibration_adoption_does_not_stale_preflight_while_value_ch
     conn.execute(
         "INSERT INTO WorkbenchCalibrationAdoptions("
         "adoption_ref, template_operation_ref, request_key, template_revision_before, template_revision_after, "
-        "old_unit_hours, new_unit_hours, reason, declared_operator, application_operator, "
+        "old_unit_us, new_unit_us, reason, declared_operator, application_operator, "
         "adopted_at, generated_at, method_version, sample_count, evidence_json, template_before, template_after"
-        ") VALUES (?, ?, ?, 1, 1, 1.0, 1.0, 'same', 'op', 'app', "
+        ") VALUES (?, ?, ?, 1, 1, 3600000000, 3600000000, 'same', 'op', 'app', "
         "'2026-09-09T08:00:00', '2026-09-09T08:00:00', 'v1', 5, '[]', '{}', '{}')",
         ("1" * 48, tpl_ref, req_key),
     )
     conn.commit()
     assert ProductionFactsCapture(conn).matches_recorded(recorded) is True
 
-    # 异值定额采用更新 PartOperations.unit_hours：因 part_operations 修订号递增，旧预检正常过期。
-    conn.execute("UPDATE PartOperations SET unit_hours = 1.5 WHERE part_no = 'P1' AND seq = 1")
+    # 异值定额采用更新 PartOperations.unit_us：因 part_operations 修订号递增，旧预检正常过期。
+    conn.execute("UPDATE PartOperations SET unit_us = 5400000000 WHERE part_no = 'P1' AND seq = 1")
     conn.commit()
     assert ProductionFactsCapture(conn).matches_recorded(recorded) is False
 
@@ -1616,9 +1615,9 @@ def test_resource_kind_revisions_count_downtimes_and_calendars_and_strip_related
     conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('O_SKILL','Skill Operator','active')")
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,skills_declared) VALUES ('O_SKILL',0)")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('S1','Sup1',3,'active')")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('S1','Sup1',259200000000,'active')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('S2','Sup2',3,'active')")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('S2','Sup2',259200000000,'active')")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S2','T1')")
     conn.execute("INSERT INTO WorkbenchMachineGroups(group_id,name) VALUES ('MG1','Group 1')")
     conn.execute(
@@ -1634,8 +1633,8 @@ def test_resource_kind_revisions_count_downtimes_and_calendars_and_strip_related
         (low, high),
     )
     conn.execute(
-        "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-        "VALUES ('O1','2026-09-09','workday',1,'yes','yes','initial remark',?)",
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+        "VALUES ('O1','2026-09-09','workday',10000,'yes','yes','initial remark',?)",
         (_PERIODS,),
     )
     conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT1','Steel','kg')")

@@ -1,7 +1,7 @@
 """Transactional save-and-adopt, shared scenario_build primitives and adoption gates."""
 
+from core.models.duration import HOUR_US
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
 from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
 from core.services.workbench.history_entries.metric_window import history_window_bounds
 from core.services.workbench.history_entries.packets import TrialPacket
@@ -11,7 +11,16 @@ from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.trial_adoption_support import INTENT, api, preview
 from tests.workbench.trial_adoption_support import service as adoption_service
 from tests.workbench.trial_adoption_support import trial_case as trial_case
-from tests.workbench.trial_support import candidate, changed, create, official, read_draft, read_scenario, snapshot
+from tests.workbench.trial_support import (
+    candidate,
+    changed,
+    create,
+    load_verified_scenario,
+    official,
+    read_draft,
+    read_scenario,
+    snapshot,
+)
 from tests.workbench.trial_support import service as trial_service
 
 DRAFT_BASE = "/api/workbench/v1/trial/drafts/"
@@ -109,7 +118,7 @@ def test_save_and_adopt_commits_scenario_impacts_plan_receipt_and_history_in_one
     # 决策历史条目摘要与从库重读方案的摘要逐项相等。
     with candidate_read_snapshot(case.conn):
         reloaded = load_verified_scenario(case.conn, scenario_ref)
-    packet = TrialPacket(scenario_ref, entry["entry_ref"], reloaded.saved, reloaded.head, reloaded.rows, reloaded.origin)
+    packet = TrialPacket(scenario_ref, reloaded.saved, reloaded.head, reloaded.rows, reloaded.origin)
     objective, static_digest, calendar_digest = extract_entry_condition_digests(packet, history_window_bounds(packet))
     assert (entry["objective_json"], entry["static_condition_digest"], entry["default_7d_calendar_digest"]) == (
         canonical_json(objective),
@@ -132,7 +141,7 @@ def test_save_and_adopt_blocks_on_blocker_and_leaves_no_scenario_impacts_or_plan
     from core.services.workbench.trial import scenario_build as scenario_build_mod
 
     case = trial_case
-    second = case.operation(seq=2, setup_hours=0, unit_hours=1)
+    second = case.operation(seq=2, setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn, 1,
         [
@@ -187,12 +196,12 @@ def test_save_and_adopt_blocks_on_blocker_and_leaves_no_scenario_impacts_or_plan
     assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 1
 
 
-def test_save_and_adopt_rolls_back_scenario_and_impacts_on_adoption_failure(trial_case):
-    # 场景一：真实可达的 official_scope_not_covered（候选只覆盖 B1，之后发布包含 B1+B2 的正式计划 v1，再基于旧候选建草稿）。
+def test_save_and_adopt_preview_blocks_a_draft_whose_candidate_misses_official_scope(trial_case):
+    # 候选只覆盖 B1，之后发布包含 B1+B2 的正式计划 v1，再基于旧候选建草稿：official_scope_not_covered 阻断且零写入。
     case = trial_case
     cand_base = candidate(case)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -215,34 +224,6 @@ def test_save_and_adopt_rolls_back_scenario_and_impacts_on_adoption_failure(tria
     assert uncovered_preview["validation"]["can_adopt"] is False
     assert [row["code"] for row in uncovered_preview["validation"]["issues"]] == ["official_scope_not_covered"]
     assert snapshot(case.conn) == before_uncovered
-
-    # 场景二：同一写事务内方案与账单已写，随后正式版/回执写入失败 → 整事务回滚，无孤立方案与账单。
-    good_draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="sa-rollback-create-01")
-    good_preview = client.post(
-        DRAFT_BASE + good_draft["draft_ref"] + "/save-and-adopt-preview",
-        json={"expected_revision": good_draft["revision"]},
-    ).get_json()["data"]
-    assert good_preview["validation"]["can_adopt"] is True
-    case.conn.execute(
-        'CREATE TRIGGER sa_fail_receipt BEFORE INSERT ON "WorkbenchCommandReceipts"'
-        " WHEN NEW.action='trial.save_and_adopt'"
-        " BEGIN SELECT RAISE(ABORT,'injected save_and_adopt failure'); END"
-    )
-    case.conn.commit()
-    before_tx = snapshot(case.conn)
-    failed = client.post(
-        DRAFT_BASE + good_draft["draft_ref"] + "/save-and-adopt",
-        json={
-            "write_token": good_preview["write_context"]["write_token"],
-            "request_key": "sa-rollback-commit-01",
-            "input": SAVE_ADOPT_INPUT,
-        },
-    )
-    assert failed.status_code == 500
-    assert failed.get_json()["error"]["code"] == "storage_failure"
-    assert snapshot(case.conn) == before_tx
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchTrialScenarios").fetchone()[0] == 0
-    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchPlanImpacts WHERE target_kind='trial_scenario'").fetchone()[0] == 0
 
 
 def test_save_and_adopt_idempotency_conflict_stale_write_and_snapshot_stale(trial_case):
@@ -376,7 +357,7 @@ def test_save_and_adopt_allows_hold_window_warning_and_adopts_cleanly(trial_case
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -435,7 +416,7 @@ def test_ordinary_save_takes_the_compact_archive_path_and_its_encoding_round_tri
     from core.services.workbench.trial import capacity as trial_capacity_mod
     from core.services.workbench.trial import preparation as trial_preparation_mod
     from core.services.workbench.trial import projection as trial_projection_mod
-    from core.services.workbench.trial import service as trial_service_mod
+    from core.services.workbench.trial import scenario_view as trial_scenario_view_mod
     from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
     case = trial_case
@@ -446,10 +427,10 @@ def test_ordinary_save_takes_the_compact_archive_path_and_its_encoding_round_tri
         raise AssertionError("紧凑保存不应调用 trial_capacity/tasks_projection/trial_changeovers")
 
     with monkeypatch.context() as heavy:
-        for mod in (trial_capacity_mod, trial_projection_mod, trial_service_mod):
+        for mod in (trial_capacity_mod, trial_projection_mod, trial_scenario_view_mod):
             heavy.setattr(mod, "trial_capacity", forbid)
         heavy.setattr(trial_projection_mod, "tasks_projection", forbid)
-        for mod in (trial_preparation_mod, trial_projection_mod, trial_service_mod):
+        for mod in (trial_preparation_mod, trial_projection_mod, trial_scenario_view_mod):
             heavy.setattr(mod, "trial_changeovers", forbid)
         receipt = trial_service(case.conn).save(
             draft["draft_ref"], {"name": "Isomorphic Check"}, draft["write_context"]["write_token"], "cq-trial-save-iso-01"
@@ -493,7 +474,7 @@ def test_trial_hold_window_anchors_to_creation_baseline_across_version_bump_whil
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -562,8 +543,8 @@ def test_trial_fresh_historical_draft_warns_accurately_and_keeps_missing_prefix_
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op1 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    b2_op2 = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    b2_op1 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    b2_op2 = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,

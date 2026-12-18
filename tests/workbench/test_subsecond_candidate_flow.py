@@ -3,6 +3,7 @@
 import json
 from datetime import datetime
 
+from core.models.duration import HOUR_US
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
@@ -19,12 +20,12 @@ from tests.workbench.run_decision_support import FIRST_READ
 def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_case):
     case = candidate_case
     case.conn.execute("UPDATE Batches SET part_name='Original part'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.001")
-    case.operation(seq=2, unit_hours=0)
-    case.operation(seq=3, unit_hours=0.001)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=3600000")
+    case.operation(seq=2, unit_us=0)
+    case.operation(seq=3, unit_us=HOUR_US // 1000)
     case.conn.execute(
-        "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-        "VALUES ('2026-09-09','workday',1,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
+        "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+        "VALUES ('2026-09-09','workday',10000,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
     )
     case.conn.commit()
     run_ref, refs = compute(case)
@@ -73,7 +74,8 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
                 assert datetime.fromisoformat(stored[row["op_id"]][field]) == datetime.fromisoformat(row[field])
         reader = WorkbenchPlanQueryService(reopened)
         with reader.read_snapshot() as context:
-            public, _ = reader.workspace(context, PlanReadScope(plan["plan_ref"]))
+            loaded = reader.workspace(context, PlanReadScope(plan["plan_ref"]))
+        public = loaded.project()
         assert sorted((row["start"], row["end"]) for row in public["tasks"]) == sorted(
             (row["start_time"], row["end_time"]) for row in expected)
         assert reopened.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

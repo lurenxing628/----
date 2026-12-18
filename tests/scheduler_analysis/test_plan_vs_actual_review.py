@@ -546,8 +546,8 @@ def test_unassigned_resource_never_collides_with_literal_none_resource_id_and_ex
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10), ('B3','P1',10)")
     unassigned_op_id = case.op("OP-UNASSIGNED", batch="B2", seq=1)
     ext_op_id = case.conn.execute(
-        """INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_hours,unit_hours,ext_days)
-           VALUES ('OP-EXT','B3',1,'电镀','external',NULL,NULL,2)"""
+        """INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_us,unit_us,ext_us)
+           VALUES ('OP-EXT','B3',1,'电镀','external',NULL,NULL,172800000000)"""
     ).lastrowid
     publish_official_plan(
         case.conn,
@@ -696,14 +696,14 @@ def test_external_operations_carry_frozen_supplier_and_not_applicable_resources_
     from web.routes.workbench.reports import register_report_routes
 
     case = ledger_case
-    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','电镀一厂',2)")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','电镀一厂',172800000000)")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
     # OP-EXT-N 是历史已发布版本或排程表结构允许的空供方外协行（``Schedule.supplier_label IS NULL``），
     # 出口按契约写“未指定外协供应商”。
     supplied, unsupplied = (
         case.conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,supplier_id,ext_days)"
-            " VALUES (?,'B2',?,'电镀','external',?,2)",
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,supplier_id,ext_us)"
+            " VALUES (?,'B2',?,'电镀','external',?,172800000000)",
             (code, seq, supplier),
         ).lastrowid
         for code, seq, supplier in (("OP-EXT-S", 1, "S1"), ("OP-EXT-N", 2, None))
@@ -808,8 +808,8 @@ def test_padded_operation_name_preserved_in_review_screen_and_xlsx_export(ledger
 
     case = ledger_case
     pad_op_id = case.conn.execute(
-        """INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)
-           VALUES ('OP-PAD','B1',2,'T1',' A ','internal',0.5,0.25)"""
+        """INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us)
+           VALUES ('OP-PAD','B1',2,'T1',' A ','internal',1800000000,900000000)"""
     ).lastrowid
     publish_official_plan(
         case.conn,

@@ -1,24 +1,29 @@
 """Batch 5 Wave 0 exec regressions: WIP continuation, pause release, slot effort, retention source, calibration exclusion."""
 
+import json
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
 
+import pytest
+
+from core.models.duration import HOUR_US
 from core.models.enums import RetentionReason, ScheduleBasisKind
+from core.models.schedule_arrangement import ValidatedScheduleRow
 from core.models.workbench_calibration import CalibrationQuery
-from core.services.scheduler.run.schedule_graph_report import prepare_schedule_graph_for_dispatch
+from core.models.workbench_run_adoption import CandidateAdoptionBlocked
 from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.retention import RetentionSource, retention_reason
-from core.services.workbench.run.candidate_adoption_constraints import evaluate_schedule_constraints
-from core.services.workbench.run.input import prepare_solver_input
-from core.services.workbench.run.input_runtime import prepare_solver_resources
+from core.services.workbench.run.candidate_adoption_constraints import validate_adoption_constraints
+from core.services.workbench.run.input_effort import prepare_result_efforts, slot_standard_us
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.schedule_row_constraints import calendar_duration_verdict
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import us_to_iso
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import NOW
-from tests.workbench.run_candidate_adoption_support import INTENT, preview
+from tests.workbench.run_candidate_adoption_support import INTENT, adopt_public, preview
 from tests.workbench.run_candidate_adoption_support import service as adoption_service
 from tests.workbench.run_candidate_support import candidate_case as candidate_fixture  # noqa: F401
 from tests.workbench.run_candidate_support import compute
@@ -80,7 +85,7 @@ def _accept_and_compute(case, settings, *, now: datetime, key: str):
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
     assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
     accepted = svc.accept(input_ref, prev["write_context"]["write_token"], key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result is not None and result["state"] == "complete" and result["candidates"], result
@@ -95,14 +100,14 @@ def test_wip_continuation_seeds_history_and_tail_frees_lunch_gap_and_advances_su
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Operator 2')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.01)
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_us=36_000_000)
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=3_600_000_000)
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"))
@@ -179,7 +184,7 @@ def test_wip_continuation_handover_uses_last_segment_resources_and_future_start_
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Cover Operator')")
     # O2 has skill T1 (temporary cover) but NO OperatorMachine authorization on M2 (T1-9)!
     case.conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id,skill_level) VALUES ('O2','T1','normal')")
-    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_hours=0.2)
+    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_us=720_000_000)
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"))
@@ -234,6 +239,70 @@ def test_wip_continuation_handover_uses_last_segment_resources_and_future_start_
     assert us_to_iso(rows[op2]["start_us"]) >= "2026-09-16T08:00:00"
 
 
+def _adopted_effort_items(conn, version: int):
+    """正式版本 ``version`` 落库的实际需求账，按工序主键。"""
+    raw = conn.execute("SELECT operation_effort_json FROM ScheduleHistory WHERE version=?", (version,)).fetchone()[0]
+    return {item["op_id"]: item for item in json.loads(raw)["items"]}
+
+
+def test_wip_continuation_completed_keeps_one_runtime_gap_across_replans_and_trial(candidate_case):
+    """A-01：前道在制续占采用后（续占账项没有本次标准工时，也没有缺项），前道报齐完工、同批后道仍待排；之后连续三次重排
+    采用，前道完工账项沿用上一版的工时分解（标准工时仍未知），缺项恰好一条“未保存实际标准需求分解”，不随版本累加；基于完工后
+    第一版建的试调草稿里，同一道有安排的完工账项同样保留这一条缺项。"""
+    from tests.workbench.trial_support import create
+
+    case = candidate_case
+    case.conn.execute(
+        "UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1",
+        ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
+    )
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=? WHERE id=?", (HOUR_US, case.op_id))
+    successor = case.operation("B1", seq=2, unit_us=HOUR_US)
+    case.conn.commit()
+    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
+    op1_ref = _op_ref(case.conn, case.op_id)
+
+    _, refs = compute(case, settings)
+    v1 = adoption_service(case.conn).adopt(refs[0], preview(case, refs[0]), "gap-idem-adopt-v1-01", INTENT)
+    v1 = v1["data"]["official_plan"]["version"]
+    machine, operator = case.ref("machine", "M1"), case.ref("operator", "O1")
+    case.command("create", case.task(v1, case.op_id), {
+        "actual_start": "2026-09-09T08:00:00", "actual_end": "2026-09-09T09:00:00", "completed_quantity": 1,
+        "effective_processing_hours": 1.0, "actual_machine_ref": machine, "actual_operator_ref": operator,
+    })
+    _set_finish_estimate(case.conn, op1_ref, "2026-09-09T12:00:00", at=datetime(2026, 9, 9, 9, 10), key="gap-idem-eta-0001")
+    at = datetime(2026, 9, 9, 9, 30)
+    _, cand = _accept_and_compute(case, settings, now=at, key="gap-idem-run-wip-01")
+    continuation_version = adopt_public(case, cand, now=at, adopt_key="gap-idem-adopt-wip-01")["version"]
+    continuation = _adopted_effort_items(case.conn, continuation_version)[case.op_id]
+    assert (continuation["requirement_role"], continuation["setup_state"]) == ("retained", "retained_in_execution")
+    assert continuation["required_standard_us"] is None and continuation["data_gaps"] == []
+
+    case.command("create", case.task(continuation_version, case.op_id), {
+        "actual_start": "2026-09-09T09:00:00", "actual_end": "2026-09-09T11:00:00", "completed_quantity": 2,
+        "effective_processing_hours": 2.0, "actual_machine_ref": machine, "actual_operator_ref": operator,
+    })
+    at = datetime(2026, 9, 9, 11, 30)
+    completed_versions = []
+    for index in range(3):
+        _, cand = _accept_and_compute(case, settings, now=at, key=f"gap-idem-run-done-{index}")
+        completed_versions.append(adopt_public(case, cand, now=at, adopt_key=f"gap-idem-adopt-done-{index}")["version"])
+    assert len(set(completed_versions)) == 3
+    for version in completed_versions:
+        items = _adopted_effort_items(case.conn, version)
+        assert set(items) == {case.op_id, successor}, (version, items)
+        done = items[case.op_id]
+        assert (done["requirement_role"], done["setup_state"]) == ("completed", "already_completed"), (version, done)
+        assert done["required_standard_us"] is None, (version, done)
+        assert [gap["code"] for gap in done["data_gaps"]] == ["runtime_requirement_missing"], (version, done)
+
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(completed_versions[0])}}, key="gap-idem-trial-01")
+    assert any(task["operation_ref"] == op1_ref for task in draft["tasks"]), draft["tasks"]
+    trial_done = next(item for item in draft["operation_effort"]["items"] if item["operation_ref"] == op1_ref)
+    assert trial_done["requirement_role"] == "completed" and trial_done["required_standard_hours"] is None
+    assert [gap["code"] for gap in trial_done["data_gaps"]] == ["runtime_requirement_missing"], trial_done
+
+
 def test_paused_operation_uses_22h_remaining_effort_in_slot_graph_and_validation(candidate_case):
     """T1-1/T1-2: 100 件完成 60 件后暂停（setup=2h, unit=0.5h）-> 排槽、图输入、工时账、校验均为 22 小时且不早于释放时刻。"""
     case = candidate_case
@@ -242,7 +311,7 @@ def test_paused_operation_uses_22h_remaining_effort_in_slot_graph_and_validation
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-25"))
@@ -274,22 +343,41 @@ def test_paused_operation_uses_22h_remaining_effort_in_slot_graph_and_validation
     assert op_row["execution_release_at"] == "2026-09-09T14:00:00"
     assert op_row["slot_quantity"] == 40
 
-    # Check business preparation, solver effort ledger, graph duration, and publication validation
+    # 业务准备的硬底工时账按剩余 40 件构造排槽需求。
     business = prepare_run_input(
         case.conn, settings, case.projections("B1", start_date="2026-09-09"), evaluated_at=now
     )
-    effort = next(item for item in business.operation_efforts if item.op_id == case.op_id)
+    effort = next(item for item in prepare_result_efforts(business, fill_sets=()).base if item.op_id == case.op_id)
     assert effort.target_quantity == 100
     assert effort.remaining_quantity == 40
     assert effort.slot_quantity == 40
-    assert effort.required_standard_hours == 22.0
+    assert effort.required_standard_us == 79_200_000_000
 
-    solver_input = prepare_solver_input(business)
-    assert solver_input.required_hours_by_op_id[case.op_id] == 22.0
-    resources = prepare_solver_resources(business, solver_input)
-    graph_prep = prepare_schedule_graph_for_dispatch(solver_input, resource_pool=resources.resource_pool)
-    assert graph_prep.graph_analysis_public is not None
-    assert graph_prep.graph_analysis_public["critical_path_minutes"] == 22 * 60
+    # 求解请求的待排工时与采用复核的时长推算共用同一份排槽标准工时（按剩余 40 件）。
+    paused_op = next(op for op in business.operations if op.id == case.op_id)
+    assert slot_standard_us(
+        paused_op, business.batches[paused_op.batch_id], business.execution_guard.execution_facts
+    ) == 79_200_000_000
+
+    # 采用复核按本序剩余 22h 从开工推算：09-11 16:00 完工成立，再多排一天就是时长对不上。复核读的是这份业务准备所在的
+    # 库状态，在排产受理落库之前做。
+    scheduled = ValidatedScheduleRow(
+        op_id=case.op_id,
+        machine_id="M1",
+        operator_id="O1",
+        start_time=datetime(2026, 9, 9, 14, 0),
+        end_time=datetime(2026, 9, 11, 16, 0),
+        source="internal",
+    )
+    payload = validate_adoption_constraints(business, [scheduled])
+    assert payload.scheduled_op_ids == {case.op_id}
+    with pytest.raises(CandidateAdoptionBlocked) as caught:
+        validate_adoption_constraints(business, [replace(scheduled, end_time=datetime(2026, 9, 12, 16, 0))])
+    assert caught.value.code == "candidate_calendar_duration_conflict"
+    # 开工早于暂停后的最早可重排时刻（14:00）先于时长复核拦下。
+    with pytest.raises(CandidateAdoptionBlocked) as early:
+        validate_adoption_constraints(business, [replace(scheduled, start_time=datetime(2026, 9, 9, 13, 0))])
+    assert early.value.code == "candidate_before_execution_release"
 
     # Real worker compute + candidate verification
     _, cand_ref = _accept_and_compute(case, settings, now=now, key="pause-22h-run-key-0001")
@@ -305,35 +393,6 @@ def test_paused_operation_uses_22h_remaining_effort_in_slot_graph_and_validation
     assert us_to_iso(row["start_us"]) == "2026-09-09T14:00:00"
     assert us_to_iso(row["end_us"]) == "2026-09-11T16:00:00"
 
-    # calendar_duration_verdict accepts 22h and rejects 52h
-    from core.algorithm_contracts.types import ScheduleResult
-
-    scheduled = ScheduleResult(
-        op_id=case.op_id,
-        op_code="OP-1",
-        batch_id="B1",
-        seq=1,
-        machine_id="M1",
-        operator_id="O1",
-        start_time=datetime(2026, 9, 9, 14, 0),
-        end_time=datetime(2026, 9, 11, 16, 0),
-    )
-    algo = next(item for item in business.algo_ops if item.id == case.op_id)
-    assert (
-        calendar_duration_verdict(
-            resources.calendar_engine, scheduled, algo, business.batches["B1"], (), total_hours_base=22.0
-        )
-        is None
-    )
-    assert (
-        calendar_duration_verdict(
-            resources.calendar_engine, scheduled, algo, business.batches["B1"], (), total_hours_base=52.0
-        )
-        == "calendar_duration_conflict"
-    )
-    outcome = evaluate_schedule_constraints(business, resources.calendar_engine, [scheduled], purpose="adoption")
-    assert outcome.issues == (), outcome.issues
-
 
 def test_paused_open_segment_truncates_at_paused_at_and_blocks_other_jobs(candidate_case):
     """T1-1/T1-2: 10:00 开工未结束，12:00 暂停让机 -> 10:00-12:00 历史占用保住，他单不得重叠 10:00-12:00。"""
@@ -343,9 +402,9 @@ def test_paused_open_segment_truncates_at_paused_at_and_blocks_other_jobs(candid
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=3.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=10_800_000_000)
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"))
@@ -489,12 +548,12 @@ def test_invalid_open_segments_and_external_in_progress_block_replan(candidate_c
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T-EXT')")
     case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P-EXT','External Part')")
     case.conn.execute(
-        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-        "VALUES ('G-EXT','P-EXT',1,1,'separate',2,'S1')"
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('G-EXT','P-EXT',1,1,'separate',172800000000,'S1')"
     )
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-        "VALUES ('P-EXT',1,'T-EXT','Heat Treat','external','S1',2,'G-EXT')"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+        "VALUES ('P-EXT',1,'T-EXT','Heat Treat','external','S1',172800000000,'G-EXT')"
     )
     case.batch("B2", part_no="P-EXT", quantity=10)
     ext_op = case.operation(
@@ -506,9 +565,9 @@ def test_invalid_open_segments_and_external_in_progress_block_replan(candidate_c
         machine_id=None,
         operator_id=None,
         supplier_id="S1",
-        setup_hours=None,
-        unit_hours=None,
-        ext_days=2,
+        setup_us=None,
+        unit_us=None,
+        ext_us=172_800_000_000,
     )
     case.conn.commit()
     _, refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"))
@@ -681,7 +740,7 @@ def test_preflight_blocks_continuation_tail_downtime_dual_continuation_and_pinne
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
     case.batch("B2", quantity=10)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=0.25)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=900_000_000)
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"))
@@ -774,7 +833,7 @@ def test_preflight_blocks_continuation_tail_downtime_dual_continuation_and_pinne
 
 
 def test_a2_unproven_outside_resource_blocks_protected_continuation_at_preflight_and_adoption(candidate_case):
-    """A2-①：范围外非点事件零时长报工污染 M1/O1 时，protected 续占在预检与约束复核（evaluate_draft_schedule_constraints）
+    """A2-①：范围外非点事件零时长报工污染 M1/O1 时，protected 续占在预检与试调核对（``TrialValidator``）
     均报 execution_resource_interval_unknown；M2/O2 无关工序与 M1/O1 已完工历史继续豁免。"""
     from contextlib import nullcontext
 
@@ -796,12 +855,12 @@ def test_a2_unproven_outside_resource_blocks_protected_continuation_at_preflight
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
     case.batch("B2", quantity=10)
-    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", unit_hours=0.25)
+    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", unit_us=900_000_000)
     case.batch("B3", quantity=3)
-    b3_op = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_hours=0.25)
+    b3_op = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_us=900_000_000)
     case.batch("B4", quantity=3)
-    b4_op1 = case.operation("B4", seq=1, machine_id="M1", operator_id="O1", unit_hours=0.25)
-    case.operation("B4", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.25)
+    b4_op1 = case.operation("B4", seq=1, machine_id="M1", operator_id="O1", unit_us=900_000_000)
+    case.operation("B4", seq=2, machine_id="M2", operator_id="O2", unit_us=900_000_000)
     case.conn.commit()
 
     # v1 含 B1/B2/B3/B4；B3 在 2026-09-09T09:00 登记起止同刻的非点事件完工报工后整批结案，留在 09-10 正式版 v2 范围外。
@@ -822,7 +881,7 @@ def test_a2_unproven_outside_resource_blocks_protected_continuation_at_preflight
     rsvc_v2 = run_service(case.conn, clock=lambda: t_v2)
     v2_prev = rsvc_v2.preview(admit_preflight_input_token(v2_in), now=t_v2)
     v2_acc = rsvc_v2.accept(v2_in, v2_prev["write_context"]["write_token"], "a2-unproven-run-v2-0001")
-    v2_comp = WorkbenchRunWorker(case.conn, clock=lambda: t_v2).execute(v2_acc["run_ref"], admit_claim=nullcontext(True))
+    v2_comp = WorkbenchRunWorker(case.conn, clock=lambda: t_v2, solve_host=SHARED_SOLVE_HOST).execute(v2_acc["run_ref"], admit_claim=nullcontext(True))
     assert v2_comp is not None and v2_comp["state"] == "complete", v2_comp
     v2_cand = v2_comp["candidates"][0]["candidate_ref"]
     v2 = adoption_service(case.conn, clock=lambda: t_v2).adopt(
@@ -888,7 +947,7 @@ def test_a2_preflight_and_runtime_block_fixed_predecessor_continuation_vs_starte
         """
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.25)
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_us=900_000_000)
     case.conn.commit()
 
     _, refs = compute(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"))

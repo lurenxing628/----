@@ -1,6 +1,7 @@
 """CD-only real temporary SQLite, calendar, ledger, engine and API fixtures."""
 
 import logging
+import re
 import sqlite3
 from contextlib import nullcontext
 from datetime import date, datetime
@@ -13,24 +14,30 @@ from core.infrastructure.database import ensure_schema
 from core.infrastructure.transaction import TransactionManager
 from core.infrastructure.workbench_trial_schema import TRIAL_TABLES
 from core.models.content import same
-from core.models.schedule_config_runtime_fields import default_snapshot_values
+from core.models.duration import HOUR_US
 from core.models.workbench_process_commands import normalize_process_input
 from core.services.process.workflow_settlement import settle_part_workflows
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.batch.service import WorkbenchBatchService
+from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.commands import WorkbenchCommandService
+from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.system_journal import system_journal_directory
+from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario_for_store
 from core.services.workbench.process.mutations import WorkbenchProcessMutationService
 from core.services.workbench.process.queries import WorkbenchProcessQueryService
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.facts import trial_source_state
+from core.services.workbench.trial.scenario_view import scenario_view as project_scenario
 from core.services.workbench.trial.service import WorkbenchTrialService
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
+from tests._support.runtime_config_defaults import default_snapshot_values
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.process_commands_support import hours_input, op_ref
 from tests.workbench.process_query_support import ref_for
@@ -56,17 +63,29 @@ def service(conn):
 
 def draft_view(trial, draft_ref):
     """One draft read by the trial service ``trial`` as the draft route makes it: in one read transaction the draft
-    header, the trial source state, then the projection."""
-    with candidate_read_snapshot(trial.conn):
-        header = trial.require_draft_header(draft_ref)
-        return trial.get(draft_ref, header=header, source_state=trial_source_state(trial.conn))
+    header, the trial source state and the draft's facts, then the projection after that transaction ends, read and
+    projected once more when its late read finds the database moved (``run_with_stamp_retry``)."""
+
+    def read_once():
+        with candidate_read_snapshot(trial.conn):
+            header = trial.require_draft_header(draft_ref)
+            loaded = trial.load_draft(draft_ref, header=header, source_state=trial_source_state(trial.conn))
+        return trial.draft(loaded)
+
+    return run_with_stamp_retry(read_once)
 
 
 def scenario_view(trial, scenario_ref):
     """One saved scenario read by the trial service ``trial`` as the scenario route makes it: in one read transaction
-    the scalar header, then the scenario projection."""
-    with candidate_read_snapshot(trial.conn):
-        return trial.scenario(header=trial.require_scenario_scalar_header(scenario_ref))
+    the scalar header and the scenario, then the projection after that transaction ends, read and projected once more
+    when a late read finds the database moved (``run_with_stamp_retry``)."""
+
+    def read_once():
+        with candidate_read_snapshot(trial.conn):
+            loaded = trial.load_scenario(header=trial.require_scenario_scalar_header(scenario_ref))
+        return project_scenario(loaded)
+
+    return run_with_stamp_retry(read_once)
 
 
 def written_draft(trial, outcome):
@@ -90,6 +109,21 @@ def read_scenario(conn, scenario_ref):
     return scenario_view(service(conn), scenario_ref)
 
 
+def load_verified_scenario(conn, scenario_ref):
+    """The saved scenario ``scenario_ref`` as the decision history reads it (``load_verified_scenario_for_store``), on
+    ``conn`` with a store of its own."""
+    return load_verified_scenario_for_store(CandidateStore(conn), scenario_ref)
+
+
+def whole_column_reads(statements, column):
+    """读试调草稿或方案表、却把 ``column`` 整列选回或 ``SELECT *`` 的 SELECT；只在 SQL 里定点取值、丈量字节的不算。"""
+    in_sql = re.compile(rf"\b(?:json_extract|json_valid|octet_length|length)\((?:cast\()?{column}\b")
+    whole = re.compile(rf'\b{column}\b|(?:\bselect|,)\s*(?:(?:"\w+"|\w+)\.)?\*')
+    texts = ((sql, in_sql.sub("", " ".join(sql.lower().split()))) for sql in statements)
+    return [sql for sql, text in texts
+            if text.startswith(("select", "with")) and re.search(r"\bworkbenchtrial(?:drafts|scenarios)\b", text) and whole.search(text)]
+
+
 @pytest.fixture
 def trial_case(tmp_path):
     path = tmp_path / "trial.sqlite"
@@ -110,8 +144,8 @@ def trial_case(tmp_path):
     case = JobCase(conn)
     case.path = path
     case.batch("B1")
-    case.op_id = case.operation(setup_hours=0, unit_hours=1)
-    case.config(algo_mode="greedy", time_budget_seconds=60, freeze_window_enabled="no")
+    case.op_id = case.operation(setup_us=0, unit_us=HOUR_US)
+    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
     case.app = Flask("trial-tests")
     install_wall_clock(case.app, datetime.now)
     case.app.config["DATABASE_PATH"] = str(path)
@@ -128,7 +162,7 @@ def official(case, *, ids=None, start="2026-09-09T08:00:00", end="2026-09-09T11:
 
 def candidate(case):
     accepted = case.accept()
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "complete", result
     return {"base": {"candidate_ref": result["candidates"][0]["candidate_ref"]}}
 
@@ -170,6 +204,16 @@ def task_by_op(data, op_ref: str):
     return next(task for task in data["tasks"] if task["operation_ref"] == op_ref)
 
 
+def change_summary(data):
+    """各批次（每批一道工序）任务的 ``(changed, change_kind, machine_change_pending)``、批次影响行的
+    ``(op_changed, machine_change_count)`` 与对比汇总的 ``(changed_operations, moved_operations)``。"""
+    return (
+        {task["batch_id"]: (task["changed"], task["change_kind"], task["machine_change_pending"]) for task in data["tasks"]},
+        {row["batch_id"]: (row["op_changed"], row["machine_change_count"]) for row in data["impacts"]},
+        (data["comparison"]["changed_operations"], data["comparison"]["moved_operations"]),
+    )
+
+
 def move(case, draft, op_ref: str, *, machine, operator, start: str, key: str):
     """Change the draft task of ``op_ref`` (found by its operation, not its row position) and return the draft read
     again."""
@@ -191,7 +235,7 @@ def run_and_adopt(case, key: str, *batch_ids: str, start_date: str, evaluated_at
     """Run the batches through the real worker and adopt the first candidate as the next official plan."""
     settings = case.settings(*batch_ids, start_date=start_date, end_date="2026-09-20")
     accepted = case.accept(key=f"derive-run-{key}-0001", settings=settings)
-    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     cand_ref = run["candidates"][0]["candidate_ref"]
     adopter = WorkbenchRunCandidateAdoptionService(

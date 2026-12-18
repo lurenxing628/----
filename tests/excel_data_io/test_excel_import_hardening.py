@@ -83,8 +83,9 @@ def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncatin
         "summed_load_hours": 8.0,
         "overlap_hours": 0.0,
         "outside_calendar_hours": 0.0,
+        "utilization_percent": 100.0,
         "metric_version": "v1",
-        "reason": None,
+        "availability_note": "",
     }
     downtime_machine = {
         "machine_id": "M1",

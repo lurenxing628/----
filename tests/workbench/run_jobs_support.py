@@ -1,20 +1,24 @@
 """AV-owned, temporary file SQLite fixtures with actual AJ and AS inputs."""
 
+from contextlib import nullcontext
 from datetime import date, datetime
 
 import pytest
 from flask import Flask, g
 
-from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.services.workbench.facts.system_journal import system_journal_directory
 from core.services.workbench.run.jobs import WorkbenchRunService
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.runtime_config_defaults import default_snapshot_values
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.run_compute_support import RunCase
 from web.routes.workbench.preflight import (
     admit_preflight_input_token,
-    evaluate_preflight_input_prepared,
+    evaluate_preflight_input,
     issue_preflight_input_token,
+    load_preflight_input,
 )
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 from web.runtime_host import install_wall_clock
@@ -29,10 +33,27 @@ RUN_NOW = datetime(2026, 9, 10, 12)
 
 
 def service(conn, enabled=True, *, clock=lambda: RUN_NOW):
-    return WorkbenchRunService(conn, integration_enabled=enabled, input_resolver=evaluate_preflight_input_prepared,
-        input_admitter=admit_preflight_input_token,
+    return WorkbenchRunService(conn, integration_enabled=enabled, input_loader=load_preflight_input,
+        input_resolver=evaluate_preflight_input, input_admitter=admit_preflight_input_token,
         context_factory=issue_write_context, context_admitter=admit_write_context,
         clock=clock)
+
+
+def run_public(case, settings, *, now: datetime, run_key: str, allow_partial: bool = False):
+    """``settings`` through the public chain at ``now``: preflight, input token, run preview and acceptance, then the
+    real worker; returns the run and its first candidate."""
+    prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
+    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    input_ref = issue_preflight_input_token(prepared)[0]
+    svc = service(case.conn, clock=lambda: now)
+    prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
+    assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
+    accepted = svc.accept(input_ref, prev["write_context"]["write_token"], run_key)
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True))
+    allowed = ("complete", "partial") if allow_partial else ("complete",)
+    assert result is not None and result["state"] in allowed and result["candidates"], result
+    return accepted["run_ref"], result["candidates"][0]["candidate_ref"]
 
 
 class JobCase(RunCase):
@@ -58,7 +79,6 @@ def job_case(schema_conn, tmp_path):
     path = tmp_path / "run-jobs.sqlite"
     conn = connection(path)
     schema_conn.backup(conn)
-    conn.execute("PRAGMA journal_mode=WAL")
     # Existing candidate and retained-plan fixtures use an explicit 08:00-16:00 shift.
     conn.execute("INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
                  ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
@@ -74,7 +94,7 @@ def job_case(schema_conn, tmp_path):
     case.path = path
     case.batch("B1")
     case.op_id = case.operation()
-    case.config(algo_mode="greedy", time_budget_seconds=60, freeze_window_enabled="no")
+    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
     case.app = Flask(__name__)
     install_wall_clock(case.app, datetime.now)
     case.app.extensions["aps.ensure_request_db"] = lambda: g.db

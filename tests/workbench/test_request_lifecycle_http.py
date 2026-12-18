@@ -41,7 +41,7 @@ def test_http_transaction_and_close_finish_before_lock_release(request_case, tmp
                 drain = pool.submit(shutdown)
                 assert not done.wait(0.1)
                 assert lock.read_bytes() == original and Path(payload["path"]).exists()
-                opened, statements = len(case.opened), len(case.statements)
+                opened = len(case.opened)
                 for path in PATHS:
                     status, response = http_json(port, path)
                     assert status == 503
@@ -53,7 +53,7 @@ def test_http_transaction_and_close_finish_before_lock_release(request_case, tmp
                         assert "没有执行" in response["error"]["message"]
                     else:
                         assert "没有执行" in response.decode("utf-8")
-                assert (len(case.opened), len(case.statements)) == (opened, statements)
+                assert len(case.opened) == opened
                 case.release.set()
                 assert case.close_entered.wait(10)
                 assert not done.wait(0.1) and lock.read_bytes() == original

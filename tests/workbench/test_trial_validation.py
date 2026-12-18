@@ -1,34 +1,26 @@
 """Real calendar, qualification, execution ledger and editable business conflicts."""
 
 from contextlib import nullcontext
-from dataclasses import replace
 from datetime import date, datetime
-from types import SimpleNamespace
-from typing import Optional
 
 import pytest
 from flask import Blueprint, Flask, g
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_execution import ProductionReport
-from core.models.workbench_preflight import HoldWindowSpec, RunDates
-from core.services.execution.projection import project_execution
+from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.personnel.operator_qualification import OperatorQualificationError, OperatorQualificationService
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.facts.run_input_codec import restore_execution_projection
-from core.services.workbench.facts.trial_source_official import OfficialTrialSource, PublishedVersion
 from core.services.workbench.run import schedule_occupancy_constraints
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.schedule_occupancy_constraints import collect_occupancy_issues
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial.constraints import admitted_spans, build_trial_intervals
-from core.services.workbench.trial.occupancy import reported_projection
 from core.services.workbench.trial.protection import TrialProtection
 from core.shared.local_datetime import datetime_to_us
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.decision_history_support import api as history_api
 from tests.workbench.decision_history_support import read as history_read
@@ -40,10 +32,14 @@ from tests.workbench.run_compute_support import compute_run, prepare_run_input
 from tests.workbench.trial_adoption_support import INTENT
 from tests.workbench.trial_adoption_support import service as adoption_service
 from tests.workbench.trial_support import (
+    BASE,
+    api,
     candidate,
     change,
+    change_summary,
     changed,
     create,
+    move,
     official,
     read_draft,
     read_scenario,
@@ -89,7 +85,7 @@ def test_captured_qualifications_match_live_rules_across_work_types_without_sql(
     case = trial_case
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
-    other = case.operation(seq=2, op_type_id="T2", op_type_name="Milling", unit_hours=1)
+    other = case.operation(seq=2, op_type_id="T2", op_type_name="Milling", unit_us=HOUR_US)
     case.plan(1, [case.op_id, other], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
     update_schedule_rows(
         case.conn, 1, where="op_id = ?", params=(other,), start_time="2026-09-09T11:00:00", end_time="2026-09-09T14:00:00"
@@ -142,7 +138,7 @@ def test_stored_retention_reason_does_not_block_trial_changes(trial_case):
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -204,13 +200,13 @@ def _merged_external_members(case):
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-                      "VALUES ('G','P1',2,3,'merged',1,'S1')")
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+                      "VALUES ('G','P1',2,3,'merged',86400000000,'S1')")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     for seq in (2, 3):
         case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-                          "ext_group_id,setup_hours,unit_hours) "
+                          "ext_group_id,setup_us,unit_us) "
                           "VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,))
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
@@ -249,11 +245,11 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
     ).data
     assert checked['blockers'] == []
     prepared = prepare_run_input(case.conn, settings, case.projections('B2'))
-    assert prepared.normalized_batch_ids == ['B2'] and not prepared.execution_guard.execution_completed_op_ids
+    assert set(prepared.batches) == {'B2'} and not prepared.execution_guard.execution_completed_op_ids
     assert compute_run(case.conn, settings, case.projections('B2')).state == 'complete'
     retained = {table: list(case.conn.execute('SELECT * FROM ' + table)) for table in
                 ('WorkbenchProductionReports', 'WorkbenchProductionReportRevisions')}
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key='merged-role-candidate-run-01', settings=case.settings('B1', 'B2'))['run_ref'],
         admit_claim=nullcontext(True))
     assert run['state'] == 'complete', run
@@ -294,11 +290,13 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
     ref = case.conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1",
                             (str(members[1]),)).fetchone()[0]
     with case.ledger.read_snapshot() as scope:
-        projection = case.ledger.project_operation_map(scope, [ref]).by_ref[ref]
+        loaded = case.ledger.load(scope, [ref], include_history=False)
+    projection = project_loaded_fact_map(loaded).by_ref[ref]
     assert projection.execution_state == 'unreported' and projection.confirmed_finish is None
     assert projection.known_completed_quantity == 0
     refreshed = prepare_run_input(case.conn, case.settings('B1', 'B2'), case.projections())
-    assert members[1] in refreshed.seeds.frozen_op_ids
+    assert members[1] in {seed['op_id'] for seed in refreshed.seeds.seed_results}
+    assert members[1] not in {op.id for op in refreshed.seeds.to_schedule}
     assert (
         members[0] in refreshed.execution_guard.execution_completed_op_ids
         and case.op_id in refreshed.execution_guard.execution_completed_op_ids
@@ -309,186 +307,114 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
         assert list(case.conn.execute('SELECT * FROM ' + table)) == old
 
 
-def _report(
-    start,
-    end,
-    hours,
-    quantity=1,
-    machine: Optional[str] = "MR1",
-    operator: Optional[str] = "OR1",
-    ref="rep-1",
-):
-    return ProductionReport(
-        ref, "R-" + ref, "op-ref", "task-ref", "plan-ref", "internal", start, end, quantity, hours, machine, operator,
-        "", "2026-09-09T10:00:00", "rev-" + ref, False,
+_OCCUPANCY_CODES = frozenset({
+    "machine_overlap", "operator_overlap", "execution_resource_overlap", "execution_resource_release_unknown",
+    "execution_resource_interval_unknown", "execution_resource_unknown",
+})
+
+
+def _occupancy_issues(data):
+    return sorted(
+        (item["code"], item.get("task_ref"), item.get("related_task_ref"))
+        for item in data["validation"]["issues"] if item["code"] in _OCCUPANCY_CODES
     )
 
 
-def _execution(reports=(), *, op_ref="op-ref", target_quantity=3):
-    items = [
-        replace(r, operation_ref=op_ref, report_ref=f"rep-{i}", report_no=f"R-rep-{i}", revision_ref=f"rev-{i}")
-        for i, r in enumerate(reports, 1)
-    ]
-    return project_execution(
-        {"operation_ref": op_ref, "identity_active": 1, "source": "internal", "piece_id": None, "batch_quantity": target_quantity},
-        items,
-        current_task_ref=None,
-        comparison_task_ref=None,
-        plan_identity=None,
-        open_pause=None,
-        finish_estimate=None,
-        has_effective_pause=False,
-    ).to_dict()
-
-
-def _trial_row(name, op_id, window, execution, *, original_window=None):
-    orig = original_window or window
-    arrangement = {"start": orig[0], "end": orig[1], "machine_ref": "MR1", "operator_ref": "OR1",
-                   "machine_id": "M1", "operator_id": "O1"}
-    current = {"start": window[0], "end": window[1], "machine_ref": "MR1", "operator_ref": "OR1",
-               "machine_id": "M1", "operator_id": "O1"}
-    return {"row_ref": "row-" + name, "source_row_ref": "src-" + name, "operation_ref": "op-" + name,
-            "task_ref": "task-" + name, "current": current,
-            "original": {"operation": {"source": "internal", "id": op_id}, "arrangement": arrangement,
-                         "execution": execution, "source_basis_kind": "planned", "source_retention_reason": "none"}}
-
-
-def _live_issues(rows, others=(), schedule=(), *, live_executions=None):
-    """一次现场资源核验：每道工序都有在用来源编号，当前正式计划的安排都在 M1/O1，报工资源经现场永久编号换回业务编号。"""
-    operations = [(row["operation_ref"], row["original"]["operation"]["id"], 1, row["original"]["execution"])
-                  for row in rows]
-    operations.extend(others)
-    chassis_rows = {
-        op_id: {
-            "op_id": op_id,
-            "start_us": datetime_to_us(datetime.fromisoformat(start)),
-            "end_us": datetime_to_us(datetime.fromisoformat(end)),
-            "is_point_event": 1 if start == end else 0,
-            "machine_id": "M1",
-            "operator_id": "O1",
-            "retention_reason": "none",
-        }
-        for op_id, start, end in schedule
-    }
-    admission_executions = {ref: execution for ref, _, _, execution in operations}
-    executions = {**admission_executions, **(live_executions or {})}
-    live = {"execution": executions,
-            "execution_reported": {
-                ref: reported_projection(restore_execution_projection(ex), ex) for ref, ex in executions.items()
-            },
-            "chassis_execution_facts": {}, "continuation_tails": {},
-            "baseline": {"plan_ref": None},
-            "execution_operations": {
-                ref: {"operation_ref": ref, "identity_active": 1, "id": op_id,
-                      "source": "internal", "setup_hours": 0, "unit_hours": unit_hours}
-                for ref, op_id, unit_hours, _ in operations
-            },
-            "origin": SimpleNamespace(
-                unarranged={},
-                released_deferred_refs=frozenset(),
-                source=OfficialTrialSource({}, RunDates(datetime(2026, 9, 9), date(2026, 9, 9)), HoldWindowSpec.default(),
-                                            PublishedVersion(tuple, dict)),
-                admission_operations={},
-                admission_refs_by_op_id={},
-                admission={"facts": {"tables": {"BatchOperations": [], "WorkbenchPlanSourceRefs": []}},
-                           "execution": admission_executions},
-            ),
-            "preflight_facts": SimpleNamespace(
-                entity_keys_by_ref={("machine", "MR1"): "M1", ("operator", "OR1"): "O1"},
-                operation_refs={op_id: ref for ref, op_id, _, _ in operations})}
-    cutoff = min(
-        datetime.fromisoformat(row["current"]["start"]) for row in rows
-    ).replace(hour=0, minute=0, second=0, microsecond=0)
-    return collect_occupancy_issues(
-        rows,
-        live,
-        active_refs=frozenset(row["operation_ref"] for row in rows),
-        trial_intervals=build_trial_intervals(
-            rows, live["origin"], reported=live["execution_reported"], cycles={}, standing=frozenset(),
-            current_spans=admitted_spans(rows, edited={}), edited={}, continuation_tails={},
-            admitted_paused_ops=frozenset(),
-        ),
-        chassis_rows=chassis_rows,
-        since=cutoff,
-    )
-
-
-def _resource_codes(*, unit_hours, reports, finish="2026-09-09T10:00:00"):
-    done = _execution(reports, op_ref="op-actual")
-    assert done["execution_state"] == "complete" and done["confirmed_finish"] == finish
-    row = _trial_row("trial", 8, ("2026-09-09T09:00:00", "2026-09-09T12:00:00"), _execution(op_ref="op-trial"))
-    return sorted(item["code"] for item in _live_issues(
-        [row], [("op-actual", 7, unit_hours, done)], [(7, "2026-09-09T10:00:00", finish)]))
-
-
-def test_completed_point_work_zero_duration_reports_hold_no_resources():
-    point = "2026-09-09T10:00:00"
-    assert _resource_codes(unit_hours=0, reports=[_report(point, point, 0, quantity=3)]) == []
-    mixed = [_report(point, point, 0, quantity=1), _report(point, "2026-09-09T11:00:00", 1, quantity=2)]
-    assert _resource_codes(unit_hours=0, reports=mixed, finish="2026-09-09T11:00:00") == [
-        "execution_resource_overlap", "machine_overlap", "operator_overlap"]
+@pytest.mark.parametrize(("unit_us", "reports", "expected"), [
+    # 零工时工序的零时长完工报工不占设备人员。
+    (0, [("2026-09-09T10:00:00", "2026-09-09T10:00:00", 0, 3)], []),
+    # 零工时工序另有一段正时长报工：那一段照实占 M1/O1，与试调撞上。
+    (0, [("2026-09-09T10:00:00", "2026-09-09T10:00:00", 0, 1), ("2026-09-09T10:00:00", "2026-09-09T11:00:00", 1, 2)],
+     ["execution_resource_overlap", "machine_overlap", "operator_overlap"]),
     # 正工时工序的零时长报工不是合法点报工，占用区间无法证明。
-    assert _resource_codes(unit_hours=1, reports=[_report(point, point, 0, quantity=3)]) == ["execution_resource_interval_unknown"]
+    (HOUR_US // 3, [("2026-09-09T10:00:00", "2026-09-09T10:00:00", 0, 3)], ["execution_resource_interval_unknown"]),
+])
+def test_completed_outside_work_occupies_only_its_positive_reports(trial_case, unit_us, reports, expected):
+    """B1 试调从只排了它的 v1 发起（09:00–12:00 在 M1/O1）；当前正式计划 v2 在 M1/O1 10:00 还排着范围外的 B2，B2 按
+    ``reports`` 在 M1/O1 报齐 3 件。"""
+    case = trial_case
+    case.batch("B2")
+    outside = case.operation("B2", setup_us=0, unit_us=unit_us)
+    case.plan(1, [case.op_id], start="2026-09-09T09:00:00", end="2026-09-09T12:00:00")
+    publish_official_plan(case.conn, 2, [
+        {"op_id": outside, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T10:00:00" if unit_us == 0 else "2026-09-09T11:00:00"},
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T12:00:00", "end_time": "2026-09-09T15:00:00"},
+    ])
+    case.conn.commit()
+    for index, (start, end, hours, quantity) in enumerate(reports):
+        _created_report(case.command("create", case.task(2, outside), case.values(
+            quantity, actual_start=start, actual_end=end, effective_processing_hours=hours), key=f"outside-report-{index}"))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}})
+    assert sorted(code for code, _task, _related in _occupancy_issues(draft)) == expected, draft["validation"]
 
 
-def test_moved_completed_row_real_production_keeps_trial_actual_overlap():
-    # 建稿时 X、Y 均未报工；X 先从 8–9 点移槽至 13–14 点，建稿后现场经真实有效报工归约完成 3 件（8–9 点）。
-    done = _execution([_report("2026-09-09T08:00:00", "2026-09-09T09:00:00", 1, quantity=3)], op_ref="op-x")
-    assert done["execution_state"] == "complete" and done["known_completed_quantity"] == 3
+def test_moved_row_completed_after_draft_keeps_its_actual_occupancy(trial_case):
+    """建稿时 B1（08:00–11:00 在 M1/O1）与 B2（13:00–14:00 在 M2/O2）都未报工；B1 先移到 13:00 起，之后现场按原时段
+    08:00–11:00 在 M1/O1 报齐 B1。B1 已发生的实绩留在它自己的历史占用上：B2 移进这段报真实生产重叠与对 B1 的人机重叠，
+    紧接着它之后则不冲突。"""
+    case = trial_case
+    case.batch("B2")
+    other = case.operation("B2", unit_us=HOUR_US // 3)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
+        {"op_id": other, "machine_id": "M2", "operator_id": "O2",
+         "start_time": "2026-09-09T13:00:00", "end_time": "2026-09-09T14:00:00"},
+    ])
+    case.conn.commit()
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}})
+    first, second = _task_of(draft, "B1", 1), _task_of(draft, "B2", 1)
+    moved = move(case, draft, first["operation_ref"], machine="M1", operator="O1", start="2026-09-09T13:00:00",
+                 key="moved-completed-b1")
+    _created_report(case.command("create", case.task(1, case.op_id), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=3)))
+    after = move(case, read_draft(case.conn, moved["draft_ref"]), second["operation_ref"], machine="M1", operator="O1",
+                 start="2026-09-09T11:00:00", key="moved-completed-b2-after")
+    assert _occupancy_issues(after) == [], after["validation"]
+    inside = move(case, after, second["operation_ref"], machine="M1", operator="O1", start="2026-09-09T08:30:00",
+                  key="moved-completed-b2-inside")
+    assert _occupancy_issues(inside) == [
+        ("execution_resource_overlap", second["task_ref"], None),
+        ("machine_overlap", second["task_ref"], first["task_ref"]),
+        ("operator_overlap", second["task_ref"], first["task_ref"]),
+    ], inside["validation"]
 
-    def issues(window):
-        moved = _trial_row(
-            "x", 1, ("2026-09-09T13:00:00", "2026-09-09T14:00:00"), _execution(op_ref="op-x"),
-            original_window=("2026-09-09T08:00:00", "2026-09-09T09:00:00"),
-        )
-        rows = [moved, _trial_row("y", 2, window, _execution(op_ref="op-y"))]
-        found = _live_issues(
-            rows,
-            schedule=[(1, "2026-09-09T08:00:00", "2026-09-09T09:00:00"),
-                      (2, "2026-09-09T10:00:00", "2026-09-09T11:00:00")],
-            live_executions={"op-x": done},
-        )
-        return {(item["code"], item["task_ref"], item.get("related_task_ref")) for item in found}
 
-    # X 无完工锚但建稿后现场已报齐 8–9 点，其已发生实绩段保留在自身历史实占上：Y 撞上该时段同时报真实生产重叠与对 task-x 的人机重叠。
-    assert issues(("2026-09-09T08:30:00", "2026-09-09T09:30:00")) == {
-        ("execution_resource_overlap", "task-y", None),
-        ("machine_overlap", "task-y", "task-x"),
-        ("operator_overlap", "task-y", "task-x"),
-    }
-    assert issues(("2026-09-09T10:00:00", "2026-09-09T11:00:00")) == set()
-
-
-def test_too_many_issues_counts_distinct_issues(monkeypatch):
-    # 释放未知与时间无关，每行只计一次：同资源上一道未完工工序的多条报工不再把去重前的条数撑过上限。
-    monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 10)
-    started = _execution(
-        [
-            _report("2026-09-08T08:00:00", "2026-09-08T09:00:00", 1, quantity=1),
-            _report("2026-09-08T09:00:00", "2026-09-08T10:00:00", 1, quantity=1),
-            _report("2026-09-08T10:00:00", "2026-09-08T11:00:00", 1, quantity=1),
-        ],
-        op_ref="op-started",
-        target_quantity=4,
-    )
-    assert started["execution_state"] == "partial"
-    rows = [_trial_row(str(hour), hour, (f"2026-09-09T{hour:02d}:00:00", f"2026-09-09T{hour:02d}:30:00"),
-                       _execution(op_ref=f"op-{hour}")) for hour in range(8, 13)]
-    found = _live_issues(rows, [("op-started", 7, 1, started)], [(7, "2026-09-08T08:00:00", "2026-09-08T09:00:00")])
-    assert [item["code"] for item in found] == ["execution_resource_release_unknown"] * 5
-    assert {item["task_ref"] for item in found} == {row["task_ref"] for row in rows}
-    # 真冲突仍拒绝：3 行在同一设备人员上互相重叠，去重后 6 条超过上限 3。
-    monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 3)
+def test_occupancy_issue_limit_counts_distinct_issues(trial_case, monkeypatch):
+    """范围外 B2 在 M1/O1 报了 3 段、4 件只完成 3 件，释放时间未知：试调 B1 用的设备与人员各核一次，同一行只记一条
+    释放未知，不随报工段数与资源种类加倍；去重后的条数超过上限才整次拒绝，不截断冲突。"""
+    case = trial_case
+    case.batch("B2", quantity=4)
+    started = case.operation("B2", unit_us=HOUR_US // 3)
+    case.plan(1, [case.op_id], start="2026-09-09T10:00:00", end="2026-09-09T13:00:00")
+    publish_official_plan(case.conn, 2, [
+        {"op_id": started, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:20:00"},
+        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T13:00:00"},
+    ])
+    case.conn.commit()
+    for index, (start, end) in enumerate((("08:00", "08:20"), ("08:20", "08:40"), ("08:40", "09:00"))):
+        _created_report(case.command("create", case.task(2, started), case.values(
+            1, actual_start="2026-09-09T" + start + ":00", actual_end="2026-09-09T" + end + ":00",
+            effective_processing_hours=1 / 3), key=f"started-report-{index}"))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}})
+    task = _task_of(draft, "B1", 1)
+    monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 1)
+    assert _occupancy_issues(read_draft(case.conn, draft["draft_ref"])) == [
+        ("execution_resource_release_unknown", task["task_ref"], None)]
+    monkeypatch.setattr(schedule_occupancy_constraints, "MAX_OCCUPANCY_ISSUES", 0)
     with pytest.raises(WorkbenchCommandRejected) as error:
-        _live_issues([_trial_row(str(index), index, ("2026-09-09T08:00:00", "2026-09-09T11:00:00"),
-                                 _execution(op_ref=f"op-{index}")) for index in range(1, 4)])
+        read_draft(case.conn, draft["draft_ref"])
     assert (error.value.code, error.value.status) == ("validation_too_large", 413)
 
 
 def test_completed_outside_work_occupies_its_actual_reports_not_its_old_reservation(trial_case):
     case = trial_case
     case.batch("B2")
-    outside = case.operation("B2", unit_hours=1 / 3)
+    outside = case.operation("B2", unit_us=HOUR_US // 3)
     # 试调从只排了 B1 的上一版发起；当前正式计划还排着 B2，它不在试调里，是范围外的正式安排（v2 两道工序分时段不重叠）。
     case.plan(1, [case.op_id], start="2026-09-09T09:00:00", end="2026-09-09T12:00:00")
     publish_official_plan(case.conn, 2, [
@@ -555,7 +481,7 @@ def test_live_validation_aligns_reports_and_reads_the_corrected_completion(trial
 def test_started_internal_report_without_operator_reports_resource_and_release_unknown(trial_case):
     case = trial_case
     case.batch("B2")
-    started = case.operation("B2", unit_hours=1 / 3)
+    started = case.operation("B2", unit_us=HOUR_US // 3)
     publish_official_plan(case.conn, 1, [
         {"op_id": started, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"},
@@ -575,10 +501,10 @@ def test_started_internal_report_without_operator_reports_resource_and_release_u
 def test_operation_deleted_after_draft_reports_identity_changed(trial_case):
     case = trial_case
     case.batch("B2")
-    case.operation("B2", unit_hours=1 / 3)
+    case.operation("B2", unit_us=HOUR_US // 3)
     case.conn.commit()
     accepted = case.accept(settings=case.settings("B1", "B2"))
-    candidate_ref = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
+    candidate_ref = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
     draft = create(case, {"base": {"candidate_ref": candidate_ref}})
     assert "operation_identity_changed" not in codes(draft)
     b2_ref = case.ref("batch", "B2")
@@ -613,7 +539,7 @@ def _plan_after_completed_first(case, version, second, start, end):
 def test_completed_predecessor_bounds_start_by_its_confirmed_finish(trial_case):
     """正式计划只会整批排进批次的全部工序：前一道已完工时按实绩作执行种子行留在这一版里，试调按它锚定的实绩完工判先后。"""
     case = trial_case
-    second = case.operation(seq=2, unit_hours=1)
+    second = case.operation(seq=2, unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -634,7 +560,7 @@ def test_completed_predecessor_bounds_start_by_its_confirmed_finish(trial_case):
 def test_report_without_end_is_unfinished_and_blocks_release(trial_case):
     case = trial_case
     case.batch("B2")
-    outside = case.operation("B2", unit_hours=1 / 3)
+    outside = case.operation("B2", unit_us=HOUR_US // 3)
     case.plan(1, [outside], start="2026-09-09T08:00:00", end="2026-09-09T09:00:00")
     case.command("create", case.task(1, outside), case.values(3, actual_start="2026-09-09T08:00:00", actual_end=None,
                                                               effective_processing_hours=1))
@@ -648,7 +574,7 @@ def test_report_without_end_is_unfinished_and_blocks_release(trial_case):
 def test_completed_multi_resource_seed_occupies_each_report_segment(trial_case):
     case = trial_case
     case.batch("B2")
-    outside = case.operation("B2", unit_hours=1 / 3)
+    outside = case.operation("B2", unit_us=HOUR_US // 3)
     case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
     m2, o2 = case.ref("machine", "M2"), case.ref("operator", "O2")
     case.command("create", case.task(1, case.op_id), case.values(1, actual_start="2026-09-09T08:00:00",
@@ -700,7 +626,7 @@ def test_trial_downtime_validation_reports_active_overlap_and_ignores_cancelled_
 def test_hold_window_zero_duration_point_arrangement_is_editable_with_override_warning(trial_case):
     # 不重排时段里的合法零工时点事件（准备/单件工时均为 0）作为窗口种子保留且允许试调改动（改后出黄灯、可保存可采用）。
     case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point = case.operation(seq=2, setup_us=0, unit_us=0)
     case.config(freeze_window_enabled="yes", freeze_window_days=2)
     intent = official(case)
     insert_schedule_rows(case.conn, 1, [{"op_id": point, "machine_id": "M1", "operator_id": "O1",
@@ -726,16 +652,17 @@ def test_hold_window_zero_duration_point_arrangement_is_editable_with_override_w
 
 
 def _external_trial(case):
+    """B1 第 2 道外协（周期 2 天）接在第 1 道之后进正式计划；发布的外协计划行不记设备人员。"""
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="P1", start_seq=2, end_seq=2,
-               merge_mode="separate", total_days=None, supplier_id="S1"))
+               merge_mode="separate", total_us=None, supplier_id="S1"))
     insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=2, op_type_id="EXT", op_type_name="Heat treatment",
-               source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
+               source="external", supplier_id="S1", ext_group_id="EG", ext_us=2 * DAY_US, setup_us=None, unit_us=None,
                status="active"))
     external = case.operation(seq=2, op_type_id="EXT", op_type_name="Heat treatment", source="external",
-                              supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2)
+                              supplier_id="S1", machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -753,9 +680,21 @@ def test_adjusting_an_external_start_moves_its_return_by_the_cycle(trial_case):
     assert (moved["tasks"][task]["start"], moved["tasks"][task]["end"]) == ("2026-09-12T11:00:00", "2026-09-14T11:00:00")
 
 
+def test_changing_an_external_row_onto_a_machine_is_rejected_at_the_write_boundary(trial_case):
+    """把外协行改到设备 M3：试调改动的公开写入口在写边界以 422 拒绝外协带内部资源。"""
+    case = trial_case
+    draft, task = _external_trial(case)
+    response = api(case).post(f"{BASE}/drafts/{draft['draft_ref']}/change", json={
+        "request_key": "trial-change-00000001", "write_token": draft["write_context"]["write_token"],
+        "input": {"task_ref": draft["tasks"][task]["task_ref"], "machine_ref": case.ref("machine", "M3"),
+                  "operator_ref": None, "start": "2026-09-12T11:00:00", "cascade_downstream": False}})
+    assert response.status_code == 422, response.get_json()
+    assert response.get_json()["error"]["code"] == "external_internal_resource"
+
+
 def test_moving_a_point_outside_the_shift_is_point_calendar_conflict(trial_case):
     case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point = case.operation(seq=2, setup_us=0, unit_us=0)
     intent = official(case)
     insert_schedule_rows(case.conn, 1, [{"op_id": point, "machine_id": "M1", "operator_id": "O1",
                                          "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T11:00:00"}])
@@ -779,9 +718,9 @@ def test_voided_source_actual_anchor_blocks_edit_and_adoption_without_bypass(tri
 
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = candidate_adopter(case.conn)
 
     # 1. 发布 V1，然后 B1（标准 3 小时）按 15 分钟实际报工完工。
@@ -847,9 +786,9 @@ def test_saved_scenario_adopt_preview_reports_outdated_anchor_after_report_void(
 
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = candidate_adopter(case.conn)
 
     r_v1 = worker.execute(
@@ -936,8 +875,8 @@ def test_post_hoc_report_does_not_overwrite_official_before_changeovers(trial_ca
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.batch("B2")
     op2 = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-B2-T2','B2',1,'T2','Milling','internal',0.0,1.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-B2-T2','B2',1,'T2','Milling','internal',0,3600000000)"
     ).lastrowid
     assert op2 is not None
     insert_schedule_rows(
@@ -1011,9 +950,9 @@ def test_voiding_second_report_to_partial_reports_outdated_anchor_while_remark_e
 
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = candidate_adopter(case.conn)
 
     r_v1 = worker.execute(
@@ -1101,7 +1040,7 @@ def test_trial_capacity_treats_parallel_actual_seeds_as_non_conflict(trial_case)
     case = trial_case
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O1", unit_hours=1.0)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O1", unit_us=HOUR_US)
     insert_schedule_rows(
         case.conn,
         1,
@@ -1168,7 +1107,7 @@ def test_split_merged_external_cycle_blocks_trial_and_surfaces_in_stale_adoption
         draft_full["write_context"]["write_token"],
         "r9-maj1-trial-full-save",
     )["data"]
-    run_b2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run_b2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="r9-maj1-run-b2-0001", settings=case.settings("B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True)
     )
     cand_b2 = run_b2["candidates"][0]["candidate_ref"]
@@ -1305,9 +1244,9 @@ def test_trial_staleness_isolates_healthy_delivery_while_invalidating_changed_or
 
     case = trial_case
     case.batch("B2")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = candidate_adopter(case.conn)
 
     # 1. 发布 v1（起点 09-10，含 B1 + B2）；B1 在 09-09 08:00-10:00 提前整批结案。
@@ -1437,7 +1376,7 @@ def test_voided_completed_anchor_reverts_to_envelope_occupancy_and_detects_overl
     case = trial_case
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.batch("B2", quantity=2)
-    op2 = case.operation("B2", machine_id="M2", operator_id="O1", setup_hours=0, unit_hours=1.0)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     insert_schedule_rows(
         case.conn,
         1,
@@ -1508,10 +1447,10 @@ def test_operation_synced_into_unplanned_batch_after_draft_keeps_draft_and_adopt
     snapshot_stale，按原工序已变（scenario_work_changed）如实阻断。"""
     case = trial_case
     case.batch("B2", quantity=1)
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
     accepted = case.accept(key="synced-op-trial-run", settings=case.settings("B1", "B2"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     intent = {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}
     draft = create(case, intent, key="synced-op-trial-create")
@@ -1522,8 +1461,8 @@ def test_operation_synced_into_unplanned_batch_after_draft_keeps_draft_and_adopt
     # B1 的工序生于这份工艺；现场之后改了第 1 道的工时、新增第 2 道，再把 B1 按模板同步：原工序连同永久编号退役，
     # B1 换成两道新工序，不排程、不报工。
     for seq in (1, 2):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                          " VALUES ('P1',?,'T1','Turning','internal',0,1)", (seq,))
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                          " VALUES ('P1',?,'T1','Turning','internal',0,3600000000)", (seq,))
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     revise_template_hours(case.conn, "synced-op-trial-template-hours", {1: {"unit_hours": 0.5}})
@@ -1550,7 +1489,7 @@ def test_operation_synced_into_unplanned_batch_after_draft_keeps_draft_and_adopt
 def _adopted_candidate(case, key, *batch_ids, start_date):
     """按所选批次排产并经公开候选采用成为新一版正式计划，返回版本号。"""
     accepted = case.accept(key="synced-closeout-run-" + key, settings=case.settings(*batch_ids, start_date=start_date))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     ref = run["candidates"][0]["candidate_ref"]
     checked = candidate_adoption(case.conn).preview(ref)
@@ -1579,15 +1518,15 @@ def test_old_candidate_whose_synced_batch_closed_out_keeps_replaced_rows_out_of_
     不伪造结案实绩锚；它在建稿前已退出，不参与本次试调，只读并说明已删除或被替换，不报核对问题、不拦 B1 的交付；兄弟
     批次 B2 不受连坐，已报工时照常按实绩固定。"""
     case = trial_case
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
     accepted = case.accept(key="synced-closeout-run-old", settings=case.settings("B1", "B2", start_date="2026-09-09"))
-    old = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    old = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
 
@@ -1662,8 +1601,8 @@ def test_replaced_deferred_member_stays_out_of_a_later_trial_on_every_source(tri
     从来源建稿与重读：B2 的待料工序在建稿前已被替换，不参与本次试调，未安排清单如实写已删除或被
     替换，不报核对问题、不拦 B2 的交付；B1 照常保存、核对并正式采用，新正式版只写 B1，不复活 B2 的待料。"""
     case = trial_case
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     settle_part_template(case.conn)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.batch("B2")
@@ -1676,7 +1615,7 @@ def test_replaced_deferred_member_stays_out_of_a_later_trial_on_every_source(tri
     accepted = case.accept(key="replaced-deferred-run-old",
                            settings=case.settings("B1", "B2", start_date="2026-09-09", material_strategy="stage"))
     # 整批待料让这次排产只产出部分结果：B2 留作待料，不排。
-    old = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    old = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert old["state"] == "partial", old
     candidate_ref = old["candidates"][0]["candidate_ref"]
     if source == "candidate":
@@ -1737,15 +1676,15 @@ def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resour
     已被替换，不参与本次试调，只读并说明已删除或被替换；它作废的旧安排不再占 M1/O1，B2 没有虚假的设备、人员重叠，照常按
     确认完工时间交付；资源页与核对同一范围，草稿、重读、保存与保存后回读的 M1/O1 都没有重叠。"""
     case = trial_case
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
     accepted = case.accept(key="retired-row-run-old", settings=case.settings("B1", "B2", start_date="2026-09-10"))
-    old = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    old = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
 
@@ -1791,8 +1730,8 @@ def test_retired_row_leaves_live_constraints_so_its_healthy_sibling_keeps_resour
 def _replaceable_b1_candidate(case, key):
     """候选含 B1（M1/O1 上 09-09 08:00–11:00，未报工）与 B2（M2/O2 上 08:00–08:45）；B1 的工序生于 P1 的工艺模板，之后
     模板的单件工时改成半小时，B1 可经公开工序同步按模板替换。返回从这份候选建稿的意图。"""
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     revise_template_hours(case.conn, key + "-template-hours", {1: {"unit_hours": 0.5}})
@@ -1800,7 +1739,7 @@ def _replaceable_b1_candidate(case, key):
     case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
     accepted = case.accept(key=key + "-candidate-run", settings=case.settings("B1", "B2"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}
 
@@ -1876,7 +1815,7 @@ def test_candidate_draft_and_its_reread_bind_the_same_live_batch_closure_after_b
     case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
     accepted = case.accept(key="recreated-batch-run-old", settings=case.settings("B1", "B2"))
-    old = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    old = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert old["state"] == "complete", old
     intent = {"base": {"candidate_ref": old["candidates"][0]["candidate_ref"]}}
     old_b2_ref = case.ref("batch", "B2")
@@ -1906,7 +1845,7 @@ def test_candidate_draft_and_its_reread_bind_the_same_live_batch_closure_after_b
 def test_zero_duration_point_row_stays_a_point_event_when_reread_moved_and_restored(trial_case):
     """W4-R7：真实零时长正式计划建稿产生的零工时安排在原位读取、移到新时刻与移回原位时都仍是点事件，原安排保留原时刻。"""
     case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point = case.operation(seq=2, setup_us=0, unit_us=0)
     intent = official(case)
     insert_schedule_rows(
         case.conn,
@@ -2106,7 +2045,7 @@ def test_sibling_partial_report_keeps_each_completed_anchor_of_the_batch(trial_c
     实占记在新设备人员上；第 2 道预计完工已过又没登记暂停，是未证在制，只占已证实的 11:00–12:00 历史段，不再按
     11:00–14:00 旧预约占 M1（与范围外在制同口径）；新建草稿：第 1 道固定在新实绩锚，只有第 2 道单独报 wip_eta_expired。"""
     case = trial_case
-    second = case.operation("B1", seq=2, unit_hours=1)
+    second = case.operation("B1", seq=2, unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2154,8 +2093,8 @@ def test_zero_duration_anchor_corrected_to_positive_occupies_its_actual_hour_eve
     """零时长完工建稿后报工补正为 09:00–10:00：旧稿重读、保存返回、方案重开与同现场新稿在同一容量窗口里都记这 1 小时实占。"""
     case = trial_case
     case.batch("B2")
-    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
-    after = case.operation("B2", seq=2, unit_hours=1 / 3)
+    point = case.operation("B2", seq=1, setup_us=0, unit_us=0)
+    after = case.operation("B2", seq=2, unit_us=HOUR_US // 3)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2199,7 +2138,7 @@ def test_revoked_completed_anchor_rechecks_release_of_unreleased_production(tria
     都报 execution_resource_release_unknown。"""
     case = trial_case
     case.batch("B2")
-    started = case.operation("B2", unit_hours=1 / 3)
+    started = case.operation("B2", unit_us=HOUR_US // 3)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2231,7 +2170,7 @@ def test_revoked_anchor_before_the_source_window_reads_outside_actuals_from_its_
     起点拉到它的起点：它的原安排与窗口前范围外的已完工报工重叠，报 execution_resource_overlap。"""
     case = trial_case
     case.batch("B9")
-    outside = case.operation("B9", unit_hours=1 / 3)
+    outside = case.operation("B9", unit_us=HOUR_US // 3)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-08T11:00:00"},
@@ -2284,7 +2223,7 @@ def _created_report(outcome):
 def _two_batch_plan(case, key):
     """B1（3 小时）与 B2（1 小时）都在 M1/O1 上真实排产并经公开候选采用：B1 排 08:00–11:00，B2 紧接着排 11:00–12:00。"""
     case.batch("B2")
-    other = case.operation("B2", unit_hours=1 / 3)
+    other = case.operation("B2", unit_us=HOUR_US // 3)
     case.conn.commit()
     version = _adopted_candidate(case, key, "B1", "B2", start_date="2026-09-09")
     assert [tuple(row) for row in case.conn.execute(
@@ -2348,7 +2287,7 @@ def test_adopted_trial_history_counts_its_saved_reservations_not_reports_after_a
     assert adopted["result"] == "committed", adopted
     _split_report(case, adopted["data"]["official_plan"]["version"])
 
-    client, _statements = history_api(case)
+    client = history_api(case)
     for end, hours in (("2026-09-09T11:00:00", 3), ("2026-09-09T16:00:00", 4)):
         entry = history_read(client, timeline="official", selected_entry_ref="adoption:" + adopted["receipt_ref"],
                              range_start="2026-09-09T08:00:00", range_end=end,
@@ -2409,7 +2348,7 @@ def test_anchored_predecessor_bounds_its_successor_by_its_corrected_finish(trial
     """建稿时第 1 道按 08:00–09:00 的完工实绩固定，第 2 道在稿里挪到 09:00 开工；之后第 1 道报工更正为 10:00 完工，它仍
     是有效完工。第 2 道按第 1 道本阶段的确认完工时刻受约束：旧稿重读、保存返回与方案重开都报 precedence_violation。"""
     case = trial_case
-    second = case.operation(seq=2, unit_hours=1)
+    second = case.operation(seq=2, unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2441,7 +2380,7 @@ def test_unanchored_predecessor_bounds_its_successor_by_its_draft_arrangement(tr
     """没有建稿锚的第 1 道在稿里排 13:00–16:00、第 2 道排 10:00–13:00，草稿内先后颠倒；之后第 1 道在现场 08:00–09:00
     报齐。第 1 道仍是普通预约，按草稿安排的终点约束第 2 道：旧稿重读仍报 precedence_violation。"""
     case = trial_case
-    second = case.operation(seq=2, unit_hours=1)
+    second = case.operation(seq=2, unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2471,7 +2410,7 @@ def _zero_anchor_case(case, request_key):
     """B2 的真零工时第 1 道（准备与单件工时都为 0）在 M2/O2 10:00 零时长报齐后建稿：它按这次零时长完工固定。返回
     (草稿, 这条零时长报工)。"""
     case.batch("B2")
-    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
+    point = case.operation("B2", seq=1, setup_us=0, unit_us=0)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2510,14 +2449,14 @@ def test_completion_corrected_to_one_instant_after_its_candidate_is_a_current_po
     它是点事件。"""
     case = trial_case
     case.batch("B2")
-    point = case.operation("B2", seq=1, setup_hours=0, unit_hours=0)
+    point = case.operation("B2", seq=1, setup_us=0, unit_us=0)
     case.conn.commit()
     version = _adopted_candidate(case, "current-point-v1", "B1", "B2", start_date="2026-09-09")
     report = _created_report(case.command("create", case.task(version, point), case.values(
         3, actual_start="2026-09-09T09:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=1,
         actual_machine_ref=case.ref("machine", "M2"), actual_operator_ref=case.ref("operator", "O2"))))
     accepted = case.accept(key="current-point-candidate-run", settings=case.settings("B1", "B2"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     corrected = case.command("correct", report["report_ref"], {
         "original_revision_ref": report["revision_ref"], "actual_start": "2026-09-09T10:00:00",
@@ -2565,6 +2504,27 @@ def test_zero_duration_completed_anchor_no_longer_standing_is_no_current_point(t
     saved = _save(case, reread, "Withdrawn point " + revision, "zero-anchor-withdrawn-save-" + revision)
     for data in (reread, saved):
         _assert_point_anchor_withdrawn(data)
+
+
+def test_zero_duration_completion_corrected_to_another_machine_counts_one_machine_change_on_every_reading(trial_case):
+    """真零工时工序建稿时按 M2/O2 10:00 的零时长完工固定，与正式计划同机同人同一时刻，未变。之后这笔报工的实际设备
+    更正为 M3（O2 没有 M3 的操作授权，人员一并更正为 O3），仍是同一时刻的零时长完工：没有正时长报工段，当前侧按这笔
+    报工的设备人员算，与原侧的 M2/O2 不同。旧稿重读、保存后方案重开与从同一正式计划重新建稿都计实绩变化、换设备 1。"""
+    case = trial_case
+    draft, zero = _zero_anchor_case(case, "zero-anchor-machine-draft")
+    same = (False, "unchanged", False)
+    assert change_summary(draft) == ({"B1": same, "B2": same}, {"B1": (0, 0), "B2": (0, 0)}, (0, 0))
+    corrected = case.command("correct", zero["report_ref"], {
+        "original_revision_ref": zero["revision_ref"], "actual_machine_ref": case.ref("machine", "M3"),
+        "actual_operator_ref": case.ref("operator", "O3"), "reason": "零时长完工实际在 M3 上"})
+    assert corrected["result"] == "committed", corrected
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = _save(case, reread, "Corrected point machine", "zero-anchor-machine-save")
+    rebuilt = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="zero-anchor-machine-rebuild")
+    for data in (reread, saved, rebuilt):
+        assert change_summary(data) == ({"B1": same, "B2": (True, "execution_change", False)},
+                                  {"B1": (0, 0), "B2": (1, 1)}, (1, 1))
 
 
 @pytest.mark.parametrize(
@@ -2623,6 +2583,49 @@ def test_one_sided_resource_report_retains_known_occupancy_and_skips_double_miss
             assert refs == {("machine", case.ref("machine", "M1")), ("operator", case.ref("operator", "O1"))}
 
 
+def test_trial_capacity_streams_windows_and_segments_within_the_occupancy_budget(trial_case, monkeypatch):
+    """驻留预算压到 2 格（一台资源单日窗口的整窗格加 1 个自然日格）：试调容量按批测窗口与并发段，计划的 M1/O1 与报工
+    的 M3/O3 逐台各成一批，每帧测完驻留不超过预算；容量结果与大预算一次测完逐字段相同。"""
+    from core.services.workbench.facts import resource_projection
+
+    case = trial_case
+    case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T11:00:00")
+    outcome = case.command(
+        "create",
+        case.task(1, case.op_id),
+        case.values(1, actual_start="2026-09-09T06:00:00", actual_end="2026-09-09T07:00:00",
+                    effective_processing_hours=1, actual_machine_ref=case.ref("machine", "M3"),
+                    actual_operator_ref=case.ref("operator", "O3")),
+    )
+    assert outcome["result"] == "committed", outcome
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="streamed-capacity-draft")
+
+    def capacity(budget):
+        frames, resident, original = [], [], resource_projection.measure_frame
+
+        def measure_and_count(calendar, items):
+            original(calendar, items)
+            frames.append({(resource["kind"], resource["ref"]) for _index, resource, _need in items})
+            resident.append(items[0][0].budget.resident_cells())
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(resource_projection, "MAX_OCCUPANCY_FRAME_CELLS", budget)
+            scoped.setattr(resource_projection, "measure_frame", measure_and_count)
+            data = read_draft(case.conn, draft["draft_ref"])["capacity"]
+        return data, frames, resident
+
+    streamed, frames, resident = capacity(2)
+    whole, whole_frames, whole_resident = capacity(200000)
+    resources = {(row["resource_type"], row["resource_ref"]) for row in whole["resources"]}
+    assert {case.ref("machine", "M3"), case.ref("operator", "O3")} <= {ref for _kind, ref in resources}
+    occupied = [row for row in whole["resources"] if row["occupied_hours"]]
+    assert occupied and all(row["segments"] for row in occupied)
+    # 大预算一帧测完全部资源；压到 2 格后每帧只测一台，驻留始终不超过预算。
+    assert whole_frames == [resources] and max(whole_resident) == 2 * len(resources)
+    assert sorted(frames, key=sorted) == sorted(({key} for key in resources), key=sorted) and max(resident) <= 2
+    assert streamed == whole
+
+
 def test_trial_capacity_state_available_for_full_known_and_external_only(trial_case):
     """全已知完整班表（两侧 complete）与纯外协（两侧 not_applicable）时，试调顶层 capacity.state 均为 available。"""
     case = trial_case
@@ -2667,13 +2670,13 @@ def test_trial_capacity_state_available_for_full_known_and_external_only(trial_c
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('PEXT','External only')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="PEXT", start_seq=1, end_seq=1,
-               merge_mode="separate", total_days=None, supplier_id="S1"))
+               merge_mode="separate", total_us=None, supplier_id="S1"))
     insert_row(case.conn, "PartOperations", dict(part_no="PEXT", seq=1, op_type_id="EXT", op_type_name="Heat treatment",
-               source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
+               source="external", supplier_id="S1", ext_group_id="EG", ext_us=2 * DAY_US, setup_us=None, unit_us=None,
                status="active"))
     case.batch("BEXT", part_no="PEXT")
     ext_op = case.operation(batch="BEXT", seq=1, op_type_id="EXT", op_type_name="Heat treatment", source="external",
-                            supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2)
+                            supplier_id="S1", machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US)
     publish_official_plan(case.conn, 2, [
         {"op_id": ext_op, "machine_id": None, "operator_id": None,
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-11T08:00:00"},
@@ -2690,14 +2693,14 @@ def test_trial_capacity_state_available_for_full_known_and_external_only(trial_c
 
 def test_morning_actuals_do_not_hide_afternoon_planned_overlap_between_summary_and_details(trial_case):
     """两道工序建稿后各在早班（06:00–07:00）报齐完工、没有完工锚，仍是普通预约：下午预约 08:00–11:00 与 09:00–12:00
-    在同一资源重叠 2.0h，资源容量汇总冲突工时（自然窗与班内窗）与 sweep_conflict_spans 冲突明细均为 2.0h，早班实绩
-    彼此重叠不计冲突。"""
+    在同一资源重叠 2.0h，资源容量汇总冲突工时（自然窗与班内窗）与时段明细的冲突均为 2.0h，早班实绩彼此重叠不计冲突。"""
+    from core.services.workbench.facts.archived_calendar import ArchivedCalendar
     from core.services.workbench.facts.resource_calendar import ResourceCalendar
-    from core.services.workbench.facts.resource_projection import ResourceTaskIndex, calendar_period_bounds
+    from core.services.workbench.facts.resource_projection import ResourceTaskIndex
 
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", unit_hours=1.0)
+    op2 = case.operation("B2", unit_us=HOUR_US)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
@@ -2739,9 +2742,9 @@ def test_morning_actuals_do_not_hide_afternoon_planned_overlap_between_summary_a
             assert row["window_metrics"]["span_overlap_hours"] == pytest.approx(2.0)
             assert row["window_metrics"]["conflict"] is True
 
-    # 同源核验 ResourceTaskIndex 汇总与 period_details（sweep_conflict_spans）在班内与自然窗逐段一致：
+    # 同源核验 ResourceTaskIndex 汇总与 period_details 在班内与自然窗逐段一致：
     # 早班 06:00–07:00 两道实绩并行免报，08:00–09:00 同工序实绩与自身预约去重免报，09:00–11:00 跨工序预约重叠精确 2.0h。
-    machine = {"ref": "M1-ref", "kind": "machine"}
+    machine = {"ref": "M1-ref", "kind": "machine", "saved_id": "M1"}
     operator = {"ref": "O1-ref", "kind": "operator"}
     rows = [
         {"row_ref": "r1", "segment_index": 0, "operation_ref": "op1", "batch_ref": "b1", "batch_label": "B1",
@@ -2769,26 +2772,25 @@ def test_morning_actuals_do_not_hide_afternoon_planned_overlap_between_summary_a
     }
     actual_refs = frozenset({("r1", 0), ("r1", 1), ("r2", 0)})
     day_start, day_end = datetime(2026, 9, 9, 0, 0), datetime(2026, 9, 10, 0, 0)
-    cal = ResourceCalendar([
-        {
-            "date": "2026-09-09",
-            "start": day_start,
-            "end": day_end,
-            "state": "available",
-            "windows": [{
-                "start": datetime(2026, 9, 9, 8, 0),
-                "end": datetime(2026, 9, 9, 17, 0),
-                "policy_date": "2026-09-09",
-                "allow_normal": True,
-                "allow_urgent": True,
-            }],
-            "issues": [],
-        }
-    ])
+    # 归档班表：M1 当天 08:00–17:00 一个班。
+    archived = ArchivedCalendar({
+        "SchemaVersion": [{"id": 1, "version": 54}],
+        "WorkbenchEntityRefs": [{"kind": "machine", "ref": machine["ref"], "entity_key": "M1", "active": 1}],
+        "Machines": [{"machine_id": "M1", "name": "M1", "status": "active"}], "Operators": [],
+        "WorkCalendar": [{"date": "2026-09-09", "day_type": "workday", "efficiency_bp": 10000, "allow_normal": "yes",
+                          "allow_urgent": "yes", "remark": None,
+                          "periods_json": '[{"start":"08:00","end":"17:00","day_offset":0}]'}],
+        "OperatorCalendar": [], "MachineDowntimes": [], "WorkbenchOperatorProfiles": [], "WorkbenchShiftProfiles": [],
+        "WorkbenchShiftPatternDays": [], "WorkbenchCalendarDefaults": [],
+    })
+    (_resource, projected), = archived.project([machine], day_start, day_end).resources
+    cal = ResourceCalendar(projected["days"])
     index = ResourceTaskIndex(
         rows,
         day_start,
         day_end,
+        calendar=archived,
+        cross_window=False,
         task_intervals=intervals,
         actual_occupancy_refs=actual_refs,
     )
@@ -2797,7 +2799,7 @@ def test_morning_actuals_do_not_hide_afternoon_planned_overlap_between_summary_a
     assert wm["overlap_span_hours"] == pytest.approx(2.0)
     assert wm["span_overlap_hours"] == pytest.approx(2.0)
     assert wm["conflict"] is True
-    day_bound, = calendar_period_bounds(cal, day_start, day_end, "day", start=None, end=None)
+    day_bound, = index.period_bounds(machine, grain="day")
     detail, _spans = index.period_details(machine, cal, day_bound)
     expected_conflict = [{
         "start": "2026-09-09T09:00:00",

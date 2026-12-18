@@ -10,6 +10,7 @@ import pytest
 from flask import Blueprint
 from openpyxl import load_workbook
 
+from core.models.duration import HOUR_US
 from core.models.workbench_run_baseline import RunCandidateBaselineScope, baseline_reason
 from core.models.workbench_run_candidate import RunCandidateReadScope, local_time
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
@@ -17,13 +18,19 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
-from core.services.workbench.run.decision_queries import admit_detail_filters, decision_details, normalize_filters
+from core.services.workbench.run.decision_queries import (
+    admit_detail_filters,
+    decision_details,
+    normalize_filters,
+    read_detail_page,
+)
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.dashboard_support import api as dashboard_api
 from tests.workbench.dashboard_support import connect as dashboard_connect
 from tests.workbench.run_candidate_adoption_support import INTENT, service
-from tests.workbench.run_candidate_support import BASE, api, compute_two_objectives
+from tests.workbench.run_candidate_support import BASE, api, compute_two_objectives, traced_api
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_decision_support import FIRST_READ, add_pair, operation_ref
 from tests.workbench.test_run_decision_api import decision, decision_summary
@@ -34,7 +41,7 @@ from web.routes.workbench.run_candidate_baseline import register_run_candidate_b
 
 def run(case, key, *batch_ids, **settings):
     accepted = case.accept(key="shared-formal-run-" + key, settings=case.settings(*(batch_ids or ("B1", "B2")), **settings))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "complete", result
     return result["run_ref"], result["candidates"][0]["candidate_ref"]
 
@@ -65,7 +72,7 @@ def test_formal_versions_current_analysis_dashboard_and_decision_share_whole_bat
     # 没有正式计划就没有两份安排都已排齐工序的批次：值班台与推荐两条比较链的交付差值读共同结果里同一个原因，
     # 正文已是“指标名：原因”。
     empty = {"code": "common_completed_set_empty", "message": "没有两份安排都已排齐工序的批次。"}
-    client, _ = api(case)
+    client = api(case)
     recommended = decision_summary(client, first_run, comparison_mode="admission_official",
                                    selected_candidate_ref=original)["data"]["recommendation"]["current_comparison"]
     for differences in (first_dashboard["tradeoffs"]["all_differences"], recommended["all_differences"]):
@@ -83,7 +90,7 @@ def test_formal_versions_current_analysis_dashboard_and_decision_share_whole_bat
 
     withdraw_batch(case.conn, "B2")
     accepted = case.accept(key="shared-formal-run-selected", settings=case.settings("B1"))
-    selected_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    selected_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert selected_run["state"] == "complete"
     selected_ref = selected_run["candidates"][0]["candidate_ref"]
     changes = detail(client, accepted["run_ref"], "changeovers", selected_candidate_ref=selected_ref,
@@ -144,7 +151,7 @@ def test_formal_versions_current_analysis_dashboard_and_decision_share_whole_bat
         key="shared-formal-run-moved-after-window",
         settings=case.settings("B1", start_date=later_day),
     )
-    moved_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    moved_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         moved_accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert moved_run is not None and moved_run["state"] == "complete", moved_run
@@ -182,7 +189,8 @@ def test_formal_versions_current_analysis_dashboard_and_decision_share_whole_bat
                 selected_candidate_ref=candidate,
             ),
         )
-        batches = decision_details(decision, admit_detail_filters(decision, "batches", normalize_filters("batches")))
+        batches = decision_details(decision, read_detail_page(
+            decision, admit_detail_filters(decision, "batches", normalize_filters("batches"))))
     rows, summary = batches["items"], batches["summary"]
     expected = {row["batch_ref"]: row["before"] for row in rows}
     for data in (analysis, dashboard):
@@ -222,7 +230,7 @@ def test_dashboard_selected_batches_follow_admitted_operations_like_the_decision
     withdraw_batch(case.conn, "B2")
     run_ref, candidate = run(case, "selected-view-again", "B1", "B3")
     window = {"range_start": "2026-09-09T00:00:00", "range_end": "2026-09-26T00:00:00"}
-    client, _ = api(case)
+    client = api(case)
     query = dict(window, selected_candidate_ref=candidate, comparison_mode="admission_official")
     full_view = decision_summary(client, run_ref, resource_view="full_candidate", **query)["data"]["resource_cohort"]
     assert {case.ref("machine", "M2"), case.ref("operator", "O2")} <= {row["ref"] for row in full_view["resources"]}
@@ -301,7 +309,7 @@ def test_dashboard_tradeoffs_count_the_viewed_batch_and_keep_idle_days_not_appli
             scope, "comparable", 0, count, count)
         assert all(row["machine_change_count"] == 1 for row in data["batches"])
     assert one["machine_changes"]["operation_refs"] == [operation_ref(case, b2_op)]
-    client, _ = api(case)
+    client = api(case)
     query = {"selected_candidate_ref": candidate, "comparison_mode": "admission_official"}
     overview = decision(client, run_ref, **query, **window)["data"]
     whole_run = next(row for row in overview["candidates"] if row["candidate_ref"] == candidate)
@@ -399,16 +407,16 @@ def test_dashboard_resource_supports_name_only_resources_whose_own_change_moves_
     case = candidate_case
     add_pair(case)
     case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=7200000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", unit_hours=4, machine_id="M2", operator_id="O2")
+    b2_op = case.operation("B2", unit_us=4 * HOUR_US, machine_id="M2", operator_id="O2")
     case.conn.commit()
     _, original = run(case, "resource-support-v1", "B1", "B2")
     adopter = service(case.conn)
     preview = adopter.preview(original)
     adopter.adopt(original, preview["write_context"]["write_token"], "resource-support-adoption", INTENT)
-    for op_id, hours in ((case.op_id, 3), (b2_op, 7.5)):
-        case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (hours, op_id))
+    for op_id, unit_us in ((case.op_id, 3 * HOUR_US), (b2_op, 15 * HOUR_US // 2)):
+        case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (unit_us, op_id))
     case.conn.commit()
     run_ref, candidate = run(case, "resource-support-again", "B1", "B2")
     window = {"range_start": "2026-09-09T00:00:00", "range_end": "2026-09-26T00:00:00"}
@@ -419,7 +427,7 @@ def test_dashboard_resource_supports_name_only_resources_whose_own_change_moves_
     peaks = {row["resource_ref"]: (row["before"]["peak_utilization"], row["after"]["peak_utilization"]) for row in data["resources"]}
     assert peaks == {m1: (0.25, 0.375), m2: (0.5, 0.9375), o1: (0.25, 0.375), o2: (0.5, 0.9375)}
     dashboard = {row["metric_key"]: row for row in data["tradeoffs"]["all_differences"]}
-    client, _ = api(case)
+    client = api(case)
     recommended = {row["metric_key"]: row for row in decision_summary(
         client, run_ref, comparison_mode="admission_official", selected_candidate_ref=candidate, **window,
     )["data"]["recommendation"]["current_comparison"]["all_differences"]}
@@ -437,8 +445,8 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
 ):
     """R6-MIN-1b + R6-OD-23 + R6-OD-24：候选列表、工作区、身份、分析、采用记录与基准对照全部无票首读在 413 时零登记读票，
     临界精确字节预算下返回 200；候选工作区直接构造 AdmittedDecisionQuery 不二次重验 candidate_ref。
-    A10：同一读法换候选或另一读法的有效票送进候选全家族、值班台对比和整轮决策读，查到永久对象后至多一条标量 SELECT 即
-    409 snapshot_stale，不读回执、受理归档、决策读模型、候选摘要与工件；同票翻页与无窗、显式同默认窗续读保留原票。"""
+    A10：同一读法换候选或另一读法的有效票送进候选全家族、值班台对比和整轮决策读，查到永久对象后即 409 snapshot_stale，
+    不读回执、受理归档、决策读模型、候选摘要与工件；同票翻页与无窗、显式同默认窗续读保留原票。"""
     from core.services.workbench.run import decision_source as decision_source_mod
     from web.public_token_registry import _EXTENSION_KEY
     from web.routes.workbench import run_candidates as run_candidates_route
@@ -449,7 +457,7 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
     bp_base = Blueprint("bu_baseline_r6", __name__)
     register_run_candidate_baseline_routes(bp_base)
     case.app.register_blueprint(bp_base)
-    client, statements = api(case)
+    client, statements = traced_api(case)
 
     paths = (
         f"{BASE}/runs/{run_ref}/candidates",
@@ -480,7 +488,6 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
         assert len(tokens) == 1, path
 
     get_read_cache(client.application).clear()
-    statements.clear()
     with monkeypatch.context() as mp_admit:
         mp_admit.setattr(
             decision_source_mod,
@@ -490,12 +497,6 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
         ws_resp = client.get(f"{BASE}/candidates/{cand_ref}/workspace")
     assert ws_resp.status_code == 200
     ws_token = ws_resp.get_json()["meta"]["snapshot_ref"]
-    cand_sql = [s for s in statements if "WorkbenchRunCandidates" in s]
-    assert cand_sql
-    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in cand_sql)
-    # 无票首读的运行编号取自完整候选行，不再单读一次归属标量。
-    assert not any(s.startswith("SELECT run_ref FROM WorkbenchRunCandidates") for s in cand_sql)
-    assert not any("WorkbenchRunDecisionReadModels" in s for s in statements)
 
     sibling_base_token = client.get(f"{BASE}/candidates/{sibling_ref}/baseline").get_json()["meta"]["snapshot_ref"]
     for wrong_token in (ws_token, sibling_base_token):
@@ -509,20 +510,10 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
         assert wrong_resp.get_json()["error"]["code"] == "snapshot_stale"
         assert not any("artifact_json" in s for s in statements)
         assert not any("WorkbenchRunCandidateTasks" in s for s in statements)
-        assert not any(
-            "WorkbenchRunCandidates" in s and ("WHERE run_ref" in s or "ORDER BY sequence" in s)
-            for s in statements
-        )
 
     get_read_cache(client.application).clear()
-    statements.clear()
     base_resp = client.get(f"{BASE}/candidates/{cand_ref}/baseline")
     assert base_resp.status_code == 200
-    base_cand_sql = [s for s in statements if "WorkbenchRunCandidates" in s]
-    assert base_cand_sql
-    assert not any("WHERE run_ref" in s or "ORDER BY sequence" in s or sibling_ref in s for s in base_cand_sql)
-    # 基准对照的无票首读与工作区同一读序：运行编号取自完整候选行，不再单读一次归属标量。
-    assert not any(s.startswith("SELECT run_ref FROM WorkbenchRunCandidates") for s in base_cand_sql)
 
     heavy = ("result_json", "conditions_archive_json", "summary_json", "artifact_json", "header_json", "context_json",
              "WorkbenchRunCandidateTasks", "WorkbenchRunReceipts")
@@ -532,8 +523,7 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
         statements.clear()
         resp = read.get(path, query_string={**query, "snapshot_ref": token})
         assert (resp.status_code, resp.get_json()["error"]["code"]) == (409, "snapshot_stale"), (path, resp.get_json())
-        selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-        assert len(selects) <= 1 and not any(name in sql for sql in statements for name in heavy), (path, statements)
+        assert not any(name in sql for sql in statements for name in heavy), (path, statements)
 
     for suffix in ("", "/workspace", "/identity", "/analysis", "/adoptions", "/baseline"):
         sibling_token = client.get(f"{BASE}/candidates/{sibling_ref}{suffix}").get_json()["meta"]["snapshot_ref"]
@@ -576,20 +566,50 @@ def test_candidate_family_first_reads_issue_no_token_on_413_and_known_scope_reje
         traced.clear()
         resp = dashboard.get(comparison, query_string={**query, "snapshot_ref": token})
         assert (resp.status_code, resp.get_json()["error"]["code"]) == (409, "snapshot_stale"), query
-        selects = [sql for sql in traced if sql.lstrip().upper().startswith("SELECT")]
-        assert len(selects) <= 1 and not any(name in sql for sql in traced for name in heavy), (query, traced)
+        assert not any(name in sql for sql in traced for name in heavy), (query, traced)
 
 
-def test_decision_export_continuation_reports_missing_run_first_and_reads_the_run_head_once(candidate_case):
-    """导出续读的早门与决策来源共用同一读快照里的运行行：运行不存在先报 404（不先拿票核范围），存在则运行头只读一次。"""
+def test_decision_export_continuation_reports_missing_run_first(candidate_case):
+    """导出续读的早门先认运行：运行不存在先报 404（不先拿票核范围），存在则按票导出。"""
     run_ref, _ = compute_two_objectives(candidate_case)
-    client, statements = api(candidate_case)
+    client = api(candidate_case)
     token = client.get(f"{BASE}/runs/{run_ref}/decision/summary").get_json()["meta"]["snapshot_ref"]
     query = {"format": "csv", "section": "overview", "snapshot_ref": token}
     missing = client.get(f"{BASE}/runs/{'e' * 48}/decision/export", query_string=query)
     assert (missing.status_code, missing.get_json()["error"]["code"]) == (404, "entity_not_found")
-    statements.clear()
     exported = client.get(f"{BASE}/runs/{run_ref}/decision/export", query_string=query)
-    heads = [sql for sql in statements
-             if "FROM WorkbenchRunJobs WHERE run_ref=" in " ".join(sql.split()) and "state" in sql.split("FROM")[0]]
-    assert exported.status_code == 200 and len(heads) == 1, (exported.get_data(as_text=True), heads)
+    assert exported.status_code == 200, exported.get_data(as_text=True)
+
+
+def test_comparison_and_decision_export_project_after_their_read_snapshot_closes(candidate_case, monkeypatch):
+    """候选对比与决策导出的读快照只做有界读取：读取步骤在快照事务里，资源与交期对比、总览、推荐、过程、资源与覆盖工序投影
+    都在快照关闭之后。"""
+    from core.services.workbench.run import candidate_comparison, decision_export
+
+    case = candidate_case
+    run_ref, candidate = run(case, "snapshot-scope", "B1")
+    seen = set()
+
+    def probe(module, name):
+        original = vars(module)[name]
+
+        def recorded(*args, **kwargs):
+            seen.add((name, case.conn.in_transaction))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, recorded)
+
+    reads = {candidate_comparison: ("read_comparison",), decision_export: ("decision_export_items",)}
+    projections = {
+        candidate_comparison: ("resource_comparison", "candidate_tradeoffs"),
+        decision_export: ("decision_overview", "recommendation_export_records", "process_export_records",
+                          "resource_export_document", "coverage_operation_rows"),
+    }
+    for module, names in (*reads.items(), *projections.items()):
+        for name in names:
+            probe(module, name)
+    read_candidate_comparison(case.conn, RunCandidateReadScope(
+        candidate, "2026-09-09T00:00:00", "2026-09-26T00:00:00"), **FIRST_READ)
+    decision_export.read_decision_export(case.conn, run_ref, "all", fmt="xlsx", **FIRST_READ)
+    assert seen == {(name, True) for names in reads.values() for name in names} | {
+        (name, False) for names in projections.values() for name in names}

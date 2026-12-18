@@ -82,20 +82,20 @@ def test_partially_scheduled_batch_with_deferred_operation_enters_unscheduled_ov
         (("B_PARTIAL_LATE", "2026-09-08"), ("B_PARTIAL_FUTURE", "2026-12-31")),
     )
     late_op1 = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-PL1','B_PARTIAL_LATE',1,'T1','Turning','internal',0,0.2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-PL1','B_PARTIAL_LATE',1,'T1','Turning','internal',0,720000000)"
     ).lastrowid
     conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-PL2','B_PARTIAL_LATE',2,'T1','Turning','internal',0,0.2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-PL2','B_PARTIAL_LATE',2,'T1','Turning','internal',0,720000000)"
     )
     future_op1 = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-PF1','B_PARTIAL_FUTURE',1,'T1','Turning','internal',0,0.2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-PF1','B_PARTIAL_FUTURE',1,'T1','Turning','internal',0,720000000)"
     ).lastrowid
     conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP-PF2','B_PARTIAL_FUTURE',2,'T1','Turning','internal',0,0.2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP-PF2','B_PARTIAL_FUTURE',2,'T1','Turning','internal',0,720000000)"
     )
     publish_official_plan(conn, 2, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",

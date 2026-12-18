@@ -6,14 +6,16 @@ from datetime import datetime
 
 import pytest
 
+from core.models.duration import DAY_US, HOUR_US
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.test_material_stage_release import add_requirement
 from tests.workbench.trial_adoption_support import external_operation
 from tests.workbench.trial_support import trial_case as _trial_case
 
 _WORK_COLUMNS = (
-    "op_code", "op_type_name", "op_type_ref", "op_type_label", "source", "setup_hours", "unit_hours", "ext_days",
+    "op_code", "op_type_name", "op_type_ref", "op_type_label", "source", "setup_us", "unit_us", "ext_us",
     "quantity", "batch_quantity", "quantity_basis", "quantity_reason", "supplier_id", "supplier_ref", "supplier_label",
 )
 
@@ -28,7 +30,7 @@ def _adopt_partial_run(case, deferred_op):
     add_requirement(case, deferred_op, [])
     case.conn.commit()
     accepted = case.accept(settings=case.settings(material_strategy="stage"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "partial", result
     ref = result["candidates"][0]["candidate_ref"]
     adopter = service(case.conn)
@@ -53,7 +55,7 @@ def _operation_ref(case, op_id):
 
 def test_candidate_adoption_freezes_internal_deferred_operation_work(trial_case):
     case = trial_case
-    deferred = case.operation(seq=2, setup_hours=0.5, unit_hours=0.25)
+    deferred = case.operation(seq=2, setup_us=HOUR_US // 2, unit_us=HOUR_US // 4)
     adopted = _adopt_partial_run(case, deferred)["official_plan"]
     assert _deferred_work(case, adopted["version"]) == {_operation_ref(case, deferred): {
         "operation_ref": _operation_ref(case, deferred),
@@ -63,9 +65,9 @@ def test_candidate_adoption_freezes_internal_deferred_operation_work(trial_case)
         "op_type_ref": case.ref("op_type", "T1"),
         "op_type_label": "Turning",
         "source": "internal",
-        "setup_hours": 0.5,
-        "unit_hours": 0.25,
-        "ext_days": None,
+        "setup_us": HOUR_US // 2,
+        "unit_us": HOUR_US // 4,
+        "ext_us": None,
         "quantity": 3,
         "batch_quantity": 3,
         "quantity_basis": "run_admission",
@@ -89,9 +91,9 @@ def test_candidate_adoption_freezes_external_deferred_operation_cycle_and_suppli
         "op_type_ref": case.ref("op_type", "EXT"),
         "op_type_label": "Heat treatment",
         "source": "external",
-        "setup_hours": None,
-        "unit_hours": None,
-        "ext_days": 2.0,
+        "setup_us": None,
+        "unit_us": None,
+        "ext_us": 2 * DAY_US,
         "quantity": 3,
         "batch_quantity": 3,
         "quantity_basis": "run_admission",

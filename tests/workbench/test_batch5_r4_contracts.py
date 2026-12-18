@@ -16,11 +16,11 @@ from core.services.workbench.execution.production_report import WorkbenchProduct
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.plan.queries import PlanReadContext
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
-from core.services.workbench.run.decision_session import decision_read
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import batch_database
 from tests.workbench.batch_support import (
     detail as batch_detail,
@@ -38,6 +38,7 @@ from tests.workbench.point_downstream_support import ACTUAL, app_for, read_body
 from tests.workbench.run_candidate_adoption_support import INTENT as CAND_INTENT
 from tests.workbench.run_candidate_support import BASE as RUN_BASE
 from tests.workbench.run_candidate_support import api as run_api
+from tests.workbench.run_decision_support import snapshot_source
 from tests.workbench.run_jobs_support import service as run_service
 from tests.workbench.trial_support import batch_command
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
@@ -69,7 +70,7 @@ def _run_public(case, settings, *, now: datetime, run_key: str):
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
     assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev
     accepted = svc.accept(input_ref, prev["write_context"]["write_token"], run_key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result is not None and result["state"] in ("complete", "partial") and result["candidates"], result
     return accepted["run_ref"], result["candidates"]
 
@@ -102,9 +103,9 @@ def test_a7_decision_continuation_tail_drills_to_tail_segment_preserving_keys(tr
     """)
     batch_command(case, "B1", quantity=4)
     case.batch("B_RUSH", quantity=2, priority="critical", due_date="2026-09-10")
-    op_rush = case.operation("B_RUSH", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1)
+    op_rush = case.operation("B_RUSH", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=3_600_000_000)
     case.batch("B_EXTRA", quantity=2, due_date="2026-09-12")
-    case.operation("B_EXTRA", op_type_id="T1", op_type_name="Turning", machine_id="M2", operator_id="O2", unit_hours=1)
+    case.operation("B_EXTRA", op_type_id="T1", op_type_name="Turning", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
 
     now = [datetime(2026, 9, 10, 7, 0)]
@@ -141,12 +142,12 @@ def test_a7_decision_continuation_tail_drills_to_tail_segment_preserving_keys(tr
     m1_ref, b1_op_ref = case.ref("machine", "M1"), _op_ref(case.conn, case.op_id)
 
     # 校验 (row_ref, None) 负荷键保持原契约。
-    with decision_read(case.conn, run_ref, admitted_query=admit_decision_query(selected_candidate_ref=cand_a)) as source:
+    with snapshot_source(case.conn, run_ref, admitted_query=admit_decision_query(selected_candidate_ref=cand_a)) as source:
         _, intervals, _ = source.occupancy(cand_a)
         b1_row_ref = next(t["row_ref"] for t in source.analysis_tasks(cand_a) if t["operation_ref"] == b1_op_ref)
         assert (b1_row_ref, None) in intervals
 
-    client, _ = run_api(case)
+    client = run_api(case)
     modes = (
         ("candidates", {"selected_candidate_ref": cand_a, "reference_candidate_ref": cand_other, "comparison_mode": "candidates"}),
         ("admission_official", {"selected_candidate_ref": cand_a, "comparison_mode": "admission_official"}),
@@ -180,7 +181,7 @@ def test_a8_actual_gantt_v2_frozen_labels_across_five_filters_and_zero_graph_dec
     case = trial_case
     batch_command(case, "B1", quantity=4)
     case.batch("B2", quantity=2, ready_date="2026-09-11", due_date="2026-09-12")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     now = [datetime(2026, 9, 10, 7, 0)]
     clock = lambda: now[0]  # noqa: E731

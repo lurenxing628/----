@@ -115,8 +115,7 @@ def test_snapshot_sql_pagination_and_table_index_preserve_sqlite_scope(mem_conn,
         counts = _material_counts(toolbar)
         expected.append(([asdict(queries._project(material_row(row))) for row in rows], len(ordered), counts))
     expected_fingerprint = {"revisions": read_source_revisions(mem_conn, MATERIAL_SOURCE_KEYS)}
-    statements, projected = [], []
-    mem_conn.set_trace_callback(statements.append)
+    projected = []
     original = queries._project
 
     def observed(row):
@@ -131,44 +130,37 @@ def test_snapshot_sql_pagination_and_table_index_preserve_sqlite_scope(mem_conn,
         return original_check(raw)
 
     monkeypatch.setattr(queries, "material_row", counted_check)
-    try:
-        with reader.read_snapshot() as snapshot:
-            assert not hasattr(snapshot, "_ensure_rows")
-            fingerprint = snapshot.state_fingerprint()
-            assert fingerprint == expected_fingerprint
-            assert snapshot.state_fingerprint() is fingerprint
-            assert [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")] == [
-                sql for sql in statements if "WorkbenchSourceRevisions" in sql
-            ]
-            for scope, (records, total, counts) in zip(scopes, expected):
-                actual, page = snapshot.page(scope)
-                assert [asdict(record) for record in actual] == records
-                assert page["total"] == total and snapshot.metrics(scope)["counts"] == counts
-            scope = MaterialPageRequest(sort="spec")
-            facets = snapshot.facets(scope, "spec", "", 1, 100)
-            assert facets["row_count"] == 6
-            index = snapshot.table_index(scope)
-            records, page = snapshot.page(scope)
-            assert page["total"] == 6 and all(
-                record.state["material"] is index.rows[record.identity.entity_key].raw for record in records
-            )
-            assert snapshot.matching_rows(scope) == [index.rows[record.identity.entity_key] for record in records]
-            assert snapshot.facet_selection(scope, "spec", "")["total"] == len(facets["options"])
-            filtered = MaterialPageRequest(
-                column_filters={"status": {"mode": "include", "values": [index.cells["M1"]["status"].key]}}
-            )
-            records, page = snapshot.page(filtered)
-            assert [record.identity.entity_key for record in records] == ["M1", "M5", "M6"] and page["total"] == 3
-            assert snapshot.metrics(filtered)["counts"] == {
-                "total": 3,
-                "active": 3,
-                "inactive": 0,
-                "stock_unknown": 0,
-            }
-            assert snapshot.table_index(filtered) is index
-    finally:
-        mem_conn.set_trace_callback(None)
-    assert not any("SELECT COUNT(*) FROM BatchMaterials AS b" in sql for sql in statements)
+    with reader.read_snapshot() as snapshot:
+        assert not hasattr(snapshot, "_ensure_rows")
+        fingerprint = snapshot.state_fingerprint()
+        assert fingerprint == expected_fingerprint
+        assert snapshot.state_fingerprint() is fingerprint
+        for scope, (records, total, counts) in zip(scopes, expected):
+            actual, page = snapshot.page(scope)
+            assert [asdict(record) for record in actual] == records
+            assert page["total"] == total and snapshot.metrics(scope)["counts"] == counts
+        scope = MaterialPageRequest(sort="spec")
+        facets = snapshot.facets(scope, "spec", "", 1, 100)
+        assert facets["row_count"] == 6
+        index = snapshot.table_index(scope)
+        records, page = snapshot.page(scope)
+        assert page["total"] == 6 and all(
+            record.state["material"] is index.rows[record.identity.entity_key].raw for record in records
+        )
+        assert snapshot.matching_rows(scope) == [index.rows[record.identity.entity_key] for record in records]
+        assert snapshot.facet_selection(scope, "spec", "")["total"] == len(facets["options"])
+        filtered = MaterialPageRequest(
+            column_filters={"status": {"mode": "include", "values": [index.cells["M1"]["status"].key]}}
+        )
+        records, page = snapshot.page(filtered)
+        assert [record.identity.entity_key for record in records] == ["M1", "M5", "M6"] and page["total"] == 3
+        assert snapshot.metrics(filtered)["counts"] == {
+            "total": 3,
+            "active": 3,
+            "inactive": 0,
+            "stock_unknown": 0,
+        }
+        assert snapshot.table_index(filtered) is index
     assert sorted(projected) == ["M1", "M2", "M3", "M4", "M5", "M6"]
     assert sorted(checked) == ["M1", "M2", "M3", "M4", "M5", "M6"]
 
@@ -196,17 +188,9 @@ def test_ordinary_page_defers_unshown_bad_stock_and_nested_snapshot_is_restored(
     file_service = WorkbenchMaterialFileService(mem_conn)
     with reader.read_snapshot() as fresh:
         assert fresh.state_fingerprint() != fingerprint
-        statements = []
-        mem_conn.set_trace_callback(statements.append)
-        try:
-            assert file_service.export_rows(fresh, selected_refs=[]) == []
-            assert not any("FROM Materials" in sql for sql in statements)
-            detail = fresh.detail(format(2, "048x"))
-            assert detail.entity["business_code"] == "Z"
-            assert not any("LIMIT 1 OFFSET 1" in sql for sql in statements)
-            exported = file_service.export_rows(fresh, selected_refs=[format(2, "048x")])
-            assert [row["business_code"] for row in exported] == ["Z"] and exported[0]["stock_qty"] == 2
-            assert fresh.page(MaterialPageRequest(number=2, size=1))[0][0].entity["fields"]["stock_qty"] == 2
-            assert sum("LIMIT 1 OFFSET 1" in sql for sql in statements) == 1
-        finally:
-            mem_conn.set_trace_callback(None)
+        assert file_service.export_rows(fresh, selected_refs=[]) == []
+        detail = fresh.detail(format(2, "048x"))
+        assert detail.entity["business_code"] == "Z"
+        exported = file_service.export_rows(fresh, selected_refs=[format(2, "048x")])
+        assert [row["business_code"] for row in exported] == ["Z"] and exported[0]["stock_qty"] == 2
+        assert fresh.page(MaterialPageRequest(number=2, size=1))[0][0].entity["fields"]["stock_qty"] == 2

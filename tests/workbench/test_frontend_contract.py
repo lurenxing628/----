@@ -7,8 +7,7 @@ from pathlib import Path
 
 from core.models.enums import PYTHON38_ISSPACE_CODEPOINTS, RETENTION_REASON_VALUES
 from core.models.process_route_text import parse_explicit_route, serialize_route_rows
-from core.services.capacity.plan_calendar_windows import public_archived_calendar
-from core.services.workbench.facts.archived_calendar import ArchivedCalendar
+from core.services.workbench.facts.archived_calendar import ArchivedCalendar, public_archived_calendar
 from core.shared.local_datetime import datetime_to_us
 from tests._support.node_runtime_support import run_node
 from web.routes.workbench.navigation_metadata import NAVIGATION_RULES
@@ -2548,7 +2547,7 @@ _FRONTEND_TERM_TABLES = {
         "DUE_STATE_LABELS": "WorkbenchTerms.due_states",
         "DUE_ISSUE_LABELS": "WorkbenchTerms.due_issues",
         "SEARCH_STAGE_LABELS": "searchStages",
-        "EXECUTION_KIND_LABELS": "executionKinds",
+        "SEARCH_DEPTH_TIER_LABELS": "conditionValues.search_depth_tier",
         "PROCESS_FLAG_LABELS": "processFlags",
         "CANDIDATE_STATUS_LABELS": "WorkbenchTerms.candidate_statuses",
         "SORT_STRATEGY_LABELS": "conditionValues.sort_strategy",
@@ -2572,8 +2571,8 @@ _FRONTEND_TERM_TABLES = {
     },
     "RunDecisionComparison.jsx": {"METRIC_SOURCE_LABELS": "metricSources", "METRIC_GROUP_LABELS": "groups"},
     "PreflightWorkspace.jsx": {"ADMISSION_STATUS_LABELS": "labels"},
-    "RunDecisionProcess.jsx": {"PROCESS_REASON_LABELS": "skipLabels", "OBJECTIVE_STATUS_LABELS": "opportunityLabels",
-                               "BRIDGE_REFERENCE_KIND_LABELS": "referenceKinds"},
+    "RunDecisionProcess.jsx": {"PROCESS_STOP_REASON_LABELS": "stopLabels", "OBJECTIVE_STATUS_LABELS": "opportunityLabels",
+                               "DECISION_PROCESS_SORT_LABELS": "Object.fromEntries(sorts)"},
     "RunDecisionProcessChart.jsx": {"PROCESS_SCOPE_LABELS": "scopeLabels"},
     "ReportDetail.jsx": {"REPORT_REVISION_FIELD_LABELS": "Object.fromEntries(fields)"},
     "resource-contract.js": {"INACTIVE_REASON_LABELS": "Object.fromEntries(['disabled', 'leave', 'pending_review']"
@@ -3232,7 +3231,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
             input_ref: inputRef, normalized_input: { batch_refs: [ref(50)] },
             selected_batch_refs: [ref(50)], chassis_batch_refs: [], effective_batch_refs: [ref(50)],
             effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 2 },
-            run_options: { time_budget_seconds: 10 }, blockers: [], warnings: [],
+            run_options: { search_depth_tier: 'standard' }, blockers: [], warnings: [],
           };
           const previewVal = { input_ref: inputRef, write_context: { write_token: 'wt', capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] };
           let capturedConf = null, startClick = null, acceptMode = 'timeout', previewMode = 'ok', keySeq = 0;
@@ -3260,7 +3259,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
                 Button: props => { if (props.children === '核对并开始排产') startClick = props.onClick; return null; }, Scope: 'scope',
                 Confirmation: props => { capturedConf = props; return null; },
               },
-              'RunGenerationContract.js': { budget: v => Number.isInteger(v) && v >= 1 },
+              'RunGenerationContract.js': { searchDepthTier: v => ['fast', 'standard', 'deep'].includes(v) },
               'WorkbenchReferences.jsx': { WorkbenchError: 'error' },
             },
           });
@@ -4045,7 +4044,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
             sb.ctx.__wbStubs = {
               'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
               'resource-contract.js': { fieldErrors: () => [], stale: () => false },
-              'RunGenerationContract.js': { budget: () => true },
+              'RunGenerationContract.js': { searchDepthTier: () => true },
               'WorkbenchReferences.jsx': { WorkbenchError: () => null },
               'RunJobAPI.js': {
                 preview: async () => ({
@@ -4070,7 +4069,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
               input_ref: tok('1'), normalized_input: { batch_refs: [ref(1)] },
               selected_batch_refs: [ref(1)], chassis_batch_refs: [], effective_batch_refs: [ref(1)],
               effective_config: {}, included_batches: [], excluded_batches: [],
-              counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 }, blockers: [],
+              counts: { selected_tasks: 1 }, run_options: { search_depth_tier: 'standard' }, blockers: [],
             };
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(RunJobPanel, {
               preflight, preflightOwner: null, onRecheck: async () => ({ data: preflight, commit: () => true }),
@@ -5510,7 +5509,6 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
               'resource-api.js': { forNamespace: () => ({ query: async (_path, month) => makeMonth(month, monthVer === 1 ? 'v1' : 'v2', ref(monthVer)), preview: async () => ({}) }) },
               'ResourceControls.jsx': simpleControlsStub(R),
               'WorkPeriodFields.jsx': () => null,
-              'WorkPeriods.js': { zeroHoursNote: { message: '0h' } },
               'WorkbenchGuards.js': { useDirtyGuard: () => 'op-cal', confirmLeave: async () => true },
               'WorkbenchTerms.js': { personal_calendar: '个人日历' },
             };
@@ -5698,7 +5696,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             sb.ctx.__wbStubs = {
               'shared/network/transport.js': { requestKey: p => p + '-' + 'a'.repeat(48) },
               'resource-contract.js': { fieldErrors: () => [], stale: () => false },
-              'RunGenerationContract.js': { budget: () => true },
+              'RunGenerationContract.js': { searchDepthTier: () => true },
               'WorkbenchReferences.jsx': { WorkbenchError: () => null },
               'RunJobAPI.js': {
                 preview: async inputRef => {
@@ -5718,7 +5716,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
             const { RunJobPanel } = sb.ctx.__wbRuntime.getModule('RunJobPanel.jsx');
             const el = sb.document.body.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(el);
-            const makePref = id => ({ input_ref: tok(id), normalized_input: { batch_refs: [ref(1)] }, selected_batch_refs: [ref(1)], chassis_batch_refs: [], effective_batch_refs: [ref(1)], effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 1 }, run_options: { time_budget_seconds: 10 }, blockers: [] });
+            const makePref = id => ({ input_ref: tok(id), normalized_input: { batch_refs: [ref(1)] }, selected_batch_refs: [ref(1)], chassis_batch_refs: [], effective_batch_refs: [ref(1)], effective_config: {}, included_batches: [], excluded_batches: [], counts: { selected_tasks: 1 }, run_options: { search_depth_tier: 'standard' }, blockers: [] });
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(RunJobPanel, {
               preflight: makePref('1'), preflightOwner: null, onRecheck: async () => ({ data: makePref('1'), commit: () => true }),
               onNavigate: (...args) => navCalls.push(args), // simulates user staying on page
@@ -6351,21 +6349,15 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 blockers: [], tasks: [],
                 counts: { missing_resource_tasks: 0, auto_assign_required: 0, unready_batches: 1, no_route_batches: 0 },
               };
+              // 偏好首读按真实应答形状交回已存输入、在用计划批次与服务端默认日期范围；草稿准入走真实 PreflightContract。
+              const savedInput = { batch_refs: [bRef], start_date: '2026-10-10', end_date: '2026-10-17', ready_check: true,
+                material_strategy: 'strict', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals' };
               sb.ctx.__wbStubs = {
-                'PreflightContract.js': {
-                  initialState: src => ({
-                    value: src === undefined
-                      ? { start_date: '2026-10-10', end_date: '2026-10-17', batch_refs: [], ready_check: true, missing_resource_policy: 'auto_assign' }
-                      : { start_date: '2026-10-10', end_date: '2026-10-17', batch_refs: [bRef], ready_check: true, missing_resource_policy: 'auto_assign' },
-                    bounds: { min: '2026-10-10T00:00:00', max: '2026-10-18T00:00:00' },
-                  }),
-                  admitDraft: v => ({ input: v, bounds: { min: '2026-10-10T00:00:00', max: '2026-10-18T00:00:00' }, error: null, holdProblem: '' }),
-                },
                 'PreflightControls.jsx': { Button: simpleControlsStub(R).Button, ErrorBox: () => null, Rules: () => null, Metrics: () => null, Reasons: () => null, HoldSummary: () => null },
                 'WorkbenchFormat.js': { dateTime: String, date: String },
                 'ResourceControls.jsx': { ...simpleControlsStub(R), EmptyState: ({ title }) => R.createElement('div', null, title) },
                 'PreflightAPI.js': {
-                  preferences: async () => ({ data: { input: { start_date: '2026-10-10', end_date: '2026-10-17', batch_refs: [bRef], ready_check: true, missing_resource_policy: 'auto_assign' }, chassis_batch_refs: [] } }),
+                  preferences: async () => ({ data: { input: savedInput, chassis_batch_refs: [], default_date_window: { start_date: '2026-10-10', end_date: '2026-10-16' } } }),
                   preflight: async () => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: prefData }),
                 },
                 'WorkbenchGuards.js': { useDirtyGuard: () => 'pf-g', confirmLeave: async () => true },
@@ -6375,7 +6367,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                 'PreflightBatchPicker.jsx': () => null,
                 'BatchSplitPanel.jsx': () => null,
               };
-              const compiled = compile({ sources: ['PreflightWorkspace.jsx'].map(readSrc), check_combined: false });
+              const compiled = compile({ sources: ['shared/contract/kit.js', 'WorkbenchDatePickerModel.js', 'RunGenerationContract.js', 'PreflightContract.js', 'PreflightWorkspace.jsx'].map(readSrc), check_combined: false });
               for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
               const { PreflightWorkspace } = sb.ctx.__wbRuntime.getModule('PreflightWorkspace.jsx');
               const el = sb.document.body.appendChild(sb.document.createElement('div'));
@@ -7101,7 +7093,7 @@ def test_v52_final_r2_frontend_contracts():
             sb.ctx.ReactDOM.createPortal = node => node;
             const R = sb.ctx.React;
             sb.ctx.__wbStubs = {
-              'RunGenerationContract.js': { budget: v => Number.isInteger(v) && v >= 1 },
+              'RunGenerationContract.js': { searchDepthTier: v => ['fast', 'standard', 'deep'].includes(v) },
               'PreflightControls.jsx': {
                 Button: simpleControlsStub(R).Button, ErrorBox: simpleControlsStub(R).ErrorBox,
                 Rules: ({ onInspectMaterials, materialPanel }) => R.createElement('div', null, R.createElement('button', { onClick: onInspectMaterials }, '拆批面板'), materialPanel),
@@ -7142,7 +7134,7 @@ def test_v52_final_r2_frontend_contracts():
                 },
               },
               'PreflightAPI.js': {
-                preferences: async () => ({ data: { input: makeInput([parentRef]), chassis_batch_refs: [] } }),
+                preferences: async () => ({ data: { input: makeInput([parentRef]), chassis_batch_refs: [], default_date_window: { start_date: '2026-10-10', end_date: '2026-10-16' } } }),
                 savePreferences: async (input, _signal, prefKey) => { prefKey.acquire(tok('w'), { input }); throw Object.assign(new Error('偏好保存超时'), { code: 'timeout' }); },
                 replayPreferences: prefKey => new Promise(resolve => { resolveReplay = () => resolve(prefKey.frozen().payload.input); }),
                 preflight: async inp => ({ meta: { as_of: '2026-10-10T08:00:00' }, data: makePrefData(inp.batch_refs[0] === parentRef ? 'p' : 'c', inp.batch_refs) }),
@@ -7204,11 +7196,10 @@ def test_v52_final_r2_frontend_contracts():
             assert.equal(checked('FREE-002'), true, 'R9-1: the child on the current page stays selected');
             assert(!el.textContent.includes('含非当前页'), 'R9-1: the child on the current page is not counted as off-page');
             assert(!button('清除非当前页已选'), 'R9-1: no off-page clear is offered for the child on the current page');
-            // 运行面板按旧母批重检被拒；按子批加预算重检通过，commit 后才发布。
-            const staleRecheck = await runOpts.onRecheck({ ...makeInput([parentRef]), time_budget_seconds: 30 }, new AbortController().signal, { owner: 1 });
-            assert.equal(staleRecheck, null, 'M1: recheckForRun rejects mismatched batch_refs');
-            const childRecheck = await runOpts.onRecheck({ ...makeInput([firstChild]), time_budget_seconds: 30 }, new AbortController().signal, { owner: 2 });
-            assert.equal(childRecheck.data.input_ref, tok('c'), 'M1: recheckForRun accepts matching child batch_refs with budget override');
+            // 按子批加预算重检通过，commit 后才发布。
+            // 运行面板主动改档时把所选档位作为 tierOverride 交给排产检查页（RunJobPanel.recheckTier）。
+            const childRecheck = await runOpts.onRecheck({ ...makeInput([firstChild]), search_depth_tier: 'deep' }, new AbortController().signal, { owner: 2 }, 'deep');
+            assert.equal(childRecheck.data.input_ref, tok('c'), 'M1: recheckForRun accepts matching child batch_refs with a search depth override');
             assert.equal(runData, null, 'R5-MAJ1: recheckForRun does not publish parent result before commit()');
             assert.equal(childRecheck.commit(), true, 'R5-MAJ1: commit() publishes parent result atomically');
             await sb.turns();
@@ -7835,7 +7826,7 @@ def test_v52_final_r2_frontend_contracts():
               'WorkbenchGuards.js': { useDirtyGuard: () => 'oc-g', confirmLeave: async () => true },
               'WorkbenchTerms.js': { personal_calendar: '个人日历', op_type_categories: {}, merge_modes: {} },
             };
-            const compiled = compile({ sources: ['shared/contract/kit.js', 'WorkPeriods.js', 'resource-contract.js', 'CalendarContract.js', 'OperatorCalendarContract.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js', 'OperatorCalendarPanel.jsx'].map(readSrc), check_combined: false });
+            const compiled = compile({ sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'CalendarContract.js', 'OperatorCalendarContract.js', 'shared/session/query.js', 'shared/session/preview-session.js', 'shared/session/subject-lifecycle.js', 'OperatorCalendarPanel.jsx'].map(readSrc), check_combined: false });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
             const { OperatorCalendarPanel } = sb.ctx.__wbRuntime.getModule('OperatorCalendarPanel.jsx');
             const { draftOf } = sb.ctx.__wbRuntime.getModule('OperatorCalendarContract.js');
@@ -9568,7 +9559,7 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
         const files = [
           'shared/contract/kit.js',
           'WorkbenchFormat.js',
-          'WorkPeriods.js',
+          'CalendarContract.js',
           'ResourceMetrics.jsx',
           'ResourceDetailRelations.jsx',
           'ResourceCatalogModel.js',
@@ -10332,7 +10323,7 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
         "WorkCalendar": [{
             "date": "2026-10-14",
             "day_type": "workday",
-            "efficiency": 1,
+            "efficiency_bp": 10000,
             "allow_normal": "yes",
             "allow_urgent": "yes",
             "remark": None,
@@ -10350,16 +10341,17 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
         "WorkbenchShiftPatternDays": [],
         "WorkbenchCalendarDefaults": [],
     }
-    projected_calendars = dict(
-        ArchivedCalendar(calendar_tables, source_ref="trial-calendar-ref").iter_resources(
+    projected_calendars = {
+        resource["ref"]: calendar
+        for resource, calendar in ArchivedCalendar(calendar_tables, source_ref="trial-calendar-ref").project(
             [
                 {"kind": "machine", "ref": machine_ref, "saved_id": "M1"},
                 {"kind": "machine", "ref": missing_ref, "saved_id": None},
             ],
             datetime(2026, 10, 14),
             datetime(2026, 10, 15),
-        )
-    )
+        ).resources
+    }
     trial_calendars_json = json.dumps({
         "available": public_archived_calendar(projected_calendars[machine_ref]),
         "unavailable": public_archived_calendar(projected_calendars[missing_ref]),
@@ -10460,7 +10452,6 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
                 'shared/contract/kit.js',
                 'WorkbenchFormat.js',
                 'WorkbenchTerms.js',
-                'WorkPeriods.js',
                 'resource-contract.js',
                 'ResourceCatalogModel.js',
                 'ProcessContract.js',

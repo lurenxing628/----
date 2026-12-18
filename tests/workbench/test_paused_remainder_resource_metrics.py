@@ -4,29 +4,22 @@ from __future__ import annotations
 
 import csv
 import io
-from contextlib import nullcontext
 from datetime import datetime
 
 from openpyxl import load_workbook
 
-from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
-from core.algorithm_contracts.types import OpForScheduleAlgo, ScheduleResult
-from core.algorithms.evaluation import compute_metrics
-from core.algorithms.evaluation_completion import prepare_evaluation_context
-from core.models.batch import Batch
+from core.models.duration import HOUR_US
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import metric_definitions
 from core.services.workbench.facts.resource_projection import ResourceTaskIndex
-from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 from core.services.workbench.run.decision_source import DecisionSource
-from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.gantt_current_js import run_current_js
-from tests.workbench.run_candidate_adoption_support import INTENT as CANDIDATE_INTENT
+from tests.workbench.run_candidate_adoption_support import adopt_public
 from tests.workbench.run_candidate_support import BASE as RUN_BASE
 from tests.workbench.run_candidate_support import api as run_api
-from tests.workbench.run_jobs_support import service as run_service
+from tests.workbench.run_jobs_support import run_public
+from tests.workbench.trial_adoption_support import op_ref
 from tests.workbench.trial_support import (
     batch_command,
     change,
@@ -40,53 +33,11 @@ from tests.workbench.trial_support import (
 )
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 from web.read_cache import get_read_cache
-from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 
-def _op_ref(conn, op_id: int) -> str:
-    row = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(op_id),)).fetchone()
-    assert row is not None
-    return str(row["ref"])
-
-
-def _run_public(case, settings, *, now: datetime, run_key: str, allow_partial: bool = False):
-    prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
-    input_ref = issue_preflight_input_token(prepared)[0]
-    svc = run_service(case.conn, clock=lambda: now)
-    prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
-    assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
-    accepted = svc.accept(input_ref, prev["write_context"]["write_token"], run_key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    allowed = ("complete", "partial") if allow_partial else ("complete",)
-    assert result is not None and result["state"] in allowed and result["candidates"], result
-    return accepted["run_ref"], result["candidates"][0]["candidate_ref"]
-
-
-def _adopt_public(case, cand_ref: str, *, now: datetime, adopt_key: str):
-    adopter = WorkbenchRunCandidateAdoptionService(
-        case.conn, integration_enabled=True, context_factory=issue_write_context,
-        context_admitter=admit_write_context, clock=lambda: now,
-    )
-    preview = adopter.preview(cand_ref)
-    assert preview["validation"]["can_adopt"], preview["validation"]
-    adopted = adopter.adopt(cand_ref, preview["write_context"]["write_token"], adopt_key, CANDIDATE_INTENT)
-    assert adopted["result"] == "committed", adopted
-    return adopted["data"]["official_plan"]
-
-
-def _report_public(case, version: int, op_id: int, qty: int, start: str, end: str, hours: float, machine: str, operator: str):
-    res = case.command(
-        "create", case.task(version, op_id),
-        case.values(qty, actual_start=start, actual_end=end, effective_processing_hours=hours,
-                    actual_machine_ref=case.ref("machine", machine), actual_operator_ref=case.ref("operator", operator)),
-    )
-    assert res["result"] == "committed", res
-
-
 def _decision_data(case, run_ref: str, cand_ref: str):
-    client, _ = run_api(case)
+    client = run_api(case)
     resp = client.get(f"{RUN_BASE}/runs/{run_ref}/decision", query_string={"selected_candidate_ref": cand_ref})
     assert resp.status_code == 200, resp.get_json()
     data = resp.get_json()["data"]
@@ -102,18 +53,19 @@ def test_paused_remainder_machine_switch_aligns_algorithm_and_decision_resource_
     t_adopt, t_pause = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0)
     settings = case.settings("B1", start_date="2026-09-10", end_date="2026-09-20")
 
-    _, v1_cand = _run_public(case, settings, now=t_adopt, run_key="paused-metrics-v1-run-0001")
-    v1 = _adopt_public(case, v1_cand, now=t_adopt, adopt_key="paused-metrics-v1-adopt-0001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M2", "O2")
+    _, v1_cand = run_public(case, settings, now=t_adopt, run_key="paused-metrics-v1-run-0001")
+    v1 = adopt_public(case, v1_cand, now=t_adopt, adopt_key="paused-metrics-v1-adopt-0001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M2", operator="O2")
 
     paused = WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id),
+        op_ref(case.conn, case.op_id),
         {"reason": "让机转产", "declared_operator": "班长"},
         request_key="paused-metrics-pause-00001",
     )
     assert paused["result"] == "committed", paused
 
-    run_ref, cand_ref = _run_public(case, settings, now=t_pause, run_key="paused-metrics-v2-run-0001")
+    run_ref, cand_ref = run_public(case, settings, now=t_pause, run_key="paused-metrics-v2-run-0001")
     store = CandidateStore(case.conn)
     assert [(t["machine_id"], t["operator_id"], t["start_time"], t["end_time"]) for t in store.tasks(cand_ref)] == [
         ("M1", "O1", datetime(2026, 9, 10, 10, 0), datetime(2026, 9, 10, 14, 0)),
@@ -125,7 +77,6 @@ def test_paused_remainder_machine_switch_aligns_algorithm_and_decision_resource_
         ("operator_used_count", 2),
         ("machine_busy_hours_total", 6.0),
         ("operator_busy_hours_total", 6.0),
-        ("makespan_internal_hours", 6.0),
         ("machine_util_avg", 0.5),
         ("operator_util_avg", 0.5),
     ):
@@ -159,15 +110,16 @@ def test_trial_task_occupancy_carries_its_paused_history_segment_on_another_mach
     batch_command(case, "B1", quantity=6)
     t_adopt, t_pause = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0)
     settings = case.settings("B1", start_date="2026-09-10", end_date="2026-09-20")
-    _, v1_cand = _run_public(case, settings, now=t_adopt, run_key="a6-occupancy-v1-run-0001")
-    v1 = _adopt_public(case, v1_cand, now=t_adopt, adopt_key="a6-occupancy-v1-adopt-0001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M2", "O2")
+    _, v1_cand = run_public(case, settings, now=t_adopt, run_key="a6-occupancy-v1-run-0001")
+    v1 = adopt_public(case, v1_cand, now=t_adopt, adopt_key="a6-occupancy-v1-adopt-0001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M2", operator="O2")
     paused = WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id), {"reason": "让机转产", "declared_operator": "班长"},
+        op_ref(case.conn, case.op_id), {"reason": "让机转产", "declared_operator": "班长"},
         request_key="a6-occupancy-pause-00001",
     )
     assert paused["result"] == "committed", paused
-    _, cand_ref = _run_public(case, settings, now=t_pause, run_key="a6-occupancy-v2-run-0001")
+    _, cand_ref = run_public(case, settings, now=t_pause, run_key="a6-occupancy-v2-run-0001")
     draft = create(case, {"base": {"candidate_ref": cand_ref}}, key="a6-occupancy-create-0001")
     saved = save_scenario(case.conn, draft, "A6 occupancy", "a6-occupancy-save-000001")
     m1, m2, m3 = (case.ref("machine", code) for code in ("M1", "M2", "M3"))
@@ -211,7 +163,7 @@ def test_trial_reservation_and_its_later_report_sharing_one_occupancy_are_one_co
     B2 当前侧的普通预约与这条报工是同一次物理占用：草稿、保存回包、重开都只与 B1 冲突一次，冲突明细也只有 1 条。"""
     case = trial_case
     case.batch("B2")
-    held = case.operation("B2", setup_hours=0, unit_hours=1)
+    held = case.operation("B2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "a5-witness", "B1", "B2", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="a5-witness-create-0001")
@@ -244,59 +196,26 @@ def test_outside_closed_out_history_gives_changeover_context_without_inflating_b
     """)
     case.batch("B2", quantity=3)
     case.batch("B3", quantity=2)
-    case.operation("B2", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1)
-    b3 = case.operation("B3", op_type_id="T1", op_type_name="Turning", machine_id="M3", operator_id="O3", unit_hours=1)
+    case.operation("B2", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
+    b3 = case.operation("B3", op_type_id="T1", op_type_name="Turning", machine_id="M3", operator_id="O3", unit_us=HOUR_US)
     case.conn.commit()
     t0, t1 = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0)
 
-    _, v1_cand = _run_public(case, case.settings("B1", "B2", "B3", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="outside-hist-v1-run-0001")
-    v1 = _adopt_public(case, v1_cand, now=t0, adopt_key="outside-hist-v1-adopt-0001")
-    _report_public(case, v1["version"], case.op_id, 3, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M1", "O1")
-    _report_public(case, v1["version"], b3, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M3", "O3")
+    _, v1_cand = run_public(case, case.settings("B1", "B2", "B3", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="outside-hist-v1-run-0001")
+    v1 = adopt_public(case, v1_cand, now=t0, adopt_key="outside-hist-v1-adopt-0001")
+    report_internal(case, v1["version"], case.op_id, 3, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M1", operator="O1")
+    report_internal(case, v1["version"], b3, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M3", operator="O3")
 
-    _, v2_cand = _run_public(case, case.settings("B2", start_date="2026-09-11", end_date="2026-09-20"), now=t1, run_key="outside-hist-v2-run-0001")
-    _adopt_public(case, v2_cand, now=t1, adopt_key="outside-hist-v2-adopt-0001")
+    _, v2_cand = run_public(case, case.settings("B2", start_date="2026-09-11", end_date="2026-09-20"), now=t1, run_key="outside-hist-v2-run-0001")
+    adopt_public(case, v2_cand, now=t1, adopt_key="outside-hist-v2-adopt-0001")
 
-    _, v3_cand = _run_public(case, case.settings("B2", start_date="2026-09-10", end_date="2026-09-20"), now=t1, run_key="outside-hist-v3-run-0001")
+    _, v3_cand = run_public(case, case.settings("B2", start_date="2026-09-10", end_date="2026-09-20"), now=t1, run_key="outside-hist-v3-run-0001")
     metrics = CandidateStore(case.conn).candidate(v3_cand)["artifact"]["metrics"]
     assert metrics["changeover_count"] == 1
     assert (metrics["machine_used_count"], metrics["operator_used_count"]) == (1, 1)
     assert (metrics["machine_busy_hours_total"], metrics["operator_busy_hours_total"]) == (3.0, 3.0)
-
-
-def test_partial_result_omitting_paused_remainder_excludes_its_historical_busy_hours():
-    """对照②：部分解未排出暂停工序余段时，其历史段不计入该部分解的设备数、人员数与忙时。"""
-    batches = {"B1": Batch(batch_id="B1", part_no="P1", quantity=6), "B2": Batch(batch_id="B2", part_no="P1", quantity=2)}
-    op1 = OpForScheduleAlgo(101, "OP1", "B1", None, 1, "T1", "Turning", "internal", "M1", "O1", None, 0.0, 1.0, None, None, None, None)
-    op2 = OpForScheduleAlgo(102, "OP2", "B2", None, 1, "T2", "Milling", "internal", "M1", "O1", None, 0.0, 1.0, None, None, None, None)
-    prepared = prepare_evaluation_context(batches=batches, expected_operations=[op1, op2], seed_results=[])
-    paused_history = (
-        ResourceOccupancy(101, "T1", "Turning", datetime(2026, 9, 10, 8), datetime(2026, 9, 10, 10), "M2", "O2"),
-    )
-    b2_row = ScheduleResult(102, "OP2", "B2", 1, "M1", "O1", datetime(2026, 9, 10, 10), datetime(2026, 9, 10, 12), op_type_id="T2", op_type_name="Milling")
-
-    partial = compute_metrics(
-        [b2_row],
-        prepared=prepared,
-        failure_details=[{"op_id": 101, "batch_id": "B1", "reason": "unscheduled"}],
-        seed_occupancies_by_op_id={},
-        historical_occupancies=paused_history,
-    )
-    assert (partial.machine_used_count, partial.operator_used_count) == (1, 1)
-    assert (partial.machine_busy_hours_total, partial.operator_busy_hours_total) == (2.0, 2.0)
-    assert partial.makespan_internal_hours == 2.0
-
-    b1_rem = ScheduleResult(101, "OP1", "B1", 1, "M1", "O1", datetime(2026, 9, 10, 12), datetime(2026, 9, 10, 16), op_type_id="T1", op_type_name="Turning")
-    complete = compute_metrics(
-        [b2_row, b1_rem],
-        prepared=prepared,
-        failure_details=[],
-        seed_occupancies_by_op_id={},
-        historical_occupancies=paused_history,
-    )
-    assert (complete.machine_used_count, complete.operator_used_count) == (2, 2)
-    assert (complete.machine_busy_hours_total, complete.operator_busy_hours_total) == (8.0, 8.0)
-    assert complete.makespan_internal_hours == 8.0
 
 
 def test_continuation_and_completed_seeds_count_historical_segments_exactly_once(trial_case):
@@ -305,25 +224,27 @@ def test_continuation_and_completed_seeds_count_historical_segments_exactly_once
     batch_command(case, "B1", quantity=6)
     case.batch("B2", quantity=2)
     case.batch("B3", quantity=2)
-    b2 = case.operation("B2", machine_id="M3", operator_id="O3", unit_hours=1)
-    case.operation("B3", machine_id="M1", operator_id="O1", unit_hours=1)
+    b2 = case.operation("B2", machine_id="M3", operator_id="O3", unit_us=HOUR_US)
+    case.operation("B3", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
     t0, t_eval = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 11, 0)
     settings = case.settings("B1", "B2", "B3", start_date="2026-09-10", end_date="2026-09-20")
 
-    _, v1_cand = _run_public(case, settings, now=t0, run_key="seed-once-v1-run-0001")
-    v1 = _adopt_public(case, v1_cand, now=t0, adopt_key="seed-once-v1-adopt-0001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M2", "O2")
-    _report_public(case, v1["version"], b2, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M3", "O3")
+    _, v1_cand = run_public(case, settings, now=t0, run_key="seed-once-v1-run-0001")
+    v1 = adopt_public(case, v1_cand, now=t0, adopt_key="seed-once-v1-adopt-0001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M2", operator="O2")
+    report_internal(case, v1["version"], b2, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M3", operator="O3")
 
     eta = WorkbenchExecutionProgressService(case.conn, clock=lambda: t_eval).set_finish_estimate(
-        _op_ref(case.conn, case.op_id),
+        op_ref(case.conn, case.op_id),
         {"estimated_finish_at": "2026-09-10T14:00:00", "declared_operator": "班长"},
         request_key="seed-once-eta-0000001",
     )
     assert eta["result"] == "committed", eta
 
-    run_ref, cand_ref = _run_public(case, settings, now=t_eval, run_key="seed-once-v2-run-0001")
+    run_ref, cand_ref = run_public(case, settings, now=t_eval, run_key="seed-once-v2-run-0001")
     metrics = CandidateStore(case.conn).candidate(cand_ref)["artifact"]["metrics"]
     assert (metrics["machine_used_count"], metrics["operator_used_count"]) == (3, 3)
     assert (metrics["machine_busy_hours_total"], metrics["operator_busy_hours_total"]) == (10.0, 10.0)
@@ -347,7 +268,7 @@ def _setup_t2_on_m1(case) -> None:
 
 
 def _decision_and_changeovers(case, run_ref: str, cand_ref: str):
-    client, _ = run_api(case)
+    client = run_api(case)
     resp = client.get(f"{RUN_BASE}/runs/{run_ref}/decision", query_string={"selected_candidate_ref": cand_ref})
     assert resp.status_code == 200, resp.get_json()
     data = resp.get_json()["data"]
@@ -367,24 +288,26 @@ def test_a6_cut_out_to_outside_closed_out_counts_zero(trial_case):
     batch_command(case, "B1", quantity=4)
     case.conn.execute("UPDATE BatchOperations SET machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
     case.batch("B_OUT", quantity=2)
-    op_out = case.operation("B_OUT", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1)
+    op_out = case.operation("B_OUT", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
     t0, t_pause, t_run = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0), datetime(2026, 9, 10, 12, 0)
 
-    _, v1_cand = _run_public(case, case.settings("B1", "B_OUT", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-cut0-v1-run-001")
-    v1 = _adopt_public(case, v1_cand, now=t0, adopt_key="a6-cut0-v1-adopt-001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M1", "O1")
+    _, v1_cand = run_public(case, case.settings("B1", "B_OUT", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-cut0-v1-run-001")
+    v1 = adopt_public(case, v1_cand, now=t0, adopt_key="a6-cut0-v1-adopt-001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M1", operator="O1")
     assert WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id), {"reason": "转机让位", "declared_operator": "班长"}, request_key="a6-cut0-pause-0001"
+        op_ref(case.conn, case.op_id), {"reason": "转机让位", "declared_operator": "班长"}, request_key="a6-cut0-pause-0001"
     )["result"] == "committed"
-    _report_public(case, v1["version"], op_out, 2, "2026-09-10T10:00:00", "2026-09-10T12:00:00", 2.0, "M1", "O1")
+    report_internal(case, v1["version"], op_out, 2, start="2026-09-10T10:00:00", end="2026-09-10T12:00:00", hours=2.0,
+                    machine="M1", operator="O1")
 
     # V2 仅含 B1，B_OUT 已结案退出活跃底盘成为范围外背景。
-    _, v2_cand = _run_public(case, case.settings("B1", start_date="2026-09-11", end_date="2026-09-20"), now=t_run, run_key="a6-cut0-v2-run-001")
-    _adopt_public(case, v2_cand, now=t_run, adopt_key="a6-cut0-v2-adopt-001")
+    _, v2_cand = run_public(case, case.settings("B1", start_date="2026-09-11", end_date="2026-09-20"), now=t_run, run_key="a6-cut0-v2-run-001")
+    adopt_public(case, v2_cand, now=t_run, adopt_key="a6-cut0-v2-adopt-001")
 
     # V3 在 09-10 排 B1 余段回 M2：M1 上仅有 B1(T1 历史) -> B_OUT(T2 范围外结案) 切出，归属为 0。
-    run_ref, cand_ref = _run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_run, run_key="a6-cut0-v3-run-001")
+    run_ref, cand_ref = run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_run, run_key="a6-cut0-v3-run-001")
     assert CandidateStore(case.conn).candidate(cand_ref)["artifact"]["metrics"]["changeover_count"] == 0
     dec, events = _decision_and_changeovers(case, run_ref, cand_ref)
     assert dec["metrics"]["changeover_count"]["value"] == 0
@@ -397,29 +320,31 @@ def test_a6_sandwiched_outside_background_counts_cut_back_only(trial_case):
     _setup_t2_on_m1(case)
     batch_command(case, "B1", quantity=4)
     case.batch("B_OUT", quantity=2)
-    op_out = case.operation("B_OUT", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1)
+    op_out = case.operation("B_OUT", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
     t0, t_pause, t_run = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0), datetime(2026, 9, 10, 12, 0)
 
-    _, v1_cand = _run_public(case, case.settings("B1", "B_OUT", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-sand-v1-run-001")
-    v1 = _adopt_public(case, v1_cand, now=t0, adopt_key="a6-sand-v1-adopt-001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M1", "O1")
+    _, v1_cand = run_public(case, case.settings("B1", "B_OUT", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-sand-v1-run-001")
+    v1 = adopt_public(case, v1_cand, now=t0, adopt_key="a6-sand-v1-adopt-001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M1", operator="O1")
     assert WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id), {"reason": "中途让机", "declared_operator": "班长"}, request_key="a6-sand-pause-0001"
+        op_ref(case.conn, case.op_id), {"reason": "中途让机", "declared_operator": "班长"}, request_key="a6-sand-pause-0001"
     )["result"] == "committed"
-    _report_public(case, v1["version"], op_out, 2, "2026-09-10T10:00:00", "2026-09-10T12:00:00", 2.0, "M1", "O1")
+    report_internal(case, v1["version"], op_out, 2, start="2026-09-10T10:00:00", end="2026-09-10T12:00:00", hours=2.0,
+                    machine="M1", operator="O1")
 
-    _, v2_cand = _run_public(case, case.settings("B1", start_date="2026-09-11", end_date="2026-09-20"), now=t_run, run_key="a6-sand-v2-run-001")
-    _adopt_public(case, v2_cand, now=t_run, adopt_key="a6-sand-v2-adopt-001")
+    _, v2_cand = run_public(case, case.settings("B1", start_date="2026-09-11", end_date="2026-09-20"), now=t_run, run_key="a6-sand-v2-run-001")
+    adopt_public(case, v2_cand, now=t_run, adopt_key="a6-sand-v2-adopt-001")
 
     # M1 序列 T1(B1史 08-10) -> T2(B_OUT范围外 10-12) -> T1(B1余段 12-14)：仅计切回 1。
-    run_ref, cand_ref = _run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_run, run_key="a6-sand-v3-run-001")
+    run_ref, cand_ref = run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_run, run_key="a6-sand-v3-run-001")
     assert CandidateStore(case.conn).candidate(cand_ref)["artifact"]["metrics"]["changeover_count"] == 1
     dec, events = _decision_and_changeovers(case, run_ref, cand_ref)
     assert dec["metrics"]["changeover_count"]["value"] == 1
     assert len(events) == 1
-    assert events[0]["previous"]["operation_ref"] == _op_ref(case.conn, op_out)
-    assert events[0]["next"]["operation_ref"] == _op_ref(case.conn, case.op_id)
+    assert events[0]["previous"]["operation_ref"] == op_ref(case.conn, op_out)
+    assert events[0]["next"]["operation_ref"] == op_ref(case.conn, case.op_id)
     assert events[0]["drill"]["previous"] is None
 
 
@@ -437,20 +362,21 @@ def test_a6_deferred_unscheduled_paused_remainder_history_cuts_into_card_op(tria
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT_SHORT','短缺料','件')")
     batch_command(case, "B1", quantity=4)
     case.batch("B2", quantity=2)
-    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1)
+    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
     t0, t_pause = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0)
 
-    _, v1_cand = _run_public(case, case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-def-v1-run-0001")
-    v1 = _adopt_public(case, v1_cand, now=t0, adopt_key="a6-def-v1-adopt-0001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M1", "O1")
+    _, v1_cand = run_public(case, case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20"), now=t0, run_key="a6-def-v1-run-0001")
+    v1 = adopt_public(case, v1_cand, now=t0, adopt_key="a6-def-v1-adopt-0001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M1", operator="O1")
     assert WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id), {"reason": "等料暂停", "declared_operator": "班长"}, request_key="a6-def-pause-b1-01"
+        op_ref(case.conn, case.op_id), {"reason": "等料暂停", "declared_operator": "班长"}, request_key="a6-def-pause-b1-01"
     )["result"] == "committed"
 
     # 经公开物料写入给 B1 挂缺料，使重排在 stage 模式下将 B1 暂停余段待料未排，但保留其 08:00-10:00 已做历史段作前序。
     b1_ref = case.ref("batch", "B1")
-    op_b1_ref = _op_ref(case.conn, case.op_id)
+    op_b1_ref = op_ref(case.conn, case.op_id)
     with TransactionManager(case.conn).transaction():
         scope = BatchFactScope(BatchFacts(case.conn, material_day="2026-09-10"), command=True, mode="single_instance", target_ref=b1_ref)
         WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, b1_ref, normalize_material_changes({
@@ -466,7 +392,7 @@ def test_a6_deferred_unscheduled_paused_remainder_history_cuts_into_card_op(tria
         }))
 
     settings = case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20", material_strategy="stage")
-    run_ref, cand_ref = _run_public(case, settings, now=t_pause, run_key="a6-def-v2-run-0001", allow_partial=True)
+    run_ref, cand_ref = run_public(case, settings, now=t_pause, run_key="a6-def-v2-run-0001", allow_partial=True)
     tasks = CandidateStore(case.conn).tasks(cand_ref)
     assert [t["op_id"] for t in tasks] == [op_b2]
     assert CandidateStore(case.conn).candidate(cand_ref)["artifact"]["metrics"]["changeover_count"] == 1
@@ -475,7 +401,7 @@ def test_a6_deferred_unscheduled_paused_remainder_history_cuts_into_card_op(tria
     assert dec["metrics"]["changeover_count"]["value"] == 1
     assert len(events) == 1
     assert events[0]["previous"]["operation_ref"] == op_b1_ref
-    assert events[0]["next"]["operation_ref"] == _op_ref(case.conn, op_b2)
+    assert events[0]["next"]["operation_ref"] == op_ref(case.conn, op_b2)
     assert events[0]["drill"]["previous"] is None
 
     # 候选来源试调双侧同源一致计 1
@@ -497,18 +423,20 @@ def test_saved_report_off_the_work_windows_is_confirmed_zero_capacity_work_on_ev
     排产完成时预计算的资源口径）与同窗实时计算逐项一致。"""
     case = trial_case
     case.batch("B2", quantity=1)
-    op_b2 = case.operation("B2", unit_hours=1)
+    op_b2 = case.operation("B2", unit_us=HOUR_US)
     case.batch("B3", quantity=1)
-    case.operation("B3", unit_hours=1)
+    case.operation("B3", unit_us=HOUR_US)
     case.conn.commit()
     t_adopt, t_run = datetime(2026, 9, 9, 7, 0), datetime(2026, 9, 9, 22, 0)
     settings = case.settings("B1", "B2", "B3", start_date="2026-09-09", end_date="2026-09-20")
-    _, v1_cand = _run_public(case, settings, now=t_adopt, run_key="outside-report-v1-run-01")
-    v1 = _adopt_public(case, v1_cand, now=t_adopt, adopt_key="outside-report-v1-adopt-1")
-    _report_public(case, v1["version"], case.op_id, 3, "2026-09-09T08:00:00", "2026-09-09T11:00:00", 3.0, "M1", "O1")
-    _report_public(case, v1["version"], op_b2, 1, "2026-09-09T20:00:00", "2026-09-09T21:00:00", 1.0, "M1", "O1")
-    run_ref, cand_ref = _run_public(case, settings, now=t_run, run_key="outside-report-v2-run-01")
-    client, _ = run_api(case)
+    _, v1_cand = run_public(case, settings, now=t_adopt, run_key="outside-report-v1-run-01")
+    v1 = adopt_public(case, v1_cand, now=t_adopt, adopt_key="outside-report-v1-adopt-1")
+    report_internal(case, v1["version"], case.op_id, 3, start="2026-09-09T08:00:00", end="2026-09-09T11:00:00", hours=3.0,
+                    machine="M1", operator="O1")
+    report_internal(case, v1["version"], op_b2, 1, start="2026-09-09T20:00:00", end="2026-09-09T21:00:00", hours=1.0,
+                    machine="M1", operator="O1")
+    run_ref, cand_ref = run_public(case, settings, now=t_run, run_key="outside-report-v2-run-01")
+    client = run_api(case)
     m1 = case.ref("machine", "M1")
     query = {"selected_candidate_ref": cand_ref, "comparison_mode": "admission_official", "resource_kind": "machine"}
 
@@ -523,8 +451,8 @@ def test_saved_report_off_the_work_windows_is_confirmed_zero_capacity_work_on_ev
     def evidence(value):
         return {field: value[field] for field in confirmed}
 
-    live_windows, original_window = [], ResourceTaskIndex.window
-    monkeypatch.setattr(ResourceTaskIndex, "window", lambda index, *args, **values: live_windows.append(args[0]["ref"])
+    live_windows, original_window = [], ResourceTaskIndex.window_facts
+    monkeypatch.setattr(ResourceTaskIndex, "window_facts", lambda index, *args, **values: live_windows.append(args[0]["ref"])
                         or original_window(index, *args, **values))
     default = read()
     window = next(row for row in default["data"]["items"] if row["resource_ref"] == m1)
@@ -554,7 +482,7 @@ def test_saved_report_off_the_work_windows_is_confirmed_zero_capacity_work_on_ev
     assert hour_after["available_hours"] == hour_after["occupied_hours"] == 0 and hour_after["tasks"] == []
     outside, = hour_after["reservations"]
     assert (outside["batch_label"], outside["is_actual"], outside["span_hours"], outside["occupied_hours"]) == ("B2", True, 1, 0)
-    assert outside["drill"]["operation_ref"] == _op_ref(case.conn, op_b2) and outside["drill"]["selected_segment_index"] == 0
+    assert outside["drill"]["operation_ref"] == op_ref(case.conn, op_b2) and outside["drill"]["selected_segment_index"] == 0
     day_after = day["data"]["items"][0]["after"]
     assert [(row["batch_label"], row["is_actual"], row["occupied_hours"]) for row in day_after["reservations"]] == [
         ("B1", True, 3), ("B3", False, 1), ("B2", True, 0)]

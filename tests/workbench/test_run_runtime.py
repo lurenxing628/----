@@ -7,11 +7,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from core.infrastructure.database import get_connection
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.run import jobs as run_jobs
 from core.services.workbench.run import worker as run_worker
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.run.worker_claim import RunClaimBusy
+from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
 from tests.workbench.run_runtime_support import (
@@ -26,6 +28,13 @@ from tests.workbench.run_runtime_support import owned_case as _owned_case  # noq
 from tests.workbench.run_runtime_support import runtime_api as _runtime_api  # noqa: F401
 from web.bootstrap import workbench_run_runtime as run_runtime
 from web.bootstrap.workbench_run_runtime_lock import RunRuntimeLockProof
+
+
+def _quick_busy_connection(path):
+    """产品连接只等 20ms 锁：另一连接持锁时立刻得到真实的 SQLITE_BUSY，不等满默认的 5 秒。"""
+    conn = get_connection(path)
+    conn.execute("PRAGMA busy_timeout=20")
+    return conn
 
 
 def test_http_202_single_background_worker_real_engine_and_replay(runtime_api, monkeypatch):
@@ -59,7 +68,7 @@ def test_http_202_single_background_worker_real_engine_and_replay(runtime_api, m
 
     redundant_calls = []
 
-    def forbidden(_worker, row):
+    def forbidden(_worker, row, _capture, _facts):
         redundant_calls.append(row["run_ref"])
         raise AssertionError("terminal run must not compute again")
 
@@ -84,7 +93,7 @@ def test_compute_exception_is_logged_with_original_ref_and_durable_failure(runti
     client, case, runtime = runtime_api
     value = intent(client, case)
 
-    def fail(_self, _row):
+    def fail(_self, _row, _capture, _facts):
         raise ValueError("BN explicit compute failure")
 
     monkeypatch.setattr(WorkbenchRunWorker, "_compute", fail)
@@ -187,12 +196,7 @@ def test_busy_claim_retries_after_a_fresh_connection_reads_it_queued(owned_case,
     ref = case.accept("busy-claim-retry-run-01")["run_ref"]
     runtime = run_runtime.WorkbenchRunRuntime(case.app)
     runtime.proof = RunRuntimeLockProof(runtime.db_path, case.lock_payload)
-    connect, execute, outcomes = run_runtime.get_connection, WorkbenchRunWorker.execute, []
-
-    def quick_busy_connection(path):
-        conn = connect(path)
-        conn.execute("PRAGMA busy_timeout=20")
-        return conn
+    execute, outcomes = WorkbenchRunWorker.execute, []
 
     with closing(open_test_connection(case.path)) as other:
         hold_sqlite_lock(other, lock)
@@ -207,7 +211,7 @@ def test_busy_claim_retries_after_a_fresh_connection_reads_it_queued(owned_case,
             outcomes.append("executed")
             return result
 
-        monkeypatch.setattr(run_runtime, "get_connection", quick_busy_connection)
+        monkeypatch.setattr(run_runtime, "get_connection", _quick_busy_connection)
         monkeypatch.setattr(WorkbenchRunWorker, "execute", observed_execute)
         runtime._execute(ref)
     assert outcomes == ["busy", "executed"]
@@ -244,8 +248,9 @@ def test_shutdown_return_leaves_a_dispatch_already_past_the_lock_probe_unclaimed
     assert tuple(row) == ("queued", None)
 
 
-def test_shutdown_without_wait_returns_while_a_claimed_run_computes(owned_case, monkeypatch):
-    """已认领的排产照常算完：shutdown(wait=False) 不等计算就返回，shutdown(wait=True) 等它把结果落盘。"""
+def test_shutdown_without_wait_returns_and_a_claimed_run_settles_interrupted_before_its_solve(owned_case, monkeypatch):
+    """已认领、还没开始求解的排产：shutdown(wait=False) 不等它就返回；它随后求解时宿主已关，在 worker 仍持有的排产锁内一步
+    落成中断，shutdown(wait=True) 等它落盘。"""
     case = owned_case
     runtime = install(case)
     ref = case.accept("shutdown-while-computing")["run_ref"]
@@ -255,10 +260,14 @@ def test_shutdown_without_wait_returns_while_a_claimed_run_computes(owned_case, 
         assert runtime.shutdown(wait=False) is False
         release.set()
         assert runtime.shutdown(timeout=30), runtime.status
-    assert case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0] == "complete"
+    state, result_json = case.conn.execute(
+        "SELECT j.state, r.result_json FROM WorkbenchRunJobs j JOIN WorkbenchRunReceipts r USING (run_ref) "
+        "WHERE j.run_ref=?", (ref,)).fetchone()
+    assert state == "interrupted" and json.loads(result_json)["error"]["code"] == "run_interrupted"
+    assert runtime.status["reason"] == "runtime_shutdown"
 
 
-def test_worker_failure_reuses_already_loaded_job_row_without_rereading_capture(owned_case, monkeypatch):
+def test_worker_failure_reuses_already_loaded_job_row_without_rereading_capture(owned_case, solve_host, monkeypatch):
     from contextlib import nullcontext
     from datetime import datetime
 
@@ -274,7 +283,8 @@ def test_worker_failure_reuses_already_loaded_job_row_without_rereading_capture(
         raise AssertionError("CandidateStore.capture must not re-read WorkbenchRunJobs on parent failure")
 
     monkeypatch.setattr(CandidateStore, "capture", forbid_capture)
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, compute_runner=explode)
+    monkeypatch.setattr(run_worker, "compute_archived_run", explode)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host)
     with pytest.raises(RuntimeError, match="boom during compute"):
         worker.execute(ref, admit_claim=nullcontext(True))
     row = case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()
@@ -282,26 +292,49 @@ def test_worker_failure_reuses_already_loaded_job_row_without_rereading_capture(
 
 
 def test_queue_lookup_transient_sqlite_lock_retries_without_stopping_worker(owned_case, monkeypatch):
-    """队列扫描遇短暂 SQLite 锁忙时退避重试，不触发 runtime_worker_stopped，且能完成排队排产。"""
+    """另一连接持排他锁时队列扫描真实锁忙：退避重试，不触发 runtime_worker_stopped；放锁后照常排完排队的排产。"""
     import sqlite3
 
     case = owned_case
+    original_next = run_runtime.WorkbenchRunRuntime._next_queued_run
+    scans, scanned, busy = [], threading.Event(), threading.Event()
+
+    def observed_next(runtime):
+        try:
+            found = original_next(runtime)
+        except sqlite3.OperationalError as exc:
+            scans.append(str(exc))
+            busy.set()
+            raise
+        scans.append(found)
+        scanned.set()
+        return found
+
+    monkeypatch.setattr(run_runtime.WorkbenchRunRuntime, "_next_queued_run", observed_next)
     runtime = install(case)
+    waits, orig_wait = [], runtime._stop.wait
+
+    def recorded_wait(backoff):
+        waits.append(backoff)
+        return orig_wait(backoff)
+
+    monkeypatch.setattr(runtime._stop, "wait", recorded_wait)
+    assert scanned.wait(timeout=5)
     ref = case.accept("queue-lock-retry-run-01")["run_ref"]
-    original_next = runtime._next_queued_run
-    attempts = []
-
-    def flaky_next():
-        attempts.append(len(attempts) + 1)
-        if len(attempts) <= 2:
-            raise sqlite3.OperationalError("database is locked")
-        return original_next()
-
-    monkeypatch.setattr(runtime, "_next_queued_run", flaky_next)
-    runtime.wake()
+    # 回滚日志模式下 BEGIN IMMEDIATE 的保留锁不挡读，只有排他锁会让队列扫描的 SELECT 锁忙。
+    with closing(open_test_connection(case.path)) as other, monkeypatch.context() as patch:
+        patch.setattr(run_runtime, "get_connection", _quick_busy_connection)
+        other.execute("BEGIN EXCLUSIVE")
+        runtime.wake()
+        assert busy.wait(timeout=5)
+        other.rollback()
     assert wait_runtime_idle(runtime, 15)
     assert runtime.ready is True and runtime.status["reason"] == "ready"
-    assert len(attempts) >= 3
+    assert scans[0] is None and ref in scans
+    retried = scans[1:scans.index(ref)]
+    assert retried and set(retried) == {"database is locked"}
+    # 每次锁忙重试前都真的退避等待，而不是原地空转重扫。
+    assert waits and all(w > 0 for w in waits), waits
     assert case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()[0] == "complete"
     assert runtime.shutdown(timeout=15)
     assert runtime.ready is False and runtime.status["closed"] is True
@@ -309,7 +342,6 @@ def test_queue_lookup_transient_sqlite_lock_retries_without_stopping_worker(owne
 
 def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_case, monkeypatch):
     """自动维护因排产队列非空、维护窗被占用或短暂锁忙延后时保留/重设节流计时，不丢失通知也不炸停 worker。"""
-    import sqlite3
     import time
     from contextlib import contextmanager
 
@@ -318,30 +350,31 @@ def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_
 
     case = owned_case
     runtime = run_runtime.WorkbenchRunRuntime(case.app)
-    assert not hasattr(runtime, "_rearm_maintenance_check")
     runtime.proof = RunRuntimeLockProof(runtime.db_path, case.lock_payload)
     runtime._ready = True
-    runtime._maintenance_requested_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
 
     monkeypatch.setattr(run_runtime, "lookup_workbench_request_lifecycle",
                         lambda _path: Mock(status={"active": False, "state": "accepting"}))
+    # 另一连接持排他锁：维护前的真实队列扫描锁忙，维护延后并重设节流计时。
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
+    with closing(open_test_connection(case.path)) as other, monkeypatch.context() as patch:
+        patch.setattr(run_runtime, "get_connection", _quick_busy_connection)
+        other.execute("BEGIN EXCLUSIVE")
+        runtime._run_idle_maintenance()
+    assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
+
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
     monkeypatch.setattr(runtime, "_next_queued_run", lambda: "queued-run-ref")
     runtime._run_idle_maintenance()
-    assert runtime._maintenance_requested_at is not None
-
-    runtime._maintenance_requested_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
-
-    def locked_next():
-        raise sqlite3.OperationalError("database is locked")
-
-    monkeypatch.setattr(runtime, "_next_queued_run", locked_next)
-    runtime._run_idle_maintenance()
-    assert runtime._maintenance_requested_at is not None
+    assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at
 
     # 手动维护抢占维护窗抛 MaintenanceWindowError 时同样通过 request_maintenance_check 重排节流计时。
     case.app.config["BACKUP_DIR"] = str(case.path.parent)
     case.app.config["BACKUP_KEEP_DAYS"] = 7
-    runtime._maintenance_requested_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    expired_at = time.monotonic() - SystemMaintenanceService.CHECK_THROTTLE_SECONDS - 1
+    runtime._maintenance_requested_at = expired_at
     monkeypatch.setattr(runtime, "_next_queued_run", lambda: None)
 
     @contextmanager
@@ -358,4 +391,4 @@ def test_idle_maintenance_rearms_when_deferred_by_queue_or_transient_lock(owned_
 
     monkeypatch.setattr(SystemMaintenanceService, "run_if_due", staticmethod(run_using_window))
     runtime._run_idle_maintenance()
-    assert runtime._maintenance_requested_at is not None
+    assert runtime._maintenance_requested_at is not None and runtime._maintenance_requested_at > expired_at

@@ -14,8 +14,8 @@ def adoption_service(conn):
         clock=datetime.now)
 
 
-def point_candidate(case, *, setup=0, unit=0, quantity=3, settings=None):
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=?,unit_hours=? WHERE id=?", (setup, unit, case.op_id))
+def point_candidate(case, *, setup_us=0, unit_us=0, quantity=3, settings=None):
+    case.conn.execute("UPDATE BatchOperations SET setup_us=?,unit_us=? WHERE id=?", (setup_us, unit_us, case.op_id))
     case.conn.execute("UPDATE Batches SET quantity=? WHERE batch_id='B1'", (quantity,))
     case.conn.commit()
     return compute(case, settings)[1][0]

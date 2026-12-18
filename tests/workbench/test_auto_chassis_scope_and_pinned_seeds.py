@@ -6,13 +6,9 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.scheduler.run.fixed_topology import (
-    apply_fixed_windows,
-    build_retention_fixed_bounds,
-    build_retention_topology,
-)
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
@@ -24,10 +20,11 @@ from core.services.workbench.history_entries.conditions import production_condit
 from core.services.workbench.history_entries.conditions_source import ConditionSource
 from core.services.workbench.history_entries.packets import RunPacket
 from core.services.workbench.run import preflight as preflight_module
+from core.services.workbench.run.fixed_topology import build_retention_fixed_bounds, build_retention_topology
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import PreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import candidate_case as _candidate_case  # noqa: F401
@@ -63,7 +60,7 @@ def _run_and_get_candidate(case, key, *batches, evaluated_at=RUN_NOW, **settings
     preview = svc.preview(admit_preflight_input_token(input_ref), now=evaluated_at)
     assert preview["write_context"]["capabilities"]["scheduling.run"] is True, preview
     accepted = svc.accept(input_ref, preview["write_context"]["write_token"], "scope-run-request-" + key)
-    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at).execute(
+    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] in ("complete", "partial"), run
@@ -252,7 +249,7 @@ def test_pinned_batch_retains_original_arrangement_and_schedules_arrived_deferre
     )
     _pin(case, "B1", True, key="pin-b1-retain-1")
 
-    # 1. 无新批、仅重算全钉死底盘（B1-2 仍按阶段等料）：不被 all_operations_frozen / no_eligible_operations 拦截。
+    # 1. 无新批、仅重算全钉死底盘（B1-2 仍按阶段等料）：不被 no_eligible_operations 拦截。
     pf_only = _preflight(case, material_strategy="stage").data
     assert pf_only["blockers"] == [], pf_only["blockers"]
     by_op = {row["operation_ref"]: row for row in pf_only["tasks"]}
@@ -421,7 +418,6 @@ def test_retention_priority_and_history_freeze_members_exclude_pinned(candidate_
         capture = store.capture(run_ref)
         packet = RunPacket(
             run_ref,
-            "run:" + run_ref,
             capture,
             store.generation_facts(capture),
             store.receipt(store.run(run_ref)),
@@ -434,9 +430,9 @@ def test_retention_priority_and_history_freeze_members_exclude_pinned(candidate_
 
 
 def test_zero_duration_point_event_in_hold_window_admits_and_adopts_without_point_work_closure(candidate_case):
-    """T6-4：零工时点事件在不重排时段内受理、计算与采用全链通过，且 official_source 不再挂 point_work 全版扫描闭包。"""
+    """T6-4：零工时点事件在不重排时段内受理、计算与采用全链通过。"""
     case = candidate_case
-    zero_op = case.operation("B1", seq=2, setup_hours=0, unit_hours=0)
+    zero_op = case.operation("B1", seq=2, setup_us=0, unit_us=0)
     case.conn.commit()
 
     _, v1_cand = _run_and_get_candidate(case, "v1-pt", "B1")
@@ -444,11 +440,6 @@ def test_zero_duration_point_event_in_hold_window_admits_and_adopts_without_poin
     assert case.conn.execute(
         "SELECT is_point_event FROM Schedule WHERE version=? AND op_id=?", (v1["version"], zero_op)
     ).fetchone()[0] == 1
-
-    with PreflightFacts.open(case.conn) as facts:
-        source = facts.official_source(v1["version"])
-        assert source is not None and "documents" in source
-        assert "point_work" not in source
 
     # 新批 B2 与不重排时段一起重排：B1 的零工时点事件在时段内按原行见证保留并采用通过。
     case.batch("B2")
@@ -478,13 +469,13 @@ def test_retained_predecessor_blocks_started_successor_in_preflight_and_admissio
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
     # B1：第 1 道 08:00-08:45（M1/O1），第 2 道 08:45-09:30（M1/O1，自由中间序），第 3 道 09:30-10:15（M2/O2，08:15 已开工暂停）。
-    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", setup_hours=0.25, unit_hours=0.05)
-    op3 = case.operation("B1", seq=3, machine_id="M2", operator_id="O2", setup_hours=0.25, unit_hours=0.05)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.25, unit_hours=0.05 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", setup_us=HOUR_US // 4, unit_us=HOUR_US // 20)
+    op3 = case.operation("B1", seq=3, machine_id="M2", operator_id="O2", setup_us=HOUR_US // 4, unit_us=HOUR_US // 20)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=900000000, unit_us=180000000 WHERE id=?", (case.op_id,))
     # B2：直连 2 道工序，第 1 道 08:00-08:45（M2/O2），第 2 道（M1/O1）08:15 已开工续占。
     case.batch("B2", quantity=10)
-    b2_op1 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0.25, unit_hours=0.05)
-    b2_op2 = case.operation("B2", seq=2, machine_id="M1", operator_id="O1", setup_hours=0.25, unit_hours=0.05)
+    b2_op1 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=HOUR_US // 4, unit_us=HOUR_US // 20)
+    b2_op2 = case.operation("B2", seq=2, machine_id="M1", operator_id="O1", setup_us=HOUR_US // 4, unit_us=HOUR_US // 20)
     case.conn.commit()
 
     _, v1_cand = _run_and_get_candidate(case, "v1-held-pred", "B1", "B2")
@@ -611,14 +602,14 @@ def test_retained_predecessor_blocks_started_successor_in_preflight_and_admissio
     assert pin_preview["write_context"]["capabilities"]["scheduling.run"] is False
 
 
-def test_apply_fixed_windows_honors_paused_start_and_touching_edges():
+def test_fixed_window_honors_paused_start_and_touching_edges():
     """共同硬底拓扑时窗：未排暂停工序以 first_actual_start 给前道定完工上限且不伪造完工终点，端点取相接时刻。"""
     from types import SimpleNamespace
 
-    from tests._support.algo_operations import make_algo_op
+    from tests._support.algo_operations import make_batch_operation
 
     t0800, t0900, t1000 = (datetime(2026, 9, 9, hour, 0) for hour in (8, 9, 10))
-    ops = [make_algo_op(id=op_id, batch_id="B1", seq=op_id) for op_id in (1, 2, 3, 4)]
+    ops = [make_batch_operation(id=op_id, batch_id="B1", seq=op_id) for op_id in (1, 2, 3, 4)]
     rows = [{"op_id": op.id, "operation_ref": f"OP{op.id}", "batch_id": "B1", "sequence": op.seq,
              "predecessor_refs": [f"OP{op.id - 1}"] if op.id > 1 else []} for op in ops]
     facts = {1: SimpleNamespace(first_actual_start=t0800), 3: SimpleNamespace(first_actual_start=t1000)}
@@ -629,12 +620,8 @@ def test_apply_fixed_windows_honors_paused_start_and_touching_edges():
         seed_results=[{"op_id": 1, "start_time": t0800, "end_time": t0900}],
         execution_facts=facts,
     )
-    _, to_schedule = apply_fixed_windows(
-        topology=topology, algo_ops=ops, to_schedule=ops[1:], fixed_bounds=fixed_bounds,
-    )
-    windows = {op.id: (op.fixed_release_at, op.fixed_finish_by) for op in to_schedule}
+    windows = {op.id: fixed_bounds.fixed_window(op.id, group=None) for op in ops[1:]}
     # 第 2 道夹在第 1 道完工与第 3 道暂停首实开之间，时窗端点正好是两侧固定时刻。
     assert windows[2] == (t0900, t1000)
-    # 暂停工序未排定时不伪造完工终点：第 4 道只受第 1 道完工放行，第 3 道不给它完工放行；原对象不被改写。
+    # 暂停工序未排定时不伪造完工终点：第 4 道只受第 1 道完工放行，第 3 道不给它完工放行。
     assert windows[4] == (t0900, None)
-    assert all(op.fixed_release_at is None and op.fixed_finish_by is None for op in ops)

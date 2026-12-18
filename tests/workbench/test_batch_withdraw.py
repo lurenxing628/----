@@ -13,6 +13,7 @@ from core.services.workbench.batch.facts import BLOCKER_MESSAGES
 from core.services.workbench.execution.field_report_files_codec import decode_reports
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_snapshot import table_rows
 from tests.workbench.batch_support import BASE, assert_error, batch_database, detail, post, ref_for, withdraw_batch
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
@@ -77,7 +78,7 @@ def test_a_newer_version_without_the_batch_leaves_nothing_to_withdraw(batch_clie
     ref = ref_for(client, key="B1")
     context = detail(client, ref)["data"]["write_context"]
     free_op = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0]
-    conn.execute("UPDATE BatchOperations SET setup_hours = 0 WHERE id = ?", (free_op,))
+    conn.execute("UPDATE BatchOperations SET setup_us = 0 WHERE id = ?", (free_op,))
     insert_schedule_row(conn, 8, free_op, "2026-09-10T08:00:00", "2026-09-10T09:00:00")
     conn.commit()
     response = post(client, "withdraw", WITHDRAW, key="withdraw-not-in-plan-01", ref=ref, context=context)
@@ -103,7 +104,7 @@ def test_withdraw_input_needs_a_declared_operator_and_a_reason(batch_client, pay
 
 def _candidate(case, key, *batches, **settings):
     accepted = case.accept(key="withdraw-run-request-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return run["candidates"][0]["candidate_ref"]
 

@@ -13,7 +13,7 @@ def test_real_candidate_workspace_renders_piece_target_and_archived_batch_quanti
     case = candidate_case
     split(case)
     _, refs = compute(case)
-    client, _ = api(case)
+    client = api(case)
     payload = read(client, "/candidates/" + refs[0] + "/workspace")
     result = run_current_js(r"""
 const RunCandidateControls=h.module('RunCandidateControls.jsx'), RunCandidateModel=h.module('RunCandidateModel.js'),

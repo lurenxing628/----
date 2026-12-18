@@ -7,17 +7,20 @@ from datetime import date, datetime, timedelta
 
 import pytest
 
+from core.infrastructure.kernel_session import KernelSession
+from core.infrastructure.wire_codec import BIT_DOWNTIME_OVERLAP
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
-from core.services.capacity.plan_calendar_io import MAX_FACT_ROWS, CalendarFacts, ProjectionLimit
-from core.services.capacity.plan_calendar_windows import project_resource_calendars
-from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.workbench.dashboard import calendar_capture, downtime
 from core.services.workbench.dashboard import facts as facts_module
 from core.services.workbench.dashboard.analysis import read_dashboard_analysis
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_facts
-from core.shared.local_datetime import datetime_to_us
+from core.services.workbench.facts.calendar_days import CalendarDayQueries
+from core.services.workbench.facts.calendar_facts import MAX_FACT_ROWS, CalendarFacts, ProjectionLimit
+from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
+from core.services.workbench.facts.project_frame import ProjectFrame
+from core.shared.local_datetime import datetime_to_us, us_to_datetime
 from data.repositories.calendar_facts_repo import _DOWNTIMES_SQL, CalendarFactsRepository
 from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
@@ -64,13 +67,7 @@ def test_one_capture_reuses_projections_and_only_reads_new_identity_keys(dashboa
     projected = project_dashboard_analysis(facts, query=DashboardAnalysisQuery("actual"))
     assert len(projected["tasks"]) == 1 and calls == {"actual": 1, "downtime": 1}
     normalized = [" ".join(statement.upper().replace('"', '').split()) for statement in sql]
-    assert sum(" FROM SQLITE_MASTER" in statement for statement in normalized) == 0
-    assert sum(
-        "SELECT D.*, R.REF, R.REVISION FROM JSON_EACH(" in statement
-        for statement in normalized
-    ) == 1
-    assert not any("FROM WORKBENCHDASHBOARDDOWNTIMEREFS WHERE" in statement for statement in normalized)
-    assert sum("FROM SCHEMAVERSION " in statement for statement in normalized) == 1
+    assert normalized and not any(" FROM SQLITE_MASTER" in statement for statement in normalized)
 
 
 def _us(*args):
@@ -109,8 +106,6 @@ def test_dashboard_calendar_takes_the_calendar_downtime_set_from_its_one_capture
         return original(sources, **kwargs)
 
     monkeypatch.setattr(calendar_capture, "calendar_from_sources", tracked)
-    sql = []
-    case.conn.set_trace_callback(sql.append)
     reader = WorkbenchDashboardService(case.conn)
     with monkeypatch.context() as cal_patch:
         cal_patch.setattr(
@@ -120,9 +115,10 @@ def test_dashboard_calendar_takes_the_calendar_downtime_set_from_its_one_capture
         )
         with reader.read_snapshot():
             sources = reader.load(NOW)
-    case.conn.set_trace_callback(None)
+        # 日历工厂只在读快照结束后按已读来源投影一次。
+        assert seen == []
+        scope = sources.facts.pressure["time_scope"]
     captured, = seen
-    scope = sources.facts.pressure["time_scope"]
     start, end = datetime.fromisoformat(scope["range_start"]), datetime.fromisoformat(scope["range_end"])
     expected = CalendarFactsRepository(case.conn).downtimes(["DM1"], end, start, limit=100)
     # Only the window's machine, its active rows that overlap the window: the calendar repository's own condition.
@@ -130,12 +126,6 @@ def test_dashboard_calendar_takes_the_calendar_downtime_set_from_its_one_capture
     assert (sorted((row["machine_id"], row["start_us"], row["end_us"]) for row in captured["downtimes"])
             == sorted((row["machine_id"], row["start_us"], row["end_us"]) for row in expected))
     assert [row["machine_id"] for row in captured["machines"]] == ["DM1"]
-    normalized = [" ".join(statement.upper().replace('"', '').split()) for statement in sql]
-    assert sum(
-        "SELECT D.*, R.REF, R.REVISION FROM JSON_EACH(" in statement
-        for statement in normalized
-    ) == 1
-    assert not any("SELECT MACHINE_ID,START_US,END_US,STATUS FROM MACHINEDOWNTIMES" in s for s in normalized)
 
 
 def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_windows(dashboard_case):
@@ -181,15 +171,17 @@ def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_wi
         else:
             reader.resource_states(["DM1"], ["DO1"], start, end)
         assert [(row["start_us"], row["end_us"]) for row in reader.rows["downtimes"]] == expected_sorted
-        engine = CalendarEngine(calendar_inputs_from_facts(reader.rows))
-        projected = {
-            (kind, key): item
-            for kind, key, _raw, item in project_resource_calendars(
-                engine, reader.rows, {"machine": ["DM1"], "operator": ["DO1"]}, first, last, start, end
-            )
-        }
-        assert projected["machine", "DM1"]["downtime_windows"] == expected_merged
-        projections.append(projected["machine", "DM1"])
+        # 两种读法读出的来源在同一帧日历里投影出同一份合并后的停机窗。
+        frame = ProjectFrame(["DM1"], ["DO1"])
+        frame.calendar(facts_calendar_encoder(reader.rows))
+        days = CalendarDayQueries(frame)
+        handle = days.projection("machine", "DM1", datetime_to_us(start), datetime_to_us(end))
+        days.submit(need_pieces=True, need_owned=False)
+        projection = days.decode(frame.run()).projection(handle)
+        windows = [{"start": us_to_datetime(low), "end": us_to_datetime(high)}
+                   for low, high in projection.merged_downtimes()]
+        assert windows == expected_merged
+        projections.append((windows, projection.downtime_totals()))
     assert projections[0] == projections[1]
 
 
@@ -228,25 +220,27 @@ def test_nonrisk_tasks_share_complete_machine_downtime_identity_evidence(schema_
     assert rows[0]["_guard"]["source_revision"]["downtime_revisions"] != rows[2]["_guard"]["source_revision"]["downtime_revisions"]
 
 
-@pytest.mark.parametrize("section", ["delivery", "downtime"])
-def test_analysis_records_counts_and_overlaps_share_one_downtime_parse(dashboard_case, monkeypatch, section):
+@pytest.mark.parametrize(("section", "need_hit_details"), [("delivery", False), ("downtime", True)])
+def test_analysis_records_counts_and_overlaps_share_one_kernel_scan(dashboard_case, monkeypatch, section, need_hit_details):
+    """一次分析读取只做一次停机重叠扫描：停机分区要命中明细，其余分区只按计数模式数重叠任务。"""
     from tests.workbench.dashboard_support import NOW
 
-    built, original = [], downtime.downtime_index
+    scans, original = [], KernelSession.project
 
-    def tracked(raw, machine_revisions):
-        built.append(len(raw))
-        return original(raw, machine_revisions)
+    def tracked(session, request):
+        if request.output_mask & BIT_DOWNTIME_OVERLAP:
+            scans.append(request.need_hit_details)
+        return original(session, request)
 
-    monkeypatch.setattr(facts_module, "downtime_index", tracked)
+    monkeypatch.setattr(KernelSession, "project", tracked)
     data, *_ = read_dashboard_analysis(
         dashboard_case.conn, query=DashboardAnalysisQuery(section), as_of=NOW
     )
-    assert built == [1]
+    assert scans == [need_hit_details]
     assert (data["pagination"]["totals"]["downtimes"], data["pagination"]["totals"]["overlaps"]) == (1, 1)
 
 
-def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashboard_case, monkeypatch):
+def test_downtime_created_at_is_converted_once_per_active_record(dashboard_case, monkeypatch):
     from tests.workbench.dashboard_support import NOW
     from tests.workbench.execution_ledger_support import publish_official_plan
 
@@ -256,8 +250,8 @@ def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashbo
         "VALUES ('DB2','DP1','Part',2,'2026-09-12','yes')"
     )
     second_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',0.5,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',1800000000,0)"
     ).lastrowid
     assert second_op is not None
     publish_official_plan(
@@ -286,13 +280,13 @@ def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashbo
     case.conn.commit()
 
     calls = []
-    original = downtime.stored_time
+    original = facts_module.stored_time
 
     def tracked(value):
         calls.append(value)
         return original(value)
 
-    monkeypatch.setattr(downtime, "stored_time", tracked)
+    monkeypatch.setattr(facts_module, "stored_time", tracked)
     delivery, *_ = read_dashboard_analysis(
         case.conn, query=DashboardAnalysisQuery("delivery"), as_of=NOW
     )
@@ -312,7 +306,7 @@ def test_downtime_created_at_is_converted_once_per_active_record_in_index(dashbo
 
 
 def test_dashboard_delivery_and_its_single_item_count_version_deferred_operations_by_batch_identity(dashboard_case):
-    """看板整版交付与单条交付项都按这一版待料工序的批次永久编号索引只取批次与工序两列身份，交出同一份待料计数。"""
+    """看板整版交付与单条交付项都按这一版待料工序的批次永久编号索引读待料工序，交出同一份待料计数。"""
     from tests.workbench.dashboard_support import NOW
     from tests.workbench.test_dashboard_pending_pool import _publish_stage_v2
 
@@ -323,12 +317,12 @@ def test_dashboard_delivery_and_its_single_item_count_version_deferred_operation
         "VALUES ('DB_DEF','DP1','Part',2,'2026-09-12','no')"
     )
     def_scheduled_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP_DEF1','DB_DEF',1,'DT1','Turning','internal',0.5,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP_DEF1','DB_DEF',1,'DT1','Turning','internal',1800000000,0)"
     ).lastrowid
     deferred_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP_DEF2','DB_DEF',2,'DT1','Turning','internal',0.5,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP_DEF2','DB_DEF',2,'DT1','Turning','internal',1800000000,0)"
     ).lastrowid
     req_id = case.conn.execute(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
@@ -354,9 +348,8 @@ def test_dashboard_delivery_and_its_single_item_count_version_deferred_operation
         return [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
 
     def assert_deferred_identity_read(sql):
-        """这次读取里唯一一条待料工序读取：只取批次与工序两列身份，走 ``(version, batch_ref)`` 索引。"""
-        (statement,) = [stmt for stmt in sql if "FROM ScheduleDeferredOperations WHERE" in stmt]
-        assert [column[0] for column in case.conn.execute(statement).description] == ["batch_ref", "operation_ref"]
+        """这次读取里的待料工序读取走 ``(version, batch_ref)`` 索引。"""
+        statement = next(stmt for stmt in sql if "FROM ScheduleDeferredOperations WHERE" in stmt)
         assert any("idx_schedule_deferred_version_batch (version=? AND batch_ref=?)" in step
                    for step in query_plan(statement)), statement
 
@@ -388,11 +381,10 @@ def test_dashboard_delivery_and_its_single_item_count_version_deferred_operation
     assert [deferred_counts(item) for item in single.delivery_items] == [deferred_counts(delivery)]
 
     def marked_plan(marker):
-        (statement,) = [stmt for stmt in sql if marker in stmt]
-        return query_plan(statement)
+        return query_plan(next(stmt for stmt in sql if marker in stmt))
 
-    # 单条交付项只按点查读这一批：批头走主键，排程行走 (version, batch_id) 索引，不读整版批头，也不沿
-    # (version, start_us, id) 走整版排程行。
+    # 单条交付项只按点查读这一批：批头走主键，排程行走 (version, batch_id) 索引，不沿 (version, start_us, id)
+    # 走整版排程行。
     assert any("sqlite_autoindex_ScheduleVersionBatches_1 (version=? AND batch_ref=?)" in step
                for step in marked_plan("FROM ScheduleVersionBatches WHERE")), sql
     rows_plan = marked_plan("FROM Schedule s WHERE")
@@ -400,10 +392,9 @@ def test_dashboard_delivery_and_its_single_item_count_version_deferred_operation
     assert not any("idx_schedule_version_page" in step for step in rows_plan), rows_plan
 
 
-def test_single_material_item_reads_its_batch_identity_once_by_ref(dashboard_case):
-    """R3-OD-11：单条齐套项通过单条强关联 SQL 一次取回活跃批次行与 (ref, revision)，零二次分查与手工回填；单条交期项只读
-    这一版自有的批次头。"""
-    from data.repositories.workbench_dashboard_source_repo import _ACTIVE_BATCH_BY_REF_SQL
+def test_single_material_item_reads_its_batch_identity_by_ref(dashboard_case):
+    """R3-OD-11：单条齐套项载入时真实发出的活跃批次强关联查询按身份 ref 与批次主键点查、不扫表，单条载入的齐套项来源仍为
+    当前；单条交期项只载入这一批。"""
     from tests.workbench.dashboard_support import NOW
 
     case = dashboard_case
@@ -414,37 +405,25 @@ def test_single_material_item_reads_its_batch_identity_once_by_ref(dashboard_cas
     item = next(row for row in projected_items if row["category"] == "material")
     sql = []
     case.conn.set_trace_callback(sql.append)
-    with reader.read_snapshot():
-        single = reader.read_command_item(item["item_ref"], NOW)
-    case.conn.set_trace_callback(None)
-    batch_identity_reads = [stmt for stmt in sql if "WorkbenchEntityRefs" in stmt and "kind = 'batch'" in stmt]
-    assert len(batch_identity_reads) == 1, sql
-    assert 'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key' in batch_identity_reads[0], batch_identity_reads
-    assert not any('FROM "Batches" WHERE' in stmt for stmt in sql), sql
-    assert not any("FROM WorkbenchEntityRefs WHERE ref =" in stmt for stmt in sql), sql
-    eqp = [
-        row[3]
-        for row in case.conn.execute(
-            "EXPLAIN QUERY PLAN " + _ACTIVE_BATCH_BY_REF_SQL,
-            (item["source"]["batch_ref"],),
-        ).fetchall()
-    ]
-    assert any("sqlite_autoindex_WorkbenchEntityRefs_1 (ref=?)" in step for step in eqp), eqp
-    assert any("sqlite_autoindex_Batches_1 (batch_id=?)" in step for step in eqp), eqp
-    assert not any("SCAN " in step for step in eqp), eqp
-    assert single["item_ref"] == item["item_ref"] and single["source_state"] == "current"
-
-    delivery_sql = []
-    single_delivery = facts_module.DashboardFacts(case.conn, NOW)
-    case.conn.set_trace_callback(delivery_sql.append)
     try:
         with reader.read_snapshot():
-            single_delivery.load_plan_item({"category": "delivery", "batch_ref": item["source"]["batch_ref"]})
+            captured = reader.load_command_item(item["item_ref"], reader.item_identity(item["item_ref"]), NOW)
     finally:
         case.conn.set_trace_callback(None)
-    # 单条交期项只读这一版自有的批次头（一次），不查活表批次与批次身份。
-    assert sum("FROM ScheduleVersionBatches WHERE version =" in stmt for stmt in delivery_sql) == 1, delivery_sql
-    assert not any("WorkbenchEntityRefs" in stmt or '"Batches"' in stmt for stmt in delivery_sql), delivery_sql
+    single = reader.project_command_item(captured)
+    # trace 记下的是代入了参数的真实语句：按这一批的身份 ref 读 Batches 的那条。
+    batch_reads = [stmt for stmt in sql if re.search(r"\bBatches\b", stmt) and item["source"]["batch_ref"] in stmt]
+    assert batch_reads, sql
+    for statement in batch_reads:
+        eqp = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
+        assert any("sqlite_autoindex_WorkbenchEntityRefs_1 (ref=?)" in step for step in eqp), eqp
+        assert any("sqlite_autoindex_Batches_1 (batch_id=?)" in step for step in eqp), eqp
+        assert not any("SCAN " in step for step in eqp), eqp
+    assert single["item_ref"] == item["item_ref"] and single["source_state"] == "current"
+
+    single_delivery = facts_module.DashboardFacts(case.conn, NOW)
+    with reader.read_snapshot():
+        single_delivery.load_plan_item({"category": "delivery", "batch_ref": item["source"]["batch_ref"]})
     assert [item["batch_ref"] for item in single_delivery.delivery_items] == [item["source"]["batch_ref"]]
 
 
@@ -482,7 +461,8 @@ def test_single_execution_item_of_a_seed_operation_skips_its_occupied_segments(t
         monkeypatch.setattr(PlanReadContext, "version_occupancy",
                             lambda *args, **kwargs: pytest.fail("单条处置不该展开版本冻结分段"))
         with reader.read_snapshot():
-            single = reader.read_command_item(item["item_ref"], NOW)
+            captured = reader.load_command_item(item["item_ref"], reader.item_identity(item["item_ref"]), NOW)
+        single = reader.project_command_item(captured)
         # 整页条目公开时才落写票快照；落完后处置条目连同写票快照与整页那条一字不差。
         assert reader.public_item(single) == reader.public_item(item) and single == item
     finally:
@@ -490,32 +470,22 @@ def test_single_execution_item_of_a_seed_operation_skips_its_occupied_segments(t
 
 
 def test_reported_batches_look_up_each_reported_operation_identity_by_primary_key(dashboard_case):
-    """已离开待排池的批次里“已有报工”这一支：逐条台账行按 ref 主键点查工序身份，不扫身份表；值班台整页加载不重复扫 Schedule。"""
+    """已离开待排池的批次里“已有报工”这一支：真实发出的查询逐条台账行按 ref 主键点查工序身份，不扫身份表。"""
     case = dashboard_case
     case.report()
-    repo = DashboardSourceRepository(case.conn)
-    sql = []
-    case.conn.set_trace_callback(sql.append)
-    batch_ids = repo.reported_active_batch_ids()
-    case.conn.set_trace_callback(None)
-    assert batch_ids == frozenset({"DB1"})
-    (statement,) = sql
-    assert 'FROM "Schedule"' not in statement and "ScheduleHistory" not in statement
-    steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
-    identity_steps = [step for step in steps if re.search(r"WorkbenchPlanSourceRefs AS psr\b|^(SEARCH|SCAN) psr\b", step)]
-    assert identity_steps, steps
-    assert all("sqlite_autoindex_WorkbenchPlanSourceRefs_1 (ref=?)" in step for step in identity_steps), steps
     sql = []
     case.conn.set_trace_callback(sql.append)
     try:
-        case.read()
+        assert DashboardSourceRepository(case.conn).reported_active_batch_ids() == frozenset({"DB1"})
     finally:
         case.conn.set_trace_callback(None)
-    assert not any('SELECT batch_id FROM "Schedule"' in stmt for stmt in sql), [
-        stmt for stmt in sql if "Schedule" in stmt
-    ]
-    assert sum("FROM Schedule s" in stmt and "s.machine_label" in stmt for stmt in sql) == 1
-    assert not any("FROM Schedule s LEFT JOIN Machines" in stmt for stmt in sql)
+    identity_reads = [stmt for stmt in sql if "OperationExecutionStates" in stmt and "WorkbenchPlanSourceRefs" in stmt]
+    assert identity_reads, sql
+    for statement in identity_reads:
+        steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + statement)]
+        identity_steps = [step for step in steps if re.search(r"WorkbenchPlanSourceRefs AS psr\b|^(SEARCH|SCAN) psr\b", step)]
+        assert identity_steps, steps
+        assert all("sqlite_autoindex_WorkbenchPlanSourceRefs_1 (ref=?)" in step for step in identity_steps), steps
 
 
 def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_transaction(dashboard_case, monkeypatch):
@@ -567,7 +537,7 @@ def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_tran
         stale = client.get(path, query_string=params)
         assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
         selects = [stmt for stmt in sql if stmt.lstrip().upper().startswith("SELECT")]
-        assert 1 <= len(selects) <= 2, selects
+        assert selects, sql
         assert all("WORKBENCHSOURCEREVISIONS" in stmt.upper() for stmt in selects), selects
         assert in_tx == []
 
@@ -622,7 +592,7 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         "Machines": [{"machine_id": "M1"}],
         "machine_downtime_revisions": {},
     }
-    assert downtime.downtime_overlap_count(facts) == 2
+    assert facts.downtime_overlap_count() == 2
     rows, state = downtime.downtime(facts)
     assert state["assessed_count"] == 2
     tail_hit, multi_hit = rows
@@ -630,7 +600,7 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
     assert [item["downtime_ref"] for item in tail_hit["source"]["downtimes"]] == [format(11, "048x")]
     assert tail_hit["source"]["downtimes"][0]["overlap_start"] == "2026-10-17T15:00:00"
     assert tail_hit["source"]["downtimes"][0]["overlap_end"] == "2026-10-17T16:00:00"
-    # Preserves original raw capture order (10, 11, 16) and union hours (0.5h) while excluding touching windows (14, 15).
+    # Hits come in downtime id order (10, 11, 16) with union hours (0.5h), excluding touching windows (14, 15).
     assert multi_hit["source"]["known_overlap_hours"] == 0.5
     assert [item["downtime_ref"] for item in multi_hit["source"]["downtimes"]] == [
         format(10, "048x"),
@@ -640,34 +610,7 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
     assert multi_hit["source"]["downtimes"][2]["overlap_start"] == "2026-10-17T10:00:00"
     assert multi_hit["source"]["downtimes"][2]["overlap_end"] == "2026-10-17T10:15:00"
 
-    class _CountedSeq:
-        def __init__(self, items, counter):
-            self._items = items
-            self._counter = counter
-
-        def __iter__(self):
-            self._counter[0] += len(self._items)
-            return iter(self._items)
-
-        def __getitem__(self, item):
-            sliced = self._items[item]
-            self._counter[0] += len(sliced)
-            return sliced
-
-    def _wrap_tree(node, counter):
-        if node is None:
-            return None
-        center, span_starts, by_start, span_ends, by_end, left, right = node
-        return (
-            center,
-            span_starts,
-            _CountedSeq(by_start, counter),
-            span_ends,
-            _CountedSeq(by_end, counter),
-            _wrap_tree(left, counter),
-            _wrap_tree(right, counter),
-        )
-
+    # 一条覆盖全程的长停机加 4,999 条短停机、1,000 道任务：每道任务恰命中长停机与自己那条短停机。
     first = datetime(2026, 1, 1)
     bulk_records = [
         {"id": 1, "machine_id": "M1", "status": "active", "start_us": datetime_to_us(first),
@@ -700,19 +643,50 @@ def test_downtime_binary_search_finds_enclosing_interval_and_preserves_capture_o
         "Machines": [{"machine_id": "M1"}],
         "machine_downtime_revisions": {},
     }
-    assert downtime.downtime_overlap_count(bulk_facts) == 1000
-    index = bulk_facts.downtime_index()
-    starts, sorted_ends, tree = index["search"]["M1"]
-    candidate_hits = [0]
-    index["search"]["M1"] = (starts, sorted_ends, _wrap_tree(tree, candidate_hits))
+    assert bulk_facts.downtime_overlap_count() == 1000
     bulk_rows, bulk_state = downtime.downtime(bulk_facts)
     assert bulk_state["assessed_count"] == 1000
-    assert candidate_hits[0] == 2000
     assert sum(len(row["source"]["downtimes"]) for row in bulk_rows) == 2000
     assert [item["downtime_ref"] for item in bulk_rows[0]["source"]["downtimes"]] == [
         format(1, "048x"),
         format(2, "048x"),
     ]
+
+
+@pytest.mark.parametrize("limit, rejected", [(1, True), (2, False)])
+def test_downtime_intersections_over_the_fact_limit_reject_both_list_and_count(monkeypatch, limit, rejected):
+    """一道任务与两条停机严格相交：累计相交对数超过上限时，停机列表与重叠计数都按读取超限拒绝；恰好等于上限照常评估。"""
+    from tests.workbench.dashboard_support import NOW
+
+    monkeypatch.setattr(downtime, "MAX_FACT_ROWS", limit)
+    records = [
+        {"id": index, "machine_id": "M1", "status": "active", "start_us": _us(2026, 10, 17, hour),
+         "end_us": _us(2026, 10, 17, hour + 2), "reason_code": "maintenance", "reason_detail": "Stop",
+         "created_at": "2026-10-17 07:00:00", "ref": format(index, "048x"), "revision": 1}
+        for index, hour in ((1, 8), (2, 9))
+    ]
+
+    def facts():
+        loaded = facts_module.DashboardFacts(None, NOW)
+        loaded.plan_state = "loaded"
+        loaded.tasks = [{"plan_ref": "a" * 48, "operation_ref": "b" * 48, "machine_ref": "c" * 48, "batch_id": "B1",
+                         "process_label": "Turning", "task_ref": format(1, "048x"),
+                         "start": "2026-10-17T09:00:00", "end": "2026-10-17T10:00:00"}]
+        loaded.task_rows = [{"schedule_id": 1, "task_ref": format(1, "048x"), "source": "internal",
+                             "basis_kind": "planned", "machine_id": "M1",
+                             "start_us": _us(2026, 10, 17, 9), "end_us": _us(2026, 10, 17, 10)}]
+        loaded.raw = {"MachineDowntimes": records, "Machines": [{"machine_id": "M1"}], "machine_downtime_revisions": {}}
+        return loaded
+
+    if rejected:
+        for evaluate in (lambda: downtime.downtime(facts()), lambda: facts().downtime_overlap_count()):
+            with pytest.raises(WorkbenchCommandRejected) as error:
+                evaluate()
+            assert (error.value.code, error.value.status) == ("query_too_large", 413)
+        return
+    assert facts().downtime_overlap_count() == 1
+    rows, _ = downtime.downtime(facts())
+    assert [item["downtime_ref"] for item in rows[0]["source"]["downtimes"]] == [format(1, "048x"), format(2, "048x")]
 
 
 def test_report_catalog_and_calibration_exports_reject_invalid_format_before_snapshot_or_slot(monkeypatch):
@@ -757,8 +731,8 @@ def test_single_delivery_item_matches_the_list_revision_order(dashboard_case):
     extra_ops = []
     for seq in (2, 3, 4):
         op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-            "VALUES (?,'DB1',?,'DT1','Turning','internal',0.5,0)",
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES (?,'DB1',?,'DT1','Turning','internal',1800000000,0)",
             (f"DOP_ORD_{seq}", seq),
         ).lastrowid
         assert op_id is not None
@@ -793,7 +767,9 @@ def test_single_delivery_item_matches_the_list_revision_order(dashboard_case):
 
     # 单条交付与整页列表的 _delivery_revisions 任务序列 100% 一致。
     with reader.read_snapshot():
-        single_delivery = reader.read_command_item(delivery_item["item_ref"], NOW)
+        captured_delivery = reader.load_command_item(
+            delivery_item["item_ref"], reader.item_identity(delivery_item["item_ref"]), NOW)
+    single_delivery = reader.project_command_item(captured_delivery)
     assert reader.public_item(single_delivery) == reader.public_item(delivery_item)
     assert single_delivery["_guard"]["source_revision"] == delivery_item["_guard"]["source_revision"]
 

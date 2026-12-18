@@ -1,4 +1,5 @@
-"""Dedicated real temporary SQLite fixtures. No production application imports."""
+"""执行台账测试夹具：按生产建库口径造临时 SQLite 库，按候选采用的落库形状发布正式版本，
+经生产报工写入与台账读取入口驱动用例。"""
 
 import logging
 from datetime import datetime
@@ -7,13 +8,11 @@ import pytest
 
 from core.infrastructure.database import ensure_schema
 from core.models.content import content_text
-from core.models.enums import RetentionReason
 from core.models.workbench_command import WorkbenchCommandOutcome
-from core.services.execution.ledger_reader import project_loaded_operation
+from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
 from core.services.execution.projection import correction_view
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.execution.production_report import WorkbenchProductionReportService
-from core.shared.strict_json import canonical_json
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from tests._support.paths import REPO_ROOT
 from tests._support.sqlite_connection import open_test_connection
@@ -34,204 +33,12 @@ def official_plan_ref(conn, version):
     return conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version=?", (version,)).fetchone()[0]
 
 
-def _source_candidate(rows, op_by_id, *, candidate_ref, run_ref, version, batch_count):
-    """The adopted source as the run writer stores a candidate: one unified-search plan arranged exactly as
-    ``rows``, its validated payload and task rows, and the artifact built from the production key table."""
-    from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
-    from core.algorithms.evaluation import ScheduleMetrics
-    from core.algorithms.evaluation_completion import BatchCompletion
-    from core.models.enums import SortStrategy
-    from core.models.workbench_run_job import durable_value
-    from core.services.scheduler.run.schedule_candidate_plan import CandidatePlan
-    from core.services.scheduler.run.schedule_payload_contract import build_validated_schedule_payload
-    from core.services.workbench.facts.candidate_artifact import (
-        ARTIFACT_FIELDS,
-        metrics_record,
-        result_traces,
-        summary_record,
-        validated_payload_record,
-    )
-
-    results = []
-    for row in rows:
-        op = op_by_id[row["op_id"]]
-        results.append(ScheduleResult(
-            op_id=op["op_id"], op_code=op["op_code"], batch_id=op["batch_id"], seq=op["seq"],
-            machine_id=row["machine_id"], operator_id=row["operator_id"],
-            start_time=datetime.fromisoformat(row["start_time"]), end_time=datetime.fromisoformat(row["end_time"]),
-            op_type_name=op["op_type_name"], op_type_id=op["op_type_id"],
-        ))
-    completion = BatchCompletion(
-        expected_operation_count=len(results), missing_operation_count=0, unexpected_result_count=0,
-        complete_batch_count=batch_count, incomplete_batch_ids=(), partial_batch_ids=(),
-        failure_detail_count=0, failure_batch_ids=(),
-    )
-    plan = CandidatePlan(
-        sequence=1, candidate_key="cand-1", label="方案 1", score=(0.0,),
-        summary=ScheduleSummary(success=True, total_ops=len(results), scheduled_ops=len(results), failed_ops=0,
-                                warnings=[], errors=[], duration_seconds=0.0),
-        metrics=ScheduleMetrics(overdue_count=0, total_tardiness_hours=0.0, makespan_hours=0.0, changeover_count=0,
-                                completion=completion),
-        origin={"stage": "initial"}, first_found_elapsed_ms=1,
-        search_evidence_ref={"source_event_id": None, "run_ref": run_ref}, used_params={}, fallback_counts={},
-        results=results, graph_analysis_public=None, graph_analysis_diagnostics=None,
-        used_strategy=SortStrategy.DUE_DATE_FIRST, algo_mode="greedy", time_budget_seconds=5, dispatch_mode="batch_order",
-        objective_name="balanced", representative_objectives=["balanced"], evaluations={},
-    )
-    # 夹具安排都有正时长，没有零工时见证可核。
-    payload = build_validated_schedule_payload(
-        results, operation_sources={row.op_id: row.source for row in results},
-        allowed_op_ids={row.op_id for row in results},
-        point_validator=lambda row: None,
-    )
-    records = {"sort_strategy": plan.used_strategy.value, "target_objectives": ["balanced"],
-               "summary": summary_record(plan.summary),
-               "metrics": metrics_record(plan.metrics), "results": result_traces(plan.results),
-               "validated_payload": validated_payload_record(payload)}
-    return {
-        "candidate_ref": candidate_ref,
-        "key": plan.candidate_key,
-        "sequence": plan.sequence,
-        "strategy_role": plan.strategy_role,
-        "artifact": {name: records[name] if name in records else durable_value(getattr(plan, name))
-                     for name in ARTIFACT_FIELDS},
-        "tasks": [
-            {
-                "row_ref": format((0xF0000000 + version * 100000 + ordinal), "048x"),
-                "operation_ref": op_by_id[row.op_id]["op_ref"],
-                "op_id": row.op_id,
-                "source": row.source,
-                "machine_id": row.machine_id,
-                "operator_id": row.operator_id,
-                "start_time": row.start_time,
-                "end_time": row.end_time,
-                "retention_reason": RetentionReason.NONE.value,
-            }
-            for ordinal, row in enumerate(payload.schedule_rows)
-        ],
-    }
-
-
-def _record_candidate_adoption_source(conn, version, rows, *, candidate_ref, run_ref, previous, adopted_at, batches):
-    from core.models.workbench_preflight import normalize_preflight_input
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture, scope_at_version
-    from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
-    from data.repositories.workbench_run_repo import WorkbenchRunRepository
-    from data.repositories.workbench_run_result_repo import WorkbenchRunResultRepository, encode_candidate_rows
-
-    run_request_key = "fixture-run-admit-" + format(version, "04d")
-    input_ref = "fixture-input-" + format(version, "04d")
-    times = [row[key] for row in rows for key in ("start_time", "end_time")]
-    batch_refs = {
-        batch_id: conn.execute(
-            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key=? AND active=1",
-            (batch_id,),
-        ).fetchone()[0]
-        for batch_id in sorted(batches)
-    }
-    settings = normalize_preflight_input({
-        "batch_refs": sorted(batch_refs.values()),
-        "start_date": min(times)[:10],
-        "end_date": max(times)[:10],
-        "ready_check": True,
-        "missing_resource_policy": "auto_assign",
-        "completed_policy": "preserve_actuals",
-    })
-    prev_op_ids = set() if previous is None else {
-        row[0] for row in conn.execute('SELECT op_id FROM "Schedule" WHERE version <= ?', (previous,))
-    }
-    op_rows = list(
-        conn.execute(
-            "SELECT bo.id AS op_id, bo.op_code, bo.batch_id, bo.seq, bo.op_type_id, bo.op_type_name, s.ref AS op_ref "
-            "FROM BatchOperations bo JOIN WorkbenchPlanSourceRefs s "
-            "ON s.active=1 AND CAST(bo.id AS TEXT)=s.source_key"
-        )
-    )
-    selected_ops = [r for r in op_rows if r["batch_id"] in batches]
-    exec_op_refs = sorted({r["op_ref"] for r in op_rows if r["batch_id"] in batches or r["op_id"] in prev_op_ids})
-    ledger_svc = ExecutionLedgerService(conn)
-    with ledger_svc.read_snapshot() as scope:
-        projections = [
-            item
-            for start_idx in range(0, len(exec_op_refs), 5000)
-            for item in ledger_svc.project_operation_map(
-                scope, exec_op_refs[start_idx : start_idx + 5000]
-            ).by_ref.values()
-        ]
-    capture = ProductionFactsCapture(conn)
-    capture.bind_scope(scope_at_version(
-        conn, WorkbenchActiveScopeRepository(conn).latest_version(), batch_refs=batch_refs.values(),
-        extra_versions=() if previous is None else (previous,)))
-    revisions = capture.revisions_record()
-    busy_refs = [item.operation_ref for item in projections if item.execution_state in ("partial", "started")]
-    scoped_facts = capture.scoped_archive(
-        sorted(batch_refs.values()),
-        baseline_version=previous,
-        busy_operation_refs=busy_refs,
-    )
-    revisions_json = canonical_json(revisions)
-    conditions_archive_json = canonical_json(scoped_facts)
-    execution = [item.to_dict() for item in projections]
-    dispositions = [
-        {
-            "operation_ref": r["op_ref"],
-            "op_id": r["op_id"],
-            "batch_id": r["batch_id"],
-            "batch_ref": batch_refs[r["batch_id"]],
-            "status": "eligible",
-            "issues": [],
-        }
-        for r in selected_ops
-    ]
-    run_repo = WorkbenchRunRepository(conn)
-    run_repo.insert(
-        request_key=run_request_key,
-        input_ref=input_ref,
-        normalized_input_json=canonical_json(settings),
-        revisions_json=revisions_json,
-        conditions_archive_json=conditions_archive_json,
-        execution_json=canonical_json(execution),
-        dispositions_json=canonical_json(dispositions),
-        now=adopted_at,
-        run_ref=run_ref,
-    )
-    run_repo.claim(run_ref, format(0x90000000 + version, "048x"), adopted_at)
-    conn.execute(
-        "UPDATE WorkbenchRunJobs SET state='complete', finished_at=? WHERE run_ref=?",
-        (adopted_at, run_ref),
-    )
-    WorkbenchCommandRepository(conn).insert(
-        request_key=run_request_key,
-        receipt_ref=format(0xD0000000 + version, "032x"),
-        action="scheduling.run",
-        context_ref=input_ref,
-        input_json=content_text({"input_ref": input_ref}, json_input=True),
-        outcome=WorkbenchCommandOutcome("committed", {"run_ref": run_ref}),
-    )
-    run_result = {
-        "state": "complete",
-        "result_persisted": True,
-        "candidates": [{"candidate_ref": candidate_ref, "task_count": len(rows)}],
-        "operation_effort": {"effort_basis": "runtime_requirement_v1", "items": []},
-    }
-    conn.execute(
-        "INSERT INTO WorkbenchRunReceipts(receipt_ref,run_ref,state,result_json,recorded_at) VALUES (?,?,?,?,?)",
-        (format(0xE0000000 + version, "048x"), run_ref, "complete", canonical_json(run_result), adopted_at),
-    )
-    op_by_id = {r["op_id"]: r for r in op_rows}
-    source = _source_candidate(rows, op_by_id, candidate_ref=candidate_ref, run_ref=run_ref, version=version,
-                               batch_count=len(batches))
-    WorkbenchRunResultRepository(conn).save(run_ref, encode_candidate_rows([source]))
-
-
-def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="local-os-user", record_source=False,
-                          deferred_op_ids=()):
+def publish_official_plan(conn, version, rows, *, adopted_at=START, deferred_op_ids=()):
     """Publish an official version as a candidate adoption does: version, header, rows and receipt.
 
     ``rows`` are Schedule rows (op_id, machine_id, operator_id, start_time, end_time); ``deferred_op_ids`` are the
-    version's material-deferred operations (``ensure_history_head``). Unless
-    ``record_source=True`` is requested, the adopted candidate is omitted so readers record the
-    legal archived-source gap for it. The caller owns the transaction.
+    version's material-deferred operations (``ensure_history_head``). The adopted candidate itself is not recorded,
+    so readers record the legal archived-source gap for it. The caller owns the transaction.
     """
     candidate_ref, run_ref = format(0xC0000000 + version, "048x"), format(0xA0000000 + version, "048x")
     request_key = "fixture-plan-adopt-" + format(version, "04d")
@@ -249,18 +56,6 @@ def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="lo
         "start_date": min(times)[:10],
         "end_date": max(times)[:10],
     }
-    batches = {conn.execute("SELECT batch_id FROM BatchOperations WHERE id=?", (row["op_id"],)).fetchone()[0] for row in rows}
-    if record_source:
-        _record_candidate_adoption_source(
-            conn,
-            version,
-            rows,
-            candidate_ref=candidate_ref,
-            run_ref=run_ref,
-            previous=previous,
-            adopted_at=adopted_at,
-            batches=batches,
-        )
     conn.execute("INSERT INTO ScheduleVersionSeq(version) VALUES (?)", (version,))
     plan_ref = ensure_history_head(
         conn,
@@ -269,9 +64,8 @@ def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="lo
         adopted_at=adopted_at,
         request_key=request_key,
         declared_operator=PLAN_INTENT["declared_operator"],
-        application_operator=operator,
+        application_operator="local-os-user",
         reason=PLAN_INTENT["reason"],
-        source_kind="candidate_adoption",
         source_ref=candidate_ref,
         source_label="方案 1",
         run_ref=run_ref,
@@ -284,7 +78,6 @@ def publish_official_plan(conn, version, rows, *, adopted_at=START, operator="lo
         baseline_captured_task_count=baseline_task_count,
         material_policy=material_policy,
         deferred_op_ids=deferred_op_ids,
-        operation_effort={"effort_basis": "runtime_requirement_v1", "items": []} if record_source else None,
     )
     insert_schedule_rows(conn, version, rows)
     official = {"plan_ref": plan_ref, "version": version, "kind": "official", "is_current_official": True,
@@ -306,13 +99,12 @@ class LedgerCase:
         self.op_id = 0
 
     def op(self, code="OP1", *, seq=1, piece=None, batch="B1"):
-        return self.conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,piece_id,op_type_id,op_type_name,source,setup_hours,unit_hours)
+        return self.conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,piece_id,op_type_id,op_type_name,source,setup_us,unit_us)
             VALUES (?,?,?,?,'T1','Turning','internal',0,0)""", (code, batch, seq, piece)).lastrowid
 
-    def plan(self, version, ids, *, start=START, end=END, record_source=False):
+    def plan(self, version, ids, *, start=START, end=END):
         publish_official_plan(self.conn, version, [{"op_id": op_id, "machine_id": "M1", "operator_id": "O1",
-                                                    "start_time": start, "end_time": end} for op_id in ids],
-                              record_source=record_source)
+                                                    "start_time": start, "end_time": end} for op_id in ids])
         self.conn.commit()
 
     def plan_ref(self, version):
@@ -340,7 +132,7 @@ class LedgerCase:
             header = self.ledger.repo.report_header(report_ref=report_ref)
             assert header is not None
             operation_ref = header["operation_ref"]
-            projection = self.ledger.project_operation_map(scope, [operation_ref]).by_ref[operation_ref]
+            projection = project_loaded_fact_map(self.ledger.load(scope, [operation_ref], include_history=False)).by_ref[operation_ref]
         return next(report for report in projection.reports if report.report_ref == report_ref)
 
     def report_history(self, report_ref):

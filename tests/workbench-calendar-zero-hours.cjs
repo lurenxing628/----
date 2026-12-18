@@ -1,5 +1,6 @@
 'use strict';
 // No browser: 全局日历、批量维护、个人日历与默认工作时间的零工时提醒与时段错误唯一归属契约。
+// 工作时段合法性只由后端准入（core/models/calendar_periods.py）：前端原样提交草稿，422 的时段字段错误由时段控件整组认领。
 const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
 const { compile } = require('../scripts/workbench/compile.cjs');
 const { routeFetch, browser, json, envelope, failure } = require('./workbench/route_fetch.cjs');
@@ -12,7 +13,7 @@ const idleSettlement = { loading: false, done: false, error: null, retry() {} };
 
 const jsSources = [
   'WorkbenchFormat.js', 'WorkbenchTerms.js', 'shared/network/transport.js', 'resource-contract.js',
-  'WorkPeriods.js', 'CalendarContract.js', 'OperatorCalendarContract.js'
+  'CalendarContract.js', 'OperatorCalendarContract.js'
 ];
 const jsxSources = [
   'WorkbenchReferences.jsx',
@@ -64,9 +65,36 @@ vm.runInContext(fs.readFileSync(path.join(root, 'static/workbench/vendor/react-1
 const realReact = context.React;
 
 // 组件状态与 effect 走共享 hook 宿主（tests/_support/hook_host.cjs）：mount 一棵树，render(props) 重渲染，settle() 提交 effect 并等读取应答。
-const treeHost = createTreeHost(realReact, { refNode: () => ({ querySelectorAll: () => [], querySelector: () => null, contains: () => false, focus() {} }) });
+// 替身 DOM：表单或弹窗主体的 ref 节点按挂载树的当前渲染回答 focusFirstInvalid 的 [aria-invalid="true"] 查询，交出其下标红控件的替身；
+// 哪个替身收到 focus()，focused 就记下那个控件节点。
+const pages = new Set();
+let focused = null;
+const controlDom = node => ({ tagName: String(node.type).toUpperCase(), disabled: Boolean(node.props.disabled), parentElement: null,
+  closest: () => null, getClientRects: () => [{ width: 100, height: 24 }], scrollIntoView() {}, focus() { focused = node; } });
+function refNode() {
+  const dom = {
+    querySelector: () => null, contains: () => false, focus() {},
+    querySelectorAll(selector) {
+      if (selector !== '[aria-invalid="true"]') return [];
+      const owner = [...pages].flatMap(page => page.nodes).find(node => node.dom === dom);
+      assert(owner, 'focusFirstInvalid 查询的节点不在任何挂载树里');
+      return nodes(owner.children).filter(node => [true, 'true'].includes(node.props['aria-invalid'])).map(controlDom);
+    }
+  };
+  return dom;
+}
+context.getComputedStyle = () => ({ visibility: 'visible' });
+const treeHost = createTreeHost(realReact, { refNode });
 context.React = Object.assign({}, realReact, treeHost.hooks);
-const mount = treeHost.mount, render = (Component, props) => mount(Component, props).tree;
+const mount = (Component, props) => {
+  const page = treeHost.mount(Component, props), unmount = page.unmount;
+  pages.add(page);
+  page.unmount = () => { pages.delete(page); unmount(); };
+  return page;
+};
+const render = (Component, props) => treeHost.mount(Component, props).tree;
+// 真正收到 focus() 的控件：类型与可读名称（Field 给输入框挂的 aria-label，按钮取它的文字）。
+const focusedControl = () => focused && [focused.type, focused.props['aria-label'] || visible(focused)];
 
 const compiledMap = new Map(output.outputs.map(row => [row.path, row.code]));
 for (const name of jsSources) {
@@ -83,12 +111,10 @@ context.__wbRuntime.setStubs({
 jsxSources.forEach(name => vm.runInContext(compiledMap.get(name), context, { filename: name }));
 const getMod = rel => context.__wbRuntime.getModule(rel);
 const w = {
-  APSWorkPeriods: getMod('WorkPeriods.js'),
   CalendarFields: getMod('CalendarFields.jsx'),
   APSCalendarContract: getMod('CalendarContract.js'),
   APSOperatorCalendar: getMod('OperatorCalendarContract.js'),
   APSWorkbenchTransport: getMod('shared/network/transport.js'),
-  WorkPeriodFields: getMod('WorkPeriodFields.jsx'),
   CalendarDayDialog: getMod('CalendarDayDialog.jsx'),
   CalendarRangeDialog: getMod('CalendarRangeDialog.jsx'),
   OperatorCalendarPanel: getMod('OperatorCalendarPanel.jsx'),
@@ -118,11 +144,23 @@ const alerts = tree => nodes(tree).filter(node => node.props && node.props.role 
 const fieldAlerts = tree => alerts(tree).filter(node => /\bwb-field-error\b/.test(node.props.className || ''));
 const timeInputs = tree => nodes(tree).filter(node => node.type === 'input' && node.props.type === 'time');
 
-const note = w.APSWorkPeriods.zeroHoursNote;
+const note = w.APSCalendarContract.zeroHoursNote;
 const notes = tree => nodes(tree).filter(node => /\bwb-issues\b/.test(node.props && node.props.className || ''))
   .filter(node => visible(node).includes(note));
 
-assert.equal(w.APSWorkPeriods.defaults, undefined, '前端不维护静态默认工作时段');
+// 本机不判时段规则：重叠、首段从次日开始、起止没填齐、超过 8 段、跨越超过 24 小时都原样进全局与个人日历的提交载荷，交后端准入。
+const backendOnlyPeriods = [
+  [{ start: '08:00', end: '12:00', day_offset: 0 }, { start: '11:00', end: '15:00', day_offset: 0 }],
+  [{ start: '01:00', end: '03:00', day_offset: 1 }],
+  [{ start: '08:00', end: '', day_offset: 0 }],
+  Array.from({ length: 9 }, (_, index) => ({ start: String(index * 2).padStart(2, '0') + ':00', end: String(index * 2).padStart(2, '0') + ':30', day_offset: 0 })),
+  [{ start: '08:00', end: '20:00', day_offset: 0 }, { start: '07:00', end: '09:00', day_offset: 1 }]
+];
+for (const periods of backendOnlyPeriods) {
+  const workDraft = { type: 'work', eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '', periods };
+  assert.equal(JSON.stringify(w.APSCalendarContract.input(workDraft).periods), JSON.stringify(periods), '全局日历原样提交时段：' + JSON.stringify(periods));
+  assert.equal(JSON.stringify(w.APSOperatorCalendar.input(workDraft, { explicit: false }).periods), JSON.stringify(periods), '个人日历原样提交时段：' + JSON.stringify(periods));
+}
 
 // 全局日历：工作日时段全部移除时提醒；有时段或休息日不提醒。
 const baseDayDraft = { type: 'work', eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '',
@@ -196,7 +234,7 @@ assert.equal(JSON.stringify(nodes(restFields).filter(node => node.type === 'butt
   JSON.stringify(['休息日']), '休息日不显示两项许可');
 assert(visible(restFields).includes('休息说明'), '休息态显示调用方给的保存说明');
 assert.equal(JSON.stringify(w.CalendarFields.fieldPaths({ type: 'rest' })), JSON.stringify(['fields.note']),
-  '休息态只认领备注的字段错误，隐藏字段的错误留给弹窗底部显示');
+  '休息态只挂载备注输入，只认领备注的字段错误');
 // 文件导入的假期带工时（09:00–12:00、急件可排）：编辑类型取登记的休息日（calendars_projection.calendar_policy），
 // 能不能排产只看 effective。仍选休息原样保存不发任何字段、只改备注只发备注；要改时段得先改成工作日，类型随时段一起提交，
 // 改不出“仍是假期却换了工时”。
@@ -305,12 +343,10 @@ function operatorMonthData(year, month) {
 }
 
 const overlapPeriods = [{ start: '08:00', end: '12:00', day_offset: 0 }, { start: '11:00', end: '15:00', day_offset: 0 }];
-const incompletePeriods = [{ start: '08:00', end: '', day_offset: 0 }];
+// 后端时段准入的拒绝正文（core/models/calendar_periods.py、默认工作时间 calendar_defaults.py），422 落在各表单的时段路径上。
 const overlapMessage = '工作时段应按时间先后填写，不能重叠。';
-const firstDayOffsetMessage = '首段须从当天开始。';
-const incompleteMessage = '请补齐每段开始和结束时刻。';
-const emptyDefaultMessage = '至少填写一个工作时段。';
-const restToWorkMessage = '10-01 原来是假期或休息日，改成工作日时请填写工作时段。';
+const firstDayOffsetMessage = '首段须从当天开始，后续时段可选择当天或次日。';
+const incompleteMessage = '工作时段请填写小时和分钟，例如 08:00。';
 // 后端准入（core/models/workbench_calendar.py 的 calendar_fields，全局与个人日历共用）：工作日显式送空时段是合法的零工时工作日；
 // 效率不在 (0, 200] 才按 fields.eff 回 422。
 const effMessage = '效率须大于 0 且不超过 200%。';
@@ -353,34 +389,45 @@ const segment = (tree, label) => nodes(tree).find(node => node.type === 'button'
 const clickButton = (tree, label) => findButton(tree, label).props.onClick({ currentTarget: {}, preventDefault() {} });
 const periodSelects = tree => nodes(tree).filter(node => node.type === 'select');
 
-// 未传 path 的 WorkPeriodFields（如班次档轮换表）不认领表单错误，保持实时灰字提示不变。
-const unpathedTree = render(w.WorkPeriodFields, {
-  value: overlapPeriods,
-  disabled: false,
-  onChange() {},
-  error: serverFieldRejection('fields.periods', restToWorkMessage)
-});
-assert.equal(fieldAlerts(unpathedTree).length, 0, '未传 path 的时段组件不认领字段错误');
-assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保留实时灰字校验提示');
+const periodControls = tree => nodes(tree).filter(node => node.type === 'select' || node.type === 'input' && node.props.type === 'time');
+// 时段错误整组认领：组内每个开始日期、开始、结束输入都标红并指向同一条字段错误，这条错误只出现 1 次。
+function assertPeriodsClaimed(tree, message, surface) {
+  const alertsHere = fieldAlerts(tree);
+  assert.equal(alertsHere.length, 1, surface + ' 时段字段错误带 role="alert"');
+  assert.equal(visible(alertsHere[0]), message, surface + ' 时段字段错误正文');
+  assert.equal(countVisible(tree, message), 1, surface + ' 时段字段错误只出现 1 次');
+  const controls = periodControls(tree);
+  assert(controls.length > 0 && controls.every(node => node.props['aria-invalid'] === true && node.props['aria-describedby'] === alertsHere[0].props.id),
+    surface + ' 时段组内每个输入都标红并关联错误正文');
+}
 
 (async () => {
-  // 1. CalendarDayDialog：客户端重叠报错只出现 1 次且带 role="alert"；零工时照常保存，服务端效率 422 标在效率上且只出现 1 次。
-  // 整月写入依据归宿主持有：用真实持有者包一层，宿主当前月读里就是这一天。
+  // 1. CalendarDayDialog：本机不判时段规则，保存原样送出草稿；服务端 fields.periods 的 422 由时段组整组认领、只出现 1 次并聚焦组内第一项，
+  // 草稿留着继续改，改一下就清掉这次拒绝。删掉首段后新首段从次日开始时，开始日期下拉照常可改，改回当天再保存即确收、窗口进入完成态。
+  // 零工时照常保存，服务端效率 422 标在效率上且只出现 1 次。整月写入依据归宿主持有：用真实持有者包一层，宿主当前月读里就是这一天。
   const dayMonth = { data: { days: [restDay] } };
   const DayHost = props => context.React.createElement(w.CalendarDayDialog, { ...props, basis: w.writeBasis.useWriteBasis(props.command.ledger, dayMonth) });
   let dayCmd = makeCommand();
   const dayProps = () => ({ day: restDay, command: dayCmd, onClose() {}, settlement: idleSettlement });
   const dayPage = mount(DayHost, dayProps()), renderDay = () => dayPage.render(dayProps());
+  const daySubmitted = [];
+  // 下一次保存时服务端的应答：message 为 null 是确收，否则是 fields.periods 的 422；改草稿时命令会话清掉上一次拒绝。
+  const answerDay = message => Object.assign(dayCmd, {
+    async submit(...args) {
+      daySubmitted.push(args[4].fields.periods);
+      Object.assign(dayCmd, message ? { phase: 'rejected', error: serverFieldRejection('fields.periods', message) }
+        : { phase: 'done', result: { result: 'committed', receipt_ref: 'r'.repeat(32) } });
+    },
+    clearRejection() { const rejected = dayCmd.phase === 'rejected'; Object.assign(dayCmd, { phase: 'idle', error: null }); return rejected; }
+  });
+  const submitDay = async () => { await nodes(renderDay()).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); return renderDay(); };
   let tree = renderDay();
   clickButton(tree, '工作日');
   tree = renderDay();
   assert.equal(periodSelects(tree).length, 1);
-  assert.equal(periodSelects(tree)[0].props.disabled, true, '常规首段（day_offset: 0）开始日期下拉锁定为当天');
-  // 把起止时间改成重叠时段：未点保存前只显示实时灰字提示，不弹 alert。
+  assert.equal(periodSelects(tree)[0].props.disabled, false, '首段开始日期下拉不按序号锁定');
   clickButton(tree, '新增工作时段');
   tree = renderDay();
-  assert.equal(periodSelects(tree)[0].props.disabled, true);
-  assert.equal(periodSelects(tree)[1].props.disabled, false, '非首段开始日期下拉可切换当天/次日');
   let times = timeInputs(tree);
   times[0].props.onChange({ target: { value: '08:00' } });
   tree = renderDay(); times = timeInputs(tree);
@@ -391,21 +438,25 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   times[3].props.onChange({ target: { value: '15:00' } });
   tree = renderDay();
   assert.equal(fieldAlerts(tree).length, 0, '未提交前不触发 role="alert"');
-  assert.equal(countVisible(tree, overlapMessage), 1, '未提交前显示实时灰字提示');
+  assert.equal(countVisible(tree, overlapMessage), 0, '本机不判时段重叠');
+  assert.equal(countVisible(tree, '实际工作 8 小时；时段之间不排产。'), 1, '未提交前实时显示逐段合计');
 
-  await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-  tree = renderDay();
-  assert.equal(fieldAlerts(tree).length, 1, '客户端时段错误提交后渲染 role="alert"');
-  assert.equal(visible(fieldAlerts(tree)[0]), overlapMessage);
-  assert.equal(countVisible(tree, overlapMessage), 1, 'CalendarDayDialog 客户端时段错误只出现 1 次');
-  assert.equal(periodSelects(tree)[0].props['aria-invalid'], undefined, '常规当天首段下拉不抢占 aria-invalid');
-  assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true), '时段输入框标记 aria-invalid');
+  answerDay(overlapMessage);
+  focused = null;
+  tree = await submitDay();
+  assert.equal(JSON.stringify(daySubmitted.at(-1)), JSON.stringify(overlapPeriods), '重叠时段原样送服务端准入');
+  assertPeriodsClaimed(tree, overlapMessage, 'CalendarDayDialog');
+  await dayPage.settle();
+  assert.deepEqual(focusedControl(), ['select', '工作时段第 1 段开始日期'], 'CalendarDayDialog 收到时段 422 后聚焦时段组第一项');
+  assert.deepEqual(timeInputs(tree).map(input => input.props.value), ['08:00', '12:00', '11:00', '15:00'], '被拒后草稿原样保留');
 
-  // 两段跨日（22:00-00:00 offset=0 + 01:00-03:00 offset=1）移除第 1 段后：
-  // 新首段保留 day_offset === 1（不静默篡改），实时提示「首段须从当天开始。」，下拉解锁供用户一键切回「当天」后恢复锁定。
+  // 两段跨日（22:00-00:00 当天 + 01:00-03:00 次日）移除第 1 段：新首段保留 day_offset === 1（不静默篡改），下拉照常可改；
+  // 保存后服务端按首段规则回 fields.periods 并聚焦首段开始日期，改回当天即清掉这次拒绝，再保存即确收、窗口进入完成态。
   times = timeInputs(tree);
   times[0].props.onChange({ target: { value: '22:00' } });
-  tree = renderDay(); times = timeInputs(tree);
+  tree = renderDay();
+  assert.equal(fieldAlerts(tree).length, 0, '改草稿就清掉上一次的服务端拒绝');
+  times = timeInputs(tree);
   times[1].props.onChange({ target: { value: '00:00' } });
   tree = renderDay(); times = timeInputs(tree);
   times[2].props.onChange({ target: { value: '01:00' } });
@@ -414,62 +465,77 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   tree = renderDay();
   periodSelects(tree)[1].props.onChange({ target: { value: '1' } });
   tree = renderDay();
-  assert.equal(countVisible(tree, '实际工作 4 小时；时段之间不排产。'), 1, '两段跨日时段校验通过');
-  assert.equal(periodSelects(tree)[0].props.disabled, true);
-  assert.equal(periodSelects(tree)[1].props.disabled, false);
+  assert.equal(countVisible(tree, '实际工作 4 小时；时段之间不排产。'), 1, '两段跨日时段实时合计');
+  assert(periodSelects(tree).every(select => select.props.disabled === false), '每段开始日期下拉都可改');
 
   clickButton(tree, '移除第 1 段');
   tree = renderDay();
   assert.equal(periodSelects(tree).length, 1);
   assert.equal(periodSelects(tree)[0].props.value, 1, '移除跨日首段后新首段保留 day_offset === 1，不静默篡改');
-  assert.equal(periodSelects(tree)[0].props.disabled, false, 'day_offset !== 0 的首段开始日期下拉保持可操作');
-  assert.equal(countVisible(tree, firstDayOffsetMessage), 1, '实时灰字提示首段须从当天开始');
+  assert.equal(periodSelects(tree)[0].props.disabled, false, '删掉首段后新首段的开始日期下拉保持可改');
+  assert.equal(countVisible(tree, firstDayOffsetMessage), 0, '本机不判首段规则');
 
-  await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  answerDay(firstDayOffsetMessage);
+  focused = null;
+  tree = await submitDay();
+  assert.equal(JSON.stringify(daySubmitted.at(-1)), JSON.stringify([{ start: '01:00', end: '03:00', day_offset: 1 }]), '次日首段原样送服务端准入');
+  assertPeriodsClaimed(tree, firstDayOffsetMessage, 'CalendarDayDialog 首段规则');
+  await dayPage.settle();
   tree = renderDay();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), firstDayOffsetMessage);
-  assert.equal(periodSelects(tree)[0].props['aria-invalid'], true, '提交报错时次日首段下拉挂 aria-invalid 供 focusFirstInvalid 聚焦');
-  assert.equal(periodSelects(tree)[0].props['aria-describedby'], fieldAlerts(tree)[0].props.id);
-  const firstInvalidControl = nodes(tree).find(node => ['select', 'input'].includes(node.type) && !node.props.disabled && node.props['aria-invalid'] === true);
-  assert.equal(firstInvalidControl, periodSelects(tree)[0], 'focusFirstInvalid 首个可交互无效控件直指需修正的首段日期下拉');
+  assert.deepEqual(focusedControl(), ['select', '工作时段第 1 段开始日期'], '聚焦直指首段开始日期下拉');
 
   periodSelects(tree)[0].props.onChange({ target: { value: '0' } });
   tree = renderDay();
-  assert.equal(fieldAlerts(tree).length, 0);
-  assert.equal(countVisible(tree, firstDayOffsetMessage), 0, '切回当天后错误消除');
-  assert.equal(countVisible(tree, '实际工作 2 小时；时段之间不排产。'), 1, '切回当天后校验通过');
+  assert.equal(fieldAlerts(tree).length, 0, '改回当天后上一次拒绝随草稿修改清除');
   assert.equal(periodSelects(tree)[0].props.value, 0);
-  assert.equal(periodSelects(tree)[0].props.disabled, true, '切回当天后首段开始日期下拉重新锁定');
+  assert.equal(periodSelects(tree)[0].props.disabled, false, '改回当天后开始日期下拉不重新锁死');
   assert.equal(periodSelects(tree)[0].props['aria-invalid'], undefined);
+  assert.equal(countVisible(tree, '实际工作 2 小时；时段之间不排产。'), 1, '纠正后实时合计');
+  answerDay(null);
+  focused = null;
+  tree = await submitDay();
+  await dayPage.settle();
+  tree = renderDay();
+  assert.equal(JSON.stringify(daySubmitted.at(-1)), JSON.stringify([{ start: '01:00', end: '03:00', day_offset: 0 }]), '纠正后再保存照常送出');
+  assert.equal(fieldAlerts(tree).length, 0, '确收后没有时段错误');
+  assert.equal(focused, null, '确收不再抢焦点');
+  assert.equal(findButton(tree, '保存配置'), undefined, '确收后不再提供保存');
+  assert(findButton(tree, '关闭'), '确收后窗口只留关闭');
+  assert(periodControls(tree).length === 3 && periodControls(tree).every(node => node.props.disabled === true), '确收后时段不能再改');
+  dayPage.unmount();
 
   // 节假日转工作日且时段全部移除：这是明确的零工时工作日，只提醒不拦，保存照常送出空时段。
   // 同时把效率填成 0：后端按 fields.eff 回 422，错误标在效率上，零工时提醒照旧。
-  while (findButton(tree, '移除第 1 段')) {
-    findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
-    tree = renderDay();
-  }
-  assert.equal(notes(tree).length, 1, '空时段工作日显示零工时提醒');
-  // 明确清空的时段来回切换后仍为空：点休息日再点工作日只换类型，不碰时段草稿。
-  segment(tree, '休息日').props.onClick(); tree = renderDay();
-  segment(tree, '工作日').props.onClick(); tree = renderDay();
   const daySent = [];
   dayCmd = makeCommand({
     async submit(...args) { daySent.push(args[4]); dayCmd = { ...dayCmd, phase: 'rejected', error: serverFieldRejection('fields.eff', effMessage) }; }
   });
-  tree = renderDay();
+  const zeroDayPage = mount(DayHost, dayProps()), renderZeroDay = () => zeroDayPage.render(dayProps());
+  tree = renderZeroDay();
+  clickButton(tree, '工作日'); tree = renderZeroDay();
+  while (findButton(tree, '移除第 1 段')) {
+    findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
+    tree = renderZeroDay();
+  }
+  assert.equal(notes(tree).length, 1, '空时段工作日显示零工时提醒');
+  // 明确清空的时段来回切换后仍为空：点休息日再点工作日只换类型，不碰时段草稿。
+  segment(tree, '休息日').props.onClick(); tree = renderZeroDay();
+  segment(tree, '工作日').props.onClick(); tree = renderZeroDay();
   effInput(tree).props.onChange({ target: { value: '0' } });
-  tree = renderDay();
+  tree = renderZeroDay();
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
-  tree = renderDay();
+  tree = renderZeroDay();
   assert.equal(JSON.stringify(daySent.map(input => [input.fields.periods, input.fields.eff, input.fields.allowNormal, input.fields.allowUrgent])),
     JSON.stringify([[[], 0, 'yes', 'yes']]), 'CalendarDayDialog 明确清空的时段来回切换后仍送空时段，休息日首次改工作日两类都可排');
   assert.equal(notes(tree).length, 1, '被拒后零工时提醒仍在');
   assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
   assertEffError(tree, 'CalendarDayDialog');
-  dayPage.unmount();
+  focused = null;
+  await zeroDayPage.settle();
+  assert.deepEqual(focusedControl(), ['input', '效率（%）'], '效率 422 聚焦效率输入框');
+  zeroDayPage.unmount();
 
-  // 1b. CalendarDayDialog 休息态与现状区：编辑类型取登记的类型，休息态不显示上班安排，隐藏字段的服务端错误仍显示；
+  // 1b. CalendarDayDialog 休息态与现状区：编辑类型取登记的类型，休息态不显示上班安排；
   // 保存完成且宿主回读成功后，上方现状区换成最新的这一天。
   {
     const policyLine = tree => ['单独设置 · 可排产', '单独设置 · 不排产'].filter(text => visible(tree).includes(text));
@@ -490,13 +556,6 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
     await nodes(view).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
     assert.equal(JSON.stringify(sent.map(input => input.fields)), JSON.stringify([{}, { type: 'work', periods: [{ start: '09:00', end: '13:00', day_offset: 0 }] }]),
       '仍选休息实发空字段；改时段时类型一起改成工作日');
-    // 隐藏的效率、工作时段上的服务端错误由弹窗底部显示，不被吞掉。
-    segment(view, '休息日').props.onClick();
-    for (const [fieldPath, message] of [['fields.eff', effMessage], ['fields.periods', restToWorkMessage]]) {
-      cmd = makeCommand({ phase: 'rejected', error: serverFieldRejection(fieldPath, message) });
-      view = again();
-      assert.equal(countVisible(view, message), 1, '休息态下 ' + fieldPath + ' 的服务端错误照常显示 1 次');
-    }
     page.unmount();
 
     // 可排 8 小时的工作日改成休息并保存：编辑期间现状区是开窗时那一行；完成并成功回读后显示最新的这一天。
@@ -519,10 +578,11 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
     page.unmount();
   }
 
-  // 2. CalendarRangeDialog：日期错误随改日期结束；客户端漏填报错唯一呈现；零工时照常预检，效率 422 标在效率上。
-  // 这一段只会真正发出一次预检（效率填 0 那次），网络应答按后端准入回 fields.eff。
+  // 2. CalendarRangeDialog：日期错误随改日期结束；漏填起止的时段原样送预检，服务端 fields.periods 的 422 由时段组整组认领、只出现 1 次；
+  // 零工时照常预检，效率 422 标在效率上。网络应答（rangeAnswer）按后端准入回字段错误。
   const rangePreviews = [], rangeCmd = makeCommand();
-  routes['POST /api/workbench/v1/calendar/range/preview'] = call => { rangePreviews.push(call.body.input); return json(fieldRejection('fields.eff', effMessage), 422); };
+  let rangeAnswer = () => json(fieldRejection('fields.periods', incompleteMessage), 422);
+  routes['POST /api/workbench/v1/calendar/range/preview'] = call => { rangePreviews.push(call.body.input); return rangeAnswer(); };
   const rangeProps = () => ({ month: { year: 2026, month: 10 }, defaultPeriods: factoryDefault, command: rangeCmd,
     onClose() {}, settlement: idleSettlement });
   const rangePage = mount(w.CalendarRangeDialog, rangeProps()), renderRange = () => rangePage.render(rangeProps());
@@ -546,12 +606,16 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(rangePreviews.length, 0, '日期倒置在本机就拦下，没有发出预检');
   findButton(tree, '新增工作时段').props.onClick({ currentTarget: {} });
   tree = renderRange();
+  assert.equal(countVisible(tree, '实际工作 8 小时；时段之间不排产。'), 1, '起止没填齐的一段不计入实时合计');
+  focused = null;
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderRange();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), incompleteMessage);
-  assert.equal(countVisible(tree, incompleteMessage), 1, 'CalendarRangeDialog 客户端漏填时段错误只出现 1 次');
-  assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true));
+  assert.equal(JSON.stringify(rangePreviews.at(-1).fields.periods), JSON.stringify([...factoryDefault, { start: '', end: '', day_offset: 0 }]),
+    '漏填起止的时段原样送预检，由后端准入');
+  assertPeriodsClaimed(tree, incompleteMessage, 'CalendarRangeDialog');
+  await rangePage.settle();
+  assert.deepEqual(focusedControl(), ['select', '工作时段第 1 段开始日期'], 'CalendarRangeDialog 收到时段 422 后聚焦时段组第一项');
+  rangeAnswer = () => json(fieldRejection('fields.eff', effMessage), 422);
 
   // 清空全部时段：零工时提醒显示，预检照常送出空时段；同时把效率填成 0，后端按 fields.eff 回 422。
   while (findButton(tree, '移除第 1 段')) {
@@ -565,22 +629,24 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   tree = renderRange();
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderRange();
-  assert.equal(JSON.stringify(rangePreviews.map(input => [input.fields.periods, input.fields.eff])), JSON.stringify([[[], 0]]),
+  assert.equal(JSON.stringify([rangePreviews.at(-1).fields.periods, rangePreviews.at(-1).fields.eff]), JSON.stringify([[], 0]),
     'CalendarRangeDialog 明确清空的时段来回切换后仍送空时段预检');
   assert.equal(notes(tree).length, 1, '被拒后零工时提醒仍在');
   assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
   assertEffError(tree, 'CalendarRangeDialog');
-  // 范围设休：没有现状区，直接写明落库结果（与单日“保留已登记安排”不同）；时段和效率不显示，效率上的服务端错误由底部显示。
+  // 范围设休：没有现状区，直接写明落库结果（与单日“保留已登记安排”不同）；时段和效率不显示。
+  // 设休不送效率，服务端不会再回效率错误；这次预检遇上的是任何预检都可能碰到的名额已满。
+  rangeAnswer = () => json(failure('preview_capacity', '待确认的日历变更太多，这次没有算出变更内容。请先完成或关掉已有的变更，再点「预览变更」。',
+    { retryable: true }), 503);
   segment(tree, '休息日').props.onClick(); tree = renderRange();
   assert(visible(tree).includes('所选日期将清除工作时段，普通件和急件都不可排。'), '范围设休直接写明落库结果');
   assert.equal(timeInputs(tree).length + numberInputs(tree).length, 0, '范围设休不显示时段和效率');
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderRange();
   assert.equal(JSON.stringify(rangePreviews.at(-1).fields), JSON.stringify({ type: 'rest', periods: [] }), '范围设休送空时段');
-  assert.equal(countVisible(tree, effMessage), 1, '范围设休时效率上的服务端错误照常显示 1 次');
   rangePage.unmount();
 
-  // 3. OperatorCalendarPanel：月历网格偏移、零工时显示与提醒、客户端时段错误、零工时照常保存与服务端效率 422 及休息态防吞错。
+  // 3. OperatorCalendarPanel：月历网格偏移、零工时显示与提醒、时段原样保存与服务端时段 422 整组认领并聚焦、零工时照常保存与服务端效率 422、休息态卸载上班安排。
   // 个人日历按当前月份读取：网络层按请求的年月回整月（operatorMonthData）。
   const panelMonth = '2026-10', panelDate = panelMonth + '-05';
   routes['GET /api/workbench/v1/entities/operator/' + ref + '/calendar/month'] = call => envelope(operatorMonthData(Number(call.query.year), Number(call.query.month)));
@@ -601,7 +667,7 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
     Array.from({ length: 31 }, (_, index) => panelMonth + '-' + String(index + 1).padStart(2, '0')), '整月日期按顺序各占一格');
   assert.equal(cells.length, 35, '末尾补满最后一周');
   assert.deepEqual(['05', '06', '07'].map(day => [dayCell(panelMonth + '-' + day).props.className.split(' ')[1], dayCell(panelMonth + '-' + day).props['aria-label'].split(' ').slice(1).join(' ')]),
-    [['none', '未单独设置 按默认安排'], ['rest', '已单独设置 休息'], ['cfg', '已单独设置 ' + w.APSWorkPeriods.describe(defaults)]], '零工时的上班日在月历上显示休息');
+    [['none', '未单独设置 按默认安排'], ['rest', '已单独设置 休息'], ['cfg', '已单独设置 ' + w.APSCalendarContract.periodsText(defaults)]], '零工时的上班日在月历上显示休息');
   assert(visible(tree).replace(/\s+/g, '').includes('本月单独设置了2天，其中上班1天。'));
   await dayCell(panelMonth + '-06').props.onClick();
   tree = renderPanel();
@@ -611,16 +677,24 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(timeInputs(tree).length, 4, '没单独设置的一天默认带两段工作时段');
   assert.equal(notes(tree).length, 0, '有工作时段不提醒');
 
-  // 制造重叠时段并点击「保存这一天」：客户端时段错误带 role="alert" 且只出现 1 次。
+  // 改成重叠时段并点「保存这一天」：本机不拦，时段原样送出；服务端 fields.periods 的 422 由时段组整组认领、只出现 1 次并聚焦，草稿保留。
   times = timeInputs(tree);
   times[2].props.onChange({ target: { value: '11:00' } });
   tree = renderPanel();
-  findButton(tree, '保存这一天').props.onClick({ currentTarget: {} });
+  assert.equal(countVisible(tree, overlapMessage), 0, '本机不判时段重叠');
+  const opOverlapSent = [];
+  Object.assign(opCmd, {
+    async submit(...args) { opOverlapSent.push(args[4].fields.periods); Object.assign(opCmd, { phase: 'rejected', error: serverFieldRejection('fields.periods', overlapMessage) }); }
+  });
+  focused = null;
+  await findButton(tree, '保存这一天').props.onClick({ currentTarget: {} });
+  renderPanel();
+  await panelPage.settle();
   tree = renderPanel();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), overlapMessage);
-  assert.equal(countVisible(tree, overlapMessage), 1, 'OperatorCalendarPanel 客户端时段错误只出现 1 次');
-  assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true));
+  assert.equal(JSON.stringify(opOverlapSent), JSON.stringify([[defaults[0], { start: '11:00', end: '17:30', day_offset: 0 }]]), '重叠时段原样送服务端准入');
+  assertPeriodsClaimed(tree, overlapMessage, 'OperatorCalendarPanel');
+  assert.deepEqual(focusedControl(), ['select', '工作时段第 1 段开始日期'], 'OperatorCalendarPanel 收到时段 422 后聚焦时段组第一项');
+  assert.deepEqual(timeInputs(tree).map(input => input.props.value), ['08:30', '11:50', '11:00', '17:30'], '被拒后草稿原样保留');
 
   // 移除全部时段：零工时提醒显示且不拦保存，保存照常送出空时段；同时把效率填成 0，后端按 fields.eff 回 422。
   while (findButton(tree, '移除第 1 段')) {
@@ -644,7 +718,7 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(fieldAlerts(tree).length, 0, '空时段不是错误，时段处不标红');
   assertEffError(tree, 'OperatorCalendarPanel');
 
-  // 切换到「休息」：工作时段、效率、两项许可都不显示（休息不保存效率）；activePaths 只认领备注，隐藏字段的错误由底部显示，避免静默吞错。
+  // 切换到「休息」：工作时段、效率、两项许可都不显示（休息不保存效率）。
   assert.equal(effInput(tree).props['aria-required'], true);
   assert.equal(effInput(tree).props.disabled, false);
   // 月历格子里零工时的一天也显示「休息」，这里点的是编辑区的上班/休息切换。
@@ -654,12 +728,6 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   assert.equal(notes(tree).length, 0, '休息不提醒');
   assert.equal(effInput(tree), undefined, '个人日历切到休息时不显示效率');
   assert.equal(segment(tree, '不可以'), undefined, '个人日历切到休息时不显示两项许可');
-  for (const [fieldPath, message] of [['fields.periods', restToWorkMessage], ['fields.eff', effMessage]]) {
-    opCmd = makeCommand({ phase: 'rejected', error: serverFieldRejection(fieldPath, message) });
-    tree = renderPanel();
-    assert.equal(fieldAlerts(tree).length, 0, '休息态不挂载时段和效率');
-    assert.equal(countVisible(tree, message), 1, '休息态下未挂载的 ' + fieldPath + ' 由底部 Feedback 兜底展示，绝不吞错');
-  }
 
   // 3b. OperatorCalendarPanel 按日期范围维护：默认上班带默认时段且两项许可均为可以；空时段不拦预检；全新增可确认，全不变禁用确认；切休息卸载时段。
   opCmd = makeCommand();
@@ -814,29 +882,47 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
     rangePanel.unmount();
   }
 
-  // 4. CalendarDefaultsDialog：本地空时段/重叠报错与后端 422 periods 报错唯一呈现，读取错误独立保留。
-  // 默认工作时间由网络层回信封；弹窗读取后在 effect 里用读到的时段初始化表单。
+  // 4. CalendarDefaultsDialog：本机不判时段规则（含至少一段），保存原样送出；后端 422 periods 报错由时段组整组认领、唯一呈现并聚焦，
+  // 草稿保留、改一下即清掉这次拒绝；读取错误独立保留。默认工作时间由网络层回信封；弹窗读取后在 effect 里用读到的时段初始化表单。
   let defaultsAnswer = () => envelope({ periods: factoryDefault, hours: 8, write_context: calendarWriteContext });
   routes['GET /api/workbench/v1/calendar/defaults'] = () => defaultsAnswer();
+  const defaultsSent = [];
+  // 下一次保存时服务端回的 periods 字段错误；改草稿时命令会话清掉上一次拒绝。
+  const answerDefaults = message => Object.assign(defaultsCmd, {
+    async submit(...args) { defaultsSent.push(args[4].periods); Object.assign(defaultsCmd, { phase: 'rejected', error: serverFieldRejection('periods', message) }); },
+    clearRejection() { const rejected = defaultsCmd.phase === 'rejected'; Object.assign(defaultsCmd, { phase: 'idle', error: null }); return rejected; }
+  });
   let defaultsCmd = makeCommand();
   const defaultsProps = () => ({ command: defaultsCmd, onClose() {}, settlement: idleSettlement });
   const defaultsPage = mount(w.CalendarDefaultsDialog, defaultsProps()), renderDefaults = () => defaultsPage.render(defaultsProps());
   assert.equal(timeInputs(defaultsPage.tree).length, 0, '读到默认时段之前不显示时段表单');
   tree = await defaultsPage.settle();
   assert.equal(timeInputs(tree).length, 2, '默认工作时间弹窗加载初始时段');
+  const serverDefaultMsg = '默认工作时间至少需要一个工作时段。';
 
-  // 删空全部时段点保存：本地校验报「至少填写一个工作时段。」，只出现 1 次且带 role="alert"。
+  // 删空全部时段点保存：空时段原样送出，后端回「默认工作时间至少需要一个工作时段。」，只出现 1 次且带 role="alert"。
+  // 组里一段都没有，唯一能操作的「新增工作时段」标红、关联这条错误并收到聚焦。
   findButton(tree, '移除第 1 段').props.onClick({ currentTarget: {} });
   tree = renderDefaults();
+  answerDefaults(serverDefaultMsg);
+  focused = null;
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderDefaults();
+  assert.equal(JSON.stringify(defaultsSent), '[[]]', '空时段原样送服务端准入');
   assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), emptyDefaultMessage);
-  assert.equal(countVisible(tree, emptyDefaultMessage), 1, 'CalendarDefaultsDialog 空时段报错只出现 1 次');
+  assert.equal(visible(fieldAlerts(tree)[0]), serverDefaultMsg);
+  assert.equal(countVisible(tree, serverDefaultMsg), 1, 'CalendarDefaultsDialog 空时段报错只出现 1 次');
+  const addPeriod = findButton(tree, '新增工作时段');
+  assert.deepEqual([addPeriod.props['aria-invalid'], addPeriod.props['aria-describedby']], [true, fieldAlerts(tree)[0].props.id],
+    '空时段组的「新增工作时段」标红并关联错误正文');
+  await defaultsPage.settle();
+  tree = renderDefaults();
+  assert.deepEqual(focusedControl(), ['button', '新增工作时段'], 'CalendarDefaultsDialog 删空时段被拒后聚焦「新增工作时段」');
 
-  // 新增两段重叠时段点保存：客户端重叠报错只出现 1 次且带 role="alert"。
+  // 新增两段重叠时段点保存：改草稿先清掉上一次拒绝；重叠时段原样送出，后端重叠报错由时段组整组认领、只出现 1 次并聚焦。
   findButton(tree, '新增工作时段').props.onClick({ currentTarget: {} });
   tree = renderDefaults();
+  assert.equal(fieldAlerts(tree).length, 0, '改草稿就清掉上一次的服务端拒绝');
   findButton(tree, '新增工作时段').props.onClick({ currentTarget: {} });
   tree = renderDefaults();
   times = timeInputs(tree);
@@ -848,17 +934,20 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
   tree = renderDefaults(); times = timeInputs(tree);
   times[3].props.onChange({ target: { value: '15:00' } });
   tree = renderDefaults();
+  assert.equal(countVisible(tree, overlapMessage), 0, '本机不判时段重叠');
+  answerDefaults(overlapMessage);
+  focused = null;
   await nodes(tree).find(node => node.type === 'form').props.onSubmit({ preventDefault() {} });
   tree = renderDefaults();
-  assert.equal(fieldAlerts(tree).length, 1);
-  assert.equal(visible(fieldAlerts(tree)[0]), overlapMessage);
-  assert.equal(countVisible(tree, overlapMessage), 1, 'CalendarDefaultsDialog 客户端重叠报错只出现 1 次');
-  assert(timeInputs(tree).every(input => input.props['aria-invalid'] === true));
+  await defaultsPage.settle();
+  tree = renderDefaults();
+  assert.equal(JSON.stringify(defaultsSent.at(-1)), JSON.stringify(overlapPeriods), '重叠时段原样送服务端准入');
+  assertPeriodsClaimed(tree, overlapMessage, 'CalendarDefaultsDialog');
+  assert.deepEqual(focusedControl(), ['select', '默认工作时段第 1 段开始日期'], 'CalendarDefaultsDialog 收到时段 422 后聚焦时段组第一项');
 
   // 改为合法时段后，模拟后端返回 422 periods 错误：由 WorkPeriodFields 内联呈现且不重复。
   times = timeInputs(tree);
   times[2].props.onChange({ target: { value: '13:00' } });
-  const serverDefaultMsg = '默认工作时间至少需要一个工作时段。';
   const submittedAfterLock = [];
   defaultsCmd = makeCommand({
     phase: 'rejected',
@@ -947,29 +1036,31 @@ assert.equal(countVisible(unpathedTree, overlapMessage), 1, '未传 path 时保�
           { start: '22:00', end: '00:00', day_offset: 0 },
           { start: '01:00', end: '03:00', day_offset: 1 }
         ];
+        // 时段控件不按序号锁开始日期，也不在本机判首段规则：删掉首段后新首段从次日开始，下拉照常可改；
+        // 服务端 fields.periods 的 422 整组标红，改回当天后照常显示合计。
         const selectsOf = root => h.walk(root).filter(n => n.type === 'select');
         let pfTree = h.render(WorkPeriodFields, { value: periods, path: 'fields.periods', disabled: false, onChange: next => { periods = next; } });
-        assert.strictEqual(selectsOf(pfTree)[0].props.disabled, true);
-        assert.strictEqual(selectsOf(pfTree)[1].props.disabled, false);
+        assert.deepStrictEqual(selectsOf(pfTree).map(n => n.props.disabled), [false, false]);
         h.walk(pfTree).find(n => n.type === 'button' && h.text(n).includes('移除第 1 段')).props.onClick({ currentTarget: {} });
         assert.strictEqual(periods.length, 1);
         assert.strictEqual(periods[0].day_offset, 1);
         const offsetMsg = ${JSON.stringify(firstDayOffsetMessage)};
         const offsetErr = h.module('shared/contract/kit.js').failure(offsetMsg, { fields: [{ path: 'fields.periods', message: offsetMsg }] });
         pfTree = h.render(WorkPeriodFields, { value: periods, path: 'fields.periods', disabled: false, onChange: next => { periods = next; } });
-        assert(h.text(pfTree).includes(offsetMsg));
+        assert(!h.text(pfTree).includes(offsetMsg));
         assert.strictEqual(selectsOf(pfTree)[0].props.disabled, false);
         const invalidPfTree = h.render(WorkPeriodFields, { value: periods, path: 'fields.periods', error: offsetErr, disabled: false, onChange: next => { periods = next; } });
-        assert.strictEqual(selectsOf(invalidPfTree)[0].props['aria-invalid'], true);
+        assert(h.text(invalidPfTree).includes(offsetMsg));
+        assert(h.walk(invalidPfTree).filter(n => n.type === 'select' || n.type === 'input').every(n => n.props['aria-invalid'] === true));
         selectsOf(pfTree)[0].props.onChange({ target: { value: '0' } });
         assert.strictEqual(periods[0].day_offset, 0);
         pfTree = h.render(WorkPeriodFields, { value: periods, path: 'fields.periods', disabled: false, onChange: next => { periods = next; } });
         assert(!h.text(pfTree).includes(offsetMsg));
         assert(h.text(pfTree).includes('实际工作 2 小时；时段之间不排产。'));
-        assert.strictEqual(selectsOf(pfTree)[0].props.disabled, true);
+        assert.strictEqual(selectsOf(pfTree)[0].props.disabled, false);
       `
     })
   }, 'Calendar current runtime contract');
 
-  console.log('calendar zero-hour workday notes and single-owner period alerts verified across all 4 calendar surfaces');
+  console.log('calendar zero-hour workday notes and backend-owned period alerts verified across all 4 calendar surfaces');
 })().catch(error => { console.error(error); process.exit(1); });

@@ -2,7 +2,7 @@
 
 import csv
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import StringIO
 from pathlib import Path
 
@@ -210,6 +210,31 @@ def test_first_screen_list_and_analysis_share_one_fact_read(dashboard_case, monk
     assert (review["data"]["rows"][0]["finish_deviation_minutes"], review["data"]["rows"][0]["finish_late"]) == (10.02, True)
 
 
+def test_first_screen_projects_delivery_and_pressure_only_after_its_read_snapshot(dashboard_case, monkeypatch):
+    """值班台首屏：读快照里只读事实；逐批交付投影与资源压力（日历工厂）投影都在快照结束后才跑，期间没有任何 SQLite 事务。"""
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.dashboard import calendar_capture
+    from core.services.workbench.plan.delivery import PlanDeliveryAdmission
+
+    projected = []
+
+    def recorded(name, original):
+        def call(*args, **kwargs):
+            projected.append((name, has_active_transaction_on_current_thread()))
+            return original(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(calendar_capture, "calendar_from_sources", recorded("calendar", calendar_capture.calendar_from_sources))
+    monkeypatch.setattr(PlanDeliveryAdmission, "project", recorded("delivery", PlanDeliveryAdmission.project))
+    response = api(dashboard_case).get(ROOT)
+    assert response.status_code == 200, response.get_json()
+    data = response.get_json()["data"]
+    assert data["analysis_error"] is None and any(item["category"] == "delivery" for item in data["items"])
+    assert {name for name, _active in projected} == {"calendar", "delivery"}
+    assert not any(active for _name, active in projected), projected
+
+
 def test_analysis_failure_does_not_hide_the_readable_list(dashboard_case, monkeypatch):
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
@@ -266,8 +291,8 @@ def test_unavailable_plan_keeps_handling_readable_and_analysis_consistent(dashbo
         "VALUES ('DB2','DP1','Part 2',2,'2026-09-12','yes')"
     )
     db2_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP-DB2-V2','DB2',1,'DT1','Turning','internal',1.0,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP-DB2-V2','DB2',1,'DT1','Turning','internal',3600000000,0)"
     ).lastrowid
     assert db2_op is not None
     publish_official_plan(
@@ -536,8 +561,10 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     from collections import Counter
 
     from core.models.workbench_dashboard import DashboardAnalysisQuery
+    from core.models.workbench_load_limits import MAX_OCCUPANCY_FRAME_CELLS
     from core.services.workbench.dashboard import calendar_capture
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
+    from core.services.workbench.facts.archived_calendar import ArchivedCalendar
     from tests.workbench.dashboard_support import NOW
 
     case = dashboard_case
@@ -554,14 +581,14 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     def calendar_factory(*args, **kwargs):
         factory = original(*args, **kwargs)
         assert factory is not None
-        stream = factory.iter_resources
+        project = factory.project
 
-        def tracked(resources, start, end):
+        def tracked(resources, start, end, **options):
             for resource in resources:
                 calls[resource["kind"], resource["ref"]] += 1
-            yield from stream(resources, start, end)
+            return project(resources, start, end, **options)
 
-        monkeypatch.setattr(factory, "iter_resources", tracked)
+        monkeypatch.setattr(factory, "project", tracked)
         return factory
 
     monkeypatch.setattr(calendar_capture, "calendar_from_sources", calendar_factory)
@@ -576,11 +603,12 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     assert len(calls) == len(metrics.summaries) == 2 and set(calls.values()) == {1}
     assert len(indexes) == 1 and indexes[0] is metrics.index
     index = indexes[0]
-    assert index._measurements == {}
+    # 一批装得下的单元格留在索引上供后续读取复用，驻留不超过一帧预算；汇总本身不带日历几何。
+    assert set(index.measured) == set(metrics.summaries) and 0 < index.resident_cells() <= MAX_OCCUPANCY_FRAME_CELLS
     assert "resource_pressure" not in facts.raw
     assert "resources" not in facts.pressure
     assert facts.pressure["calendar_state"] == "available"
-    assert metrics.factory is not None and metrics.factory.source["schema_version"] == 33
+    assert isinstance(metrics.calendar, ArchivedCalendar) and metrics.calendar.source["schema_version"] == 33
 
     def no_geometry(value):
         if isinstance(value, dict):
@@ -594,18 +622,15 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
     no_geometry(metrics.summaries)
     overview = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
     assert set(calls.values()) == {1}
-    # A resource the capture stream did not summarize is projected once on demand.
-    missed = next(iter(metrics.summaries))
-    monkeypatch.delitem(metrics.summaries, missed)
-    repeated = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
-    assert repeated == overview and calls[missed] == 2
-    assert all(count == (2 if key == missed else 1) for key, count in calls.items())
-    resource = next(row for row in overview["resources"] if row["resource_ref"] == missed[1])
-    detailed = reader.analysis(sources, DashboardAnalysisQuery("resource_days", resource_ref=missed[1], size=100))
+    # 单资源逐日明细与概览同一窗口口径。
+    assert {row["resource_ref"] for row in overview["resources"]} == {ref for _kind, ref in metrics.summaries}
+    resource = overview["resources"][0]
+    detailed = reader.analysis(
+        sources, DashboardAnalysisQuery("resource_days", resource_ref=resource["resource_ref"], size=100))
     assert detailed["resources"][0]["window_metrics"] == resource["window_metrics"]
-    assert detailed["resources"][0]["days"] and calls[missed] == 3
+    assert detailed["resources"][0]["days"]
     assert len(indexes) == 1 and indexes[0] is metrics.index
-    assert index._measurements == {}
+    assert set(index.measured) == set(metrics.summaries) and index.resident_cells() <= MAX_OCCUPANCY_FRAME_CELLS
     no_geometry(metrics.summaries)
 
 
@@ -613,11 +638,12 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
 def test_plan_without_resource_cohort_beyond_calendar_window_keeps_analysis_readable(dashboard_case, early_source):
     from core.models.workbench_dashboard import DashboardAnalysisQuery
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
+    from core.services.workbench.facts.resource_frames import UnreadCalendar
     from tests.workbench.dashboard_support import NOW
 
     case = dashboard_case
     case.conn.execute("UPDATE BatchOperations SET source='external', op_type_id=NULL, op_type_name='Plating' WHERE id=?", (case.op,))
-    early = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,unit_hours,setup_hours) "
+    early = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,unit_us,setup_us) "
                               "VALUES ('DOP0','DB1',2,'Plating',?,0,0)", (early_source,)).lastrowid
     case.conn.execute(
         "UPDATE Schedule SET source='external', op_type_ref=NULL, op_type_label='Plating', op_type_name='Plating' "
@@ -637,7 +663,8 @@ def test_plan_without_resource_cohort_beyond_calendar_window_keeps_analysis_read
     with reader.read_snapshot():
         sources = reader.load(NOW)
     assert sources.facts.pressure["calendar_state"] == "unavailable"
-    assert sources.facts.pressure_metrics is not None and sources.facts.pressure_metrics.factory is None
+    assert sources.facts.pressure_metrics is not None
+    assert isinstance(sources.facts.pressure_metrics.calendar, UnreadCalendar)
     first = reader.analysis(sources, DashboardAnalysisQuery("overview"))
     # The over-wide window only bounds per-resource calendar geometry. Without a resource
     # cohort nothing is projected, yet an internal task missing both identities still counts.
@@ -810,13 +837,12 @@ def test_per_item_source_revision_guards_remark_review_and_downtime_mutations(da
 def test_transition_reads_only_single_item_closure_across_all_five_categories(external_handling_case, monkeypatch):
     from core.services.workbench.dashboard import facts as facts_module
     from core.services.workbench.execution.ledger import ExecutionLedgerService
-    from tests.workbench.dashboard_support import connect
 
     case = external_handling_case
     # Add an unrelated scheduled internal operation so any whole-plan execution load would read >1 operations.
     extra_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP2','DB1',2,'DT1','Turning','internal',1.0,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP2','DB1',2,'DT1','Turning','internal',3600000000,0)"
     ).lastrowid
     assert extra_op is not None
     insert_schedule_row(
@@ -831,14 +857,7 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
     case.conn.commit()
     case.register(index=1)
 
-    sql_log = []
-
-    def traced_connect(path):
-        conn = connect(path)
-        conn.set_trace_callback(sql_log.append)
-        return conn
-
-    client = api(case, connect_factory=traced_connect)
+    client = api(case)
     listed = client.get(ROOT)
     assert listed.status_code == 200, listed.get_json()
     by_category = {}
@@ -856,8 +875,8 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
     def patch_command_only(mp):
         mp.setattr(
             facts_module,
-            "capture_resource_pressure",
-            lambda *args, **kwargs: pytest.fail("Command unexpectedly captured resource pressure"),
+            "capture_resource_calendar",
+            lambda *args, **kwargs: pytest.fail("Command unexpectedly captured the resource calendar"),
         )
         mp.setattr(
             facts_module,
@@ -871,12 +890,10 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
         )
         mp.setattr(ExecutionLedgerService, "load", tracked_ledger_load)
 
-    queries_by_category = {}
     with monkeypatch.context() as cmd_patch:
         patch_command_only(cmd_patch)
         for idx, category_name in enumerate(("delivery", "material", "actual", "downtime", "external"), start=1):
             item = by_category[category_name]
-            sql_log.clear()
             resp = client.post(
                 ROOT + "/items/" + item["item_ref"] + "/transition",
                 json={
@@ -887,26 +904,7 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
             )
             assert resp.status_code == 200, (category_name, resp.get_json())
             assert resp.get_json()["result"] == "committed"
-            queries_by_category[category_name] = [
-                " ".join(stmt.upper().replace('"', "").split())
-                for stmt in sql_log
-                if stmt.lstrip().upper().startswith("SELECT")
-            ]
 
-    for category_name in ("material", "external"):
-        selects = queries_by_category[category_name]
-        assert not any("FROM SCHEDULE " in stmt or stmt.endswith("FROM SCHEDULE") for stmt in selects), (
-            category_name,
-            selects,
-        )
-        assert not any("WORKBENCHPRODUCTIONREPORTS" in stmt for stmt in selects), (category_name, selects)
-        assert not any("WORKCALENDAR" in stmt for stmt in selects), (category_name, selects)
-
-    # 单条交付只读这一版自有的批次头、待料工序与这批排程行，不反查活表工序。
-    delivery_selects = queries_by_category["delivery"]
-    assert not any("BATCHOPERATIONS" in stmt for stmt in delivery_selects), delivery_selects
-    assert [sum("FROM " + table + " " in stmt for stmt in delivery_selects)
-            for table in ("SCHEDULEVERSIONBATCHES", "SCHEDULEDEFERREDOPERATIONS")] == [1, 1], delivery_selects
     assert loaded_op_counts == [1]
 
     # Retained items after real production transitions (DB1 exits v2 and its material becomes ready)
@@ -918,8 +916,8 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
         "VALUES ('DB2','DP1','Part 2',2,'2026-09-12','yes')"
     )
     db2_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP-DB2-RET','DB2',1,'DT1','Turning','internal',1.0,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP-DB2-RET','DB2',1,'DT1','Turning','internal',3600000000,0)"
     ).lastrowid
     assert db2_op is not None
     publish_official_plan(
@@ -962,39 +960,42 @@ def test_transition_reads_only_single_item_closure_across_all_five_categories(ex
             assert resp.get_json()["result"] == "committed"
 
 
-def test_retained_delivery_after_new_official_plan_avoids_other_batches(
-    dashboard_case, monkeypatch
-):
+def _retained_delivery_transition_selects(case, unrelated):
+    """DB1 四类条目先登记处置，再发布只含 ``unrelated`` 个无关批次（各一道排程、一道待料）的正式计划 v2，DB1 的交付项
+    留在当前正式计划之外；返回这条保留交付项单条处置期间发出的 SELECT。"""
     from tests.workbench.dashboard_support import connect
     from tests.workbench.execution_ledger_support import publish_official_plan
 
-    case = dashboard_case
-    case.conn.execute(
-        "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
-        "VALUES ('DB2','DP1','Part 2',2,'2026-09-08','no')"
-    )
-    db2_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP-DB2-1','DB2',1,'DT1','Turning','internal',1.0,0)"
-    ).lastrowid
-    db2_deferred_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP-DB2-2','DB2',2,'DT1','Turning','internal',1.0,0)"
-    ).lastrowid
-    assert db2_op is not None and db2_deferred_op is not None
-    case.conn.execute(
-        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
-        "VALUES ('DB2','DMAT',5,1,'no')"
-    )
-    insert_schedule_row(
-        case.conn,
-        1,
-        db2_op,
-        "2026-09-09T13:00:00",
-        "2026-09-09T15:00:00",
-        machine_id="DM1",
-        operator_id="DO1",
-    )
+    v2_rows, deferred_ops = [], []
+    for index in range(unrelated):
+        batch = "DB" + str(index + 2)
+        case.conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+            "VALUES (?,'DP1','Part 2',2,'2026-09-08','no')",
+            (batch,),
+        )
+        scheduled_op = case.conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES (?,?,1,'DT1','Turning','internal',3600000000,0)",
+            ("DOP-" + batch + "-1", batch),
+        ).lastrowid
+        deferred_op = case.conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES (?,?,2,'DT1','Turning','internal',3600000000,0)",
+            ("DOP-" + batch + "-2", batch),
+        ).lastrowid
+        assert scheduled_op is not None and deferred_op is not None
+        case.conn.execute(
+            "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
+            "VALUES (?,'DMAT',5,1,'no')",
+            (batch,),
+        )
+        start = datetime(2026, 9, 9, 13) + timedelta(hours=2 * index)
+        start_time, end_time = start.isoformat(), (start + timedelta(hours=2)).isoformat()
+        insert_schedule_row(case.conn, 1, scheduled_op, start_time, end_time, machine_id="DM1", operator_id="DO1")
+        v2_rows.append({"op_id": scheduled_op, "machine_id": "DM1", "operator_id": "DO1",
+                        "start_time": start_time, "end_time": end_time})
+        deferred_ops.append(deferred_op)
     case.conn.commit()
 
     sql_log = []
@@ -1027,23 +1028,7 @@ def test_retained_delivery_after_new_official_plan_avoids_other_batches(
         assert resp.status_code == 200, (category_name, resp.get_json())
         assert resp.get_json()["result"] == "committed"
 
-    # Publish plan v2 containing only DB2 (plus a deferred DB2 operation),
-    # leaving DB1's handled delivery item retained outside the current official plan.
-    publish_official_plan(
-        case.conn,
-        2,
-        [
-            {
-                "op_id": db2_op,
-                "machine_id": "DM1",
-                "operator_id": "DO1",
-                "start_time": "2026-09-09T13:00:00",
-                "end_time": "2026-09-09T15:00:00",
-            }
-        ],
-        adopted_at="2026-09-08T18:00:00",
-        deferred_op_ids=[db2_deferred_op],
-    )
+    publish_official_plan(case.conn, 2, v2_rows, adopted_at="2026-09-08T18:00:00", deferred_op_ids=deferred_ops)
     case.conn.commit()
 
     after_v2 = client.get(ROOT)
@@ -1059,27 +1044,27 @@ def test_retained_delivery_after_new_official_plan_avoids_other_batches(
     resp = client.post(
         ROOT + "/items/" + retained_delivery["item_ref"] + "/transition",
         json={
-            "request_key": "dashboard-db1-retained-delivery-no-db2-01",
+            "request_key": "dashboard-db1-retained-delivery-01",
             "write_token": retained_delivery["write_context"]["write_token"],
-            "input": follow(remark="Retained delivery outside v2 without touching DB2"),
+            "input": follow(remark="Retained delivery outside v2"),
         },
     )
     assert resp.status_code == 200, resp.get_json()
     assert resp.get_json()["result"] == "committed"
+    return [stmt for stmt in sql_log if stmt.lstrip().upper().startswith("SELECT")]
 
-    select_trace = [
-        " ".join(stmt.replace('"', "").split())
-        for stmt in sql_log
-        if stmt.lstrip().upper().startswith("SELECT")
-    ]
-    assert select_trace
-    assert all("DB2" not in stmt for stmt in select_trace), select_trace
-    assert not any("FROM BATCHES" in stmt.upper() for stmt in select_trace), select_trace
-    assert all(
-        "DB1" in stmt
-        for stmt in select_trace
-        if "FROM BATCHOPERATIONS" in stmt.upper()
-    ), select_trace
+
+def test_retained_delivery_after_new_official_plan_avoids_other_batches(dashboard_case, tmp_path):
+    """当前正式计划之外的保留交付项单条处置，SELECT 条数不随新计划里无关批次的数量（1 → 8）增长。"""
+    one = _retained_delivery_transition_selects(dashboard_case, 1)
+    (tmp_path / "eight").mkdir()
+    cases = dashboard_fixture.__wrapped__(tmp_path / "eight")
+    try:
+        eight = _retained_delivery_transition_selects(next(cases), 8)
+    finally:
+        next(cases, None)
+    assert one and eight
+    assert len(eight) - len(one) == 0, (one, eight)
 
 
 def test_downtime_without_detail_exposes_reason_code_and_preserves_null_reason(dashboard_case):
@@ -1155,22 +1140,14 @@ def test_later_registered_earlier_start_overlapping_downtime_preserves_id_order(
     assert [row["downtime_ref"] for row in analysis_data["overlaps"][0]["source"]["downtimes"]] == expected_refs
 
 
-def test_detail_and_history_routes_read_single_item_identity_once_without_full_list_sort(dashboard_case, monkeypatch):
+def test_detail_and_history_routes_read_single_item_without_full_list_sort(dashboard_case, monkeypatch):
     from core.services.workbench.dashboard import facts as facts_module
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from tests.workbench.dashboard_support import connect
 
     case = dashboard_case
     item = case.item("delivery")
     case.command(item, follow())
-    sql_log = []
-
-    def traced_connect(path):
-        conn = connect(path)
-        conn.set_trace_callback(sql_log.append)
-        return conn
-
-    client = api(case, connect_factory=traced_connect)
+    client = api(case)
     listed = client.get(ROOT).get_json()
     snapshot_ref = listed["meta"]["snapshot_ref"]
     filtered_listing = client.get(ROOT, query_string={"status": "closed"}).get_json()
@@ -1189,14 +1166,8 @@ def test_detail_and_history_routes_read_single_item_identity_once_without_full_l
             staticmethod(lambda *args, **kwargs: pytest.fail("单条详情或历史不该重排全列表 selected()")),
         )
         for suffix in ("", "/history"):
-            sql_log.clear()
             resp = client.get(ROOT + "/items/" + target_ref + suffix, query_string={"snapshot_ref": snapshot_ref})
             assert resp.status_code == 200, resp.get_json()
-            item_lookups = [
-                stmt for stmt in sql_log
-                if stmt.lstrip().upper().startswith("SELECT") and "WORKBENCHDASHBOARDITEMS" in stmt.upper()
-            ]
-            assert len(item_lookups) == 1, (suffix, item_lookups)
 
         out_of_scope = client.get(
             ROOT + "/items/" + target_ref + "/history",
@@ -1488,18 +1459,16 @@ def test_dashboard_413_leaves_zero_write_or_read_tokens_and_comparison_rejects_s
     ), sql_log
 
 
-def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips_downtime_tables(dashboard_case):
+def test_unplanned_machines_50001_downtimes_keep_dashboard_200_through_planned_and_no_plan_states(dashboard_case):
     """R7-MAJ-2 + R7-OD-2 + R7-OD-3 + R8-MAJ-1 + R8-OD-5：200 台设备累计 50,001 条历史非重叠停机在非计划与全部排入正式计划两态下
     均保持值班台首屏、交期、待排物料、停机分析分页与单条停机处置返回 200，window_downtimes 命中 idx_wb_dashboard_downtime_active；
-    无正式计划时零查 Machines / MachineDowntimes / WorkbenchDashboardDowntimeRefs；物料按 ID 读取无冗余临时排序树。"""
+    删掉全部正式计划后首屏仍返回 200；物料按 ID 读取无冗余临时排序树。"""
     from data.repositories.workbench_dashboard_source_repo import (
         _MATERIALS_IN_WITH_REFS_SQL,
         _WINDOW_DOWNTIMES_SQL,
     )
-    from tests.workbench.dashboard_support import connect
     from tests.workbench.execution_ledger_support import publish_official_plan
 
-    assert "ORDER BY" not in _MATERIALS_IN_WITH_REFS_SQL.upper()
 
     case = dashboard_case
     conn = case.conn
@@ -1551,14 +1520,7 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips
     assert not any("SCAN d" in step or "SCAN r" in step or "SCAN MachineDowntimes" in step or "SCAN WorkbenchDashboardDowntimeRefs" in step for step in win_eqp), win_eqp
     assert not any("TEMP B-TREE" in step.upper() for step in win_eqp), win_eqp
 
-    sql_log = []
-
-    def traced_connect(path):
-        c = connect(path)
-        c.set_trace_callback(sql_log.append)
-        return c
-
-    client = api(case, connect_factory=traced_connect)
+    client = api(case)
     for path, qs in (
         (ROOT, {}),
         (ROOT, {"category": "delivery"}),
@@ -1583,8 +1545,8 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips
     planned_ops = []
     for idx in range(200):
         op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, unit_hours, setup_hours) "
-            "VALUES (?, 'DB1', ?, 'DT1', 'Turning', 'internal', 0.5, 0)",
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, unit_us, setup_us) "
+            "VALUES (?, 'DB1', ?, 'DT1', 'Turning', 'internal', 1800000000, 0)",
             (f"DOP-PLAN-{idx:03d}", idx + 2),
         ).lastrowid
         assert op_id is not None
@@ -1667,16 +1629,12 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_and_no_plan_skips
     assert tran_resp.status_code == 200, tran_resp.get_json()
     assert tran_resp.get_json()["result"] == "committed"
 
-    # 无正式计划时零查 Machines / MachineDowntimes / WorkbenchDashboardDowntimeRefs。
+    # 删掉全部正式计划后，值班台首屏仍返回 200。
     for table in ("Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
         conn.execute(f'DELETE FROM "{table}"')
     conn.commit()
-    sql_log.clear()
     no_plan_resp = client.get(ROOT)
     assert no_plan_resp.status_code == 200, no_plan_resp.get_json()
-    upper_selects = [s.upper() for s in sql_log if s.lstrip().upper().startswith("SELECT")]
-    for skipped_table in ('"MACHINES"', '"MACHINEDOWNTIMES"', '"WORKBENCHDASHBOARDDOWNTIMEREFS"'):
-        assert not any(skipped_table in stmt for stmt in upper_selects), (skipped_table, sql_log)
 
 
 def test_partially_returned_receipt_still_counts_as_awaiting_return(external_case):

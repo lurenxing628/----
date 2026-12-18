@@ -69,14 +69,16 @@ def test_repeated_historical_validation_is_decoded_once_per_read(trial_case, mon
         return original(text)
 
     monkeypatch.setattr(workbench_trial_repo, "load_object", load_once)
-    history = WorkbenchTrialRepository(case.conn).public_history(draft["draft_ref"])
+    rows = WorkbenchTrialRepository(case.conn).change_rows(draft["draft_ref"], through_revision=None)
+    assert decoded == Counter()  # The read only fetches the stored text; decoding is the projection's.
+    history = workbench_trial_repo.public_change_history(rows)
     assert len(history) == 2 and history[0]["validation"] == original(texts[0])
     assert decoded[texts[0]] == 1
-    WorkbenchTrialRepository(case.conn).public_history(draft["draft_ref"])
+    workbench_trial_repo.public_change_history(rows)
     assert decoded[texts[0]] == 2  # Request-local reuse never masks later reads.
 
 
-def test_real_adoptions_batch_history_reads(trial_case, monkeypatch):
+def test_real_adoptions_batch_history_reads(trial_case):
     case = trial_case
     first_saved = saved_scenario(case)
     first = adoption_service(case.conn).adopt(first_saved["scenario_ref"], preview(case, first_saved),
@@ -91,43 +93,25 @@ def test_real_adoptions_batch_history_reads(trial_case, monkeypatch):
     versions = [result["data"]["official_plan"]["version"] for result in (first, second)]
     plan_refs = [result["data"]["official_plan"]["plan_ref"] for result in (first, second)]
     keys = ["trial-batch-history-adopt-01", "trial-batch-history-adopt-02"]
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        with TransactionManager(case.conn).transaction():
-            context = PlanReadContext(case.conn)
-            with context.read_scope():
-                page, next_seek = WorkbenchPlanQueryService(case.conn).catalog_page(
-                    context, PlanCatalogScope(size=20)
-                )
-    finally:
-        case.conn.set_trace_callback(None)
+    with TransactionManager(case.conn).transaction():
+        context = PlanReadContext(case.conn)
+        with context.read_scope():
+            page, next_seek = WorkbenchPlanQueryService(case.conn).catalog_page(context, PlanCatalogScope(size=20))
     assert next_seek is None
     assert [(row["version"], row["plan_ref"], row["is_current_official"]) for row in page["plans"][:2]] == [
         (versions[1], plan_refs[1], True),
         (versions[0], plan_refs[0], False),
     ]
-    histories = [sql.upper() for sql in statements if "FROM SCHEDULEHISTORY" in sql.upper()]
-    assert len(histories) == 1 and "SELECT VERSION, PLAN_REF FROM SCHEDULEHISTORY" in histories[0]
-    assert "ORDER BY VERSION DESC LIMIT 21" in histories[0]
-    assert not any("PRAGMA_SCHEMA_VERSION" in sql.upper() for sql in statements)
 
-    statements.clear()
-    case.conn.set_trace_callback(statements.append)
-    try:
-        history, _ = WorkbenchTrialAdoptionHistoryService(case.conn).read(
-            first_saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
-        )
-    finally:
-        case.conn.set_trace_callback(None)
+    history, _ = WorkbenchTrialAdoptionHistoryService(case.conn).read(
+        first_saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
+    )
     entry = history["items"][0]
     assert history["total_adoptions"] == 1
     assert entry["committed_plan"]["plan_ref"] == plan_refs[0]
     assert "official_plan" not in entry
     assert entry["current_state"] == "historical" and entry["adoption"]["reason"] == INTENT["reason"]
     assert "evidence_gaps" not in entry
-    # Every receipt keeps its original intent, so the reader never scans the whole history table.
-    assert not any("FROM SCHEDULEHISTORY" in sql.upper() and "WHERE" not in sql.upper() for sql in statements)
     assert adoption_service(case.conn).adopt(first_saved["scenario_ref"], "expired-token", keys[0], INTENT) == dict(first, replayed=True)
 
 

@@ -28,6 +28,7 @@ from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.system_config_repo import SystemConfigRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_adoption_support import candidate_case as _candidate_case  # noqa: F401
@@ -35,7 +36,7 @@ from tests.workbench.run_candidate_adoption_support import candidate_case as _ca
 
 def _candidate(case, key, *batches, state="complete", **settings):
     accepted = case.accept(key="chassis-run-request-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == state, run
     return run["candidates"][0]["candidate_ref"]
 

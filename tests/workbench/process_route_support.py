@@ -27,7 +27,7 @@ def all_table_snapshot(conn):
 
 @contextmanager
 def read_only_probe(conn):
-    statements, denied = [], []
+    denied = []
 
     def authorize(action, arg1, arg2, db, trigger):
         if action not in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_RECURSIVE):
@@ -35,11 +35,9 @@ def read_only_probe(conn):
             return sqlite3.SQLITE_DENY
         return sqlite3.SQLITE_OK
 
-    conn.set_trace_callback(statements.append)
     conn.set_authorizer(authorize)
     try:
-        yield statements
+        yield
     finally:
         conn.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
-        conn.set_trace_callback(None)
     assert denied == []

@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from datetime import datetime
 
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_service
 from tests.workbench.trial_adoption_support import saved_scenario
@@ -13,7 +14,7 @@ from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
 def adopt_candidate(case, suffix="first"):
     accepted = case.accept(key="da-run-request-" + suffix)
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     ref = run["candidates"][0]["candidate_ref"]
     svc = candidate_service(case.conn)

@@ -21,13 +21,13 @@ def seed_parts(api):
     with api.database() as conn:
         conn.executemany("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed,remark) VALUES (?,?,?,'yes','old')",
                          [(code, "Part " + code, "10车削20热处理" if code in ("P00", "P01") else "10车削") for code in PARTS])
-        conn.execute("""INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-            VALUES ('G0','P00',20,20,'merged',3,'PROC-S')""")
-        conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,
-            ext_group_id,setup_hours,unit_hours,status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')""",
-                         [(code, 10, "PROC-IN", "车削", "internal", None, None, None, 0, 1) for code in PARTS]
-                         + [("P00", 20, "PROC-EX", "热处理", "external", "PROC-S", 3, "G0", 0, 0),
-                            ("P01", 20, "PROC-EX", "热处理", "external", "PROC-S", 3, None, 0, 0)])
+        conn.execute("""INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+            VALUES ('G0','P00',20,20,'merged',259200000000,'PROC-S')""")
+        conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,
+            ext_group_id,setup_us,unit_us,status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')""",
+                         [(code, 10, "PROC-IN", "车削", "internal", None, None, None, 0, 3600000000) for code in PARTS]
+                         + [("P00", 20, "PROC-EX", "热处理", "external", "PROC-S", 259200000000, "G0", 0, 0),
+                            ("P01", 20, "PROC-EX", "热处理", "external", "PROC-S", 259200000000, None, 0, 0)])
         conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M-UNRELATED','Lathe')")
 
 
@@ -36,17 +36,17 @@ def seed_turning_part(api, code):
     with api.database() as conn:
         conn.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed,remark) VALUES (?,?,'10车削','yes','old')",
                      (code, "Part " + code))
-        conn.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,status)
-            VALUES (?,10,'PROC-IN','车削','internal',0,1,'active')""", (code,))
+        conn.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us,status)
+            VALUES (?,10,'PROC-IN','车削','internal',0,3600000000,'active')""", (code,))
 
 
 @pytest.mark.parametrize("change,status", [
     ("UPDATE Parts SET remark='changed' WHERE part_no='P79'", 200),
     ("UPDATE Parts SET remark='changed' WHERE part_no='P01'", 200),
-    ("UPDATE PartOperations SET ext_days=4 WHERE part_no='P01' AND seq=20", 200),
+    ("UPDATE PartOperations SET ext_us=345600000000 WHERE part_no='P01' AND seq=20", 200),
     ("UPDATE Parts SET remark='changed' WHERE part_no='P00'", 409),
-    ("UPDATE PartOperations SET ext_days=4 WHERE part_no='P00' AND seq=20", 409),
-    ("UPDATE ExternalGroups SET total_days=5 WHERE group_id='G0'", 409),
+    ("UPDATE PartOperations SET ext_us=345600000000 WHERE part_no='P00' AND seq=20", 409),
+    ("UPDATE ExternalGroups SET total_us=432000000000 WHERE group_id='G0'", 409),
     # A file that changes part text alone parses no route and reads no shared dictionary.
     (UNRELATED_MACHINE, 200),
     (UNRELATED_OP_TYPE, 200),
@@ -70,7 +70,7 @@ def test_collection_import_goes_stale_only_for_changes_inside_its_closure(file_a
     ((UNRELATED_OP_TYPE,), 200),
     ((
         "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('UNRELATED-EX','镀锌','external')",
-        "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('UNRELATED-S','无关外协厂',5,'active')",
+        "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('UNRELATED-S','无关外协厂',432000000000,'active')",
         "INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('UNRELATED-S','UNRELATED-EX')",
     ), 200),
     # Parsing reads op types and suppliers, never machines, operators or shifts.
@@ -89,7 +89,7 @@ def test_collection_import_goes_stale_only_for_changes_inside_its_closure(file_a
         "INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('PROC-S','pending_review')",
     ), 409),
     ((
-        "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('PROC-S2','热处理二厂',2,'active')",
+        "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('PROC-S2','热处理二厂',172800000000,'active')",
         "INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('PROC-S2','PROC-EX')",
     ), 409),
 ])
@@ -124,7 +124,7 @@ def test_route_parsing_import_ignores_unrelated_op_type_bindings_on_selected_and
     seed_turning_part(file_api, "P79")
     with file_api.database() as conn:
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PZ-EX','镀锌','external')")
-        conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('A-S','候选外协厂',2,'active')")
+        conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('A-S','候选外协厂',172800000000,'active')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('A-S','PROC-EX')")
         if action == "delete":
             conn.execute(
@@ -156,7 +156,7 @@ def test_route_parsing_import_ignores_inactive_supplier_reason_change_but_binds_
     seed_turning_part(file_api, "P79")
     with file_api.database() as conn:
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('INACTIVE-S','停用外协厂',2,'inactive')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('INACTIVE-S','停用外协厂',172800000000,'inactive')"
         )
         conn.execute(
             "INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('INACTIVE-S','disabled')"
@@ -219,7 +219,7 @@ def test_hours_import_reads_no_shared_dictionary_and_ignores_their_changes(file_
         file_api.execute(UNRELATED_OP_TYPE)
         receipt = success(file_api.file_post("hours", "confirm", file_api.file_body(preview)))
     assert receipt["data"]["summary"]["update"] == 1
-    assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_hours"] == 2
+    assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_us"] == 7200000000
 
 
 def test_closure_state_is_a_fixed_length_digest_however_large_the_closure(file_api):
@@ -272,8 +272,8 @@ def test_mixed_route_csv_binds_dictionaries_only_for_rows_saving_a_new_route(fil
             [("MIX-A", "甲件原名", "10车削"), ("MIX-B", "乙件原名", "10磨削")],
         )
         conn.executemany(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,status)"
-            " VALUES (?,?,?,?,'internal',0,1,'active')",
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us,status)"
+            " VALUES (?,?,?,?,'internal',0,3600000000,'active')",
             [("MIX-A", 10, "PROC-IN", "车削"), ("MIX-B", 10, "OP-GRIND", "磨削")],
         )
     csv_rows = [
@@ -318,7 +318,7 @@ def test_supplier_rename_leaves_hours_and_text_route_imports_current(file_api, k
     rename(file_api, "supplier", "PROC-S", "热处理二厂")
     assert success(file_api.file_post(kind, "confirm", file_api.file_body(preview)))["result"] == "committed"
     if kind == "hours":
-        assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_hours"] == 2
+        assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_us"] == 7200000000
     else:
         part = file_api.rows("Parts", "part_no=?", (PART,))[0]
         assert (part["part_name"], part["remark"]) == ("改过的名称", "改过的备注")
@@ -339,7 +339,7 @@ def test_op_type_rename_keeps_stamps_and_quotas_and_leaves_route_and_hours_impor
     assert file_api.rows("Parts", "part_no=?", (PART,)) == part_before
     assert file_api.rows("PartOperations", "part_no=?", (PART,)) == operations_before
     assert success(file_api.file_post("hours", "confirm", file_api.file_body(hours)))["result"] == "committed"
-    assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_hours"] == 2
+    assert file_api.rows("PartOperations", "part_no=? AND seq=10", (PART,))[0]["unit_us"] == 7200000000
 
 
 @pytest.mark.parametrize("mixed", [False, True], ids=["text_only", "mixed_route"])
@@ -350,11 +350,11 @@ def test_exported_readable_equivalent_route_stays_current_when_its_exclusive_sup
             [("EXP-A", "甲件原名", "10车削"), ("EXP-B", "乙件原名", "10热处理")],
         )
         conn.executemany(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-            "setup_hours,unit_hours,status) VALUES (?,?,?,?,?,?,?,?,?,'active')",
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+            "setup_us,unit_us,status) VALUES (?,?,?,?,?,?,?,?,?,'active')",
             [
-                ("EXP-A", 10, "PROC-IN", "车削", "internal", None, None, 0, 1),
-                ("EXP-B", 10, "PROC-EX", "热处理", "external", "PROC-S", 3.25, 0, 0),
+                ("EXP-A", 10, "PROC-IN", "车削", "internal", None, None, 0, 3600000000),
+                ("EXP-B", 10, "PROC-EX", "热处理", "external", "PROC-S", 280800000000, 0, 0),
             ],
         )
     refs = [file_api.ref("part", "EXP-A"), file_api.ref("part", "EXP-B")] if mixed else [file_api.ref("part", "EXP-B")]
@@ -464,8 +464,8 @@ def seed_separate_group(api):
     """SEP-GRP owns separate group G-SEP(20..30) headed by OLD-HEAD (still capable of PROC-EX); ops 20,30 use PROC-S."""
     with api.database() as conn:
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status)"
-            " VALUES ('OLD-HEAD','旧组头外协厂',4,'active')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status)"
+            " VALUES ('OLD-HEAD','旧组头外协厂',345600000000,'active')"
         )
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('OLD-HEAD','PROC-EX')")
         conn.execute(
@@ -473,16 +473,16 @@ def seed_separate_group(api):
             " VALUES ('SEP-GRP','逐序外协件','10车削20热处理30热处理','yes','原备注')"
         )
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)"
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)"
             " VALUES ('G-SEP','SEP-GRP',20,30,'separate',NULL,'OLD-HEAD')"
         )
         conn.executemany(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-            "ext_group_id,setup_hours,unit_hours,status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')",
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+            "ext_group_id,setup_us,unit_us,status) VALUES (?,?,?,?,?,?,?,?,?,?,'active')",
             [
-                ("SEP-GRP", 10, "PROC-IN", "车削", "internal", None, None, None, 0, 1),
-                ("SEP-GRP", 20, "PROC-EX", "热处理", "external", "PROC-S", 3, "G-SEP", 0, 0),
-                ("SEP-GRP", 30, "PROC-EX", "热处理", "external", "PROC-S", 3, "G-SEP", 0, 0),
+                ("SEP-GRP", 10, "PROC-IN", "车削", "internal", None, None, None, 0, 3600000000),
+                ("SEP-GRP", 20, "PROC-EX", "热处理", "external", "PROC-S", 259200000000, "G-SEP", 0, 0),
+                ("SEP-GRP", 30, "PROC-EX", "热处理", "external", "PROC-S", 259200000000, "G-SEP", 0, 0),
             ],
         )
 
@@ -584,8 +584,8 @@ def test_route_import_adding_both_category_op_type_ignores_unselected_outsourcin
     with file_api.database() as conn:
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('PROC-BOTH','激光切割','both')")
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status)"
-            " VALUES ('BOTH-S','激光外协厂',3,'active')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status)"
+            " VALUES ('BOTH-S','激光外协厂',259200000000,'active')"
         )
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('BOTH-S','PROC-BOTH')")
         if mutation == "update_policy":

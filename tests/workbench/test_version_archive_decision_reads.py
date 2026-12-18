@@ -12,6 +12,7 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_baseline import RunCandidateBaselineScope
@@ -24,19 +25,20 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
-from core.services.workbench.run.decision import read_run_decision
+from core.services.workbench.run.decision import load_run_decision
 from core.services.workbench.run.decision_preparation_queries import (
+    load_preparation_details,
     normalize_preparation_filters,
-    read_preparation_details,
 )
-from core.services.workbench.run.decision_queries import normalize_filters, read_decision_details
+from core.services.workbench.run.decision_queries import load_decision_details, normalize_filters
 from core.services.workbench.run.decision_source import admit_decision_query
-from core.services.workbench.run.decision_workspace import read_reference_workspace
+from core.services.workbench.run.decision_workspace import load_reference_workspace
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_decision_support import FIRST_READ
+from tests.workbench.run_decision_support import FIRST_READ, read_view
 
 PUBLISHED_DUE = "2026-09-25"
 NOOP_BIND = lambda scope, state: state  # noqa: E731
@@ -44,7 +46,7 @@ NOOP_BIND = lambda scope, state: state  # noqa: E731
 
 def _run(case, key, *batches, state="complete", **settings):
     accepted = case.accept(key="version-archive-decision-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == state, run
     return read_candidate_source(CandidateStore(case.conn), run["candidates"][0]["candidate_ref"])
 
@@ -88,13 +90,13 @@ def _official_reads(case, source):
         RunCandidateBaselineScope(cand_ref), bind_snapshot=NOOP_BIND, continuation=False)
     full = admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official",
                                 resource_view="full_candidate")
-    workspace, _ = read_reference_workspace(case.conn, run_ref, bind_snapshot=NOOP_BIND, admitted_query=full)
-    decision, _ = read_run_decision(case.conn, run_ref, bind_snapshot=NOOP_BIND, admitted_query=official)
-    operations, _ = read_decision_details(case.conn, run_ref, "operations", bind_snapshot=NOOP_BIND,
+    workspace, _ = read_view(load_reference_workspace, case.conn, run_ref, bind_snapshot=NOOP_BIND, admitted_query=full)
+    decision, _ = read_view(load_run_decision, case.conn, run_ref, bind_snapshot=NOOP_BIND, admitted_query=official)
+    operations, _ = read_view(load_decision_details, case.conn, run_ref, "operations", bind_snapshot=NOOP_BIND,
                                           filters=normalize_filters("operations"), admitted_query=official)
-    batches, _ = read_decision_details(case.conn, run_ref, "batches", bind_snapshot=NOOP_BIND,
+    batches, _ = read_view(load_decision_details, case.conn, run_ref, "batches", bind_snapshot=NOOP_BIND,
                                        filters=normalize_filters("batches"), admitted_query=official)
-    preparation, _ = read_preparation_details(case.conn, run_ref, bind_snapshot=NOOP_BIND,
+    preparation, _ = read_view(load_preparation_details, case.conn, run_ref, bind_snapshot=NOOP_BIND,
                                               filters=normalize_preparation_filters("preparation"),
                                               admitted_query=official)
     dashboard, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(
@@ -213,7 +215,7 @@ def test_official_side_of_a_deleted_batch_keeps_its_published_quantities(candida
 def _reference_workspace(case, source, view, batch_ref=None):
     query = admit_decision_query(selected_candidate_ref=source.candidate["candidate_ref"],
                                  comparison_mode="admission_official", resource_view=view)
-    return read_reference_workspace(case.conn, source.run["run_ref"], bind_snapshot=NOOP_BIND, admitted_query=query,
+    return read_view(load_reference_workspace, case.conn, source.run["run_ref"], bind_snapshot=NOOP_BIND, admitted_query=query,
                                     batch_ref=batch_ref)[0]
 
 
@@ -239,7 +241,7 @@ def test_full_reference_workspace_shows_the_whole_published_version_with_its_def
     受理的批次，对照里原版整批待料、本次没选的批次没有工序可比。"""
     case = candidate_case
     case.batch("B3", quantity=4)
-    waiting = case.operation("B3", setup_hours=0.5, unit_hours=0.25)
+    waiting = case.operation("B3", setup_us=HOUR_US // 2, unit_us=HOUR_US // 4)
     case.conn.commit()
     _wait_for_material(case, waiting)
     _adopt(case, "deferred-v1", _run(case, "deferred-v1", "B1", "B3", state="partial", material_strategy="stage"))
@@ -295,7 +297,7 @@ def test_reference_workspace_reads_an_admitted_operation_the_version_deferred_fr
     """v1 把 B1 的第 2 道工序留作待料；本次受理 B1 时它已可排。两种视图里正式侧都按 v1 归档展示这道待料工序
     （发布时的批次头交期、延后原因与工时标准），候选侧才读本次受理的资料。"""
     case = candidate_case
-    second = case.operation(seq=2, setup_hours=0.5, unit_hours=0.25)
+    second = case.operation(seq=2, setup_us=HOUR_US // 2, unit_us=HOUR_US // 4)
     case.conn.commit()
     _wait_for_material(case, second)
     _adopt(case, "stage-v1", _run(case, "stage-v1", "B1", state="partial", material_strategy="stage"))

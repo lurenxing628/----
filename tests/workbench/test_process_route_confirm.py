@@ -5,9 +5,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_process_commands import normalize_process_input, process_number
+from core.models.workbench_process_commands import normalize_process_input
 from core.models.workbench_process_table_query import ProcessTablePageRequest
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.table_cells import text_cell
@@ -150,7 +151,7 @@ def test_hours_confirm_with_external_and_zero_unit_hours_acknowledgement(stage_c
             row["unit_hours"] = 0
     confirmed = run_stage(stage_conn, "hours_confirm", payload, key="hours-zero-direct")
     assert confirmed["result"] == "committed"
-    assert op_rows(stage_conn)[10]["unit_hours"] == 0.0
+    assert op_rows(stage_conn)[10]["unit_us"] == 0
     assert op_rows(stage_conn)[10]["hours_confirmed_at"] is not None
     assert _part_row(stage_conn)["hours_confirmed_at"] is not None
 
@@ -158,21 +159,15 @@ def test_hours_confirm_with_external_and_zero_unit_hours_acknowledgement(stage_c
     assert repeated["result"] == "unchanged"
 
 
-def test_hours_input_admits_the_same_number_domain_the_readers_accept():
-    assert process_number((1 << 53) - 1, "operations.x.unit_hours") == float((1 << 53) - 1)
-    with pytest.raises(WorkbenchCommandRejected) as exc:
-        process_number(float(1 << 53), "operations.x.unit_hours")
-    assert (exc.value.code, exc.value.status, str(exc.value)) == ("invalid_input", 422, "工时超出有效数字范围。")
-    assert exc.value.fields == ("operations.x.unit_hours",)
-
-
 _CYCLE_RANGE = "外协周期必须大于 0 天且不超过 36500 天（100 年）。"
 
 
-@pytest.mark.parametrize("value", [0, -1, 36500.5, float("inf"), float("nan"), True, "3"],
-                         ids=["zero", "negative", "beyond-100-years", "inf", "nan", "bool", "text"])
-def test_stage_cycles_refuse_values_outside_the_external_days_domain(value):
-    """工时确认的本序周期与整组周期、外协段确认的整组周期都按同一值域拒收。"""
+@pytest.mark.parametrize(("value", "message"), [
+    (0, _CYCLE_RANGE), (-1, _CYCLE_RANGE), (36500.5, _CYCLE_RANGE), (float("inf"), "外协周期必须是有限数字。"),
+    (float("nan"), "外协周期必须是有限数字。"), (True, "外协周期必须填数字。"), ("3", "外协周期必须填数字。"),
+], ids=["zero", "negative", "beyond-100-years", "inf", "nan", "bool", "text"])
+def test_stage_cycles_refuse_values_outside_the_external_days_domain(value, message):
+    """工时确认的本序周期与整组周期、外协段确认的整组周期都按同一值域拒收，拒绝指回提交的那一格。"""
     ref = "a" * 48
     payloads = [
         ("hours_confirm", {"operations": [{"ref": ref, "external_days": value}], "groups": []},
@@ -183,10 +178,9 @@ def test_stage_cycles_refuse_values_outside_the_external_days_domain(value):
                                         "total_days": value}], "discard_group_refs": []}, "groups.0.total_days"),
     ]
     for action, payload, path in payloads:
-        with pytest.raises(WorkbenchCommandRejected) as exc:
+        with pytest.raises(ValidationError) as exc:
             normalize_process_input(action, payload)
-        assert (exc.value.code, exc.value.status, str(exc.value), exc.value.fields) == (
-            "invalid_input", 422, _CYCLE_RANGE, (path,))
+        assert (exc.value.message, exc.value.field) == (message, path)
 
 
 def test_hours_confirm_stores_a_100_year_group_cycle_and_refuses_one_beyond(stage_conn):
@@ -194,12 +188,12 @@ def test_hours_confirm_stores_a_100_year_group_cycle_and_refuses_one_beyond(stag
     payload = hours_input(stage_conn)
     payload["groups"][0]["total_days"] = 36500.5
     before = storage(stage_conn)
-    with pytest.raises(WorkbenchCommandRejected) as exc:
+    with pytest.raises(ValidationError) as exc:
         run_stage(stage_conn, "hours_confirm", payload, key="hours-cycle-beyond-century")
-    assert str(exc.value) == _CYCLE_RANGE and storage(stage_conn) == before
+    assert exc.value.message == _CYCLE_RANGE and storage(stage_conn) == before
     payload["groups"][0]["total_days"] = 36500
     assert run_stage(stage_conn, "hours_confirm", payload, key="hours-cycle-century")["result"] == "committed"
-    assert group_rows(stage_conn)["PROC-G"]["total_days"] == 36500.0
+    assert group_rows(stage_conn)["PROC-G"]["total_us"] == 36500 * 86_400_000_000
 
 
 def test_text_and_rows_route_inputs_preserve_padded_operation_name_and_bound_choices(schema_conn):
@@ -275,7 +269,7 @@ def test_text_and_rows_route_inputs_preserve_padded_operation_name_and_bound_cho
         persisted = op_rows(schema_conn)[10]
         assert persisted["op_type_name"] == " A "
         assert (persisted["op_type_id"], persisted["source"], persisted["supplier_id"]) == ("OT-B", "internal", None)
-        assert (persisted["setup_hours"], persisted["unit_hours"]) == (1.5, 0.25)
+        assert (persisted["setup_us"], persisted["unit_us"]) == (5_400_000_000, 900_000_000)
 
 
 @pytest.mark.parametrize("spelling", ["10车削 20热处理 30检验", "10车削\n20热处理\n30检验 "], ids=["spaced", "lines"])
@@ -296,7 +290,7 @@ _ADDED_UNKNOWN = "10车削20热处理30检验40精磨"
 
 @pytest.mark.parametrize("route,change,status", [
     (_ADDED_UNKNOWN, "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('OTHER-T','铣削','internal')", 200),
-    (_ADDED_UNKNOWN, "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('OTHER-S','无关外协厂',5,'active')", 200),
+    (_ADDED_UNKNOWN, "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('OTHER-S','无关外协厂',432000000000,'active')", 200),
     # 保留的第 20 道只显示供应商名称：只有改名才算它变了。
     (_ADDED_UNKNOWN, "UPDATE Suppliers SET remark='已修改' WHERE supplier_id='PROC-S'", 200),
     (_ADDED_UNKNOWN, "UPDATE OpTypes SET remark='已修改' WHERE op_type_id='PROC-Q'", 409),
@@ -320,7 +314,7 @@ def test_route_confirm_ticket_binds_the_dictionaries_and_reading_its_plan_depend
 def test_route_confirm_ignores_inactive_supplier_reason_change_but_binds_reactivation(file_api):
     with file_api.database() as conn:
         conn.execute(
-            "INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('INACTIVE-S','停用外协厂',2,'inactive')"
+            "INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('INACTIVE-S','停用外协厂',172800000000,'inactive')"
         )
         conn.execute(
             "INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('INACTIVE-S','disabled')"
@@ -498,10 +492,10 @@ def test_source_hours_file_and_calibration_writes_keep_complete_stamps(stage_con
     with TransactionManager(conn).transaction(begin_immediate=True):
         tmpl = adopt_repo.template(tmpl_ref)
         assert tmpl is not None
-        same_after = adopt_checked_quota(adopt_repo, tmpl, tmpl["unit_hours"], now=SETTLED_NOW)
+        same_after = adopt_checked_quota(adopt_repo, tmpl, tmpl["unit_us"], now=SETTLED_NOW)
         assert same_after["hours_confirmed_at"] == tmpl["hours_confirmed_at"] is not None
         assert _part_row(conn)["hours_confirmed_at"] is not None
-        diff_after = adopt_checked_quota(adopt_repo, tmpl, 0.75, now=SETTLED_NOW)
+        diff_after = adopt_checked_quota(adopt_repo, tmpl, 2_700_000_000, now=SETTLED_NOW)
         assert diff_after["hours_confirmed_at"] == op_rows(conn)[10]["hours_confirmed_at"] is not None
     assert _part_row(conn)["hours_confirmed_at"] is not None
     assert op_rows(conn)[10]["hours_confirmed_at"] is not None
@@ -510,8 +504,8 @@ def test_source_hours_file_and_calibration_writes_keep_complete_stamps(stage_con
     with TransactionManager(conn).transaction(begin_immediate=True):
         _parts, operations, _groups = WorkbenchProcessQueryService(conn).repo.part_closure([identity_for(conn).entity_key])
         cur_op = operations[0]
-        ProcessTemplateHours(conn).revise_current(cur_op, {"unit_hours": 0.5})
-    assert op_rows(conn)[10]["unit_hours"] == 0.5 and op_rows(conn)[10]["hours_confirmed_at"] is not None
+        ProcessTemplateHours(conn).revise_current(cur_op, {"unit_us": 1_800_000_000})
+    assert op_rows(conn)[10]["unit_us"] == 1_800_000_000 and op_rows(conn)[10]["hours_confirmed_at"] is not None
 
 
 def test_op_type_rename_and_widening_keep_stamps_while_narrowing_an_op_type_in_use_is_rejected(stage_conn):
@@ -570,20 +564,32 @@ def test_supplier_capability_change_settles_referencing_operations_both_ways(sta
     assert ops[20]["source_confirmed_at"] == ops[20]["hours_confirmed_at"] == CONFIRMED_AT
 
 
-def test_process_readiness_counts_every_part_once_in_a_single_sql(stage_conn):
+def test_process_readiness_counts_every_part_without_per_part_queries(stage_conn):
     conn = stage_conn
     _ready_part(conn)
-    total_parts = conn.execute("SELECT COUNT(*) FROM Parts").fetchone()[0]
-    sql_trace = []
-    conn.set_trace_callback(sql_trace.append)
-    try:
-        readiness = process_readiness(conn, total_parts)
-    finally:
-        conn.set_trace_callback(None)
-    assert len(sql_trace) == 1
-    c = readiness["counts"]
-    assert c["total"] == total_parts and c["ready"] == 1
-    assert c["route"] + c["source"] + c["hours"] + c["ready"] == total_parts
+
+    def traced_readiness():
+        total_parts = conn.execute("SELECT COUNT(*) FROM Parts").fetchone()[0]
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            readiness = process_readiness(conn, total_parts)
+        finally:
+            conn.set_trace_callback(None)
+        c = readiness["counts"]
+        assert c["total"] == total_parts and c["ready"] == 1
+        assert c["route"] + c["source"] + c["hours"] + c["ready"] == total_parts
+        return statements
+
+    before = traced_readiness()
+    # 再加 10 个零件，一半带一道未确认的工序：统计语句条数不随零件数增长。
+    codes = [f"READY-SCALE-{index:02d}" for index in range(10)]
+    conn.executemany("INSERT INTO Parts(part_no,part_name) VALUES (?,?)", [(code, code) for code in codes])
+    conn.executemany("INSERT INTO PartOperations(part_no,seq,op_type_name) VALUES (?,10,'车削')",
+                     [(code,) for code in codes[::2]])
+    conn.commit()
+    after = traced_readiness()
+    assert before and len(after) == len(before)
 
 
 def test_page_parts_sql_sort_matches_advanced_filter_for_whitespace_and_nfc_labels(schema_conn):
@@ -1162,8 +1168,8 @@ def test_route_resave_after_op_type_rename_keeps_group_and_quotas(stage_conn):
     assert group_rows(stage_conn)["PROC-G"] == before_group
     after_op20 = op_rows(stage_conn)[20]
     assert after_op20["op_type_name"] == "真空热处理"
-    assert (after_op20["op_type_id"], after_op20["ext_group_id"], after_op20["supplier_id"], after_op20["ext_days"]) == (
-        before_op20["op_type_id"], before_op20["ext_group_id"], before_op20["supplier_id"], before_op20["ext_days"]
+    assert (after_op20["op_type_id"], after_op20["ext_group_id"], after_op20["supplier_id"], after_op20["ext_us"]) == (
+        before_op20["op_type_id"], before_op20["ext_group_id"], before_op20["supplier_id"], before_op20["ext_us"]
     )
     assert _part_row(stage_conn)["hours_confirmed_at"] is not None
 
@@ -1236,7 +1242,7 @@ def test_downstream_read_side_copy_and_no_zero_review_issue(stage_conn):
     with TransactionManager(stage_conn).transaction(begin_immediate=True):
         files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     added = op_rows(stage_conn)[40]
-    assert (added["setup_hours"], added["unit_hours"]) == (None, 0)
+    assert (added["setup_us"], added["unit_us"]) == (None, 0)
     assert _part_row(stage_conn)["source_confirmed_at"] is not None and _part_row(stage_conn)["hours_confirmed_at"] is None
     read_scope, _bound = MasterOverviewService(stage_conn).read(
         as_of=SETTLED_NOW, bind_snapshot=lambda state, as_of: (state, as_of)

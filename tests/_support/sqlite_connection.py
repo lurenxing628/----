@@ -2,12 +2,11 @@
 
 import sqlite3
 
-from core.infrastructure.sqlite_udf import DETECT_TYPES, configure_connection
+from core.infrastructure.sqlite_udf import configure_connection
 
 
 def open_test_connection(target, *, timeout=5.0, factory=sqlite3.Connection):
-    """按产品口径（DATE 转换、行映射、外键、SQL 函数）打开测试库；`target` 可以是文件路径或 ``":memory:"``。"""
-    conn = sqlite3.connect(str(target), detect_types=DETECT_TYPES, timeout=timeout, factory=factory,
-                           check_same_thread=False)
+    """按产品口径（行映射、外键、SQL 函数）打开测试库；`target` 可以是文件路径或 ``":memory:"``。"""
+    conn = sqlite3.connect(str(target), timeout=timeout, factory=factory, check_same_thread=False)
     configure_connection(conn)
     return conn

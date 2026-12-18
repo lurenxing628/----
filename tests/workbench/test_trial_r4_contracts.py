@@ -8,6 +8,7 @@ from datetime import datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.batch.facts import BatchFacts
@@ -15,13 +16,12 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
-from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
-from core.services.workbench.trial.facts import trial_source_state
 from core.shared.local_datetime import datetime_to_us
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT as CAND_INTENT
 from tests.workbench.run_jobs_support import service as run_svc_factory
@@ -41,8 +41,8 @@ from tests.workbench.trial_adoption_support import (
     task_of,
 )
 from tests.workbench.trial_adoption_support import service as trial_adopter
+from tests.workbench.trial_support import draft_view, written_draft
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
-from tests.workbench.trial_support import written_draft
 from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
 from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
@@ -54,7 +54,7 @@ def _run_candidate(case, settings, *, now: datetime, key: str) -> str:
     rsvc = run_svc_factory(case.conn, clock=lambda: now)
     prev = rsvc.preview(admit_preflight_input_token(input_ref), now=now)
     accepted = rsvc.accept(input_ref, prev["write_context"]["write_token"], key)
-    computed = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    computed = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert computed is not None and computed["candidates"], computed
     return computed["candidates"][0]["candidate_ref"]
 
@@ -64,8 +64,8 @@ def test_a1_trial_stale_continuation_eta_extension_blocks_successor_consistently
     case = trial_case
     set_shift(case.conn, "07:00", "18:00")
     case.conn.execute("UPDATE Batches SET quantity=4 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
     publish_official_plan(
         case.conn,
         1,
@@ -146,8 +146,8 @@ def test_a2_mixed_completed_and_retained_adopts_reopened_zero_change_and_all_com
     case = trial_case
     set_shift(case.conn, "07:00", "18:00")
     case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=1.0 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=3600000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -215,7 +215,7 @@ def test_a13_trial_slow_path_preserves_snapshot_stale_and_specific_wip_details(t
     case = trial_case
     set_shift(case.conn, "07:00", "18:00")
     case.batch("B2", quantity=2, due_date="2026-09-12")
-    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     b2_op_code = case.conn.execute("SELECT op_code FROM BatchOperations WHERE id=?", (b2_op,)).fetchone()[0]
     publish_official_plan(
         case.conn,
@@ -345,8 +345,8 @@ def test_a13_same_batch_partial_no_row_wip_preview_reports_once_with_op_code_and
     set_shift(case.conn, "07:00", "18:00")
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('MAT1','钢材','件')")
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
     op2_code = case.conn.execute("SELECT op_code FROM BatchOperations WHERE id=?", (op2,)).fetchone()[0]
     case.conn.commit()
     b1_ref, op2_ref = case.ref("batch", "B1"), op_ref(case.conn, op2)
@@ -477,8 +477,7 @@ def test_a3_trial_wip_tail_overlap_and_downtime_survive_save_reopen_and_adoption
     case.conn.execute("INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,status) VALUES ('M1',"
                       "'2026-09-09 16:00:00','2026-09-09 16:30:00',?,?,'maintenance','active')", [datetime_to_us(datetime(2026, 9, 9, 16, m)) for m in (0, 30)])
     case.conn.commit()
-    with candidate_read_snapshot(case.conn):
-        current = svc.get(moved["draft_ref"], header=svc.require_draft_header(moved["draft_ref"]), source_state=trial_source_state(case.conn))
+    current = draft_view(svc, moved["draft_ref"])
     saved = save_scenario_with_clock(case.conn, current, clock=clock, name="After ETA", key="b6r13-a3-trial-save-1")
     for view in (current, saved):
         t1, t2 = task_of(view, "B1", 1)["task_ref"], task_of(view, "B2", 1)["task_ref"]

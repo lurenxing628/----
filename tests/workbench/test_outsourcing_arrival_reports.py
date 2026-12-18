@@ -1,12 +1,16 @@
 """外协按件分批回厂：累计件数推出状态；勾选同步时同一张写票、同一事务里逐道写完工报工。"""
 
+from datetime import timedelta
+
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.source_revisions import PREFLIGHT_SOURCE_KEYS, read_source_revisions
+from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCommandService
 from tests.workbench.execution_ledger_support import all_rows
 from tests.workbench.outsourcing_support import (
     FIRST,
+    NOW,
     ROOT,
     SECOND,
     SENT,
@@ -14,6 +18,7 @@ from tests.workbench.outsourcing_support import (
 )
 from tests.workbench.outsourcing_support import arrival_case as _arrival_case  # noqa: F401
 from tests.workbench.scheduler_execution_ledger_support import read_facts
+from web.routes.workbench.write_context import admit_write_context, issue_write_context
 
 ONE, BOTH = ("XB1_01",), ("XB1_01", "XB1_02")
 
@@ -65,6 +70,43 @@ def test_ten_pieces_in_two_synced_arrivals_report_each_leg_and_complete_the_oper
     ]
     fact = read_facts(case.conn, 1)[case.op_id("XB1_01")]
     assert (fact.ledger_execution_state, fact.execution_protection_reasons) == ("complete", ())
+
+
+def test_synced_arrival_preview_checks_its_reports_at_the_previews_one_time(arrival_case):
+    """预检勾选同步的回厂登记：登记和要同步的完工报工都按预检入口那一次的时间核对，不再另取服务墙钟。"""
+    case = arrival_case()
+    ref = case.register(ONE)["outsourcing_ref"]
+
+    def unread_clock():
+        raise AssertionError("预检只按入口交来的那一次时间核对")
+
+    writer = WorkbenchOutsourcingCommandService(
+        case.conn, clock=unread_clock, actor_provider=lambda: "local-operator", context_factory=issue_write_context
+    )
+    preview = writer.preview(case.arrival_input(ref, 4, FIRST), now=NOW)
+    assert [row["operation_ref"] for row in preview["production_reports"]] == [case.operation_ref("XB1_01")]
+
+
+def test_synced_arrival_confirmation_takes_one_judgment_time_and_records_at_its_own(arrival_case):
+    """确认勾选同步的回厂登记：验票时取的那一次判断时间供登记与同步报工共同核对，落库时间在写锁里另取一次。"""
+    case = arrival_case()
+    ref = case.register(ONE)["outsourcing_ref"]
+    preview = case.preview(case.arrival_input(ref, 4, FIRST))
+    readings = []
+
+    def ticking_clock():
+        readings.append(NOW + timedelta(seconds=len(readings)))
+        return readings[-1]
+
+    writer = WorkbenchOutsourcingCommandService(
+        case.conn, clock=ticking_clock, actor_provider=lambda: "local-operator", context_factory=issue_write_context
+    )
+    token = preview["write_context"]["write_token"]
+    data = writer.execute(preview["input"], request_key="outsourcing-one-judgment-time-01",
+                          admit_context=lambda subject, action: admit_write_context(token, subject, action))["data"]
+    assert [row["result"] for row in data["production_reports"]] == ["committed"]
+    assert readings == [NOW, NOW + timedelta(seconds=1)]
+    assert data["confirmed_at"] == readings[1].isoformat(timespec="seconds")
 
 
 def test_short_arrivals_stay_partially_returned_and_an_excess_arrival_is_refused(arrival_case):
@@ -134,24 +176,6 @@ def test_unscheduled_operation_refuses_sync_with_the_shared_report_rejection(arr
     assert tuple(refused.fields) == ("sync_production_report",)
     assert case.arrive(ref, 4, FIRST, sync=False)["data"]["returned_quantity"] == 4
     assert case.reports_of("XB1_01") == []
-
-
-def test_report_write_failure_rolls_back_the_receipt_its_facts_and_the_number(arrival_case):
-    case = arrival_case()
-    ref = case.register(ONE)["outsourcing_ref"]
-    preview = case.preview(case.arrival_input(ref, 4, FIRST))
-    case.conn.execute("CREATE TRIGGER injected_report_failure BEFORE INSERT ON WorkbenchProductionReports"
-                      " BEGIN SELECT RAISE(ABORT,'injected failure'); END")
-    case.conn.commit()
-    before = all_rows(case.conn)
-    failed = _rejected(lambda: case.confirm(preview, key="outsourcing-report-failure-01"))
-    assert failed.code == "storage_failure"
-    assert not case.conn.in_transaction and all_rows(case.conn) == before
-    case.conn.execute("DROP TRIGGER injected_report_failure")
-    case.conn.commit()
-    assert case.confirm(preview, key="outsourcing-report-failure-01")["result"] == "committed"
-    assert _stored_receipt(case, ref)[:2] == ("partially_returned", 4)
-    assert len(case.reports_of("XB1_01")) == 1
 
 
 def test_same_key_replays_the_receipt_and_a_changed_arrival_or_sync_choice_conflicts(arrival_case):

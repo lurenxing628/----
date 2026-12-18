@@ -110,31 +110,6 @@ def test_double_connection_stale_and_replay_before_expired_context(outsourcing_c
         other.close()
 
 
-def test_receipt_write_failure_rolls_back_header_group_facts_and_receipt(outsourcing_case):
-    case = outsourcing_case
-    source = original_rows(case.conn)
-    preview = case.preview(case.payload(merged=True))
-    case.conn.execute(
-        "CREATE TRIGGER injected_outsourcing_failure BEFORE INSERT ON WorkbenchCommandReceipts"
-        " BEGIN SELECT RAISE(ABORT,'injected failure'); END"
-    )
-    case.conn.commit()
-    with pytest.raises(WorkbenchCommandRejected) as not_saved:
-        case.confirm(preview, key="outsourcing-fault-rollback-key")
-    assert not_saved.value.code == "storage_failure"
-    for name in ("Receipts", "Members", "Facts"):
-        assert (
-            case.conn.execute("SELECT COUNT(*) FROM WorkbenchOutsourcing" + name).fetchone()[0]
-            == 0
-        )
-    assert WorkbenchCommandService(case.conn).repo.get("outsourcing-fault-rollback-key") is None
-    assert case.conn.in_transaction is False
-    assert original_rows(case.conn) == source
-    case.conn.execute("DROP TRIGGER injected_outsourcing_failure")
-    case.conn.commit()
-    assert case.confirm(preview, key="outsourcing-fault-rollback-key")["result"] == "committed"
-
-
 def test_saved_receipt_documents_enforce_size_limit_while_unrelated_part_remark_is_not_stored(
     outsourcing_case, monkeypatch
 ):

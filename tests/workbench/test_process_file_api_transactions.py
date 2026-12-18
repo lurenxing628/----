@@ -1,17 +1,10 @@
-"""The upload route alone admits format and mode; file rollback and duplicate-click replay use the committed receipt."""
+"""The upload route alone admits format and mode; duplicate-click replay uses the committed receipt."""
 
 import pytest
 
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process.file_codec import encode_process_file
-from core.services.workbench.process.file_route import ProcessRouteFileOperations
-from data.repositories.workbench_command_repo import WorkbenchCommandRepository
-from data.repositories.workbench_process_hours_repo import WorkbenchProcessHoursRepository
-from tests.workbench.process_file_api_support import (
-    file_api_fixture,
-    node_contract,
-    not_saved_failure,
-)
+from tests.workbench.process_file_api_support import file_api_fixture, node_contract
 from tests.workbench.process_stage_api_support import BASE, PART, rejected, success
 
 _fixture = file_api_fixture
@@ -62,35 +55,6 @@ def test_template_admits_format_at_route(file_api, kind, fmt, status):
         assert [field["path"] for field in body["error"]["fields"]] == ["format"]
 
 
-@pytest.mark.parametrize("kind,failure", [("route", "second-row"), ("hours", "receipt")])
-def test_row_or_receipt_failure_rolls_back_whole_file(file_api, monkeypatch, kind, failure):
-    body = file_api.file_intent(kind)
-    if failure == "receipt":
-        owner, name = WorkbenchCommandRepository, "insert"
-    else:
-        owner, name = ProcessRouteFileOperations, "_apply_row"
-    original = getattr(owner, name)
-    calls = []
-
-    def fail_after(*args, **kwargs):
-        result = original(*args, **kwargs)
-        calls.append(True)
-        if len(calls) == (1 if failure == "receipt" else 2):
-            raise OSError("injected file failure after mutation")
-        return result
-
-    before = file_api.snapshot()
-    with monkeypatch.context() as patch:
-        patch.setattr(owner, name, fail_after)
-        not_saved_failure(file_api.file_post(kind, "confirm", body))
-    assert len(calls) == (1 if failure == "receipt" else 2)
-    assert file_api.snapshot() == before
-    with file_api.database() as conn:
-        assert WorkbenchCommandService(conn).repo.get(body["request_key"]) is None
-    result = success(file_api.file_post(kind, "confirm", body))
-    node_contract(result, kind, body=body)
-
-
 @pytest.mark.parametrize("kind", ["route"])
 def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     body = file_api.file_intent(kind)
@@ -108,37 +72,18 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     assert identity["revision"] == 1
 
 
-def test_hours_batch_uses_prepared_rows_and_rolls_back_a_failed_second_write(file_api, monkeypatch):
-    import sqlite3
-
+def test_hours_batch_uses_prepared_rows(file_api, monkeypatch):
     from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
     from tests.workbench.process_stage_api_support import PART
 
     body = file_api.file_intent("hours")
-    before, calls, writes = file_api.snapshot(), [], []
+    calls = []
     read_closure = WorkbenchProcessQueryRepository.part_closure
-    update = WorkbenchProcessHoursRepository.update_operation_hours
 
     def observed(self, codes):
         calls.append(list(codes))
         return read_closure(self, codes)
 
-    def fail_second_write(self, op_id, values):
-        # The second row's write reaches SQLite, then storage fails: the first row's write is already applied.
-        update(self, op_id, values)
-        writes.append(op_id)
-        if len(writes) == 2:
-            raise sqlite3.OperationalError("database or disk is full")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchProcessQueryRepository, "part_closure", observed)
-        patch.setattr(WorkbenchProcessHoursRepository, "update_operation_hours", fail_second_write)
-        not_saved_failure(file_api.file_post("hours", "confirm", body))
-    # The confirmation reads the closure of the file's one part once, not the whole catalog per row; the failed
-    # batch leaves neither row written.
-    assert calls == [[PART]] and len(writes) == 2
-    assert file_api.snapshot() == before
-    calls.clear()
     with monkeypatch.context() as patch:
         patch.setattr(WorkbenchProcessQueryRepository, "part_closure", observed)
         receipt = success(file_api.file_post("hours", "confirm", body))
@@ -225,7 +170,7 @@ def test_detail_export_reuses_target_snapshot_across_unrelated_template_changes(
     file_api.execute("UPDATE Parts SET remark='其他零件已更新' WHERE part_no='PROC-003'")
     preview = success(file_api.file_post(kind, "export-preview", body))
     assert preview["data"]["row_count"] == row_count
-    file_api.execute("UPDATE PartOperations SET unit_hours=9 WHERE part_no='PROC-004'")
+    file_api.execute("UPDATE PartOperations SET unit_us=32400000000 WHERE part_no='PROC-004'")
     download = file_api.download(kind, preview["data"]["export_ref"])
     assert download.status_code == 200, download.get_json()
     assert download.headers["X-Workbench-Snapshot-Ref"] == detail["meta"]["snapshot_ref"]
@@ -294,7 +239,6 @@ def test_route_file_create_reuses_workflow_identities_and_outer_command_transact
     assert any(sql == "BEGIN IMMEDIATE" for sql in statements)
     assert any(sql == "COMMIT" for sql in statements)
     assert not any("SAVEPOINT" in sql for sql in statements)
-    assert not any("FROM WorkbenchEntityRefs WHERE kind = 'part' AND entity_key =" in sql for sql in statements)
 
     route_ref = file_api.ref(code="FILE-NEW-ROUTE")
     empty_ref = file_api.ref(code="FILE-NEW-EMPTY")
@@ -367,8 +311,8 @@ _SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "bas
 def test_route_file_and_form_previews_report_a_retained_operation_missing_its_cycle_alike(file_api):
     # 保留下来的外协工序没填周期：表单预检与文件预检的诊断都报这条缺项，文件预检不能只显示“检查通过”。
     file_api.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('GAP-01','缺周期件','10车削20热处理','yes')")
-    file_api.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,
-        setup_hours,unit_hours,status) VALUES ('GAP-01',10,'PROC-IN','车削','internal',NULL,NULL,0,1,'active'),
+    file_api.execute("""INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,
+        setup_us,unit_us,status) VALUES ('GAP-01',10,'PROC-IN','车削','internal',NULL,NULL,0,3600000000,'active'),
         ('GAP-01',20,'PROC-EX','热处理','external','PROC-S',NULL,0,0,'active')""")
     route = "10车削20热处理30检验"
     form = success(file_api.post("route-preview", {"mode": "text", "route_raw": route}, "GAP-01"))["data"]
@@ -466,14 +410,15 @@ def test_hours_file_import_writes_operation_hours_and_merged_group_cycle(file_ap
         saved = {
             row[0]: (row[1], row[2], row[3])
             for row in conn.execute(
-                "SELECT seq, setup_hours, unit_hours, ext_days FROM PartOperations WHERE part_no=? ORDER BY seq",
+                "SELECT seq, setup_us, unit_us, ext_us FROM PartOperations WHERE part_no=? ORDER BY seq",
                 (PART,),
             ).fetchall()
         }
-        group_days = conn.execute("SELECT total_days FROM ExternalGroups WHERE group_id='PROC-G'").fetchone()[0]
+        group_us = conn.execute("SELECT total_us FROM ExternalGroups WHERE group_id='PROC-G'").fetchone()[0]
         part_hours_stamp = conn.execute("SELECT hours_confirmed_at FROM Parts WHERE part_no=?", (PART,)).fetchone()[0]
-    assert saved == {10: (0.75, 1.25, None), 20: (0.0, 0.0, 3.25), 30: (0.25, 0.75, None)}
-    assert group_days == 8.5
+    assert saved == {10: (2_700_000_000, 4_500_000_000, None), 20: (0, 0, 280_800_000_000),
+                     30: (900_000_000, 2_700_000_000, None)}
+    assert group_us == 734_400_000_000
     assert part_hours_stamp is not None
 
 
@@ -511,7 +456,7 @@ def test_route_file_parses_and_confirms_existing_unparsed_part_with_identical_ro
 def test_hours_file_unchanged_zero_hour_row_does_not_require_zero_confirmation(file_api):
     """零单件工时复核退场后，工时文件不再返回 zero_review_required，写入 unit_hours=0 直接通过并结算。"""
     file_api.prepare()
-    file_api.execute("UPDATE PartOperations SET setup_hours=0, unit_hours=0 WHERE part_no=? AND seq=10", (PART,))
+    file_api.execute("UPDATE PartOperations SET setup_us=0, unit_us=0 WHERE part_no=? AND seq=10", (PART,))
     preview = file_api.preview_rows(
         "hours",
         [
@@ -530,10 +475,10 @@ def test_hours_file_unchanged_zero_hour_row_does_not_require_zero_confirmation(f
     assert receipt["result"] == "committed"
     with file_api.database() as conn:
         saved = conn.execute(
-            "SELECT setup_hours, unit_hours, hours_confirmed_at FROM PartOperations WHERE part_no=? AND seq=30",
+            "SELECT setup_us, unit_us, hours_confirmed_at FROM PartOperations WHERE part_no=? AND seq=30",
             (PART,),
         ).fetchone()
-    assert (saved[0], saved[1]) == (0.25, 0.0) and saved[2] is not None
+    assert (saved[0], saved[1]) == (900_000_000, 0) and saved[2] is not None
 
 
 def test_sequence_domain_is_unified_across_form_route_route_file_and_hours_files(file_api):

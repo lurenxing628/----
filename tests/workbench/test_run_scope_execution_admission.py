@@ -12,6 +12,7 @@ import pytest
 from flask import Blueprint, g
 
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import all_rows
 from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
 from tests.workbench.run_candidate_support import candidate_case as candidate_fixture  # noqa: F401
@@ -154,7 +155,7 @@ def test_outside_partial_blocks_preview_and_fresh_and_stale_admission(scope_serv
     status, accepted = request(base_url, "/scheduling/runs", {"input_ref": checked["input_ref"],
         "write_token": authorization["write_context"]["write_token"], "request_key": "scope-valid-accept-" + uuid.uuid4().hex})
     assert status == 202 and dispatched == [True], accepted
-    assert WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["state"] == "complete"
+    assert WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))["state"] == "complete"
 
 
 def test_admitted_execution_snapshot_holds_net_facts_reused_by_adoption_under_matching_revisions(scope_server):
@@ -179,7 +180,7 @@ def test_admitted_execution_snapshot_holds_net_facts_reused_by_adoption_under_ma
     status, accepted = request(base_url, "/scheduling/runs", {"input_ref": checked["input_ref"],
         "write_token": authorization["write_context"]["write_token"], "request_key": "scope-net-accept-" + uuid.uuid4().hex})
     assert status == 202 and dispatched == [True], accepted
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "complete"
     # 受理存下的报工快照只有净执行事实：没有写令牌、更正历史和撤销记录，更正过的报工只记修订次数。
     (stored,) = case.conn.execute("SELECT execution_json FROM WorkbenchRunJobs WHERE run_ref=?",

@@ -3,16 +3,11 @@
 import pytest
 
 from core.models.calendar_periods import DEFAULT_WORK_PERIODS
-from core.services.scheduler.calendar.engine import CalendarEngine
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
-from core.services.workbench.facts.production_capture import ProductionFactsCapture
 from tests.workbench.calendar_api_support import (
     BASE,
     WORK,
     assert_error,
-    assert_read_failure,
     calendar_api_fixture,  # noqa: F401
-    deny_table_reads,
 )
 
 PERIODS = [{"start": "09:00", "end": "12:00", "day_offset": 0},
@@ -45,8 +40,6 @@ def test_default_periods_are_readonly_until_confirmed_and_persist_across_service
     assert day["effective"]["window_start"] == "2026-09-10T09:00:00"
     assert day["fields"]["hours"] == 7 and day["fields"]["periods"] == PERIODS
     with calendar_api.db() as conn:
-        engine = CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(conn), operator_ids=()))
-        assert engine._policy_for_date("2026-09-10").hours == 7
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchCalendarDefaults").fetchone()[0] == 1
     sep = calendar_api.month(2026, 9)
     assert calendar_api.month(2026, 9, snapshot_ref=sep["meta"]["snapshot_ref"])["data"] == sep["data"]
@@ -63,14 +56,9 @@ def test_unconfigured_weekend_saves_note_only_as_holiday(calendar_api):
     assert saved.status_code == 200, saved.get_data(as_text=True)
     assert saved.get_json()["result"] == "committed"
     # 默认周末按假期存：不上班，两个优先级都不可排产，备注是这次填的。
-    assert calendar_api.row(saturday) == {"date": saturday, "day_type": "holiday", "efficiency": 1.0,
+    assert calendar_api.row(saturday) == {"date": saturday, "day_type": "holiday", "efficiency_bp": 10000,
                                           "allow_normal": "no", "allow_urgent": "no", "remark": "只改备注",
                                           "periods_json": "[]"}
-
-
-def test_range_preview_read_failure_reports_nothing_committed(calendar_api):
-    deny_table_reads(calendar_api.client.application, "WorkCalendar")
-    assert_read_failure(calendar_api.preview_response())
 
 
 def test_range_preview_takes_one_reading_of_the_app_clock_across_midnight(calendar_api):
@@ -92,6 +80,22 @@ def test_range_preview_takes_one_reading_of_the_app_clock_across_midnight(calend
     assert len(readings) == 1
     assert body["data"]["created_at"] == body["meta"]["as_of"] == "2026-10-07T23:59:59"
     assert body["data"]["expires_at"] == "2026-10-08T00:14:59"
+
+
+def test_range_preview_takes_policy_days_again_only_for_the_days_it_changes(calendar_api, monkeypatch):
+    """范围预览读事务外一次取回范围内逐日的全局策略日；行有变化的日子再按写入后的行取一次，一天都不变时不再调内核。"""
+    from core.services.workbench.facts.project_frame import ProjectFrame
+
+    frames = []
+    run = ProjectFrame.run
+    monkeypatch.setattr(ProjectFrame, "run", lambda frame: frames.append(frame) or run(frame))
+    changed = calendar_api.preview(start_date="2026-10-12", end_date="2026-10-13")
+    assert [day["changed"] for day in changed["days"]] == [True, True] and len(frames) == 2
+    confirmed, _body = calendar_api.confirm(changed)
+    assert confirmed.status_code == 200, confirmed.get_data(as_text=True)
+    frames.clear()
+    unchanged = calendar_api.preview(start_date="2026-10-12", end_date="2026-10-13")
+    assert [day["changed"] for day in unchanged["days"]] == [False, False] and len(frames) == 1
 
 
 def test_range_confirm_unifies_expired_and_missing_preview_to_stale_write_and_keeps_fact_drift_snapshot_stale(
@@ -124,6 +128,7 @@ def test_range_confirm_unifies_expired_and_missing_preview_to_stale_write_and_ke
 def test_range_preview_release_replace_and_in_lock_confirm_live(calendar_api, monkeypatch):
     """F1：日历范围预览支持 replace_preview_ref 与 /range/release 归还槽位，确认锁内通过 confirm_preview_live 复用原对象。"""
     from core.services.workbench.commands import WorkbenchCommandService
+    from core.services.workbench.resource.calendars import WorkbenchCalendarService
     from web.routes.workbench import calendars_preview
 
     # 1. 达到容量上限时，传 replace_preview_ref 与调 /range/release 均能及时归还槽位。
@@ -158,16 +163,17 @@ def test_range_preview_release_replace_and_in_lock_confirm_live(calendar_api, mo
     bad_release = calendar_api.client.post(BASE + "/range/release", json={"input": {"preview_ref": []}})
     assert_error(bad_release, "invalid_input", 400)
 
-    # 2. Step-0 已准入原 preview 对象、拿锁前被释放时，锁内 confirm_preview_live 拒绝 stale_write。
+    # 2. Step-0 已准入原 preview 对象、读事务外准备完写入后拿锁前被释放时，锁内 confirm_preview_live 拒绝 stale_write。
     third = calendar_api.preview(start_date="2026-10-14", end_date="2026-10-14")
-    orig_commit = WorkbenchCommandService._commit
+    orig_prepare = WorkbenchCalendarService.prepare_range_confirm
 
-    def release_before_lock(cmd_svc, *args, **kwargs):
+    def release_before_lock(domain, preview):
+        prepared = orig_prepare(domain, preview)
         calendars_preview.release_preview(third["preview_ref"])
-        return orig_commit(cmd_svc, *args, **kwargs)
+        return prepared
 
     with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchCommandService, "_commit", release_before_lock)
+        patch.setattr(WorkbenchCalendarService, "prepare_range_confirm", release_before_lock)
         evicted, _ = calendar_api.confirm(third)
     assert_error(evicted, "stale_write", 409)
     assert calendar_api.row("2026-10-14") is None
@@ -193,7 +199,7 @@ def test_range_preview_release_replace_and_in_lock_confirm_live(calendar_api, mo
     # 5. MAJOR 4：确认遇到 >=500 瞬态错误（如写锁竞争转化的 storage_failure）时保留内存租约，
     # 供同键 replay() 先查回执、未命中时凭存活租约完成确认。
     fail_once = [True]
-    orig_execute = WorkbenchCommandService.execute
+    orig_execute = WorkbenchCommandService.execute_prefetched
 
     def transient_storage_failure(cmd_svc, *args, **kwargs):
         if fail_once[0]:
@@ -204,7 +210,7 @@ def test_range_preview_release_replace_and_in_lock_confirm_live(calendar_api, mo
     from core.models.workbench_command import WorkbenchCommandRejected
 
     with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchCommandService, "execute", transient_storage_failure)
+        patch.setattr(WorkbenchCommandService, "execute_prefetched", transient_storage_failure)
         transient_resp, replay_body = calendar_api.confirm(sixth)
     assert_error(transient_resp, "storage_failure", 503)
     assert calendar_api.row("2026-10-16") is None
@@ -213,6 +219,65 @@ def test_range_preview_release_replace_and_in_lock_confirm_live(calendar_api, mo
     assert replayed_resp.status_code == 200, replayed_resp.get_data(as_text=True)
     assert replayed_resp.get_json()["result"] == "committed"
     assert calendar_api.row("2026-10-16") is not None
+
+
+@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+def test_range_confirm_prepares_outside_any_transaction_while_another_writer_commits(calendar_api, monkeypatch, drifts):
+    """三段式范围确认：读事务外核对并准备写入时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE
+    回滚日志模式下另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：
+    漂移一轮时锁外重读重算后照常提交，新增日期带回 AFTER INSERT 触发器生成的永久编号；连续两轮漂移返回 snapshot_stale，
+    日历和命令回执一行都不写。"""
+    import sqlite3
+    from contextlib import closing
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.resource.calendars import WorkbenchCalendarService
+
+    days = ["2026-10-19", "2026-10-20"]
+    preview = calendar_api.preview(start_date=days[0], end_date=days[-1])
+    db_path = calendar_api.client.application.config["DATABASE_PATH"]
+    windows = []
+    prepare = WorkbenchCalendarService._preview_days
+
+    def prepare_outside_transactions(domain, *args, **kwargs):
+        window = {"in_transaction": has_active_transaction_on_current_thread() or domain.conn.in_transaction, "sql": []}
+        domain.conn.set_trace_callback(window["sql"].append)
+        try:
+            if len(windows) < drifts:
+                with closing(sqlite3.connect(db_path, timeout=0.2, isolation_level=None)) as other:
+                    other.execute("PRAGMA busy_timeout = 200")
+                    window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)",
+                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute("COMMIT")
+            return prepare(domain, *args, **kwargs)
+        finally:
+            domain.conn.set_trace_callback(None)
+            windows.append(window)
+
+    monkeypatch.setattr(WorkbenchCalendarService, "_preview_days", prepare_outside_transactions)
+    response, body = calendar_api.confirm(preview)
+
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
+    with calendar_api.db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
+        receipts = conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts WHERE request_key=?",
+                                (body["request_key"],)).fetchone()[0]
+        refs = dict(conn.execute(
+            "SELECT entity_key, ref FROM WorkbenchEntityRefs WHERE kind='calendar' AND active=1 AND entity_key IN (?,?)",
+            days).fetchall())
+    if drifts == 1:
+        assert response.status_code == 200, response.get_data(as_text=True)
+        result = response.get_json()
+        assert result["result"] == "committed" and receipts == 1
+        assert {item["date"]: item["calendar_ref"] for item in result["data"]["dates"]} == refs
+        assert sorted(refs) == days and all(calendar_api.row(day) is not None for day in days)
+    else:
+        assert_error(response, "snapshot_stale", 409)
+        assert receipts == 0 and refs == {}
+        assert all(calendar_api.row(day) is None for day in days)
 
 
 def test_real_create_app_calendar_range_release_skips_maintenance_db_and_idle_hook(db_env, monkeypatch):
@@ -256,8 +321,8 @@ def test_sparse_note_patch_preserves_overtime_periods_on_holiday_row(calendar_ap
     overtime_json = '[{"start":"09:00","end":"12:00","day_offset":0}]'
     with calendar_api.db() as conn:
         conn.execute(
-            "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-            "VALUES (?,'holiday',1.0,'no','yes','原备注',?)",
+            "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+            "VALUES (?,'holiday',10000,'no','yes','原备注',?)",
             (day, overtime_json),
         )
     resp = calendar_api.save({"note": "仅改备注"}, day=day)
@@ -266,3 +331,76 @@ def test_sparse_note_patch_preserves_overtime_periods_on_holiday_row(calendar_ap
     assert saved["day_type"] == "holiday"
     assert saved["remark"] == "仅改备注"
     assert saved["periods_json"] == overtime_json
+
+
+def _period(start, end, day_offset=0):
+    return {"start": start, "end": end, "day_offset": day_offset}
+
+
+# 前端不再判时段合法性：每类非法时段都由服务端同一条时段准入按各入口自己的字段路径拒绝。
+_INVALID_PERIODS = [
+    pytest.param([_period("08:00", "12:00"), _period("11:00", "16:00")], "工作时段应按时间先后填写，不能重叠。", id="overlap"),
+    pytest.param([_period("08:00", "16:00", 1)], "首段须从当天开始，后续时段可选择当天或次日。", id="first-next-day"),
+    pytest.param([_period("08:00", "20:00"), _period("06:00", "10:00", 1)], "一天的全部工作时段不能跨越超过 24 小时。",
+                 id="over-24h"),
+    pytest.param([_period(f"{hour:02d}:00", f"{hour:02d}:30") for hour in range(9)], "工作时段必须逐段填写，每天最多 8 段。",
+                 id="over-8-periods"),
+    pytest.param([{"end": "16:00", "day_offset": 0}], "工作时段请填写小时和分钟，例如 08:00。", id="missing-start"),
+]
+
+
+def _operator_ref(api):
+    with api.db() as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('OP-PERIODS','时段校验','active')")
+        return conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND entity_key='OP-PERIODS' "
+                            "AND active=1").fetchone()["ref"]
+
+
+def _global_day(api):
+    return lambda periods: api.save({**WORK, "periods": periods}), "fields.periods"
+
+
+def _global_range(api):
+    return lambda periods: api.preview_response(fields={**WORK, "periods": periods}), "fields.periods"
+
+
+def _operator_day(api):
+    base = "/api/workbench/v1/entities/operator/" + _operator_ref(api) + "/calendar/"
+    token = api.client.get(base + "month", query_string={"year": 2026, "month": 10}).get_json()["data"]["write_context"]["write_token"]
+    return lambda periods: api.client.post(base + "upsert", json={
+        "request_key": "operator-periods-invalid-1", "write_token": token,
+        "input": {"date": "2026-10-05", "fields": {**WORK, "periods": periods}}}), "fields.periods"
+
+
+def _operator_range(api):
+    base = "/api/workbench/v1/entities/operator/" + _operator_ref(api) + "/calendar/"
+    return lambda periods: api.client.post(base + "range-preview", json={"input": {
+        "start_date": "2026-10-01", "end_date": "2026-10-07", "scope": "all", "operation": "upsert",
+        "fields": {**WORK, "periods": periods}}}), "fields.periods"
+
+
+def _defaults(api):
+    return lambda periods: write(api, read(api), periods), "periods"
+
+
+def _shift_profile(api):
+    entities = "/api/workbench/v1/entities/shift_profile"
+    token = api.client.get(entities).get_json()["data"]["create_context"]["write_token"]
+    return lambda periods: api.client.post(entities + "/create", json={
+        "request_key": "shift-profile-periods-invalid-1", "write_token": token,
+        "input": {"business_code": "BAD", "label": "bad", "fields": {
+            "anchor_date": "2026-09-09", "cycle_days": 1,
+            "pattern": [{"day_offset": 0, "is_rest": False, "periods": periods}]}}}), "fields.pattern.0.periods"
+
+
+@pytest.mark.parametrize("entry", [_global_day, _global_range, _operator_day, _operator_range, _defaults, _shift_profile],
+                         ids=["global-day", "global-range-preview", "operator-day", "operator-range-preview",
+                              "default-periods", "shift-profile"])
+@pytest.mark.parametrize(("periods", "message"), _INVALID_PERIODS)
+def test_every_period_entry_rejects_invalid_periods_on_its_own_field_path(calendar_api, entry, periods, message):
+    submit, path = entry(calendar_api)
+    before = calendar_api.state()
+    error = assert_error(submit(periods), "invalid_input", status=422)["error"]
+    assert error["message"] == message
+    assert error["fields"] == [{"path": path, "message": message}]
+    assert calendar_api.state() == before

@@ -1,27 +1,21 @@
 """Downtime reports keep touching windows, task multiplicity and source diagnostics."""
 
 import itertools
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 import pytest
 
+from core.models.workbench_capacity_issues import issue
 from core.models.workbench_report import ReportPage
 from core.models.workbench_report_catalog import ReportCatalogScope
-from core.services.capacity.plan_calendar_intervals import IntervalIndex
 from core.services.common.plan_query import SchedulePlanQueryService
-from core.services.report.downtime_impact import compute_downtime_impact
-from core.services.report.report_engine import ReportEngine, utilization_report
-from core.services.report.utilization import group_utilization_rows, utilization_from_groups
-from core.services.report.utilization_calendars import (
-    _project_resources,
-    resource_ids_from_groups,
-)
+from core.services.report.report_engine import ReportEngine, downtime_report, utilization_report
+from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.report.catalog import (
     CATALOG_COLUMNS,
     catalog_export_cohort,
     catalog_workspace,
 )
-from core.shared.degradation import DegradationCollector
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests.workbench.execution_ledger_support import publish_official_plan
@@ -43,21 +37,23 @@ def _times(start, end):
     return {"start_us": start_us, "end_us": end_us, "is_point_event": int(start_us == end_us)}
 
 
-def test_interval_overlap_keeps_touching_windows_and_subsecond_boundaries():
-    origin = datetime(2026, 10, 17)
+def _calendar_day(day, start, end, operator=None):
+    row = {"date": day, "day_type": "workday", "periods_json": f'[{{"start":"{start}","end":"{end}","day_offset":0}}]',
+           "efficiency_bp": 10000, "allow_normal": "yes", "allow_urgent": "yes", "remark": None}
+    return row if operator is None else {"operator_id": operator, **row}
 
-    def at(seconds):
-        return origin + timedelta(seconds=seconds)
 
-    index = IntervalIndex.from_normalized([(at(0), at(2)), (at(2), at(4)), (at(7), at(9))])
-    cases = [(-2, 0, 0.0, 0), (0, 2, 2.0, 1), (1, 3, 2.0, 2), (4, 7, 0.0, 0),
-             (2, 8, 3.0, 2), (-10, 20, 6.0, 3), (1.999999, 2.000001, 0.000002, 2),
-             (9, 12, 0.0, 0), (3, 3, 0.0, 0)]
-    for start, end, seconds, count in cases:
-        actual_seconds, actual_count = index.seconds_and_count_between(at(start), at(end))
-        assert actual_seconds == pytest.approx(seconds, abs=1e-12)
-        assert actual_count == count
-    assert IntervalIndex.from_normalized([]).seconds_and_count_between(at(0), at(2)) == (0.0, 0)
+def _utilization_facts(schedule_rows, start_dt, end_dt_excl, *, global_days=(), personal_days=(), machines=(),
+                       operators=()):
+    """``ReportEngine.utilization_facts`` 读出的事实：占用资源与它们日历上下文要用的原始行（``CalendarFacts`` 口径）。"""
+    resource_ids = {kind: sorted({row[kind + "_id"] for row in schedule_rows if row[kind + "_id"] is not None})
+                    for kind in ("machine", "operator")}
+    calendar_rows = {"defaults": [], "global": list(global_days), "personal": list(personal_days), "profiles": [],
+                     "shift_profiles": [], "patterns": [],
+                     "machines": [{"machine_id": key, "status": "active"} for key in machines],
+                     "operators": [{"operator_id": key, "status": "active"} for key in operators], "downtimes": []}
+    return {"schedule_rows": schedule_rows, "resource_ids": resource_ids, "calendar_rows": calendar_rows,
+            "calendar_limit": None, "start_dt": start_dt, "end_dt_excl": end_dt_excl}
 
 
 def test_downtime_report_keeps_raw_count_merge_diagnostics_and_overlapping_tasks():
@@ -68,19 +64,19 @@ def test_downtime_report_keeps_raw_count_merge_diagnostics_and_overlapping_tasks
         return {"machine_id": machine, "start_us": _us(start), "end_us": _us(end)}
 
     day = "2026-10-17T"
-    result = compute_downtime_impact(
-        downtime_rows=[downtime("M1", day + "08:00:00", day + "09:00:00"),
-                       downtime("M1", day + "09:00:00", day + "10:00:00"),
-                       downtime("M2", day + "08:00:00", day + "10:00:00"),
-                       downtime("M2", day + "09:00:00", day + "11:00:00"),
-                       downtime("M3", day + "08:00:00", day + "09:00:00")],
-        schedule_rows=[task("M1", day + "07:00:00", day + "08:00:00"),
-                       task("M1", day + "08:00:00", day + "10:00:00"),
-                       task("M1", day + "08:30:00", day + "09:30:00"),
-                       task("M1", day + "10:00:00", day + "11:00:00"),
-                       task("M2", day + "08:30:00", day + "09:30:00")],
-        start_dt=datetime(2026, 10, 17, 7), end_dt_excl=datetime(2026, 10, 17, 12),
-    )
+    result = downtime_report({
+        "downtime_rows": [downtime("M1", day + "08:00:00", day + "09:00:00"),
+                          downtime("M1", day + "09:00:00", day + "10:00:00"),
+                          downtime("M2", day + "08:00:00", day + "10:00:00"),
+                          downtime("M2", day + "09:00:00", day + "11:00:00"),
+                          downtime("M3", day + "08:00:00", day + "09:00:00")],
+        "schedule_rows": [task("M1", day + "07:00:00", day + "08:00:00"),
+                          task("M1", day + "08:00:00", day + "10:00:00"),
+                          task("M1", day + "08:30:00", day + "09:30:00"),
+                          task("M1", day + "10:00:00", day + "11:00:00"),
+                          task("M2", day + "08:30:00", day + "09:30:00")],
+        "start_dt": datetime(2026, 10, 17, 7), "end_dt_excl": datetime(2026, 10, 17, 12),
+    })["machines"]
     assert result == [
         {"machine_id": "M2", "machine_name": "M2", "downtime_hours": 3.0, "downtime_count": 2,
          "schedule_overlap_hours": 1.0, "schedule_overlap_count": 1},
@@ -103,7 +99,7 @@ def test_utilization_report_is_degraded_exactly_when_resource_capacity_cannot_be
         conn.execute("INSERT INTO Machines(machine_id,name) VALUES (?,?)", (machine, machine))
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (operator, operator))
         op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
             "VALUES (?,'B1',?,'T1','turning','internal',0,0)", (f"OP{index:03d}", index + 1)).lastrowid
         rows.append({"op_id": op_id, "machine_id": machine, "operator_id": operator,
                      "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"})
@@ -114,6 +110,7 @@ def test_utilization_report_is_degraded_exactly_when_resource_capacity_cannot_be
 
     day = utilization_report(engine.utilization_facts(resolution, date(2026, 9, 9), date(2026, 9, 9)))
     assert day["report_degraded"] is False
+    assert len(day["machines"]) == len(day["operators"]) == 320
     assert all(row["capacity_hours"] is not None for row in day["machines"] + day["operators"])
 
     window = utilization_report(engine.utilization_facts(resolution, date(2026, 9, 1), date(2026, 11, 1)))
@@ -123,7 +120,6 @@ def test_utilization_report_is_degraded_exactly_when_resource_capacity_cannot_be
 
 
 def test_downtime_overlap_clips_to_query_window_and_zero_duration_point_events_do_not_degrade():
-    collector = DegradationCollector()
     start_dt = datetime(2026, 10, 17, 0, 0)
     end_dt_excl = datetime(2026, 10, 18, 0, 0)
 
@@ -140,12 +136,12 @@ def test_downtime_overlap_clips_to_query_window_and_zero_duration_point_events_d
         },
     ]
 
-    impact = compute_downtime_impact(
-        downtime_rows=downtime_rows,
-        schedule_rows=schedule_rows,
-        start_dt=start_dt,
-        end_dt_excl=end_dt_excl,
-    )
+    impact = downtime_report({
+        "downtime_rows": downtime_rows,
+        "schedule_rows": schedule_rows,
+        "start_dt": start_dt,
+        "end_dt_excl": end_dt_excl,
+    })["machines"]
     assert impact == [
         {
             "machine_id": "M1",
@@ -157,37 +153,71 @@ def test_downtime_overlap_clips_to_query_window_and_zero_duration_point_events_d
         }
     ]
 
-    calendar_projection = {
-        "state": "available",
-        "windows": [
-            {
-                "start": datetime(2026, 10, 17, 0, 0),
-                "end": datetime(2026, 10, 17, 8, 0),
-                "allow_normal": True,
-                "allow_urgent": True,
-            }
-        ],
-        "issues": [],
-    }
-    calendars = {
-        ("machine", "M1"): calendar_projection,
-        ("operator", "OP1"): calendar_projection,
-    }
-    groups = group_utilization_rows(schedule_rows, start_dt, end_dt_excl)
-    machines, operators = utilization_from_groups(
-        groups,
-        start_dt=start_dt,
-        end_dt_excl=end_dt_excl,
-        calendars=calendars,
-        degradation_collector=collector,
-    )
+    report = utilization_report(_utilization_facts(
+        schedule_rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "00:00", "08:00")],
+        machines=["M1"], operators=["OP1"]))
+    machines, operators = report["machines"], report["operators"]
     assert len(machines) == 1 and machines[0]["hours"] == 2.0 and machines[0]["task_count"] == 1
     assert len(operators) == 1 and operators[0]["hours"] == 2.0 and operators[0]["task_count"] == 1
-    assert collector.to_counters() == {}
+    assert machines[0]["outside_calendar_hours"] == 0.0 and report["report_degraded"] is False
+
+
+def test_utilization_ratio_and_percent_each_round_once_from_the_exact_microsecond_ratio():
+    """占用 3 601 441 000 微秒、可用 8 小时（28 800 000 000 微秒）：精确比值 0.12505003…，百分比 12.505003…% 舍入一次
+    得 12.51；先舍成 0.12505 再乘 100 会落到 12.504999… 舍成 12.5。"""
+    start_dt, end_dt_excl = datetime(2026, 10, 17), datetime(2026, 10, 18)
+    rows = [{"op_id": 1, "machine_id": "M1", "machine_name": "M1", "operator_id": None, "operator_name": None,
+             **_times("2026-10-17T08:00:00", "2026-10-17T09:00:01.441000")}]
+    assert rows[0]["end_us"] - rows[0]["start_us"] == 3_601_441_000
+    report = utilization_report(_utilization_facts(
+        rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "08:00", "16:00")], machines=["M1"]))
+    machine, = report["machines"]
+    assert machine["capacity_hours"] == 8.0 and report["operators"] == []
+    assert machine["utilization"] == 0.12505
+    assert machine["utilization_percent"] == 12.51
+
+
+def test_report_hours_round_once_from_the_exact_microseconds_at_half_values():
+    """停机 1 小时 0 分 54 秒（精确 1.015 小时）与 90 秒重叠（精确 0.025 小时）按两位五成双得 1.02、0.02；占用 1 小时
+    1.8 毫秒（精确 1.0000005 小时）按六位得 1.0。先换 float 再 round 会得 1.01、0.03、1.000001。"""
+    day = "2026-10-17T"
+    start_dt, end_dt_excl = datetime(2026, 10, 17), datetime(2026, 10, 18)
+    impact, = downtime_report({
+        "downtime_rows": [_downtime("M1", day + "08:00:00", day + "09:00:54")],
+        "schedule_rows": [{"machine_id": "M1", **_times(day + "08:00:00", day + "08:01:30")}],
+        "start_dt": start_dt, "end_dt_excl": end_dt_excl,
+    })["machines"]
+    assert (impact["downtime_hours"], impact["schedule_overlap_hours"]) == (1.02, 0.02)
+    rows = [{"op_id": 1, "machine_id": "M1", "machine_name": "M1", "operator_id": None, "operator_name": None,
+             **_times(day + "08:00:00", day + "09:00:00.001800")}]
+    machine, = utilization_report(_utilization_facts(
+        rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "08:00", "16:00")], machines=["M1"],
+    ))["machines"]
+    assert (machine["hours"], machine["summed_load_hours"], machine["capacity_hours"]) == (1.0, 1.0, 8.0)
+
+
+def test_report_orders_machines_by_exact_microseconds_when_their_rounded_hours_tie():
+    """M2 停机 1 小时 10 秒、占用 1 小时 1.8 毫秒，舍入后都与 M1 的整 1 小时同值；按真实微秒 M2 排在 M1 前，
+    按舍入值再比编号会把 M1 排前。"""
+    day = "2026-10-17T"
+    start_dt, end_dt_excl = datetime(2026, 10, 17), datetime(2026, 10, 18)
+    impacts = downtime_report({
+        "downtime_rows": [_downtime("M1", day + "08:00:00", day + "09:00:00"),
+                          _downtime("M2", day + "08:00:00", day + "09:00:10")],
+        "schedule_rows": [], "start_dt": start_dt, "end_dt_excl": end_dt_excl,
+    })["machines"]
+    assert [(item["machine_id"], item["downtime_hours"]) for item in impacts] == [("M2", 1.0), ("M1", 1.0)]
+    rows = [{"op_id": op_id, "machine_id": machine, "machine_name": machine, "operator_id": None,
+             "operator_name": None, **_times(day + "08:00:00", end)}
+            for op_id, machine, end in ((1, "M1", day + "09:00:00"), (2, "M2", day + "09:00:00.001800"))]
+    machines = utilization_report(_utilization_facts(
+        rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "08:00", "16:00")],
+        machines=["M1", "M2"],
+    ))["machines"]
+    assert [(row["machine_id"], row["hours"]) for row in machines] == [("M2", 1.0), ("M1", 1.0)]
 
 
 def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace():
-    collector = DegradationCollector()
     start_dt = datetime(2026, 10, 17, 0, 0)
     end_dt_excl = datetime(2026, 10, 18, 0, 0)
     schedule_rows = [
@@ -200,69 +230,25 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
             **_times("2026-10-17T08:00:00", "2026-10-17T10:00:00"),
         },
     ]
-    downtime_rows = [_downtime("M 1", "2026-10-17T09:00:00", "2026-10-17T11:00:00", "设备一")]
-    groups = group_utilization_rows(schedule_rows, start_dt, end_dt_excl)
-    ids = resource_ids_from_groups(groups)
-    assert ids == {"machine": ["M 1"], "operator": ["OP 1"]}
-
-    facts = {
-        "defaults": (),
-        "global": [
-            {
-                "date": "2026-10-17",
-                "day_type": "workday",
-                "periods_json": '[{"start":"08:00","end":"16:00","day_offset":0}]',
-                "efficiency": 1.0,
-                "allow_normal": "yes",
-                "allow_urgent": "yes",
-                "remark": None,
-            }
-        ],
-        "personal": [
-            {
-                "operator_id": "OP 1",
-                "date": "2026-10-17",
-                "day_type": "workday",
-                "periods_json": '[{"start":"08:00","end":"14:00","day_offset":0}]',
-                "efficiency": 1.0,
-                "allow_normal": "yes",
-                "allow_urgent": "yes",
-                "remark": None,
-            }
-        ],
-        "profiles": [],
-        "shift_profiles": [],
-        "patterns": [],
-        "machines": [{"machine_id": "M 1", "status": "active"}],
-        "operators": [{"operator_id": "OP 1", "status": "active"}],
-        "downtimes": [],
-    }
-    calendars = _project_resources(
-        ids,
-        facts,
-        start_dt.date() - timedelta(days=1),
-        start_dt.date(),
-        start_dt,
-        end_dt_excl,
-    )
-    machines, operators = utilization_from_groups(
-        groups,
-        start_dt=start_dt,
-        end_dt_excl=end_dt_excl,
-        calendars=calendars,
-        degradation_collector=collector,
-    )
+    # 带空格的 "M 1" 与另一台 "M1" 是两台设备：停机与计划重叠都不串到对方头上。
+    downtime_rows = [_downtime("M 1", "2026-10-17T09:00:00", "2026-10-17T11:00:00", "设备一"),
+                     _downtime("M1", "2026-10-17T09:00:00", "2026-10-17T10:00:00", "设备二")]
+    report = utilization_report(_utilization_facts(
+        schedule_rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "08:00", "16:00")],
+        personal_days=[_calendar_day("2026-10-17", "08:00", "14:00", operator="OP 1")],
+        machines=["M 1"], operators=["OP 1"]))
+    machines, operators = report["machines"], report["operators"]
     assert [row["machine_id"] for row in machines] == ["M 1"]
     assert machines[0]["capacity_hours"] == 8.0
     assert [row["operator_id"] for row in operators] == ["OP 1"]
     assert operators[0]["capacity_hours"] == 6.0
 
-    impact = compute_downtime_impact(
-        downtime_rows=downtime_rows,
-        schedule_rows=schedule_rows,
-        start_dt=start_dt,
-        end_dt_excl=end_dt_excl,
-    )
+    impact = downtime_report({
+        "downtime_rows": downtime_rows,
+        "schedule_rows": schedule_rows,
+        "start_dt": start_dt,
+        "end_dt_excl": end_dt_excl,
+    })["machines"]
     assert impact == [
         {
             "machine_id": "M 1",
@@ -271,9 +257,17 @@ def test_report_preserves_raw_resource_id_without_stripping_non_empty_whitespace
             "downtime_count": 1,
             "schedule_overlap_hours": 1.0,
             "schedule_overlap_count": 1,
-        }
+        },
+        {
+            "machine_id": "M1",
+            "machine_name": "设备二",
+            "downtime_hours": 1.0,
+            "downtime_count": 1,
+            "schedule_overlap_hours": 0.0,
+            "schedule_overlap_count": 0,
+        },
     ]
-    assert collector.to_counters() == {}
+    assert report["report_degraded"] is False
 
 
 def test_resource_calendars_only_project_resources_occupying_the_report_window(schema_conn):
@@ -289,7 +283,7 @@ def test_resource_calendars_only_project_resources_occupying_the_report_window(s
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)", (operator, operator))
         seq = next(sequence)
         op_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
             "VALUES (?,'B1',?,'T1','turning','internal',0,0)", (f"OP{seq:04d}", seq)).lastrowid
         rows.append({"op_id": op_id, "machine_id": machine, "operator_id": operator,
                      "start_time": start, "end_time": end})
@@ -299,11 +293,11 @@ def test_resource_calendars_only_project_resources_occupying_the_report_window(s
     # 700 个点事件各带一台设备一个人，另加一道窗口内正时长外协工序：均在 SQL 层被排除，不读出也不投影日历。
     for index in range(700):
         row(f"M-POINT-{index}", "2026-10-17T08:00:00", "2026-10-17T08:00:00")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','Supplier 1',2)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','Supplier 1',172800000000)")
     ext_seq = next(sequence)
     ext_op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES (?,'B1',?,'T1','turning','external','S1',2)",
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES (?,'B1',?,'T1','turning','external','S1',172800000000)",
         (f"OP{ext_seq:04d}", ext_seq),
     ).lastrowid
     rows.append({"op_id": ext_op_id, "machine_id": None, "operator_id": None, "supplier_id": "S1",
@@ -315,9 +309,9 @@ def test_resource_calendars_only_project_resources_occupying_the_report_window(s
     facts = ReportEngine(conn).utilization_facts(resolution, date(2026, 10, 1), date(2026, 10, 31))
     assert len(facts["schedule_rows"]) == 1
     assert facts["schedule_rows"][0]["machine_id"] == "M1"
-    calendars = facts["calendar_facts"].project()
-    assert set(calendars) == {("machine", "M1"), ("operator", "OP1")}
-    assert all(item["state"] == "available" for item in calendars.values())
+    assert facts["resource_ids"] == {"machine": ["M1"], "operator": ["OP1"]}
+    assert [row["machine_id"] for row in facts["calendar_rows"]["machines"]] == ["M1"]
+    assert [row["operator_id"] for row in facts["calendar_rows"]["operators"]] == ["OP1"]
     report = utilization_report(facts)
     assert report["report_degraded"] is False
     assert [item["machine_id"] for item in report["machines"]] == ["M1"]
@@ -347,138 +341,30 @@ def test_catalog_search_matches_rows_only_reachable_through_zero_values():
     assert decision is not None and decision.estimated_rows == 1
 
 
-def test_global_calendar_is_built_lazily_zero_times_for_overridden_operators_and_once_when_shared(monkeypatch):
-    from core.services.capacity import plan_calendar_windows
+def test_missing_resource_records_are_never_projected_and_shared_global_days_serve_every_resource(monkeypatch):
+    start_dt, end_dt_excl = datetime(2026, 10, 17), datetime(2026, 10, 18)
+    rows = [{"op_id": index, "machine_id": machine, "machine_name": machine, "operator_id": operator,
+             "operator_name": operator, **_times("2026-10-17T08:00:00", "2026-10-17T09:00:00")}
+            for index, (machine, operator) in enumerate((("M1", "OP1"), ("M2", "OP2"), ("M-MISSING", "OP3")))]
+    report = utilization_report(_utilization_facts(
+        rows, start_dt, end_dt_excl, global_days=[_calendar_day("2026-10-17", "08:00", "16:00")],
+        personal_days=[_calendar_day(day, "08:00", "14:00", operator="OP1") for day in ("2026-10-16", "2026-10-17")],
+        machines=["M1", "M2"], operators=["OP1", "OP2", "OP3"]))
+    machines = {row["machine_id"]: row for row in report["machines"]}
+    operators = {row["operator_id"]: row for row in report["operators"]}
+    assert machines["M1"]["capacity_hours"] == machines["M2"]["capacity_hours"] == 8.0
+    assert operators["OP1"]["capacity_hours"] == 6.0
+    assert operators["OP2"]["capacity_hours"] == operators["OP3"]["capacity_hours"] == 8.0
+    assert machines["M-MISSING"]["capacity_hours"] is None and machines["M-MISSING"]["hours"] is None
+    assert machines["M-MISSING"]["availability_note"] == issue("resource_missing")["message"]
+    assert report["report_degraded"] is True
 
-    start_dt = datetime(2026, 10, 17, 0, 0)
-    end_dt_excl = datetime(2026, 10, 18, 0, 0)
-    first_day = start_dt.date() - timedelta(days=1)
-    last_day = start_dt.date()
-
-    calls = []
-    real_projection = plan_calendar_windows.policy_projection
-
-    def tracked_projection(engine, first, last, start, end, operator_id=None):
-        calls.append(operator_id)
-        return real_projection(engine, first, last, start, end, operator_id)
-
-    monkeypatch.setattr(plan_calendar_windows, "policy_projection", tracked_projection)
-
-    def personal_row(who, day_str, end_clock="14:00"):
-        return {
-            "operator_id": who,
-            "date": day_str,
-            "day_type": "workday",
-            "periods_json": f'[{{"start":"08:00","end":"{end_clock}","day_offset":0}}]',
-            "efficiency": 1.0,
-            "allow_normal": "yes",
-            "allow_urgent": "yes",
-            "remark": None,
-        }
-
-    broken_global = [
-        {
-            "date": "2026-10-17",
-            "day_type": "workday",
-            "periods_json": "broken-global-periods",
-            "efficiency": 1.0,
-            "allow_normal": "yes",
-            "allow_urgent": "yes",
-            "remark": None,
-        }
-    ]
-    overridden_facts = {
-        "defaults": (),
-        "global": broken_global,
-        "personal": [
-            personal_row("OP1", "2026-10-16"),
-            personal_row("OP1", "2026-10-17"),
-        ],
-        "profiles": [],
-        "shift_profiles": [],
-        "patterns": [],
-        "machines": [],
-        "operators": [{"operator_id": "OP1", "status": "active"}],
-        "downtimes": [],
-    }
-    projected = _project_resources(
-        {"machine": ["M-MISSING"], "operator": ["OP1"]},
-        overridden_facts,
-        first_day,
-        last_day,
-        start_dt,
-        end_dt_excl,
-    )
-    assert calls == ["OP1"]
-    assert projected["operator", "OP1"]["state"] == "available"
-    assert projected["operator", "OP1"]["available_hours"] == 6.0
-    assert projected["machine", "M-MISSING"]["issues"][0]["code"] == "resource_missing"
-
-    calls.clear()
-    valid_global = [
-        {
-            "date": "2026-10-17",
-            "day_type": "workday",
-            "periods_json": '[{"start":"08:00","end":"16:00","day_offset":0}]',
-            "efficiency": 1.0,
-            "allow_normal": "yes",
-            "allow_urgent": "yes",
-            "remark": None,
-        }
-    ]
-    shared_facts = {
-        "defaults": (),
-        "global": valid_global,
-        "personal": [
-            personal_row("OP1", "2026-10-16"),
-            personal_row("OP1", "2026-10-17"),
-        ],
-        "profiles": [],
-        "shift_profiles": [],
-        "patterns": [],
-        "machines": [
-            {"machine_id": "M1", "status": "active"},
-            {"machine_id": "M2", "status": "active"},
-        ],
-        "operators": [
-            {"operator_id": "OP1", "status": "active"},
-            {"operator_id": "OP2", "status": "active"},
-            {"operator_id": "OP3", "status": "active"},
-        ],
-        "downtimes": [],
-    }
-    shared = _project_resources(
-        {"machine": ["M1", "M2"], "operator": ["OP1", "OP2", "OP3"]},
-        shared_facts,
-        first_day,
-        last_day,
-        start_dt,
-        end_dt_excl,
-    )
-    assert calls.count(None) == 1
-    assert calls == [None, "OP1"]
-    assert shared["machine", "M1"]["available_hours"] == 8.0
-    assert shared["operator", "OP2"]["available_hours"] == 8.0
-    assert shared["operator", "OP3"]["available_hours"] == 8.0
-
-    # 全局日历损坏时，多个继承全局的人员与设备依然只构建 1 次全局投影，不二次重扫全局。
-    calls.clear()
-    broken_shared = _project_resources(
-        {"machine": ["M1"], "operator": ["OP2", "OP3"]},
-        {**shared_facts, "global": broken_global, "personal": []},
-        first_day,
-        last_day,
-        start_dt,
-        end_dt_excl,
-    )
-    assert calls == [None]
-    assert broken_shared["machine", "M1"]["state"] == "unavailable"
-    assert broken_shared["operator", "OP2"]["state"] == "unavailable"
-    assert broken_shared["operator", "OP2"]["basis"] == "personal_or_operator_shift_calendar"
-
-    # ArchivedCalendar._resource_day 同样在计算 _policy_day 前通过 resource_record_unavailable 短路缺失的资源。
+    # 只有缺记录的资源时不调内核；归档日历同样不为身份或记录缺失的资源发查询。
     from core.services.workbench.facts.archived_calendar import ArchivedCalendar
 
+    monkeypatch.setattr(ProjectFrame, "run", lambda _frame: pytest.fail("缺记录的资源不该调内核"))
+    missing_only = utilization_report(_utilization_facts(rows[2:], start_dt, end_dt_excl))
+    assert [row["capacity_hours"] for row in missing_only["machines"] + missing_only["operators"]] == [None, None]
     m_missing_ref, o_missing_ref = "a" * 48, "b" * 48
     saved_tables = {
         "SchemaVersion": [{"id": 1, "version": 45}],
@@ -488,7 +374,7 @@ def test_global_calendar_is_built_lazily_zero_times_for_overridden_operators_and
         ],
         "Machines": [],
         "Operators": [],
-        "WorkCalendar": broken_global,
+        "WorkCalendar": [_calendar_day("2026-10-17", "08:00", "16:00")],
         "OperatorCalendar": [],
         "MachineDowntimes": [],
         "WorkbenchOperatorProfiles": [],
@@ -496,17 +382,8 @@ def test_global_calendar_is_built_lazily_zero_times_for_overridden_operators_and
         "WorkbenchShiftPatternDays": [],
         "WorkbenchCalendarDefaults": [],
     }
-    calls.clear()
-    archived_results = dict(
-        ArchivedCalendar(saved_tables).iter_resources(
-            [
-                {"kind": "machine", "ref": m_missing_ref, "saved_id": "M-GONE"},
-                {"kind": "operator", "ref": o_missing_ref, "saved_id": "OP-GONE"},
-            ],
-            datetime(2026, 10, 17),
-            datetime(2026, 10, 18),
-        )
-    )
-    assert calls == []
-    assert archived_results[m_missing_ref]["issues"][0]["code"] == "resource_missing"
-    assert archived_results[o_missing_ref]["issues"][0]["code"] == "resource_missing"
+    archived = ArchivedCalendar(saved_tables).project(
+        [{"kind": "machine", "ref": m_missing_ref, "saved_id": "M-GONE"},
+         {"kind": "operator", "ref": o_missing_ref, "saved_id": "OP-GONE"}],
+        datetime(2026, 10, 17), datetime(2026, 10, 18))
+    assert [calendar["issues"][0]["code"] for _resource, calendar in archived.resources] == ["resource_missing"] * 2

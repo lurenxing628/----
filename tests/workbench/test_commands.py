@@ -141,56 +141,216 @@ def test_guard_storage_failure_stays_a_rejection(schema_conn):
     assert WorkbenchCommandService(schema_conn).repo.get(KEY) is None
 
 
-def test_prefetched_command_rejection_rolls_back_and_retries_on_facts_changed(schema_conn):
+def _file_db(tmp_path, name):
+    """生产同款 DELETE 回滚日志文件库上的两条独立连接：A 跑命令，B 当并发写者（短锁等待，等不到锁就报错）。"""
+    import logging
+
+    from core.infrastructure.database import ensure_schema
+    from tests._support.sqlite_connection import open_test_connection
+
+    db_path = tmp_path / name
+    ensure_schema(str(db_path), logging.getLogger("test_commands"))
+    conn_a, conn_b = open_test_connection(db_path), open_test_connection(db_path, timeout=0.2)
+    conn_b.execute("PRAGMA busy_timeout=200")
+    assert conn_a.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    return conn_a, conn_b
+
+
+def _commit_material(conn, material_id):
+    conn.execute("BEGIN IMMEDIATE")
+    conn.execute("INSERT INTO Materials(material_id, name, unit) VALUES (?, ?, '件')", (material_id, material_id))
+    conn.commit()
+
+
+def _prefetch_with_phase2(conn, phase2):
+    """命令的第一、二阶段：短读事务里取写标记后关闭读事务，再在零事务下跑 ``phase2()``。"""
     from core.services.workbench.command_prefetch import write_stamp
 
+    def prefetch(ticket):
+        with TransactionManager(conn).transaction():
+            conn.execute("SELECT COUNT(*) FROM OpTypes").fetchone()
+            stamp = write_stamp(conn)
+        return phase2(ticket), stamp
+
+    return prefetch
+
+
+def test_prefetched_mutate_storage_error_is_reported_without_receipt(schema_conn):
+    """``mutate`` 在写任何业务行之前抛存储错误（``OSError``）：命令按 storage_failure 拒绝、不留回执、写事务已收尾。"""
     service = WorkbenchCommandService(schema_conn)
-    intent = {"request_key": KEY, "action": "op_type.create", "context_ref": "op_type.collection",
-              "normalized_input": INPUT}
 
     def unsaved(_facts):
         raise OSError("fixture storage failure under the write lock")
 
     with pytest.raises(WorkbenchCommandRejected) as rejected:
         service.execute_prefetched(
-            **intent,
+            request_key=KEY, action="op_type.create", context_ref="op_type.collection", normalized_input=INPUT,
             admit_ticket=lambda: "ticket",
-            prefetch=lambda _ticket: ("facts", None),
-            guard=lambda prefetched, _ticket: prefetched.value,
+            prefetch=_prefetch_with_phase2(schema_conn, lambda _ticket: "facts"),
+            confirm_in_lock=lambda _ticket, _changed: None,
             mutate=unsaved,
         )
     assert rejected.value.code == "storage_failure"
     assert service.repo.get(KEY) is None
+    assert not schema_conn.in_transaction
 
-    attempts, prefetch_count = [], [0]
 
-    def prefetch(_ticket):
-        prefetch_count[0] += 1
-        with TransactionManager(schema_conn).transaction():
-            stamp = write_stamp(schema_conn)
-        attempts.append(("prefetch", prefetch_count[0]))
-        # 真实写入推进 total_changes，使锁内 write_stamp 与锁外不一致，驱动 Prefetched.current() 真实两轮路径。
-        with TransactionManager(schema_conn).transaction():
-            schema_conn.execute(
-                "INSERT INTO Materials(material_id, name, unit) VALUES (?, ?, '件')",
-                (f"PREFETCH-M-{prefetch_count[0]}", f"并发写入{prefetch_count[0]}"),
+def test_prefetched_phase2_holds_no_lock_and_drift_is_retried_once_then_stale(tmp_path):
+    """第二阶段零事务：DELETE 模式下另一连接此时能立刻提交；从第一阶段读事务关闭到写锁里核票，连接 A 在开写事务的
+    BEGIN IMMEDIATE 之外零 SQL。变一轮锁外重取后提交，连变两轮 409 且零脏写。"""
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+
+    conn_a, conn_b = _file_db(tmp_path, "prefetch-drift.sqlite")
+    try:
+        windows, phases, locks = [], [], []
+
+        def phase2_writes_concurrently(drift_rounds):
+            def phase2(ticket):
+                round_no = len(phases) + 1
+                window = []
+                windows.append(window)
+                conn_a.set_trace_callback(lambda sql: window.append((conn_a.in_transaction, sql)))
+                assert has_active_transaction_on_current_thread() is False and not conn_a.in_transaction
+                if round_no <= drift_rounds:
+                    _commit_material(conn_b, f"DRIFT-{drift_rounds}-{round_no}")
+                phases.append((ticket, round_no))
+                return f"prepared-{round_no}"
+            return phase2
+
+        def confirm_in_lock(ticket, facts_changed):
+            assert conn_a.in_transaction
+            conn_a.set_trace_callback(None)
+            locks.append((ticket, facts_changed))
+
+        def outside_transactions():
+            """每一轮从第二阶段开始到写锁里核票，连接 A 在事务之外发出的 SQL。"""
+            return [[sql for in_transaction, sql in window if not in_transaction] for window in windows]
+
+        prepared_seen = []
+
+        def mutate(prepared):
+            prepared_seen.append(prepared)
+            return create(conn_a)(prepared)
+
+        committed = WorkbenchCommandService(conn_a).execute_prefetched(
+            request_key=KEY, action="op_type.create", context_ref="op_type.collection", normalized_input=INPUT,
+            admit_ticket=lambda: "ticket",
+            prefetch=_prefetch_with_phase2(conn_a, phase2_writes_concurrently(1)),
+            confirm_in_lock=confirm_in_lock, mutate=mutate,
+        )
+        assert committed["ok"] and not committed["replayed"]
+        assert outside_transactions() == [["BEGIN IMMEDIATE"]] * 2
+        assert phases == [("ticket", 1), ("ticket", 2)]
+        assert locks == [("ticket", True), ("ticket", False)]
+        assert prepared_seen == ["prepared-2"]
+
+        windows.clear()
+        phases.clear()
+        locks.clear()
+        with pytest.raises(WorkbenchCommandRejected) as stale:
+            WorkbenchCommandService(conn_a).execute_prefetched(
+                request_key="request-test-000000002", action="op_type.create", context_ref="op_type.collection",
+                normalized_input={**INPUT, "code": "MILL"},
+                admit_ticket=lambda: "ticket",
+                prefetch=_prefetch_with_phase2(conn_a, phase2_writes_concurrently(2)),
+                confirm_in_lock=confirm_in_lock,
+                mutate=lambda _prepared: pytest.fail("facts changed twice must not write"),
             )
-        return f"facts-{prefetch_count[0]}", stamp
+        assert stale.value.code == "snapshot_stale"
+        assert outside_transactions() == [["BEGIN IMMEDIATE"]] * 2
+        assert locks == [("ticket", True), ("ticket", True)]
+        assert WorkbenchCommandService(conn_a).repo.get("request-test-000000002") is None
+        assert conn_a.execute("SELECT COUNT(*) FROM OpTypes").fetchone()[0] == 1
+        assert conn_a.execute("SELECT COUNT(*) FROM Materials WHERE material_id LIKE 'DRIFT-%'").fetchone()[0] == 3
+        assert not conn_a.in_transaction
+    finally:
+        conn_a.close()
+        conn_b.close()
 
-    def guard(prefetched, _ticket):
-        attempts.append(("guard", prefetched.final))
-        return prefetched.current(lambda: attempts.append("recompute") or "recomputed")
 
-    committed = service.execute_prefetched(
-        **intent, admit_ticket=lambda: "ticket", prefetch=prefetch, guard=guard, mutate=create(schema_conn)
-    )
-    assert committed["ok"] and attempts == [
-        ("prefetch", 1),
-        ("guard", False),
-        ("prefetch", 2),
-        ("guard", True),
-        "recompute",
-    ]
+def test_read_at_stamp_drift_settles_under_the_lock_replay_first_then_stale(tmp_path):
+    """第二轮第二阶段的同戳补读撞上并发提交：先在写锁里核回执（同键已成即 200 重放），没有回执才 409 snapshot_stale。"""
+    from core.services.workbench.command_prefetch import FactsChanged, read_at_stamp, write_stamp
+
+    conn_a, conn_b = _file_db(tmp_path, "read-at-stamp.sqlite")
+    try:
+        def prefetch_reading_after(on_drift):
+            def prefetch(_ticket):
+                with TransactionManager(conn_a).transaction():
+                    stamp = write_stamp(conn_a)
+                on_drift()
+                return read_at_stamp(conn_a, stamp, lambda: conn_a.execute("SELECT COUNT(*) FROM Materials").fetchone()[0]), stamp
+            return prefetch
+
+        # 同键已由另一连接提交：补读漂移后写锁里命中回执，200 重放。
+        winner = WorkbenchCommandService(conn_b)
+        drifts = []
+
+        def same_key_commits():
+            drifts.append("same-key")
+            if len(drifts) == 2:
+                winner.execute(request_key=KEY, action="op_type.create", context_ref="op_type.collection",
+                               normalized_input=INPUT, admit_ticket=lambda: None, guard=lambda _ticket: None,
+                               mutate=create(conn_b))
+            else:
+                _commit_material(conn_b, "DRIFT-SAME-1")
+
+        replayed = WorkbenchCommandService(conn_a).execute_prefetched(
+            request_key=KEY, action="op_type.create", context_ref="op_type.collection", normalized_input=INPUT,
+            admit_ticket=lambda: "ticket", prefetch=prefetch_reading_after(same_key_commits),
+            confirm_in_lock=lambda _ticket, changed: None,
+            mutate=lambda _prepared: pytest.fail("a replayed key must not write"),
+        )
+        assert drifts == ["same-key", "same-key"]
+        assert replayed["replayed"] is True and replayed["data"]["name"] == INPUT["name"]
+
+        plain_drifts = []
+
+        def unrelated_commit():
+            plain_drifts.append(True)
+            _commit_material(conn_b, f"DRIFT-PLAIN-{len(plain_drifts)}")
+
+        with pytest.raises(FactsChanged):
+            WorkbenchCommandService(conn_a).execute_prefetched(
+                request_key="request-test-000000004", action="op_type.create", context_ref="op_type.collection",
+                normalized_input=INPUT, admit_ticket=lambda: "ticket", prefetch=prefetch_reading_after(unrelated_commit),
+                confirm_in_lock=lambda _ticket, changed: None, mutate=lambda _prepared: pytest.fail("must not write"),
+            )
+        assert len(plain_drifts) == 2
+        assert WorkbenchCommandService(conn_a).repo.get("request-test-000000004") is None
+        assert not conn_a.in_transaction
+    finally:
+        conn_a.close()
+        conn_b.close()
+
+
+@pytest.mark.parametrize("drifts", [1, 2])
+def test_read_only_entry_reruns_once_on_stamp_drift_then_reports_stale(tmp_path, drifts):
+    """只读入口的同戳补读撞上并发提交：整轮重跑一次读到新事实；连续两轮都撞上就 409 snapshot_stale。"""
+    from core.services.workbench.command_prefetch import FactsChanged, read_at_stamp, run_with_stamp_retry, write_stamp
+
+    conn_a, conn_b = _file_db(tmp_path, "read-retry.sqlite")
+    rounds = []
+    try:
+        def read_page():
+            with TransactionManager(conn_a).transaction():
+                seen = conn_a.execute("SELECT COUNT(*) FROM Materials").fetchone()[0]
+                stamp = write_stamp(conn_a)
+            if len(rounds) < drifts:
+                _commit_material(conn_b, f"READ-DRIFT-{len(rounds)}")
+            rounds.append(seen)
+            return seen, read_at_stamp(conn_a, stamp, lambda: conn_a.execute("SELECT COUNT(*) FROM Materials").fetchone()[0])
+
+        if drifts == 1:
+            assert run_with_stamp_retry(read_page) == (1, 1)
+        else:
+            with pytest.raises(FactsChanged):
+                run_with_stamp_retry(read_page)
+        assert rounds == [0, 1]
+        assert not conn_a.in_transaction
+    finally:
+        conn_a.close()
+        conn_b.close()
 
 
 def test_execute_prefetched_replays_when_concurrent_commit_causes_prefetch_rejection(schema_conn):
@@ -215,7 +375,7 @@ def test_execute_prefetched_replays_when_concurrent_commit_causes_prefetch_rejec
         **intent,
         admit_ticket=lambda: "ticket",
         prefetch=racing_prefetch,
-        guard=lambda _prefetched, _ticket: pytest.fail("guard must not run when concurrent receipt already committed"),
+        confirm_in_lock=lambda _ticket, _changed: pytest.fail("confirm must not run when concurrent receipt already committed"),
         mutate=lambda _checked: pytest.fail("mutate must not run when concurrent receipt already committed"),
     )
     assert len(committed) == 1
@@ -227,7 +387,7 @@ def test_execute_prefetched_replays_when_concurrent_commit_causes_prefetch_rejec
             **{**intent, "normalized_input": {**INPUT, "name": "Different"}},
             admit_ticket=lambda: "ticket",
             prefetch=lambda _ticket: (_ for _ in ()).throw(WorkbenchCommandRejected("stale_write", "过期")),
-            guard=lambda _prefetched, _ticket: None,
+            confirm_in_lock=lambda _ticket, _changed: None,
             mutate=create(schema_conn),
         )
     assert conflict.value.code == "request_key_conflict"
@@ -241,7 +401,7 @@ def test_execute_prefetched_replays_when_concurrent_commit_causes_prefetch_rejec
             normalized_input=INPUT,
             admit_ticket=lambda: "ticket",
             prefetch=lambda _ticket: (_ for _ in ()).throw(WorkbenchCommandRejected("input_already_used", "已使用")),
-            guard=lambda _prefetched, _ticket: None,
+            confirm_in_lock=lambda _ticket, _changed: None,
             mutate=create(schema_conn),
         )
     assert plain.value.code == "input_already_used"
@@ -299,7 +459,7 @@ def test_execute_prefetched_waits_for_inflight_begin_immediate_commit_and_replay
                     normalized_input=INPUT,
                     admit_ticket=lambda: "ticket",
                     prefetch=expired_prefetch,
-                    guard=lambda _prefetched, _ticket: pytest.fail("在途同键提交后不应再走 guard"),
+                    confirm_in_lock=lambda _ticket, _changed: pytest.fail("在途同键提交后不应再核票"),
                     mutate=lambda _checked: pytest.fail("在途同键提交后不应再走 mutate"),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -569,25 +729,15 @@ def test_execute_prepared_requires_admitted_ticket_and_delivers_it_to_guard(sche
     )
     assert isinstance(admitted, AdmittedTicket)
     seen_tickets = []
-    receipt_queries = []
-    schema_conn.set_trace_callback(
-        lambda sql: receipt_queries.append(sql)
-        if sql.lstrip().upper().startswith("SELECT") and "WorkbenchCommandReceipts" in sql
-        else None
+    result = service.execute_prepared(
+        request_key="prepared-ticket-0001",
+        intent=intent,
+        admitted_ticket=admitted,
+        guard=lambda ticket: seen_tickets.append(ticket),
+        mutate=create(schema_conn),
     )
-    try:
-        result = service.execute_prepared(
-            request_key="prepared-ticket-0001",
-            intent=intent,
-            admitted_ticket=admitted,
-            guard=lambda ticket: seen_tickets.append(ticket),
-            mutate=create(schema_conn),
-        )
-    finally:
-        schema_conn.set_trace_callback(None)
     assert result["ok"] is True and result["replayed"] is False
     assert seen_tickets == [("typed-ticket", 42)]
-    assert len(receipt_queries) == 1
 
     monkeypatch.setattr(
         service.repo,

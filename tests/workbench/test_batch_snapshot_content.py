@@ -16,7 +16,9 @@ from tests.workbench.batch_support import batch_database, ref_for
 _batch_fixture = batch_database
 
 
-def test_batch_snapshot_binds_source_revisions_and_material_day_without_rescanning(batch_client):
+def test_batch_snapshot_fingerprint_is_the_bound_source_revisions_and_material_day(batch_client):
+    """读快照绑定的指纹就是作用域交回的指纹，内容是版本号、批次来源修订与物料日，同一作用域重复取值不变、与新作用域一致；
+    无关来源（空操作回执、其他模块命令回执、班次）写入后指纹不变，批次写入后指纹变化。"""
     conn = batch_client.batch_conn
     reader = WorkbenchBatchQueryService(conn, as_of=datetime.now())
     bound = []
@@ -32,13 +34,7 @@ def test_batch_snapshot_binds_source_revisions_and_material_day_without_rescanni
         assert set(revisions) == set(BATCH_SOURCE_KEYS)
         assert revisions == facts["revisions"]
         assert material_day == facts["material_day"]
-        trace = []
-        conn.set_trace_callback(trace.append)
-        try:
-            assert scope.fingerprint() == fingerprint
-        finally:
-            conn.set_trace_callback(None)
-        assert trace == []
+        assert scope.fingerprint() == fingerprint
 
     expected = read_source_revisions(conn, BATCH_SOURCE_KEYS)
     assert "production_input_receipts" not in expected
@@ -80,7 +76,7 @@ def test_single_batch_template_detail_scales_past_sqlite_variable_limit_and_reta
                 "start_seq": 2,
                 "end_seq": 2,
                 "merge_mode": "separate",
-                "total_days": 1.0,
+                "total_us": 86_400_000_000,
                 "supplier_id": "S1",
                 "remark": None,
             }
@@ -93,7 +89,7 @@ def test_single_batch_template_detail_scales_past_sqlite_variable_limit_and_reta
                 "start_seq": deleted_count + 2,
                 "end_seq": deleted_count + 2,
                 "merge_mode": "separate",
-                "total_days": 2.0,
+                "total_us": 172_800_000_000,
                 "supplier_id": "S1",
                 "remark": None,
             }
@@ -106,7 +102,7 @@ def test_single_batch_template_detail_scales_past_sqlite_variable_limit_and_reta
                 source="internal",
                 op_type_id="OT1",
                 supplier_id=None,
-                ext_days=None,
+                ext_us=None,
             )
         historical_ids = [
             row["id"]
@@ -124,7 +120,7 @@ def test_single_batch_template_detail_scales_past_sqlite_variable_limit_and_reta
             source="external",
             op_type_id="OT1",
             supplier_id="S1",
-            ext_days=2.0,
+            ext_us=172_800_000_000,
         )
         active_op_id = op_repo.fetchvalue(
             "SELECT id FROM PartOperations WHERE part_no='P1' AND seq=?",

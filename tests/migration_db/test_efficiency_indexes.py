@@ -16,6 +16,7 @@ from core.infrastructure.schema_structure import SchemaStructure
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandOutcome
 from core.models.workbench_run_history import RunHistoryScope
+from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.production_capture import (
     ProductionFactsCapture,
     resolve_active_scope,
@@ -168,7 +169,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     capture.bind_scope(resolve_active_scope(conn))
     revisions_record = capture.revisions_record()
     revisions_text = content_text(revisions_record)
-    scoped_archive = capture.scoped_archive((), baseline_version=None, busy_operation_refs=())
+    scoped_archive = capture.scoped_archive(capture.prepare_scoped_archive((), baseline_version=None, busy_operations={}))
     scoped_text = content_text(scoped_archive)
     ref = _run(
         conn,
@@ -248,7 +249,7 @@ def test_declared_efficiency_indexes_contract_and_archive_projection(indexed_db)
     fresh = ProductionFactsCapture(conn)
     stored_scoped = json.loads(scoped_text)
     validate_production_archive(stored_scoped)
-    assert fresh.matches_admitted(stored_scoped)
+    assert fresh.matches_admitted(ArchivedFactsCapture(stored_scoped))
     assert fresh.matches_recorded(revisions_record)
     # 写入运行账簿与历史目录后生产事实逐字不变：运行与历史目录本身不是生产事实。
     assert production_facts(conn) == before
@@ -261,10 +262,10 @@ def test_scoped_process_operations_use_ext_group_index(indexed_db):
         INSERT INTO Parts(part_no, part_name, hours_confirmed_at, source_confirmed_at, route_confirmed_at) VALUES
             ('P1', 'Part 1', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z'),
             ('OTHER', 'Other', NULL, NULL, NULL);
-        INSERT INTO Suppliers(supplier_id, name, default_days) VALUES ('S1', 'Supplier 1', 2);
-        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) VALUES
-            ('G1', 'P1', 2, 3, 'merged', 2, 'S1'),
-            ('G2', 'OTHER', 2, 2, 'merged', 3, 'S1');
+        INSERT INTO Suppliers(supplier_id, name, default_ext_us) VALUES ('S1', 'Supplier 1', 172800000000);
+        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) VALUES
+            ('G1', 'P1', 2, 3, 'merged', 172800000000, 'S1'),
+            ('G2', 'OTHER', 2, 2, 'merged', 259200000000, 'S1');
         INSERT INTO PartOperations(part_no, seq, op_type_name, source, ext_group_id, status, source_confirmed_at, hours_confirmed_at) VALUES
             ('P1', 1, 'Turning', 'internal', NULL, 'active', '2026-10-01T00:00:00.000000Z', '2026-10-01T00:00:00.000000Z'),
             ('P1', 2, 'HeatTreat', 'external', 'G1', 'deleted', NULL, NULL),

@@ -119,11 +119,7 @@
           "strategy": "greedy",
           "repair_decision": null
         },
-        "first_found_elapsed_ms": 12,
-        "search_evidence_ref": {
-          "run_ref": "85c1b9b12f46a4ca6fa0cb88d6ffab94b858cab54f338ddb",
-          "source_event_id": null
-        }
+        "first_found_seq": 1
       },
       "candidate_span": {
         "end": "2026-10-16T14:15:00",
@@ -675,11 +671,7 @@
             "strategy": "greedy",
             "repair_decision": null
           },
-          "first_found_elapsed_ms": 12,
-          "search_evidence_ref": {
-            "run_ref": "85c1b9b12f46a4ca6fa0cb88d6ffab94b858cab54f338ddb",
-            "source_event_id": null
-          },
+          "first_found_seq": 1,
           "primary_objective": "min_overdue",
           "target_objectives": [
             "min_overdue",

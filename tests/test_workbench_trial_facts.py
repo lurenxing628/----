@@ -5,6 +5,7 @@ from datetime import datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.resource.calendars import WorkbenchCalendarService
 from tests.workbench.plan_catalog_support import insert_schedule_rows
@@ -25,7 +26,7 @@ def _task(data, row_ref):
 def test_point_event_keeps_point_contract_across_public_create_and_edit(trial_case):
     """真零工时点事件经公开创建、读取、班内移动始终保持点事件；缺资源或班外移动由公开编辑入口拒绝。"""
     case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point = case.operation(seq=2, setup_us=0, unit_us=0)
     intent = official(case)
     insert_schedule_rows(
         case.conn,
@@ -90,7 +91,7 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
     """正定额工序起止相同（零时长实绩锚）绝不标成点事件；正定额工时与安排时长不符时公开核对报 calendar_duration_conflict。"""
     case = trial_case
     case.batch("B2")
-    b2_op = case.operation("B2", seq=1, setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", seq=1, setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     # v1 起点 09-10 含 B1（正常正时长）与 B2（正定额）；B2 在 09-09 以零时长报齐结案成为零时长实绩锚。
     case.plan(1, [case.op_id], start="2026-09-10T08:00:00", end="2026-09-10T11:00:00")
@@ -136,8 +137,9 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
         },
         now=now,
     )
+    changes, _stamp = calendar_service.prepare_range_confirm(cal_preview)
     with TransactionManager(case.conn).transaction(begin_immediate=True):
-        calendar_service.confirm(cal_preview)
+        calendar_service.write_range(changes)
 
     draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="trial-positive-conflict-0001")
     reread = read_draft(case.conn, draft["draft_ref"])
@@ -173,7 +175,7 @@ def test_positive_work_zero_span_never_becomes_point_event_and_duration_mismatch
 def test_official_point_event_preserves_original_point_dto_and_t1_remaining_quantity(trial_case):
     """M3-4.2 & M3-4.4：正式计划原零工时点事件在报工转为正时长实绩锚后，task['original'] 保持完整点事件三键且不覆盖 T1 remaining_quantity。"""
     case = trial_case
-    point = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point = case.operation(seq=2, setup_us=0, unit_us=0)
     intent = official(case)
     insert_schedule_rows(
         case.conn,
@@ -224,11 +226,11 @@ def test_closed_out_anchor_reuses_projection_bounds_and_report_timeline_resource
     case = trial_case
     ext_op = external_operation(case)
     case.batch("B_INT")
-    int_op = case.operation("B_INT", seq=1, setup_hours=0, unit_hours=1)
+    int_op = case.operation("B_INT", seq=1, setup_us=0, unit_us=HOUR_US)
     case.batch("B_PT")
-    pt_op = case.operation("B_PT", seq=1, setup_hours=0, unit_hours=0)
+    pt_op = case.operation("B_PT", seq=1, setup_us=0, unit_us=0)
     case.batch("B_OPEN")
-    open_op = case.operation("B_OPEN", seq=1, setup_hours=0, unit_hours=1)
+    open_op = case.operation("B_OPEN", seq=1, setup_us=0, unit_us=HOUR_US)
     case.plan(1, [open_op], start="2026-09-10T08:00:00", end="2026-09-10T11:00:00")
     insert_schedule_rows(
         case.conn,

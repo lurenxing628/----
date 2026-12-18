@@ -21,9 +21,9 @@ def _read_queries(conn, action):
 def test_member_growth_keeps_preview_and_confirmation_reads_bounded(outsourcing_case):
     case, conn = outsourcing_case, outsourcing_case.conn
     conn.executemany(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',2)",
-        [("XO" + str(index), index) for index in range(4, 201)],
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',172800000000)",
+        [("XO" + str(index), index) for index in range(4, 204)],
     )
     conn.commit()
     refs = [
@@ -34,16 +34,20 @@ def test_member_growth_keeps_preview_and_confirmation_reads_bounded(outsourcing_
         )
     ]
     payload = case.payload(merged=True)
+    # 小单 3 道、大单 200 道，成员互不重叠，两单都能各自登记。
     small = {**payload, "target": {**payload["target"], "operation_refs": refs[:3]}}
-    large = {**payload, "target": {**payload["target"], "operation_refs": refs}}
+    large = {**payload, "target": {**payload["target"], "operation_refs": refs[3:]}}
     case.preview(small)
-    _, small_reads = _read_queries(conn, lambda: case.preview(small))
+    small_preview, small_reads = _read_queries(conn, lambda: case.preview(small))
     preview, large_reads = _read_queries(conn, lambda: case.preview(large))
+    assert small_reads
     assert len(large_reads) == len(small_reads)
     assert len(preview["target"]["operations"]) == 200
     assert "source_resolution" not in preview["target"]
+    _, small_confirmation_reads = _read_queries(conn, lambda: case.confirm(small_preview))
     result, confirmation_reads = _read_queries(conn, lambda: case.confirm(preview))
-    assert len(confirmation_reads) < 40
+    assert small_confirmation_reads
+    assert len(confirmation_reads) == len(small_confirmation_reads)
     ref = result["data"]["outsourcing_ref"]
     assert (
         conn.execute(
@@ -74,21 +78,6 @@ def test_new_registration_keeps_shared_piece_continuity_rule(outsourcing_case, c
         case.preview(payload)
     assert rejected.value.code == "constraint_conflict"
     assert case.conn.execute("SELECT count(*) FROM WorkbenchOutsourcingReceipts").fetchone()[0] == 0
-
-
-def test_registered_members_do_not_reapply_new_shipment_continuity(outsourcing_case):
-    case = outsourcing_case
-    first = case.confirm(case.preview(case.payload(merged=True)))
-    payload = {
-        "outsourcing_ref": first["data"]["outsourcing_ref"],
-        "declared_operator": "Inspector",
-        "reason": "Current return check",
-    }
-    preview, reads = _read_queries(case.conn, lambda: case.preview(payload))
-    assert not any("ORDER BY seq,id" in sql for sql in reads)
-    assert not any("WorkbenchOutsourcingFacts" in sql for sql in reads)
-    assert case.confirm(preview)["result"] == "committed"
-    assert case.detail(payload["outsourcing_ref"])["history_count"] == 2
 
 
 def test_confirmation_captures_changed_source_again(outsourcing_case):

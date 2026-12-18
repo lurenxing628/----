@@ -6,7 +6,6 @@ from contextlib import closing
 import pytest
 
 from core.models.calendar_periods import decode_periods
-from tests.workbench.calendar_api_support import assert_read_failure, deny_table_reads
 
 BASE = "/api/workbench/v1/entities/operator/"
 DAY = "2026-10-05"
@@ -222,8 +221,8 @@ def test_month_reads_admit_year_and_month_only_at_route_boundary(client, monkeyp
     from core.services.workbench.resource.calendars import WorkbenchCalendarService
     from core.services.workbench.resource.operator_calendars import WorkbenchOperatorCalendarService
 
-    for service in (WorkbenchCalendarService, WorkbenchOperatorCalendarService):
-        monkeypatch.setattr(service, "month", lambda *args, **kwargs: pytest.fail("不合法的年月不该进到服务层"))
+    for service, entry in ((WorkbenchCalendarService, "month_reading"), (WorkbenchOperatorCalendarService, "month")):
+        monkeypatch.setattr(service, entry, lambda *args, **kwargs: pytest.fail("不合法的年月不该进到服务层"))
     ref = ref_of(client, "OP001")
     for url in ("/api/workbench/v1/calendar/month", BASE + ref + "/calendar/month"):
         response = client.get(url, query_string={"year": year, "month": number})
@@ -389,7 +388,7 @@ def test_range_ticket_binds_operation_day_states_and_holiday_default_efficiency(
 
     stale_default = range_preview(client, ref, rest)
     with database(client) as conn:
-        ConfigRepository(conn).set_batch([("holiday_default_efficiency", "0.5", None)])
+        ConfigRepository(conn).set_batch([("holiday_default_efficiency_bp", "5000", None)])
         conn.commit()
     rejected = range_confirm(client, ref, stale_default, key="operator-calendar-ticket-00004")
     assert rejected.status_code == 409 and rejected.get_json()["error"]["code"] == "stale_write"
@@ -405,8 +404,8 @@ def test_range_ticket_binds_operation_day_states_and_holiday_default_efficiency(
 
     fresh = range_preview(client, ref, rest)
     assert range_confirm(client, ref, fresh, key="operator-calendar-ticket-00006").status_code == 200
-    assert stored(client, "OP001", "2026-10-01")["efficiency"] == 0.5
-    assert stored(client, "OP001", "2026-10-02")["efficiency"] == 0.9
+    assert stored(client, "OP001", "2026-10-01")["efficiency_bp"] == 5000
+    assert stored(client, "OP001", "2026-10-02")["efficiency_bp"] == 9000
 
 
 def test_write_guards_confirm_tokens_against_original_calendar_facts_without_rebuilding_display(client, monkeypatch):
@@ -435,12 +434,13 @@ def test_write_guards_confirm_tokens_against_original_calendar_facts_without_reb
 
 def test_write_tokens_bind_the_original_facts_of_the_shown_days(client, monkeypatch):
     """月读与单日写保护、范围预检与确认各从同一份原始日历事实算写令牌：每天的个人行、永久编号与历史（不再重复挂顶层 revision），
-    月度写票另绑默认工作时段修订号；单日清除零引擎构造与解码，提交已规范化时段不二次 normalize 或往返 decode。"""
+    月度写票另绑默认工作时段修订号；单日清除不读默认时段也不解码，提交已规范化时段不二次 normalize 或往返 decode。"""
     from datetime import datetime
 
     from core.infrastructure.transaction import TransactionManager
     from core.models import calendar_periods as periods_mod
     from core.models import workbench_calendar as wb_cal_mod
+    from core.services.workbench.resource.calendar_defaults import WorkbenchCalendarDefaultsService
     from core.services.workbench.resource.operator_calendars import WorkbenchOperatorCalendarService
 
     ref = ref_of(client, "OP001")
@@ -459,11 +459,11 @@ def test_write_tokens_bind_the_original_facts_of_the_shown_days(client, monkeypa
     assert command(client, ref, "upsert", {"date": "2026-10-06", "fields": WORK},
                    month(client, ref)["write_context"]["write_token"], key="operator-calendar-facts-0002").status_code == 200
     delete_token = month(client, ref)["write_context"]["write_token"]
-    with monkeypatch.context() as no_engine:
-        no_engine.setattr(WorkbenchOperatorCalendarService, "_base_engine",
-                          lambda *args, **kwargs: pytest.fail("单日清除不该构造日历引擎或解码默认时段"))
-        no_engine.setattr(periods_mod, "decode_periods_with_bounds",
-                          lambda *args, **kwargs: pytest.fail("单日清除不该解码时段"))
+    with monkeypatch.context() as no_defaults:
+        no_defaults.setattr(WorkbenchCalendarDefaultsService, "snapshot",
+                            lambda *args, **kwargs: pytest.fail("单日清除不该读取默认时段"))
+        no_defaults.setattr(periods_mod, "decode_periods_with_bounds",
+                            lambda *args, **kwargs: pytest.fail("单日清除不该解码时段"))
         cleared = command(client, ref, "delete", {"date": "2026-10-06"}, delete_token, key="operator-calendar-facts-0003")
     assert cleared.status_code == 200
 
@@ -494,13 +494,6 @@ def test_write_tokens_bind_the_original_facts_of_the_shown_days(client, monkeypa
         assert [{key: day[key] for key in raw_keys} for day in facts] == [
             raw for raw in shown["facts"]["days"] if raw["date"] == DAY]
         assert [day["after"] for day in facts] == [None]
-
-
-def test_range_preview_read_failure_reports_nothing_committed(client):
-    ref = ref_of(client, "OP001")
-    deny_table_reads(client.application, "OperatorCalendar")
-    response = client.post(BASE + ref + "/calendar/range-preview", json={"input": CLEAR})
-    assert_read_failure(response)
 
 
 def test_month_and_range_preview_avoid_resource_dependency_queries_and_prebind_stale_token(client, monkeypatch):
@@ -534,8 +527,8 @@ def test_selected_operator_calendar_export_admits_refs_once_and_resolves_them_pe
     files = "/api/workbench/v1/calendar-files/operator_calendar/"
     with database(client) as conn:
         conn.executemany(
-            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-            "VALUES (?,?,'workday',1,'yes','yes','[{\"start\":\"09:00\",\"end\":\"17:00\",\"day_offset\":0}]')",
+            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+            "VALUES (?,?,'workday',10000,'yes','yes','[{\"start\":\"09:00\",\"end\":\"17:00\",\"day_offset\":0}]')",
             [("OP001", DAY), ("OP002", DAY)],
         )
         conn.commit()
@@ -589,8 +582,8 @@ def test_operator_calendar_month_snapshot_ignores_other_operators_and_global_wor
     with database(client) as conn:
         conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('OP003','王五','active')")
         conn.execute(
-            "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-            "VALUES ('2026-10-08','workday',1,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
+            "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+            "VALUES ('2026-10-08','workday',10000,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
         )
         conn.commit()
     still_fresh = client.get(

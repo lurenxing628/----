@@ -5,6 +5,7 @@ import pytest
 from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_process_route import normalize_route_preview_input
@@ -61,7 +62,7 @@ def import_hours(case, value, fmt):
         result = files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     assert result.result == 'committed'
     assert result.data['rows'][0]['result'] == 'committed'
-    assert current(case)['unit_hours'] == value
+    assert current(case)['unit_us'] == value * HOUR_US
 
 
 def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_adoption_case):
@@ -73,24 +74,24 @@ def test_all_writers_preserve_existing_batches_and_plans_after_adoption(ready_ad
     ref, revision = case.template_ref, current(case)['revision']
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        ProcessTemplateHours(case.conn).revise_current(old, {'setup_hours': 0, 'unit_hours': 4.5})
+        ProcessTemplateHours(case.conn).revise_current(old, {'setup_us': 0, 'unit_us': 16_200_000_000})
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        prepared = prepare_hours({'operations': [{'ref': ref, 'setup_hours': 0, 'unit_hours': 5.5}],
+        prepared = prepare_hours({'operations': [{'ref': ref, 'setup_us': 0, 'unit_us': 19_800_000_000}],
                                   'groups': []}, [old], [])
         apply_prepared_hours(case.conn, hours_op_changes(prepared[0]), prepared[1])
-        assert current(case)['unit_hours'] == 5.5
+        assert current(case)['unit_us'] == 19_800_000_000
     confirm_hours(case)
     import_hours(case, 6.5, 'csv')
     import_hours(case, 7.5, 'xlsx')
     assert current(case)['ref'] == ref and current(case)['revision'] == revision + 4
     assert current(case)['hours_confirmed_at'] is not None
     latest = service(case.conn).repo.latest_adoption(ref)
-    assert latest is not None and latest['new_unit_hours'] == 3
+    assert latest is not None and latest['new_unit_us'] == 10_800_000_000
     for table in ('WorkbenchCalibrationAdoptions', 'WorkbenchCommandReceipts', 'BatchOperations', 'Schedule', 'ScheduleHistory'):
         assert snapshot(case.conn)[table] == before[table]
     new_id = create(case, 'AFTER-REVISION')
-    assert case.conn.execute('SELECT unit_hours FROM BatchOperations WHERE id=?', (new_id,)).fetchone()[0] == 7.5
+    assert case.conn.execute('SELECT unit_us FROM BatchOperations WHERE id=?', (new_id,)).fetchone()[0] == 27_000_000_000
 
 
 def test_repeated_adoption_uses_fresh_samples_of_the_current_version(ready_adoption_case):
@@ -107,12 +108,12 @@ def test_repeated_adoption_uses_fresh_samples_of_the_current_version(ready_adopt
     assert second['template_revision_after'] == first['template_revision_after'] + 1
     latest = service(case.conn).repo.latest_adoption(case.template_ref)
     assert latest is not None and latest['adoption_ref'] == second['adoption_ref']
-    history = case.conn.execute('SELECT old_unit_hours,new_unit_hours FROM WorkbenchCalibrationAdoptions ORDER BY rowid').fetchall()
-    assert [tuple(row) for row in history] == [(1, 3), (3, 6)]
+    history = case.conn.execute('SELECT old_unit_us,new_unit_us FROM WorkbenchCalibrationAdoptions ORDER BY rowid').fetchall()
+    assert [tuple(row) for row in history] == [(3_600_000_000, 10_800_000_000), (10_800_000_000, 21_600_000_000)]
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        ProcessTemplateHours(case.conn).revise_current(old, {'setup_hours': 0, 'unit_hours': 8})
-    assert current(case)['unit_hours'] == 8
+        ProcessTemplateHours(case.conn).revise_current(old, {'setup_us': 0, 'unit_us': 28_800_000_000})
+    assert current(case)['unit_us'] == 28_800_000_000
     row = service(case.conn).commands.repo.get(KEY)
     assert row is not None
     receipt = service(case.conn).commands.repo.public_result(row)
@@ -167,9 +168,9 @@ def test_actual_work_type_change_clears_old_hours_without_lock(ready_adoption_ca
                 assert apply_route_plan(case.conn, 'P1', plan, part_fields={})
     new = current(case)
     assert new['id'] == old['id'] and new['ref'] == old['ref'] and new['revision'] > old['revision']
-    assert new['op_type_id'] == 'T2' and new['setup_hours'] is None and new['unit_hours'] is None
+    assert new['op_type_id'] == 'T2' and new['setup_us'] is None and new['unit_us'] is None
     latest = service(case.conn).repo.latest_adoption(case.template_ref)
-    assert latest is not None and latest['new_unit_hours'] == 3
+    assert latest is not None and latest['new_unit_us'] == 10_800_000_000
 
 
 def test_history_is_append_only_but_templates_are_revisable(ready_adoption_case):
@@ -177,10 +178,10 @@ def test_history_is_append_only_but_templates_are_revisable(ready_adoption_case)
     adopt(case)
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         old = current(case)
-        ProcessTemplateHours(case.conn).revise_current(old, {'setup_hours': 0, 'unit_hours': 9})
-    assert current(case)['unit_hours'] == 9
+        ProcessTemplateHours(case.conn).revise_current(old, {'setup_us': 0, 'unit_us': 32_400_000_000})
+    assert current(case)['unit_us'] == 32_400_000_000
     latest = service(case.conn).repo.latest_adoption(case.template_ref)
-    assert latest is not None and latest['new_unit_hours'] == 3
+    assert latest is not None and latest['new_unit_us'] == 10_800_000_000
 
 
 def test_import_rejects_preview_made_stale_by_a_newer_import_without_a_file_hash(ready_adoption_case):
@@ -195,12 +196,12 @@ def test_import_rejects_preview_made_stale_by_a_newer_import_without_a_file_hash
     other, _ = files.preview_import('hours', changed, file_format='csv', mode='upsert', target_ref=None)
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         files.confirm_import(other, discard_group_refs=[], now=SETTLED_NOW)
-    assert current(case)['unit_hours'] == 6
+    assert current(case)['unit_us'] == 21_600_000_000
     with pytest.raises(WorkbenchCommandRejected) as rejected:
         with TransactionManager(case.conn).transaction(begin_immediate=True):
             files.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     assert rejected.value.code == 'stale_write'
-    assert current(case)['unit_hours'] == 6
+    assert current(case)['unit_us'] == 21_600_000_000
 
 
 def test_calibration_median_uses_exact_decimal_ratios(adoption_case):
@@ -245,13 +246,16 @@ def test_calibration_adoption_freezes_settled_hours_stamp_and_uses_one_clock(rea
     outcome = svc.confirm(case.template_ref, token(case), KEY, INTENT)
     assert outcome['result'] == 'committed'
     row = case.conn.execute(
-        'SELECT adopted_at, template_after FROM WorkbenchCalibrationAdoptions WHERE adoption_ref=?',
+        'SELECT adopted_at, template_before, template_after FROM WorkbenchCalibrationAdoptions WHERE adoption_ref=?',
         (outcome['data']['adoption_ref'],),
     ).fetchone()
-    template_after = json.loads(row['template_after'])
+    template_before, template_after = json.loads(row['template_before']), json.loads(row['template_after'])
     op_stamp = case.conn.execute(
         "SELECT hours_confirmed_at FROM PartOperations WHERE part_no='P1' AND seq=1"
     ).fetchone()[0]
     assert row['adopted_at'] == '2026-10-20T08:30:00'
     assert op_stamp is not None
     assert template_after['hours_confirmed_at'] == ['text', op_stamp]
+    # 模板快照的整数列照原值存成 JSON 整数：定额是整数微秒，版本号是整数。
+    assert (template_before['unit_us'], template_after['unit_us']) == (['integer', 3_600_000_000], ['integer', 10_800_000_000])
+    assert template_after['template_revision'] == ['integer', outcome['data']['template_revision_after']]

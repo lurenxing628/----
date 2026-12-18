@@ -16,6 +16,7 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.run.preflight import PreflightService
+from tests.workbench.preflight_support import in_memory_checks
 from tests.workbench.run_compute_support import compute_run, prepare_run_input, unchanged
 from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
 
@@ -50,12 +51,13 @@ def test_stage_arrivals_wait_at_use_operation_in_all_real_candidates(run_case):
     settings = case.settings(material_strategy="stage")
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections()))
     assert result.state == "complete"
-    for outcome in result.candidate_outcomes.values():
-        rows = {row.op_id: row for row in outcome.validated_payload.schedule_rows}
+    assert result.candidates
+    for candidate in result.candidates:
+        rows = {row.op_id: row for row in candidate.payload.schedule_rows}
         assert rows[case.op_id].start_time == datetime(2026, 9, 9, 8, 30)
         assert rows[second].start_time == datetime(2026, 9, 11, 8, 30)
     strict = prepare_run_input(case.conn, case.settings(material_strategy="strict"), case.projections())
-    assert {op.material_ready_date for op in strict.algo_ops} == {datetime(2026, 9, 11)}
+    assert {row["material_ready_date"] for row in strict.dispositions} == {"2026-09-11"}
     assert case.conn.execute("SELECT quantity FROM Batches WHERE batch_id='B1'").fetchone()[0] == 3
     release = material_release(material_tables(case))
     readiness = release.readiness
@@ -88,7 +90,7 @@ def test_missing_later_material_only_allows_earlier_stage_and_quantity_change_re
     ).data
     assert [row["status"] for row in data["tasks"]] == ["eligible", "skipped"]
     prepared = prepare_run_input(case.conn, case.settings(material_strategy="stage"), case.projections())
-    assert [op.id for op in prepared.algo_ops] == [case.op_id]
+    assert sorted(prepared.presets) == [case.op_id]
     with pytest.raises(CandidateRunInputError):
         prepare_run_input(case.conn, case.settings(material_strategy="strict"), case.projections())
     tables = material_tables(case)
@@ -133,7 +135,7 @@ def test_merged_material_facts_keep_cross_piece_sequence_and_decimal_boundaries(
              "reviewed_batch_quantity": 3, "quantity_review_required": 0}
     second = dict(first, id=2, required_qty=0.3)
     context = {"group_id": 1, "group_ref": "group-one", "start_sequence": 3,
-               "end_sequence": 6, "merge_mode": "merged", "supplier_id": "S1", "total_days": 2}
+               "end_sequence": 6, "merge_mode": "merged", "supplier_id": "S1", "total_us": 172_800_000_000}
     tables = {
         "BatchMaterials": [first, second],
         "BatchMaterialStages": [{"requirement_id": 1, "operation_id": 5}, {"requirement_id": 2, "operation_id": 6}],
@@ -222,8 +224,6 @@ def test_strict_release_reuses_stage_problems_cache_and_keeps_cold_first_error_s
 
 
 def test_all_review_required_batch_preserves_ready_check():
-    from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts, PreflightChecks
-
     batch = {"batch_id": "B1", "part_no": "P1", "quantity": 5, "ready_status": "no"}
     # 全待复核 (NULL, 1) 批次必须识别 material_review_required，不掉入普通未齐套分支；ready_check=False 仍放行。
     pending_tables = {
@@ -240,7 +240,7 @@ def test_all_review_required_batch_preserves_ready_check():
         "OperatorSkill": [], "OpTypes": [], "Suppliers": [], "WorkbenchSupplierOpTypes": [],
         "WorkbenchOperatorProfiles": [],
     }
-    checks = PreflightChecks(pending_tables, ExternalContextVerdicts({}))
+    checks = in_memory_checks(pending_tables)
     status, problems = checks.availability.readiness_state(batch, "2026-09-10")
     assert status is None and [p["code"] for p in problems] == ["material_review_required"]
     assert [row["code"] for row in checks.readiness(batch, "2026-09-10")] == ["material_review_required"]

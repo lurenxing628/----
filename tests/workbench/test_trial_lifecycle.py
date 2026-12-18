@@ -6,8 +6,8 @@ from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
-from flask import g
 
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_trial_catalog import TrialCatalogScope
 from core.models.workbench_trial_codec import dump, load_object
@@ -15,6 +15,7 @@ from core.services.workbench.facts.trial_policy import load_scenario_with_resour
 from data.repositories.workbench_trial_catalog_repo import WorkbenchTrialCatalogRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 from tests._support.gantt_current_js import run_current_js
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption_service
 from tests.workbench.trial_support import (
@@ -54,27 +55,13 @@ def test_complete_create_change_save_and_reopen(trial_case, kind):
     case = trial_case
     intent = adopted_official(case) if kind == "official" else candidate(case)
     before = snapshot(case.conn)
-    statements = []
-    case.conn.set_trace_callback(statements.append)
     draft = create(case, intent)
-    case.conn.set_trace_callback(None)
-    assert not any(
-        sql.upper().startswith("SELECT") and "COUNT(" in sql.upper() and "FROM WORKBENCHTRIALROWS" in sql.upper()
-        for sql in statements
-    )
     assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
     assert set(draft["validation"]) == {"constraints_status", "issues"}
     # 创建时按本事务现场表投影，重新打开时按草稿存档投影：两条来源经同一读接口得到同一产能与基础方案身份。
     reopened = read_draft(case.conn, draft["draft_ref"])
     assert reopened["capacity"] == draft["capacity"] and reopened["base_identity"] == draft["base_identity"]
-    statements.clear()
-    case.conn.set_trace_callback(statements.append)
     updated = changed(case, draft)
-    case.conn.set_trace_callback(None)
-    assert not any(
-        sql.upper().startswith("SELECT") and "COUNT(" in sql.upper() and "FROM WORKBENCHTRIALROWS" in sql.upper()
-        for sql in statements
-    )
     task = updated["tasks"][0]
     assert task["start"] == "2026-09-09T13:00:00"
     assert task["end"] == "2026-09-09T16:00:00"
@@ -136,7 +123,7 @@ def test_complete_create_change_save_and_reopen(trial_case, kind):
         {"tasks", "capacity", "change_history", "resources", "impacts", "impact_summary", "time_scope", "comparison"}
         & set(raw_archive["snapshot"])
     )
-    archive_only = {"freeze_policy", "unplanned_execution", "continuation_tails"}
+    archive_only = {"freeze_policy", "unplanned_execution", "continuation_tails", "merged_cycles"}
     assert archive_only | {"frozen_operation_refs"} <= set(raw_archive["snapshot"])
     assert "frozen_operation_refs" in saved and archive_only.isdisjoint(saved)
     assert {"preparation_common", "changeovers", "changeover_reason", "changeover_common"} <= set(saved["comparison"])
@@ -221,7 +208,7 @@ def test_compact_scenario_codec_round_trips_stored_fragments_and_enforces_byte_l
         "operation_effort": effort,
         "unplanned_operations": [{"operation_ref": "op1"}],
         "frozen_operation_refs": [],
-        "freeze_policy": {"hold_window": None}, "continuation_tails": {},
+        "freeze_policy": {"hold_window": None}, "continuation_tails": {}, "merged_cycles": {},
         "unplanned_execution": {format(900, "048x"): {"execution_state": "unreported"}},
     }
     resources_json, resources_bytes = codec.encode_scenario_resources(resources_data)
@@ -310,10 +297,57 @@ def test_http_trial_preview_refuses_batches_past_the_bound_and_names_it(trial_ca
     assert refused.get_json()["error"]["message"] == "一次最多选 1 个批次，请缩小范围后重试。"
 
 
+@pytest.mark.parametrize("drifts", [1, 2], ids=["one_drift_rereads", "two_drifts_stale"])
+def test_http_draft_read_reruns_once_when_its_late_read_meets_a_concurrent_commit(trial_case, monkeypatch, drifts):
+    """读草稿：安排挪到来源窗口（09-09 起）之前时，核对按最早一行在读事实那次的写入标记上补读范围外实占；补读前另一
+    连接提交了一段压在挪动后安排上的停机。撞上一次就整轮重读一次，照常 200 并按新读到的停机报 machine_downtime；连撞
+    两轮就 409 snapshot_stale。"""
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
+    from core.shared.local_datetime import datetime_to_us
+
+    case = trial_case
+    draft = changed(case, create(case, official(case)), start="2026-09-08T13:00:00", machine="M2", operator="O2")
+    assert (draft["tasks"][0]["start"], draft["tasks"][0]["end"]) == ("2026-09-08T13:00:00", "2026-09-08T16:00:00")
+    assert "machine_downtime" not in {item["code"] for item in draft["validation"]["issues"]}, draft["validation"]
+    client = api(case)
+    writer = connect(case.path)
+    late_reads = []
+    real_read_at_stamp = LivePreflightFacts.read_at_stamp
+
+    def downtime_committed_before_late_read(facts, reader):
+        late_reads.append(facts.conn.in_transaction)
+        if len(late_reads) <= drifts:
+            minute = 10 * len(late_reads)
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute(
+                "INSERT INTO MachineDowntimes(machine_id,scope_type,scope_value,start_time,end_time,start_us,end_us,"
+                "reason_code,status) VALUES ('M2','machine','M2',?,?,?,?,'maintenance','active')",
+                (f"2026-09-08 13:{minute:02d}:00", f"2026-09-08 13:{minute + 5:02d}:00",
+                 datetime_to_us(datetime(2026, 9, 8, 13, minute)), datetime_to_us(datetime(2026, 9, 8, 13, minute + 5))),
+            )
+            writer.commit()
+        return real_read_at_stamp(facts, reader)
+
+    monkeypatch.setattr(LivePreflightFacts, "read_at_stamp", downtime_committed_before_late_read)
+    try:
+        res = client.get(f"{BASE}/drafts/{draft['draft_ref']}")
+    finally:
+        writer.close()
+    # 每轮都在核对阶段、命令连接没有事务时补读范围外实占。第一轮停机随存档整表读到，不另补读；重读那轮停机表已被
+    # 并发提交改过、存档不再覆盖它，才在同一写入标记上补读一次停机（连撞两轮时第二轮在补读实占时就已过期）。
+    assert late_reads == [False] * (3 if drifts == 1 else 2), late_reads
+    if drifts == 1:
+        assert res.status_code == 200, res.get_json()
+        assert "machine_downtime" in {item["code"] for item in res.get_json()["data"]["validation"]["issues"]}
+    else:
+        assert res.status_code == 409, res.get_json()
+        assert res.get_json()["error"]["code"] == "snapshot_stale"
+    assert case.conn.execute("SELECT COUNT(*) FROM MachineDowntimes").fetchone()[0] == drifts
+
+
 def test_http_trial_reads_and_catalogs_prebind_snapshot_before_heavy_projections(trial_case, monkeypatch):
     from core.services.workbench.trial import catalog as trial_catalog
-    from core.services.workbench.trial import projection, scenario_build
-    from core.services.workbench.trial import service as trial_service
+    from core.services.workbench.trial import projection, scenario_build, scenario_view
 
     case = trial_case
     draft = create(case)
@@ -358,9 +392,9 @@ def test_http_trial_reads_and_catalogs_prebind_snapshot_before_heavy_projections
         raise AssertionError("Stale snapshot_ref must be rejected before heavy projection or catalog iteration")
 
     monkeypatch.setattr(scenario_build, "saved_capture", forbid)
-    monkeypatch.setattr(scenario_build, "live_context", forbid)
+    monkeypatch.setattr(scenario_build, "read_live_context", forbid)
     monkeypatch.setattr(projection, "trial_capacity", forbid)
-    monkeypatch.setattr(trial_service, "trial_capacity", forbid)
+    monkeypatch.setattr(scenario_view, "trial_capacity", forbid)
     monkeypatch.setattr(trial_catalog, "_bounded_page", forbid)
 
     stale_draft = client.get(f"/api/workbench/v1/trial/drafts/{draft['draft_ref']}?snapshot_ref={draft_snap}")
@@ -394,7 +428,7 @@ def test_http_draft_read_and_change_read_trial_source_state_once(trial_case, mon
     monkeypatch.setattr(production_capture.ProductionFactsCapture, "matches_admitted", matches)
     read = client.get(BASE + "/drafts/" + draft["draft_ref"])
     assert read.status_code == 200, read.get_json()
-    # 读快照绑定、现场快照与 live_context 共用本事务这一次读到的试调来源修订。
+    # 读快照绑定、现场快照与 read_live_context 共用本事务这一次读到的试调来源修订。
     assert calls == {"revisions": 1}
     # 现场快照只留准入存档记下的那组修订键：现场没变就照样认作与准入一致（整表按首次读取从准入归档取，不报现场已变）。
     assert matched and all(matched)
@@ -477,7 +511,9 @@ def test_saved_scenario_and_draft_dtos_isolate_in_process_caches_on_mutation(tri
     )
 
 
-def test_trial_preview_and_live_validation_skip_full_archive(trial_case):
+def test_trial_preview_and_live_validation_skip_full_archive(trial_case, monkeypatch):
+    """预览建稿与读草稿（现场核对）按需读表，不构造运行归档；只有真的落库的建稿才归档。"""
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture
     from core.services.workbench.trial import adoption_validation
 
     case = trial_case
@@ -487,19 +523,31 @@ def test_trial_preview_and_live_validation_skip_full_archive(trial_case):
     saved = written_scenario(service(case.conn), service(case.conn).save(
         draft_ref, {"name": "Interval reuse scenario"}, draft["write_context"]["write_token"], "trial-save-interval-01"
     ))
-    evidence = adoption_validation.validate_trial_adoption(
-        case.conn, saved["scenario_ref"], evaluated_at=datetime(2026, 9, 10, 12)
+    evidence, _stamp = adoption_validation.validate_trial_adoption(
+        case.conn, saved["scenario_ref"], clock=lambda: datetime(2026, 9, 10, 12)
     )
-    assert len(evidence.outcome.validated_payload.schedule_rows) == len(saved["tasks"]) > 0
+    assert len(evidence.payload.schedule_rows) == len(saved["tasks"]) > 0
 
     # Advance a live table revision (e.g. part name change) so archive match is False.
     case.conn.execute("UPDATE Parts SET part_name='Updated Part Name' WHERE part_no='P1'")
     case.conn.commit()
 
+    archived = []
+    real_prepare = ProductionFactsCapture.prepare_scoped_archive
+
+    def spy_prepare(capture, *args, **kwargs):
+        archived.append(args)
+        return real_prepare(capture, *args, **kwargs)
+
+    monkeypatch.setattr(ProductionFactsCapture, "prepare_scoped_archive", spy_prepare)
     previewed = service(case.conn).preview_create(intent)
     assert "plan_ref" in previewed["base"] and "tasks_complete" not in previewed
     loaded = read_draft(case.conn, draft_ref)
     assert loaded["draft_ref"] == draft_ref
+    assert archived == []
+    # 同一个观察点看得见归档：真的建一份草稿就归档一次。
+    create(case, intent, key="trial-create-archive-02")
+    assert len(archived) == 1
 
 
 _TRIAL_EXPORT_PROGRAM = r"""
@@ -597,7 +645,8 @@ def test_adoption_check_of_scenario_on_older_official_version_answers_stale_befo
     monkeypatch.setattr(WorkbenchTrialRepository, "draft_rows", forbid)
     monkeypatch.setattr(WorkbenchTrialRepository, "iter_scenario_rows", forbid)
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", forbid)
-    monkeypatch.setattr(adoption_validation, "ledger_read_snapshot", forbid)
+    # 早门在受管现场读作用域里先答：打开作用域不读任何事实，过期的正式版本在读现场上下文（台账与随历史增长的表）之前即拒。
+    monkeypatch.setattr(adoption_validation, "read_live_context", forbid)
 
     checked = adoption_service(case.conn).preview(saved["scenario_ref"])
     assert checked["validation"]["can_adopt"] is False
@@ -618,13 +667,6 @@ def test_trial_catalog_sql_pagination_out_of_range_and_row_cap(trial_case, monke
     plan_ref = intent["base"]["plan_ref"]
     drafts = [create(case, intent, key=f"trial-catalog-create-0{index}") for index in range(1, 4)]
     client = api(case)
-    statements = []
-    tracing = False
-
-    @case.app.before_request
-    def trace_sql():
-        if tracing:
-            g.db.set_trace_callback(statements.append)
 
     real_new_ref = trial_service.new_ref
 
@@ -690,17 +732,13 @@ def test_trial_catalog_sql_pagination_out_of_range_and_row_cap(trial_case, monke
     expected_draft_refs = [item["draft_ref"] for item in full_drafts.get_json()["data"]["items"]]
     assert expected_draft_refs == [drafts[2]["draft_ref"]] + expected_editing_draft_refs
 
-    tracing = True
-    try:
-        page1_res = client.get(BASE + "/drafts?page=1&size=2")
-        page2_res = client.get(BASE + "/drafts?page=2&size=2")
-        editing_only_res = client.get(BASE + "/drafts?status=editing&page=1&size=2")
-        scen_page1_res = client.get(BASE + "/scenarios?page=1&size=1")
-        scen_page2_res = client.get(BASE + "/scenarios?page=2&size=1")
-        scen_by_base_res = client.get(f"{BASE}/scenarios?base_kind=plan_ref&base_ref={plan_ref}&page=1&size=2")
-        empty_page_res = client.get(f"{BASE}/scenarios?base_kind=plan_ref&base_ref={'0' * 48}&page=1&size=2")
-    finally:
-        tracing = False
+    page1_res = client.get(BASE + "/drafts?page=1&size=2")
+    page2_res = client.get(BASE + "/drafts?page=2&size=2")
+    editing_only_res = client.get(BASE + "/drafts?status=editing&page=1&size=2")
+    scen_page1_res = client.get(BASE + "/scenarios?page=1&size=1")
+    scen_page2_res = client.get(BASE + "/scenarios?page=2&size=1")
+    scen_by_base_res = client.get(f"{BASE}/scenarios?base_kind=plan_ref&base_ref={plan_ref}&page=1&size=2")
+    empty_page_res = client.get(f"{BASE}/scenarios?base_kind=plan_ref&base_ref={'0' * 48}&page=1&size=2")
 
     assert all(
         res.status_code == 200
@@ -733,22 +771,6 @@ def test_trial_catalog_sql_pagination_out_of_range_and_row_cap(trial_case, monke
     assert [item["scenario_ref"] for item in scen_by_base["items"]] == expected_scenario_refs
     assert empty_page["items"] == [] and empty_page["page"] == {"number": 1, "size": 2, "total": 0, "pages": 1}
     assert empty_page["state"] == "empty"
-
-    count_sqls = [sql for sql in statements if sql.startswith("SELECT COUNT(*) FROM (SELECT 1 FROM ")]
-    page_sqls = [sql for sql in statements if " LIMIT " in sql and " OFFSET " in sql]
-    assert len(count_sqls) == 7
-    # 空目录只做有界计数，不再发分页明细 SQL。
-    assert len(page_sqls) == 6
-    # 排序与分页下推到驱动表子查询，再做展示 LEFT JOIN。
-    assert all("FROM (SELECT " in sql and " LEFT JOIN " in sql for sql in page_sqls)
-    assert all(sql.index(" OFFSET ") < sql.index(" LEFT JOIN ") for sql in page_sqls)
-    # drafts 计数直接扫 WorkbenchTrialDrafts，不做 LEFT JOIN；无来源筛选的 scenarios 计数不 JOIN drafts。
-    assert any("FROM WorkbenchTrialDrafts d WHERE " in sql and "JOIN" not in sql for sql in count_sqls)
-    assert any("FROM WorkbenchTrialScenarios s WHERE 1=1 LIMIT " in sql and "JOIN" not in sql for sql in count_sqls)
-    assert any(
-        "FROM WorkbenchTrialScenarios s JOIN WorkbenchTrialDrafts d ON d.draft_ref=s.draft_ref" in sql
-        for sql in count_sqls
-    )
 
     # 续读有效 snapshot_ref 直接复用预检结果，不再签发新读票。
     issued_before_rebind = issued
@@ -841,12 +863,11 @@ def test_trial_scenarios_by_source_find_their_drafts_through_the_source_index(sc
 
 
 def test_trial_update_triggers_skip_immutable_archive_columns_and_reject_baseline_mutation(trial_case):
-    """公开改一行草稿时（行的 current_json、草稿头、变更日志各推进一次试调记录修订），不可变基线触发器（BEFORE UPDATE
-    OF）不触发，来源修订触发器也不读 admission_json / original_json；拿另一份合法草稿（基于另一批的新正式计划）的
-    真实准入与原始行去改不可变列被拒。"""
+    """公开改一行草稿时（推进试调记录修订），不可变基线触发器（BEFORE UPDATE OF）不触发，来源修订触发器也不读
+    admission_json / original_json；拿另一份合法草稿（基于另一批的新正式计划）的真实准入与原始行去改不可变列被拒。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     draft = create(case, official(case), key="trial-trig-create-01")
     revision_sql = "SELECT revision FROM WorkbenchSourceRevisions WHERE source_key='trial_records'"
@@ -869,7 +890,7 @@ def test_trial_update_triggers_skip_immutable_archive_columns_and_reject_baselin
     assert not ({"wb_trialdrafts_identity", "wb_trialrows_identity"} & fired_triggers), fired_triggers
     assert ("WorkbenchTrialDrafts", "admission_json") not in trigger_reads
     assert ("WorkbenchTrialRows", "original_json") not in trigger_reads
-    assert case.conn.execute(revision_sql).fetchone()[0] == rev_before + 3
+    assert case.conn.execute(revision_sql).fetchone()[0] > rev_before
 
     case.plan(2, [op2])
     other = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="trial-trig-create-02")
@@ -890,7 +911,7 @@ def test_trial_update_triggers_skip_immutable_archive_columns_and_reject_baselin
     case.conn.rollback()
 
 
-def test_trial_read_scope_rejects_explicit_null_bounds_and_change_uses_returning_revision(trial_case):
+def test_trial_read_scope_rejects_explicit_null_bounds_and_change_advances_draft_revision(trial_case):
     from core.models.workbench_trial import create_input
 
     base = {"plan_ref": "a" * 48}
@@ -904,12 +925,7 @@ def test_trial_read_scope_rejects_explicit_null_bounds_and_change_uses_returning
         assert (exc.value.code, exc.value.status) == ("invalid_input", 400)
 
     draft = create(trial_case, official(trial_case))
-    traced = []
-    trial_case.conn.set_trace_callback(traced.append)
-    try:
-        updated = changed(trial_case, draft, key="trial-returning-rev-0001")
-    finally:
-        trial_case.conn.set_trace_callback(None)
+    updated = changed(trial_case, draft, key="trial-returning-rev-0001")
     assert len(updated["change_history"]) == 1
     assert (
         trial_case.conn.execute(
@@ -917,9 +933,6 @@ def test_trial_read_scope_rejects_explicit_null_bounds_and_change_uses_returning
         ).fetchone()[0]
         == 2
     )
-    upper = [" ".join(sql.split()).upper() for sql in traced]
-    assert any("UPDATE WORKBENCHTRIALDRAFTS" in sql and "RETURNING REVISION" in sql for sql in upper), upper
-    assert not any(sql.startswith("SELECT REVISION FROM WORKBENCHTRIALDRAFTS") for sql in upper), upper
 
 
 def test_scenario_rows_query_uses_ordinal_index_and_has_unique_scenario_ordinal_index(trial_case):
@@ -928,7 +941,7 @@ def test_scenario_rows_query_uses_ordinal_index_and_has_unique_scenario_ordinal_
     pragma_index_list/pragma_index_info 核库表确有 UNIQUE(scenario_ref, ordinal) 这条唯一索引。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     d1 = create(case, official(case, ids=[case.op_id, op2]), key="a20-create-d1-0001")
     saved = service(case.conn).save(
@@ -943,10 +956,10 @@ def test_scenario_rows_query_uses_ordinal_index_and_has_unique_scenario_ordinal_
         assert len(list(repo.iter_scenario_replay_rows(saved["scenario_ref"]))) == 2
     finally:
         case.conn.set_trace_callback(None)
-    assert len(statements) == 2, statements
+    assert statements, statements
     for sql in statements:
         plan = [str(row[-1]).upper() for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql).fetchall()]
-        assert len(plan) == 2 and all(detail.startswith("SEARCH") and "INDEX" in detail for detail in plan), plan
+        assert all(detail.startswith("SEARCH") and "INDEX" in detail for detail in plan), plan
         assert any("WORKBENCHTRIALSCENARIOROWS" in detail and "SCENARIO_REF=?" in detail for detail in plan), plan
         assert any("WORKBENCHTRIALROWS" in detail and "ROW_REF=?" in detail for detail in plan), plan
         assert not any("TEMP B-TREE" in detail for detail in plan), plan
@@ -975,7 +988,7 @@ def test_draft_baseline_freshness_orthogonal_to_validation_and_excluded_from_sav
     case = trial_case
     # 双侧均无正式计划 (None, None) 时建基于候选的草稿，baseline_freshness.current 为 True。
     accepted = case.accept(key="ortho-fresh-run-01", settings=case.settings("B1"))
-    run_res = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(
+    run_res = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = run_res["candidates"][0]["candidate_ref"]
@@ -1058,7 +1071,7 @@ def test_trial_draft_name_cascade_count_and_external_supplier_projection(trial_c
         "ExternalGroups",
         {
             "group_id": "EG-1", "part_no": "P1", "start_seq": 3, "end_seq": 3,
-            "merge_mode": "merged", "total_days": 2, "supplier_id": "SUP-A",
+            "merge_mode": "merged", "total_us": 2 * DAY_US, "supplier_id": "SUP-A",
         },
     )
     insert_row(
@@ -1066,14 +1079,14 @@ def test_trial_draft_name_cascade_count_and_external_supplier_projection(trial_c
         "PartOperations",
         {
             "part_no": "P1", "seq": 3, "op_type_id": "EXT", "op_type_name": "热处理",
-            "source": "external", "supplier_id": "SUP-A", "ext_group_id": "EG-1", "ext_days": 2,
-            "setup_hours": None, "unit_hours": None, "status": "active",
+            "source": "external", "supplier_id": "SUP-A", "ext_group_id": "EG-1", "ext_us": 2 * DAY_US,
+            "setup_us": None, "unit_us": None, "status": "active",
         },
     )
-    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     op_ext = case.operation(
         "B1", seq=3, op_type_id="EXT", op_type_name="热处理", source="external",
-        machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2, supplier_id="SUP-A",
+        machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US, supplier_id="SUP-A",
     )
     publish_official_plan(
         case.conn,

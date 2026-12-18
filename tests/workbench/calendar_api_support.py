@@ -1,5 +1,6 @@
 """Isolated real Flask/SQLite calendar fixtures; no production paths or fake service."""
 
+import logging
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -79,7 +80,8 @@ class CalendarApi:
 
 
 def seed_calendars(api):
-    from core.services.scheduler.calendar.admin import CalendarAdmin
+    from core.models.calendar_periods import admit_periods
+    from core.services.workbench.resource.calendar_admin import CalendarAdmin
     from tests._support.calendar_normalization import work_calendar_normalization_context
 
     with api.db() as conn:
@@ -91,14 +93,15 @@ def seed_calendars(api):
         )
         conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id) VALUES ('CAL-O','CAL-SP')")
     with api.db() as conn:
-        calendar = CalendarAdmin(conn)
+        calendar = CalendarAdmin(conn, logging.getLogger(__name__))
         context = work_calendar_normalization_context(conn)
         calendar.repo.upsert_many([
             calendar.build_work_calendar_from_payload(
                 {
                     "date": NIGHT,
-                    "periods": [{"start": "22:30", "end": "06:30", "day_offset": 0}],
-                    "efficiency": 0.875,
+                    "day_type": "workday",
+                    "periods_json": admit_periods([{"start": "22:30", "end": "06:30", "day_offset": 0}]).periods_json,
+                    "efficiency_bp": 8750,
                     "allow_normal": "no",
                     "allow_urgent": "yes",
                     "remark": "Original night",
@@ -111,8 +114,9 @@ def seed_calendars(api):
                 {
                     "operator_id": "CAL-O",
                     "date": NIGHT,
-                    "periods": [{"start": "23:15", "end": "07:45", "day_offset": 0}],
-                    "efficiency": 0.625,
+                    "day_type": "workday",
+                    "periods_json": admit_periods([{"start": "23:15", "end": "07:45", "day_offset": 0}]).periods_json,
+                    "efficiency_bp": 6250,
                     "allow_normal": "yes",
                     "allow_urgent": "no",
                     "remark": "Personal exception",
@@ -145,20 +149,3 @@ def assert_error(response, code, status=409, committed=False):
     assert result["committed"] == committed
     return result
 
-
-def deny_table_reads(app, table):
-    """此后每个请求的连接都拒读 table；仓储把 SQLite 的拒绝翻成 AppError，与真实读库失败走同一条路。"""
-    from flask import g
-
-    @app.before_request
-    def deny():
-        g.db.set_authorizer(lambda action, name, *_: sqlite3.SQLITE_DENY
-                            if action == sqlite3.SQLITE_READ and name == table else sqlite3.SQLITE_OK)
-
-
-def assert_read_failure(response):
-    """只读预览读库失败：明确没有写入，也不给回执线索。"""
-    result = assert_error(response, "storage_failure", 500)
-    assert result["committed"] is False
-    assert not {"request_key", "result_target"} & set(result["error"])
-    return result

@@ -9,11 +9,31 @@ from flask import Blueprint, Flask, g
 
 from core.infrastructure.schema_structure import SchemaStructure
 from core.infrastructure.workbench_execution_ledger_schema import execution_ledger_contract_issues
+from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts, PreflightChecks
 from tests.workbench.identity_metadata_support import insert_row, seed_resources
 from web.routes.workbench.preflight import register_preflight_routes
 from web.runtime_host import install_wall_clock
 
 BASE = "/api/workbench/v1/scheduling/preflight"
+
+
+def in_memory_capture(tables):
+    """内存表 ``tables``（表名 → 命名行，同表各行同列）装成的一份内存读源（``ArchivedFactsCapture``）：索引、资源事实、
+    版本归档与历史文档都走生产读源的同一套视图，各建一次。"""
+    columns = {name: list(rows[0]) if rows else [] for name, rows in tables.items()}
+    return ArchivedFactsCapture({
+        "columns": columns,
+        "tables": {name: [[row[column] for column in columns[name]] for row in rows] for name, rows in tables.items()},
+        "revisions": {},
+    })
+
+
+def in_memory_checks(tables):
+    """在内存表 ``tables`` 上按生产同一条路建排产检查：检查的目录与资源事实都取同一份内存读源（``in_memory_capture``）的
+    索引与资源事实，人员目录只建一份。"""
+    capture = in_memory_capture(tables)
+    return PreflightChecks(tables, ExternalContextVerdicts({}), capture.resource_facts, index=capture.index)
 
 
 def snapshot(conn):
@@ -29,7 +49,7 @@ def seed(conn, count=1):
         code = f"PF-{index:04d}"
         insert_row(conn, "Batches", dict(batch_id=code, part_no="P1", quantity=3, ready_status="yes"))
         insert_row(conn, "BatchOperations", dict(op_code=code + "-1", batch_id=code, seq=1, op_type_id="OT1",
-                   op_type_name="精加工", source="internal", setup_hours=0, unit_hours=0, machine_id="M1", operator_id="O1"))
+                   op_type_name="精加工", source="internal", setup_us=0, unit_us=0, machine_id="M1", operator_id="O1"))
     conn.commit()
 
 

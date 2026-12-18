@@ -4,23 +4,22 @@ import json
 from contextlib import nullcontext
 from datetime import datetime
 
-from core.algorithm_contracts.changeover_events import ChangeoverArrangement, scan_changeovers
+from core.models.duration import HOUR_US
+from core.models.workbench_changeover import ChangeoverArrangement
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.production_capture import (
-    ProductionFactsCapture,
-    official_baseline,
-    resolve_active_scope,
-)
+from core.services.workbench.facts.changeover_scans import ChangeoverScans, changeover_input
+from core.services.workbench.facts.production_capture import official_baseline, resolve_active_scope
 from core.services.workbench.facts.source_revisions import PLAN_SOURCE_KEYS
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import row_interval
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.plan_read_support import make_api
 from tests.workbench.run_candidate_adoption_support import INTENT, preview
@@ -109,7 +108,7 @@ def _accept_and_execute(case, settings, *, now: datetime, run_key: str):
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
     assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
     accepted = svc.accept(input_ref, prev["write_context"]["write_token"], run_key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result is not None and result["state"] == "complete" and result["candidates"], result
     return accepted["run_ref"], result["candidates"][0]["candidate_ref"]
 
@@ -138,9 +137,16 @@ def _row_changeover(row, *, machine_ref=None, machine_label=None, start=None, en
         type_label=row["op_type_label"],
         start=row_start if start is None else start,
         end=row_end if end is None else end,
-        source=row["source"],
         sort_key=(row["operation_ref"], row["task_ref"], -1 if segment_index is None else segment_index),
     )
+
+
+def _window_changeover_count(arrangements, *, start, end, next_operation_refs):
+    """One window's changeover count of ``arrangements`` as the kernel scans it, after the read snapshot closed."""
+    scans = ChangeoverScans()
+    handle = scans.register("version", lambda: changeover_input(arrangements), scope=next_operation_refs,
+                            window=(start, end))
+    return scans.scan(handle).count
 
 
 def test_wip_continuation_freezes_history_and_three_windows_count_once_each(candidate_case):
@@ -149,9 +155,9 @@ def test_wip_continuation_freezes_history_and_three_windows_count_once_each(cand
     case = candidate_case
     _set_day_calendar(case)
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     _add_m2_o2(case)
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.01)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_us=HOUR_US // 100)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "ver-t1-1-adopt-v1")
@@ -226,9 +232,9 @@ def test_wip_continuation_lunch_gap_insert_counts_two_changeovers_vs_one_without
     case.conn.execute("INSERT INTO OperatorSkill(operator_id, op_type_id, skill_level) VALUES ('O1', 'T1', 'normal')")
     case.conn.execute("INSERT INTO OperatorSkill(operator_id, op_type_id, skill_level) VALUES ('O1', 'T2', 'normal')")
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", op_type_id="T2", unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", op_type_id="T2", unit_us=HOUR_US)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "ver-t1-2-adopt-v1")
@@ -267,8 +273,8 @@ def test_wip_continuation_lunch_gap_insert_counts_two_changeovers_vs_one_without
         "end": datetime(2026, 9, 10, 0, 0),
         "next_operation_refs": {op1_ref, b2_ref},
     }
-    assert scan_changeovers(arrangements, **day_args).count == 2
-    assert scan_changeovers([_row_changeover(row) for row in rows], **day_args).count == 1
+    assert _window_changeover_count(arrangements, **day_args) == 2
+    assert _window_changeover_count([_row_changeover(row) for row in rows], **day_args) == 1
 
 
 def test_handover_continuation_and_paused_remainder_freeze_history_in_version_reads(candidate_case):
@@ -278,9 +284,9 @@ def test_handover_continuation_and_paused_remainder_freeze_history_in_version_re
     _set_day_calendar(case)
     _add_m2_o2(case)
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.04 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=144000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=100)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_hours=0.0, unit_hours=0.04)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US // 25)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", "B2", start_date=DAY, end_date="2026-09-20"), "ver-t1-3-adopt-v1")
@@ -323,9 +329,9 @@ def test_published_version_segments_and_capacity_are_immutable_after_post_public
 
     case = candidate_case
     _add_m2_o2(case)
-    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    op2 = case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.batch("B2", quantity=1)
-    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "ver-imm-adopt-v1")
@@ -375,8 +381,8 @@ def test_published_version_segments_and_capacity_are_immutable_after_post_public
     assert api.read("/" + v2["plan_ref"] + "/capacity", snapshot_ref=v2_token)["data"]["occupancy"] == v2_cap_before["occupancy"]
 
     case.batch("B3", quantity=10)
-    b3_op1 = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_hours=0.5)
-    case.operation("B3", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.1)
+    b3_op1 = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
+    case.operation("B3", seq=2, machine_id="M2", operator_id="O2", unit_us=HOUR_US // 10)
     case.conn.commit()
     v4 = _accept_compute_adopt(
         case, case.settings("B2", "B3", start_date=DAY2, end_date="2026-09-20"),
@@ -402,7 +408,7 @@ def test_dashboard_load_execution_narrows_to_non_exited_tasks_and_skips_copy_wit
     """T6-3：值班台撤出 B1 后，台账只读 B2 的评估任务；无退出任务时不复制 planned_task_rows 列表。"""
     case = candidate_case
     case.batch("B2", quantity=5)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
 
     _adopt_first(case, case.settings("B1", "B2", start_date=DAY, end_date="2026-09-20"), "ver-t6-3-adopt-v1")
@@ -439,8 +445,8 @@ def test_official_baseline_and_candidate_baseline_carry_wip_continuation_frozen_
     _set_day_calendar(case)
     _add_m2_o2(case)
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.04 WHERE id=?", (case.op_id,))
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_hours=0.01)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=144000000 WHERE id=?", (case.op_id,))
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", unit_us=HOUR_US // 100)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "ver-cb-adopt-v1-0001")
@@ -458,9 +464,8 @@ def test_official_baseline_and_candidate_baseline_carry_wip_continuation_frozen_
     settings = case.settings("B1", start_date=DAY, end_date="2026-09-20")
     _accept_compute_adopt(case, settings, now=now, run_key="ver-cb-run-v2-00001", adopt_key="ver-cb-adopt-v2-0001")
 
-    capture = ProductionFactsCapture(case.conn)
-    capture.bind_scope(resolve_active_scope(case.conn, batch_refs=[case.ref("batch", "B1")]))
-    with PreflightFacts.open(case.conn, capture=capture) as facts:
+    with LivePreflightFacts.open(case.conn) as facts:
+        facts.bind_scope(resolve_active_scope(case.conn, batch_refs=[case.ref("batch", "B1")]))
         base = official_baseline(facts.capture)
         assert op1_ref in base["frozen_segments"] and len(base["frozen_segments"][op1_ref]) == 1
 
@@ -510,9 +515,9 @@ def test_b5r1_candidate_and_official_unify_narrow_window_gantt_edges_temp_cover_
     case.conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('O_TEMP', 'Temp cover op')")
     case.conn.execute("INSERT INTO OperatorSkill(operator_id, op_type_id, skill_level) VALUES ('O_TEMP', 'T1', 'normal')")
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_hours=0.0, unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "b5r1-unified-adopt-v1")
@@ -541,7 +546,7 @@ def test_b5r1_candidate_and_official_unify_narrow_window_gantt_edges_temp_cover_
 
     # 1. 候选侧：上午窄窗（08:00-12:00）命中 B1（1 行）、有界导出一致、O1/O_TEMP 均可命中、甘特两条边一致。
     am_window = {"range_start": DAY + "T08:00:00", "range_end": DAY + "T12:00:00"}
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     cand_full_resp = cand_client.get(BASE + "/candidates/" + cand_ref + "/workspace")
     assert cand_full_resp.status_code == 200, cand_full_resp.get_json()
     cand_full = cand_full_resp.get_json()["data"]
@@ -718,9 +723,9 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id,skill_level) VALUES ('O2','T1','normal')")
     case.conn.execute("UPDATE Batches SET quantity=3, due_date='2026-09-12' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=1.0, machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=3600000000, machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1, due_date="2026-09-12")
-    op2 = case.operation("B2", seq=1, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    op2 = case.operation("B2", seq=1, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.conn.commit()
 
     # 1. 采用 v1（全部计划行在 M1/O1）。
@@ -744,7 +749,7 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
 
     # 清创回归：单批次 + 窄窗候选导出不调用全归档 execution_window_operation_refs。
     b1_batch_ref = case.ref("batch", "B1")
-    cand_client, _ = candidate_api(case)
+    cand_client = candidate_api(case)
     ws_resp = cand_client.get(
         BASE + "/candidates/" + v2_cand_ref + "/workspace",
         query_string={"batch_ref": b1_batch_ref, "range_start": DAY + "T08:00:00", "range_end": DAY + "T09:00:00"},
@@ -1092,8 +1097,8 @@ def test_b5r3_actual_gantt_handover_continuation_n0_and_n1_tail_lane_and_scroll_
     _set_day_calendar(case)
     _add_m2_o2(case)
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.04 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.02)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=144000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 50)
     case.conn.commit()
 
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "b5r3-g6-adopt-v1-0001")

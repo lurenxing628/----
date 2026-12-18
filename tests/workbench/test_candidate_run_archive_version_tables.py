@@ -21,10 +21,8 @@ from core.services.workbench.facts.production_capture import (
     scope_at_version,
 )
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from data.repositories.workbench_preflight_facts_repo import (
-    WorkbenchActiveScopeRepository,
-    WorkbenchPreflightFactsRepository,
-)
+from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_adoption_support import candidate_case as _candidate_case  # noqa: F401
@@ -36,7 +34,7 @@ VERSION_TABLES = (
 
 def _adopt(case, key, *batches, state, **settings):
     accepted = case.accept(key="archive-version-run-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == state, run
     adopter = service(case.conn)
     checked = adopter.preview(run["candidates"][0]["candidate_ref"])
@@ -64,10 +62,10 @@ def _wait_for_material(case, batch_id, op_id):
 
 
 def _stored_rows(conn, name, version):
-    """一张版本表在库里的原始存储值：声明列、rowid 序，只取 ``version`` 这一版。"""
-    columns, rows = WorkbenchPreflightFactsRepository(conn).capture_table(name)
-    at = columns.index("version")
-    return [row for row in rows if row[at] == version]
+    """一张版本表在库里的原始存储值：直接按声明列序、rowid 序读库，只取 ``version`` 这一版。"""
+    select = ", ".join('"' + column + '"' for column in declared_tables()[name].columns)
+    return [list(row) for row in conn.execute(
+        "SELECT " + select + ' FROM "' + name + '" WHERE version=? ORDER BY rowid', (version,))]
 
 
 def test_run_archive_keeps_exactly_the_baseline_version_tables_in_storage_order(candidate_case):
@@ -85,9 +83,9 @@ def test_run_archive_keeps_exactly_the_baseline_version_tables_in_storage_order(
 
     batch_refs = [case.ref("batch", code) for code in ("B2", "B3")]
     capture = ProductionFactsCapture(case.conn)
-    latest = WorkbenchActiveScopeRepository(case.conn).latest_version()
-    capture.bind_scope(scope_at_version(case.conn, latest, batch_refs=batch_refs, extra_versions=(1,)))
-    archive = capture.scoped_archive(batch_refs, baseline_version=2, busy_operation_refs=())
+    head = WorkbenchActiveScopeRepository(case.conn).latest_official_head()
+    capture.bind_scope(scope_at_version(case.conn, head, batch_refs=batch_refs, extra_versions=(1,)))
+    archive = capture.scoped_archive(capture.prepare_scoped_archive(batch_refs, baseline_version=2, busy_operations={}))
 
     declared = declared_tables()
     expected = {name: _stored_rows(case.conn, name, 2) for name in VERSION_TABLES}
@@ -104,7 +102,7 @@ def test_run_archive_without_baseline_keeps_empty_version_tables(candidate_case)
     batch_refs = [case.ref("batch", "B1")]
     capture = ProductionFactsCapture(case.conn)
     capture.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs))
-    archive = capture.scoped_archive(batch_refs, baseline_version=None, busy_operation_refs=())
+    archive = capture.scoped_archive(capture.prepare_scoped_archive(batch_refs, baseline_version=None, busy_operations={}))
 
     declared = declared_tables()
     for name in VERSION_TABLES:

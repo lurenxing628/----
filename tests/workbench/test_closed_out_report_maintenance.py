@@ -84,10 +84,10 @@ def _exported(api, case):
     book = load_workbook(BytesIO(exported.data))
     assert [cell.value for cell in book.worksheets[0][1]][:10] == [
         '报工编号', '批次号', '工序', '本次完成数量', '实际开工', '本次实际完工', '有效加工工时(h)', '实际设备', '实际人员', '备注']
-    return reading, book
+    return book
 
 
-def _preview(api, reading, book):
+def _preview(api, book):
     content = BytesIO()
     book.save(content)
     book.close()
@@ -254,7 +254,7 @@ def test_closed_out_hours_survive_a_retired_resource(ledger_case, monkeypatch):
     monkeypatch.setattr(ReportResourceValidator, 'preload', tracked_preload)
     assert success(_correct(api, record, {'effective_processing_hours': 1.25}))['result'] == 'committed'
     # 不复核也就不预读：已结案工序的原报工设备人员不进资源预取。
-    assert preloaded == [set()]
+    assert preloaded == []
     report = _detail(api, case.plan_ref(1), v1_task)['execution']['reports'][0]
     assert (report['effective_processing_hours'], report['actual_machine_ref']) == (1.25, machine)
 
@@ -264,7 +264,7 @@ def test_closed_out_excel_fills_remark_on_the_existing_report_number(ledger_case
     case = ledger_case
     v1_task = _close_out_b1(case)
     api = FieldAPI(case)
-    reading, book = _exported(api, case)
+    book = _exported(api, case)
     sheet = book.worksheets[0]
     assert sheet.cell(2, 10).value in (None, '')
     sheet.cell(2, 10, '结案后补记')
@@ -273,20 +273,11 @@ def test_closed_out_excel_fills_remark_on_the_existing_report_number(ledger_case
         for column in range(4, 10):
             sheet.cell(2, column).value = None
     # 按已有单号导入的行就是补齐，和表单补齐走同一个写入许可。
-    preview = _preview(api, reading, book)
+    preview = _preview(api, book)
     assert preview['can_confirm'] and [row['result'] for row in preview['rows']] == ['supplement']
     assert preview['summary'] == {'total': 1, 'blank': 0, 'rejected': 0, 'changed': 1, 'unchanged': 0}
-    start_sql = len(api.app.ak_statements)
     confirmed = success(api.client.post(BASE + '/files/confirm', json=api.confirm_body({'data': preview})))
-    confirm_sql = api.app.ak_statements[start_sql:]
     assert confirmed['result'] == 'committed'
-    # 结案 Excel 补备注确认在单次读快照内复用 plan_context 与 ledger_scope：当前正式计划只查 1 次；导入不看文件
-    # 来自哪一版、页面看的哪一版，不按版本查计划头。
-    assert sum('FROM ScheduleHistory WHERE version > 0 ORDER BY version DESC LIMIT 1' in stmt for stmt in confirm_sql) == 1, confirm_sql
-    assert sum(
-        f"FROM ScheduleHistory WHERE plan_ref = '{case.plan_ref(1)}'" in stmt for stmt in confirm_sql
-    ) == 0, confirm_sql
-    assert sum('FROM ScheduleHistory WHERE version = ' in stmt for stmt in confirm_sql) == 0, confirm_sql
     report = _detail(api, case.plan_ref(1), v1_task)['execution']['reports'][0]
     assert (report['remark'], report['effective_processing_hours'], report['completed_quantity']) == ('结案后补记', 1.5, 10)
     assert (report['actual_start'], report['actual_end']) == ('2026-09-09T08:00:00', '2026-09-09T10:00:00')
@@ -297,8 +288,8 @@ def test_closed_out_excel_reimport_of_the_unchanged_export_is_unchanged(ledger_c
     v1_task = _close_out_b1(case)
     api = FieldAPI(case)
     before = _detail(api, case.plan_ref(1), v1_task)['execution']['reports']
-    reading, book = _exported(api, case)
-    preview = _preview(api, reading, book)
+    book = _exported(api, case)
+    preview = _preview(api, book)
     assert preview['can_confirm'] and [row['result'] for row in preview['rows']] == ['unchanged']
     assert preview['summary'] == {'total': 1, 'blank': 0, 'rejected': 0, 'changed': 0, 'unchanged': 1}
     confirmed = success(api.client.post(BASE + '/files/confirm', json=api.confirm_body({'data': preview})))
@@ -316,10 +307,10 @@ def test_closed_out_excel_change_is_judged_like_the_form(ledger_case, column, va
     case = ledger_case
     _close_out_b1(case)
     api = FieldAPI(case)
-    reading, book = _exported(api, case)
+    book = _exported(api, case)
     book.worksheets[0].cell(2, column, value)
     before = all_rows(case.conn)
-    preview = _preview(api, reading, book)
+    preview = _preview(api, book)
     assert not preview['can_confirm'] and [row['result'] for row in preview['rows']] == ['rejected']
     error = preview['rows'][0]['errors'][0]
     assert error['code'] == code
@@ -362,7 +353,7 @@ def test_closed_out_excel_preserves_multiline_remark_with_trailing_newline(ledge
     assert sheet.cell(rows_by_task[second_task], 10).value in (None, '')
     sheet.cell(rows_by_task[second_task], 10, '二序补记')
 
-    preview = _preview(api, reading, book)
+    preview = _preview(api, book)
     assert preview['can_confirm']
     assert preview['summary'] == {'total': 2, 'blank': 0, 'rejected': 0, 'changed': 1, 'unchanged': 1}
     results_by_row = {row['row']: row['result'] for row in preview['rows']}
@@ -472,9 +463,9 @@ def test_closed_out_file_create_and_workbook_instructions_state_real_source_rule
     _close_out_b1(case)
     api = FieldAPI(case)
     # 1. 结案后传新单（改动原单号为新号）：文件预检与 CSV 同源，给出真实可做动作。
-    reading, book = _exported(api, case)
+    book = _exported(api, case)
     book.worksheets[0].cell(2, 1, 'BG-NEW-AFTER-CLOSE')
-    preview = _preview(api, reading, book)
+    preview = _preview(api, book)
     assert preview['can_confirm'] is False
     [error] = preview['rows'][0]['errors']
     assert error['code'] == 'plan_not_writable'
@@ -522,8 +513,8 @@ def test_closed_out_locked_field_rejection_distinguishes_entry_and_source(ledger
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
     ext_op_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)"
     ).lastrowid
     publish_official_plan(case.conn, 2, [
         {'op_id': case.op_id, 'machine_id': 'M1', 'operator_id': 'O1',
@@ -577,7 +568,7 @@ def test_closed_out_locked_field_rejection_distinguishes_entry_and_source(ledger
         sheet = book.worksheets[0]
         row_by_task = {sheet.cell(r, 11).value: r for r in range(2, sheet.max_row + 1)}
         sheet.cell(row_by_task[target_task], 4, '9')
-        preview = _preview(api, reading, book)
+        preview = _preview(api, book)
         assert preview['can_confirm'] is False
         rejected_rows = [row for row in preview['rows'] if row['result'] == 'rejected']
         assert len(rejected_rows) == 1

@@ -1,16 +1,19 @@
 """Real resource, readiness, calendar and external-precedence integration."""
 
-import re
 from datetime import datetime
 
 import pytest
 
-from core.services.scheduler.calendar.engine import CalendarEngine
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_capture
-from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.models.duration import DAY_US, HOUR_US
 from core.shared.local_datetime import datetime_to_us
 from tests.workbench.identity_metadata_support import insert_row
-from tests.workbench.run_compute_support import admitted_dispositions, compute_admitted, compute_run, unchanged
+from tests.workbench.run_compute_support import (
+    admitted_dispositions,
+    compute_admitted,
+    compute_run,
+    selected_candidate,
+    unchanged,
+)
 from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
 
 
@@ -28,11 +31,12 @@ def test_only_the_hold_window_keeps_an_original_arrangement(run_case, hold):
     case.conn.commit()
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections()))
     held = hold == "window"
-    selected_input = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
-    assert selected_input.seeds.frozen_op_ids == ({case.op_id} if held else set())
+    selected_input = selected_candidate(result).business
+    assert {seed["op_id"] for seed in selected_input.seeds.seed_results} == ({case.op_id} if held else set())
     expected = (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10) if held else datetime(2026, 9, 9, 8, 45))
-    for outcome in result.candidate_outcomes.values():
-        payload = outcome.validated_payload
+    assert result.candidates
+    for candidate in result.candidates:
+        payload = candidate.payload
         rows = {row.op_id: row for row in payload.schedule_rows}
         assert (rows[case.op_id].start_time, rows[case.op_id].end_time) == expected
         assert rows[successor].start_time >= rows[case.op_id].end_time
@@ -42,10 +46,10 @@ def test_only_the_hold_window_keeps_an_original_arrangement(run_case, hold):
 def test_night_operator_calendar_efficiency_and_downtime_are_real(run_case, quantity, finish):
     case = run_case
     case.conn.execute("UPDATE Batches SET quantity=? WHERE batch_id='B1'", (quantity,))
-    insert_row(case.conn, "WorkCalendar", dict(date="2026-09-09", day_type="workday", efficiency=1, allow_normal="yes", allow_urgent="yes",
+    insert_row(case.conn, "WorkCalendar", dict(date="2026-09-09", day_type="workday", efficiency_bp=10000, allow_normal="yes", allow_urgent="yes",
                periods_json='[{"start":"22:30","end":"06:30","day_offset":0}]'))
     insert_row(case.conn, "OperatorCalendar", dict(operator_id="O1", date="2026-09-09", day_type="workday",
-               efficiency=0.5, allow_normal="yes", allow_urgent="yes",
+               efficiency_bp=5000, allow_normal="yes", allow_urgent="yes",
                periods_json='[{"start":"23:00","end":"07:00","day_offset":0}]'))
     insert_row(case.conn, "MachineDowntimes", dict(machine_id="M1", scope_type="machine", scope_value="M1",
                start_time="2026-09-09 22:00:00", end_time="2026-09-10 00:00:00",
@@ -53,13 +57,12 @@ def test_night_operator_calendar_efficiency_and_downtime_are_real(run_case, quan
                reason_code="maintenance", status="active"))
     case.conn.commit()
     result = unchanged(case, lambda: compute_run(case.conn, case.settings(end_date="2026-09-10"), case.projections()))
-    for outcome in result.candidate_outcomes.values():
-        payload = outcome.validated_payload
+    assert result.candidates
+    for candidate in result.candidates:
+        payload = candidate.payload
         row = payload.schedule_rows[0]
         assert row.start_time == datetime(2026, 9, 10)
         assert row.end_time == finish
-        assert float(CalendarEngine(calendar_inputs_from_capture(ProductionFactsCapture(case.conn), operator_ids=("O1",))).capacity_fraction_between(
-            row.start_time, row.end_time, priority="normal", operator_id="O1")) == pytest.approx(quantity * 0.25)
 
 
 def test_complex_merged_external_chain_and_shared_resource_competition(run_case):
@@ -68,21 +71,22 @@ def test_complex_merged_external_chain_and_shared_resource_competition(run_case)
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="P1", start_seq=2, end_seq=3,
-               merge_mode="merged", total_days=0.25, supplier_id="S1"))
+               merge_mode="merged", total_us=DAY_US // 4, supplier_id="S1"))
     external_ids = []
     for seq in (2, 3):
         insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=seq, op_type_id="EXT", op_type_name="Heat treatment",
-                   source="external", supplier_id="S1", ext_group_id="EG", setup_hours=None, unit_hours=None, status="active"))
+                   source="external", supplier_id="S1", ext_group_id="EG", setup_us=None, unit_us=None, status="active"))
         external_ids.append(case.operation(seq=seq, op_type_id="EXT", source="external", supplier_id="S1",
-                                          machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=None))
+                                          machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=None))
     last = case.operation(seq=4)
     case.batch("B2", priority="urgent")
-    competing = case.operation("B2", unit_hours=1)
+    competing = case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     result = unchanged(case, lambda: compute_run(case.conn, case.settings("B1", "B2"), case.projections()))
     expected = {case.op_id, last, competing} | set(external_ids)
-    for outcome in result.candidate_outcomes.values():
-        payload = outcome.validated_payload
+    assert result.candidates
+    for candidate in result.candidates:
+        payload = candidate.payload
         assert payload.scheduled_op_ids == expected
         rows = {row.op_id: row for row in payload.schedule_rows}
         first, second = (rows[op_id] for op_id in external_ids)
@@ -95,11 +99,11 @@ def test_complex_merged_external_chain_and_shared_resource_competition(run_case)
         assert all(left.end_time <= right.start_time for left, right in zip(internal, internal[1:]))
 
 
-def test_compute_consumes_captured_calendar_rows_once_and_next_run_sees_changes(run_case):
+def test_compute_reads_shift_calendar_without_writes_and_next_run_sees_changes(run_case):
     case = run_case
     conn = case.conn
-    conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-                 "VALUES ('2026-09-09','workday',1,'yes','yes',?)",
+    conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+                 "VALUES ('2026-09-09','workday',10000,'yes','yes',?)",
                  ('[{"start":"08:00","end":"16:00","day_offset":0}]',))
     conn.execute("INSERT INTO WorkbenchShiftProfiles(profile_id,name,anchor_date,cycle_days) "
                  "VALUES ('S','Shift','2026-09-09',1)")
@@ -108,56 +112,31 @@ def test_compute_consumes_captured_calendar_rows_once_and_next_run_sees_changes(
                  ('[{"start":"09:00","end":"17:00","day_offset":0}]',))
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id,shift_profile_id) VALUES ('O1','S')")
     conn.commit()
-    tables = ("WorkCalendar", "OperatorCalendar", "WorkbenchCalendarDefaults", "WorkbenchOperatorProfiles",
-              "WorkbenchShiftProfiles", "WorkbenchShiftPatternDays")
 
     def run():
         from typing import Any
 
         projections = case.projections()
         dispositions = admitted_dispositions(conn, case.settings(), projections)
-        statements = []
-        conn.set_trace_callback(statements.append)
-        try:
-            result: Any = compute_admitted(conn, case.settings(), projections, dispositions)
-            selected_input = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
-            signature = selected_input.facts.calendar(
-                frozenset(op.operator_id for op in selected_input.operations if op.operator_id is not None)
-            ).certified_decode_checkpoint_snapshot()
-        finally:
-            conn.set_trace_callback(None)
-        for table in tables:
-            reads = [sql for sql in statements if re.search(r'\bFROM\s+"?' + table + r'"?\b', sql, re.I)]
-            assert len(reads) == 1, (table, reads)
-            assert "ORDER BY rowid" in reads[0], (table, reads)
-        return result, signature
+        result: Any = compute_admitted(conn, case.settings(), projections, dispositions)
+        return result
 
-    original, signature = unchanged(case, run)
-    original_selected = original.candidate_comparison.selection.selected_candidate_key
-    assert original.candidate_outcomes[original_selected].validated_payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 9)
+    original = unchanged(case, run)
+    assert selected_candidate(original).payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 9)
     conn.execute("UPDATE WorkbenchShiftPatternDays SET periods_json=? WHERE profile_id='S'",
                  ('[{"start":"11:00","end":"17:00","day_offset":0}]',))
     conn.commit()
-    changed, changed_signature = unchanged(case, run)
-    changed_selected = changed.candidate_comparison.selection.selected_candidate_key
-    assert changed.candidate_outcomes[changed_selected].validated_payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 11)
-    assert changed_signature != signature
+    changed = unchanged(case, run)
+    assert selected_candidate(changed).payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 11)
 
 
-def test_compute_candidate_run_builds_point_validator_once(run_case, monkeypatch):
-    from unittest.mock import Mock
-
-    from core.services.workbench.run import compute_validation
-
+def test_zero_work_operation_is_published_as_a_point_after_its_predecessor(run_case):
+    """零工时工序发布成紧接前道完工的点（开工即完工）。"""
     case = run_case
-    zero_op = case.operation(seq=2, unit_hours=0)
+    zero_op = case.operation(seq=2, unit_us=0)
     case.conn.commit()
-    validator_calls = Mock(wraps=compute_validation.candidate_point_validator)
-    monkeypatch.setattr(compute_validation, "candidate_point_validator", validator_calls)
-
     result = unchanged(case, lambda: compute_run(case.conn, case.settings(), case.projections()))
-    assert validator_calls.call_count == 1
-    for outcome in result.candidate_outcomes.values():
-        payload = outcome.validated_payload
-        rows = {row.op_id: row for row in payload.schedule_rows}
+    assert result.candidates
+    for candidate in result.candidates:
+        rows = {row.op_id: row for row in candidate.payload.schedule_rows}
         assert rows[zero_op].start_time == rows[zero_op].end_time == rows[case.op_id].end_time

@@ -8,10 +8,10 @@ from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Dict, Optional
 
-import pytest
 from openpyxl import load_workbook
 
 from core.models.batch import parse_stored_due_date
+from core.models.duration import HOUR_US, MINUTE_US
 from core.models.enums import (
     PlanImpactAttributionKind,
     PlanImpactColorTier,
@@ -22,8 +22,8 @@ from core.models.enums import (
 from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
+    DeliveryRequest,
     DeliveryTask,
-    project_delivery_batch,
 )
 from core.services.workbench.facts.plan_impacts import (
     BatchImpactHeader,
@@ -36,12 +36,14 @@ from core.services.workbench.run.candidate_analysis import read_candidate_analys
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.workbench_plan_impacts_repo import WorkbenchPlanImpactsRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
-from tests.workbench.run_candidate_support import BASE, api, compute
+from tests.workbench.run_candidate_support import BASE, api, compute, compute_two_objectives
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_decision_support import FIRST_READ, representative_archive
+from tests.workbench.run_decision_support import FIRST_READ, read_view
 from tests.workbench.test_run_decision_api import decision_summary
 from tests.workbench.test_run_decision_impact_api import detail
 
@@ -66,8 +68,10 @@ def _delivery(
         "due_date": due_date,
     }
     expected = frozenset({"op-1"})
-    tasks = () if not complete or finish is None else (DeliveryTask("op-1", datetime.fromisoformat(finish)),)
-    row = project_delivery_batch(
+    tasks = () if not complete or finish is None else (
+        DeliveryTask("op-1", datetime_to_us(datetime.fromisoformat(finish))),)
+    request = DeliveryRequest()
+    index = request.batch(
         DeliveryBatch(
             head,
             parse_stored_due_date(due_date),
@@ -81,8 +85,19 @@ def _delivery(
         ),
         deferred_operation_refs=frozenset(),
     )
+    row = request.project().row(index)
     assert "task_count" not in row
     return row
+
+
+def _delivery_impacts(before_by_ref, after_by_ref):
+    """Each target batch's delivery impact paired with its reference row where the reference holds it."""
+    request, registered = DeliveryRequest(), {}
+    for ref, row in after_by_ref.items():
+        after = request.saved(row)
+        registered[ref] = after, request.pair(request.saved(before_by_ref[ref]), after) if ref in before_by_ref else None
+    projected = request.project()
+    return {ref: projected.impact(after, pair) for ref, (after, pair) in registered.items()}
 
 
 def _head(
@@ -142,7 +157,7 @@ def test_plan_impacts_five_color_tiers_and_exact_midnight_boundary():
         b_yellow_machine: _delivery(b_yellow_machine, batch_id="B-YEL-M", finish="2026-10-14T02:00:00"),
         b_green_still_overdue: _delivery(b_green_still_overdue, batch_id="B-GRN-O", finish="2026-10-14T03:00:00"),
         b_green_improved: _delivery(b_green_improved, batch_id="B-GRN-I", finish="2026-10-13T20:00:00"),
-        # 新插急件批，本身超期 3h -> neutral，但同行保留急件、超期与 slack_hours=-3.0
+        # 新插急件批，本身超期 3h -> neutral，但同行保留急件、超期与 slack_us=-3h
         b_neutral_new: _delivery(b_neutral_new, batch_id="B-NEW", priority="urgent", finish="2026-10-14T03:00:00"),
         b_neutral_unspec: _delivery(b_neutral_unspec, batch_id="B-NEU-U", due_date="9999-12-31", finish="2026-10-13T20:00:00"),
         b_neutral_incomplete: _delivery(b_neutral_incomplete, batch_id="B-NEU-I", finish="2026-10-13T18:00:00"),
@@ -175,6 +190,7 @@ def test_plan_impacts_five_color_tiers_and_exact_midnight_boundary():
             reference_kind=PlanImpactReferenceKind.OFFICIAL_PLAN.value,
             before_by_ref=before_by_ref,
             after_by_ref=after_by_ref,
+            delivery_impacts_by_ref=_delivery_impacts(before_by_ref, after_by_ref),
             headers_by_ref=heads,
             op_summaries_by_ref=op_summaries,
             reference_member_refs=frozenset(before_by_ref),
@@ -192,11 +208,11 @@ def test_plan_impacts_five_color_tiers_and_exact_midnight_boundary():
     by_ref = {row["batch_ref"]: row for row in rows}
     assert set(by_ref) == set(heads)
 
-    # 1. red: 次日零点恰超期，slack_hours == 0.0，due_date_changed == True
+    # 1. red: 次日零点恰超期，slack_us == 0，due_date_changed == True
     r_red = by_ref[b_red_exact]
     assert r_red["color_tier"] == PlanImpactColorTier.RED.value
-    assert r_red["shift_hours"] == 6.0
-    assert r_red["slack_hours"] == 0.0
+    assert r_red["shift_us"] == 6 * HOUR_US
+    assert r_red["slack_us"] == 0
     assert r_red["attribution_kind"] == PlanImpactAttributionKind.SITE_DEVIATION.value
     assert r_red["reason_code"] is None
     assert r_red["details"]["due_date_changed"] is True
@@ -206,20 +222,20 @@ def test_plan_impacts_five_color_tiers_and_exact_midnight_boundary():
     r_ora = by_ref[b_orange]
     assert r_ora["color_tier"] == PlanImpactColorTier.ORANGE.value
     assert "is_rush" not in r_ora and r_ora["is_pinned"] == 1
-    assert r_ora["shift_hours"] == 2.0 and r_ora["slack_hours"] == -4.0
+    assert r_ora["shift_us"] == 2 * HOUR_US and r_ora["slack_us"] == -4 * HOUR_US
     assert r_ora["details"]["still_overdue"] is True
 
     # 3. yellow: 往后挪 1 分钟即记黄（无分钟门槛）
     r_ys = by_ref[b_yellow_shift]
     assert r_ys["color_tier"] == PlanImpactColorTier.YELLOW.value
-    assert r_ys["shift_hours"] == pytest.approx(1.0 / 60.0)
+    assert r_ys["shift_us"] == MINUTE_US
     assert r_ys["machine_change_count"] == 0
 
     # 4. yellow: 换副机后拖期 5h -> 2h 仍超期记黄，带仍超期标识与 original_infeasible 原因码
     r_ym = by_ref[b_yellow_machine]
     assert r_ym["color_tier"] == PlanImpactColorTier.YELLOW.value
-    assert r_ym["shift_hours"] == -3.0
-    assert r_ym["slack_hours"] == -2.0
+    assert r_ym["shift_us"] == -3 * HOUR_US
+    assert r_ym["slack_us"] == -2 * HOUR_US
     assert r_ym["machine_change_count"] == 1
     assert r_ym["reason_code"] == PlanImpactReasonCode.ORIGINAL_INFEASIBLE.value
     assert r_ym["details"]["still_overdue"] is True
@@ -227,27 +243,27 @@ def test_plan_impacts_five_color_tiers_and_exact_midnight_boundary():
     # 5. green: 原超期持平记绿，保留仍超期标识
     r_go = by_ref[b_green_still_overdue]
     assert r_go["color_tier"] == PlanImpactColorTier.GREEN.value
-    assert r_go["shift_hours"] == 0.0 and r_go["slack_hours"] == -3.0
+    assert r_go["shift_us"] == 0 and r_go["slack_us"] == -3 * HOUR_US
     assert r_go["details"]["still_overdue"] is True
 
     # 6. green: 提前解超期且未改机
     r_gi = by_ref[b_green_improved]
     assert r_gi["color_tier"] == PlanImpactColorTier.GREEN.value
-    assert r_gi["shift_hours"] == -6.0 and r_gi["slack_hours"] == 4.0
+    assert r_gi["shift_us"] == -6 * HOUR_US and r_gi["slack_us"] == 4 * HOUR_US
     assert r_gi["details"]["still_overdue"] is False
 
-    # 7. neutral: 新插急件批，保留自身 slack_hours=-3.0（无冗余 is_rush）
+    # 7. neutral: 新插急件批，保留自身 slack_us=-3h（无冗余 is_rush）
     r_new = by_ref[b_neutral_new]
     assert r_new["color_tier"] == PlanImpactColorTier.NEUTRAL.value
     assert "is_rush" not in r_new
-    assert r_new["slack_hours"] == -3.0
-    assert r_new["shift_hours"] is None
+    assert r_new["slack_us"] == -3 * HOUR_US
+    assert r_new["shift_us"] is None
     assert r_new["details"]["membership_state"] == "target_only"
     assert r_new["details"]["target_is_overdue"] is True
 
     # 8. neutral: 交期未指定 / 原侧未排齐 / 仅原版有
     assert by_ref[b_neutral_unspec]["color_tier"] == PlanImpactColorTier.NEUTRAL.value
-    assert by_ref[b_neutral_unspec]["slack_hours"] is None
+    assert by_ref[b_neutral_unspec]["slack_us"] is None
     assert by_ref[b_neutral_incomplete]["color_tier"] == PlanImpactColorTier.NEUTRAL.value
     r_ref = by_ref[b_neutral_ref_only]
     assert r_ref["color_tier"] == PlanImpactColorTier.NEUTRAL.value
@@ -259,7 +275,7 @@ def test_first_run_writes_none_and_all_candidate_pair_impacts_and_supports_color
     """T4 测试 3 + 颜色筛选准入：首次排产写 X-none 与全部 X-Y（含自比），决策页与导出支持 color_tier 筛选。"""
     case = candidate_case
     case.batch("B2", priority="urgent", due_date="2026-09-25")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     run_ref, refs = compute(case, case.settings("B1", "B2"))
     b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
@@ -277,7 +293,7 @@ def test_first_run_writes_none_and_all_candidate_pair_impacts_and_supports_color
         assert all(r["attribution_kind"] is None for r in none_rows)
         b2_row = next(r for r in none_rows if r["batch_ref"] == b2_ref)
         assert "is_rush" not in b2_row
-        assert b2_row["slack_hours"] is not None
+        assert b2_row["slack_us"] is not None
 
         for other_ref in refs:
             pair_rows = repo.list_impacts(
@@ -293,7 +309,7 @@ def test_first_run_writes_none_and_all_candidate_pair_impacts_and_supports_color
             else:
                 assert all(r["attribution_kind"] == PlanImpactAttributionKind.PLAN_DIFFERENCE.value for r in pair_rows)
 
-    client, _ = api(case)
+    client = api(case)
     # 首次排产相对正式版（none）-> 全中性；单次聚合返回五档 impact_summary 且不受 color_tier 筛选缩窄
     official_neutral = detail(
         client, run_ref, "batches",
@@ -410,7 +426,7 @@ def test_dashboard_recommendation_and_decision_share_same_persisted_impact_bill_
     """T4 测试 2 & 4：发布落库含 reference_only 撤出批；值班台、候选分析、推荐区与决策页读同一份账单结论一致。"""
     case = candidate_case
     case.batch("B2", due_date="2026-09-25")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     _, v1_refs = compute(case, case.settings("B1", "B2"))
     adopter = service(case.conn)
@@ -421,11 +437,11 @@ def test_dashboard_recommendation_and_decision_share_same_persisted_impact_bill_
     withdraw_batch(case.conn, "B1")
     delete_batch(case.conn, "B1")
     case.conn.execute("UPDATE Batches SET due_date='2026-09-09', pinned=1 WHERE batch_id='B2'")
-    case.operation("B2", seq=2, unit_hours=10.0)
+    case.operation("B2", seq=2, unit_us=10 * HOUR_US)
     case.conn.commit()
 
     accepted = case.accept(key="impacts-v2-run-001", settings=case.settings("B2"))
-    out = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    out = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert out["state"] == "complete"
     run_ref, cand_ref = out["run_ref"], out["candidates"][0]["candidate_ref"]
 
@@ -447,7 +463,7 @@ def test_dashboard_recommendation_and_decision_share_same_persisted_impact_bill_
     assert by_ref[b2_ref]["color_tier"] == PlanImpactColorTier.RED.value
 
     # 决策页、值班台、候选分析、推荐区四端结论一致（decision/batches 默认不含 reference_only）
-    client, _ = api(case)
+    client = api(case)
     dec_batches = detail(
         client, run_ref, "batches",
         selected_candidate_ref=cand_ref, comparison_mode="admission_official",
@@ -489,7 +505,7 @@ def test_section8_completion_summary_skips_full_labels_and_details_loads_only_re
 
     case = candidate_case
     case.batch("B2", ready_status="no")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     run_ref, refs = compute(case, case.settings("B1", "B2"))
     b2_ref = case.ref("batch", "B2")
@@ -518,9 +534,15 @@ def test_section8_completion_summary_skips_full_labels_and_details_loads_only_re
         assert source.operation_batch_ref(labeled_refs[0]) == b2_ref
 
 
-def test_b5r2_impact_attribution_single_rule_and_ordinary_reference_attributions(candidate_case, monkeypatch):
+def test_b5r2_impact_attribution_single_rule_and_ordinary_reference_attributions(candidate_case):
     """唯一归因函数 impact_attribution 覆盖无对照/自比/insert_only/普通方案，概览 reference_attributions 与账单一致。"""
-    from core.services.workbench.run.decision import decision_overview
+    from core.services.workbench.run.decision import load_run_decision
+
+    def overview(run_ref, **query):
+        """按路由的读法：快照内物化，快照关闭后再投影（内核调用不进事务）。"""
+        data, _ = read_view(load_run_decision, case.conn, run_ref, bind_snapshot=FIRST_READ["bind_snapshot"],
+                            admitted_query=admit_decision_query(**query))
+        return data
 
     assert impact_attribution(strategy_role=None, target_ref=None, reference_kind="official_plan", reference_ref="p") is None
     assert impact_attribution(strategy_role="insert_only", target_ref="c1", reference_kind="none", reference_ref="") is None
@@ -531,51 +553,37 @@ def test_b5r2_impact_attribution_single_rule_and_ordinary_reference_attributions
     assert impact_attribution(strategy_role=None, target_ref="c1", reference_kind="run_candidate", reference_ref="c2") == "plan_difference"
     assert impact_attribution(strategy_role="insert_only", target_ref="c1", reference_kind="run_candidate", reference_ref="c2") == "plan_difference"
 
-    # 1. 普通首次运行（非策略卡，strategy_role=None，无正式基线）：他候选返回 plan_difference，自比与不可用正式版返回 None。
+    # 1. 普通首次运行（非策略卡，strategy_role=None，无正式基线，交期与切换取舍出两张代表方案）：他候选返回
+    # plan_difference，自比与不可用正式版返回 None。
     case = candidate_case
-    case.batch("B2", due_date="2026-09-25")
-    case.operation("B2", unit_hours=1.0)
-    case.conn.commit()
-    run1_ref, refs1 = representative_archive(case, monkeypatch, case.settings("B1", "B2"), count=2)
+    run1_ref, refs1 = compute_two_objectives(case)
     sel1 = refs1[0]
-    assert len(refs1) == 2
 
-    from core.services.workbench.facts.candidate_store import CandidateStore
-
-    with CandidateStore(case.conn).snapshot():
-        src1 = DecisionSource(
-            CandidateStore(case.conn),
-            run1_ref,
-            admitted_query=admit_decision_query(comparison_mode="candidates", selected_candidate_ref=sel1),
-        )
-        ov1 = decision_overview(src1)
-        assert all(row["strategy_role"] is None for row in ov1["candidates"])
-        assert ov1["reference_attributions"] == {
-            "admission_official": None,
-            **{ref: (None if ref == sel1 else "plan_difference") for ref in refs1},
-        }
+    ov1 = overview(run1_ref, comparison_mode="candidates", selected_candidate_ref=sel1)
+    assert sorted(row["candidate_ref"] for row in ov1["candidates"]) == sorted(refs1)
+    assert all(row["strategy_role"] is None for row in ov1["candidates"])
+    assert ov1["reference_attributions"] == {
+        "admission_official": None,
+        **{ref: (None if ref == sel1 else "plan_difference") for ref in refs1},
+    }
 
     # 2. 有可用正式基线的重排运行（策略卡 A/B/C）：insert_only 对正式为 site_deviation，其余对正式与互比均为 plan_difference，自比为 None。
     service(case.conn).adopt(sel1, preview(case, sel1), "b5r2-ord-attr-adopt-v1", INTENT)
-    case.operation("B1", seq=2, unit_hours=1.0)
+    case.operation("B1", seq=2, unit_us=HOUR_US)
     case.conn.commit()
-    accepted = case.accept(key="b5r2-ord-attr-run-v2", settings=case.settings("B1", "B2"))
-    out = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    accepted = case.accept(key="b5r2-ord-attr-run-v2", settings=case.settings("B1", "B2", "B3", "B4"))
+    out = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert out["state"] == "complete", out
     run2_ref = out["run_ref"]
     by_role = {row["strategy_role"]: row["candidate_ref"] for row in out["candidates"]}
+    assert len(out["candidates"]) == len(by_role) == 3
+    assert set(by_role) == {"insert_only", "rush_minimal_shift", "global_reoptimize"}
     sel_b = by_role["rush_minimal_shift"]
-    with CandidateStore(case.conn).snapshot():
-        src2 = DecisionSource(
-            CandidateStore(case.conn),
-            run2_ref,
-            admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=sel_b),
-        )
-        ov2 = decision_overview(src2)
-        assert ov2["reference_attributions"] == {
-            "admission_official": "plan_difference",
-            **{ref: (None if ref == sel_b else "plan_difference") for ref in by_role.values()},
-        }
+    ov2 = overview(run2_ref, comparison_mode="admission_official", selected_candidate_ref=sel_b)
+    assert ov2["reference_attributions"] == {
+        "admission_official": "plan_difference",
+        **{ref: (None if ref == sel_b else "plan_difference") for ref in by_role.values()},
+    }
 
 
 def test_reference_only_withdrawn_pinned_batch_records_is_pinned_and_rebuilt_identity_stays_false(candidate_case):
@@ -586,9 +594,9 @@ def test_reference_only_withdrawn_pinned_batch_records_is_pinned_and_rebuilt_ide
 
     case = candidate_case
     case.batch("B2", due_date="2026-09-25")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.batch("B3", due_date="2026-09-25")
-    case.operation("B3", unit_hours=1.0)
+    case.operation("B3", unit_us=HOUR_US)
     case.conn.commit()
     _, v1_refs = compute(case, case.settings("B1", "B2", "B3"))
     adopter = service(case.conn)
@@ -605,7 +613,7 @@ def test_reference_only_withdrawn_pinned_batch_records_is_pinned_and_rebuilt_ide
     withdraw_batch(case.conn, "B3")
 
     accepted1 = case.accept(key="r3-pin-wd-run-001", settings=case.settings("B1"))
-    out1 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted1["run_ref"], admit_claim=nullcontext(True))
+    out1 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted1["run_ref"], admit_claim=nullcontext(True))
     assert out1 is not None and out1["state"] == "complete", out1
     cand1 = out1["candidates"][0]["candidate_ref"]
 
@@ -629,13 +637,13 @@ def test_reference_only_withdrawn_pinned_batch_records_is_pinned_and_rebuilt_ide
     # 删掉 B2 并同批号重建新身份（即使新批也标钉死），原永久身份 b2_ref 已失效，账单中记 is_pinned=0。
     delete_batch(case.conn, "B2")
     case.batch("B2", due_date="2026-10-15")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     rebuilt_b2_ref = case.ref("batch", "B2")
     assert rebuilt_b2_ref != b2_ref
 
     accepted2 = case.accept(key="r3-pin-wd-run-002", settings=case.settings("B1"))
-    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted2["run_ref"], admit_claim=nullcontext(True))
+    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted2["run_ref"], admit_claim=nullcontext(True))
     assert out2 is not None and out2["state"] == "complete", out2
     cand2 = out2["candidates"][0]["candidate_ref"]
 
@@ -663,7 +671,7 @@ def test_aggregate_operation_changes_reads_plan_impacts_excluding_reference_only
 
     case = candidate_case
     case.batch("B2", due_date="2026-09-25")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
 
     # 1. 首排无正式基准：operation_change_metrics_from_sql 保持不可用与 no_admission_baseline 原因
@@ -706,7 +714,7 @@ def test_aggregate_operation_changes_reads_plan_impacts_excluding_reference_only
     v1 = adopter.adopt(refs1[0], preview(case, refs1[0]), "agg-impacts-v1-adopt", INTENT)["data"]["official_plan"]
     withdraw_batch(case.conn, "B2")
     accepted2 = case.accept(key="agg-impacts-run-002", settings=case.settings("B1"))
-    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted2["run_ref"], admit_claim=nullcontext(True))
+    out2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted2["run_ref"], admit_claim=nullcontext(True))
     assert out2 is not None and out2["state"] == "complete", out2
     run2, cand2 = out2["run_ref"], out2["candidates"][0]["candidate_ref"]
 
@@ -772,11 +780,11 @@ def test_m1_to_m2_completed_actual_keeps_positive_machine_change_count_independe
     assert reported["result"] == "committed", reported
 
     accepted = case.accept(key="p8-a5-m2-actual-run", settings=case.settings("B1", start_date="2026-09-09"))
-    out = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    out = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert out is not None and out["state"] == "complete", out
     run_ref, cand_ref = out["run_ref"], out["candidates"][0]["candidate_ref"]
 
-    client, _ = api(case)
+    client = api(case)
     dec_doc = detail(
         client, run_ref, "batches", selected_candidate_ref=cand_ref, comparison_mode="admission_official"
     )

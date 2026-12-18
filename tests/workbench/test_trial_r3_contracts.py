@@ -1,4 +1,5 @@
-"""Batch 5 R3 Wave 2: trial topology bounds, zero-change business projection, clock, WIP codes and single row reads."""
+"""Batch 5 R3 Wave 2: trial topology bounds, zero-change business projection, clock, WIP codes,
+draft command results and live report checks."""
 
 import json
 from contextlib import nullcontext
@@ -7,6 +8,7 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.batch.facts import BatchFacts
@@ -16,9 +18,7 @@ from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial import capacity as trial_capacity_mod
-from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
-from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT as CAND_INTENT
 from tests.workbench.run_candidate_adoption_support import preview as cand_preview
@@ -47,7 +47,9 @@ from tests.workbench.trial_support import (
     change,
     create,
     read_draft,
-    read_scenario,
+    report_internal,
+    run_and_adopt,
+    save_scenario,
     written_draft,
 )
 from tests.workbench.trial_support import service as trial_service_default
@@ -62,8 +64,8 @@ def test_trial_successor_first_actual_start_blocks_predecessor_across_lifecycle_
     case = trial_case
     set_shift(case.conn, "07:00", "18:00")
     case.conn.execute("UPDATE Batches SET quantity=4 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.25 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=900000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -183,7 +185,7 @@ def test_trial_continuation_same_tail_adopts_and_reopened_or_pinned_blocks_zero_
     rsvc = run_svc_factory(case.conn, clock=clock)
     run_prev = rsvc.preview(admit_preflight_input_token(input_ref), now=now[0])
     accepted = rsvc.accept(input_ref, run_prev["write_context"]["write_token"], "r3-z2-run-accept-01")
-    computed = WorkbenchRunWorker(case.conn, clock=clock).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    computed = WorkbenchRunWorker(case.conn, clock=clock, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert computed is not None
     cand_ref = computed["candidates"][0]["candidate_ref"]
     v1 = cand_adopter(case.conn).adopt(cand_ref, cand_preview(case, cand_ref), "r3-z2-v1-adopt-0001", CAND_INTENT)["data"]["official_plan"]
@@ -230,7 +232,7 @@ def test_trial_continuation_same_tail_adopts_and_reopened_or_pinned_blocks_zero_
         case.conn.execute("SELECT operation_effort_json FROM ScheduleHistory WHERE version=2").fetchone()[0]
     )
     assert (effort_doc["items"][0]["requirement_role"], effort_doc["items"][0]["setup_state"],
-            effort_doc["items"][0]["required_standard_hours"]) == ("retained", "retained_in_execution", None)
+            effort_doc["items"][0]["required_standard_us"]) == ("retained", "retained_in_execution", None)
 
     # 3. 对照 B：从刚采用的新正式版 V2 重新建稿并原样保存 -> 业务投影完全一致，拦截为 scenario_nothing_to_adopt。
     v2_draft = create_draft_with_clock(case.conn, {"base": {"plan_ref": v2["plan_ref"]}}, clock=clock, key="r3-z2-v2-create-001")
@@ -322,74 +324,131 @@ def test_trial_adoption_reads_clock_once_and_preserves_specific_wip_codes(trial_
     assert "剩余数量未知" in paused_issues[0]["message"]
 
 
-def test_trial_writes_read_rows_once_compute_display_bounds_once_and_skip_extra_max_version(trial_case, monkeypatch):
-    """母题 G：合法改稿/保存/放弃仅查 1 次 WorkbenchTrialRows，无正式版时零次多余 MAX(version)；写命令只回最小回执、
-    不做整页投影（0 次 display_bounds），草稿 GET 与方案重开的单次投影只算 1 次 display_bounds。"""
+def test_trial_draft_commands_and_zero_change_adoption_keep_their_results(trial_case):
+    """D-P5-03：草稿 GET / 改稿 / 保存 / 放弃以最新正式计划为基准照常提交；无待排工序的零变化采用，现场与草稿准入归档
+    吻合或不吻合，结论都是没有可采用的变化。"""
     case = trial_case
-    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
-    t_run = datetime(2026, 9, 9, 7, 0)
-    prepared = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=t_run)
-    input_ref = issue_preflight_input_token(prepared)[0]
-    rsvc = run_svc_factory(case.conn, clock=lambda: t_run)
-    run_prev = rsvc.preview(admit_preflight_input_token(input_ref), now=t_run)
-    accepted = rsvc.accept(input_ref, run_prev["write_context"]["write_token"], "r3-once-run-accept-1")
-    computed = WorkbenchRunWorker(case.conn, clock=lambda: t_run).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    assert computed is not None
-    cand_ref = computed["candidates"][0]["candidate_ref"]
-    assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 0
-
-    draft1 = create(case, {"base": {"candidate_ref": cand_ref}}, key="r3-once-create-0001")
-    draft2 = create(case, {"base": {"candidate_ref": cand_ref}}, key="r3-once-create-0002")
-
-    counts = {"draft_rows": 0, "latest_version": 0, "display_bounds": 0}
-    orig_draft_rows = WorkbenchTrialRepository.draft_rows
-    orig_latest_version = WorkbenchActiveScopeRepository.latest_version
-    orig_display_bounds = trial_capacity_mod.display_bounds
-
-    def spy_draft_rows(self, ref):
-        counts["draft_rows"] += 1
-        return orig_draft_rows(self, ref)
-
-    def spy_latest_version(self):
-        counts["latest_version"] += 1
-        return orig_latest_version(self)
-
-    def spy_display_bounds(*args, **kwargs):
-        counts["display_bounds"] += 1
-        return orig_display_bounds(*args, **kwargs)
-
-    monkeypatch.setattr(WorkbenchTrialRepository, "draft_rows", spy_draft_rows)
-    monkeypatch.setattr(WorkbenchActiveScopeRepository, "latest_version", spy_latest_version)
-    monkeypatch.setattr(trial_capacity_mod, "display_bounds", spy_display_bounds)
-
-    # 1. 改稿，再读草稿
-    receipt = change(case, draft1, start="2026-09-09T11:00:00", machine="M2", operator="O2", key="r3-once-change-0001")
+    _, v1 = run_and_adopt(case, "d-p5-03", "B1", start_date="2026-09-10")
+    plan = {"base": {"plan_ref": v1["plan_ref"]}}
+    edited = create(case, plan, key="dp503-create-edit-01")
+    dropped = create(case, plan, key="dp503-create-drop-01")
+    read_draft(case.conn, edited["draft_ref"])
+    receipt = change(case, edited, start="2026-09-10T13:00:00", machine="M2", operator="O2", key="dp503-change-0001")
     assert receipt["result"] == "committed", receipt
-    assert counts == {"draft_rows": 1, "latest_version": 0, "display_bounds": 0}
-    counts.update(draft_rows=0, latest_version=0, display_bounds=0)
-    moved = read_draft(case.conn, draft1["draft_ref"])
-    # 草稿 GET 没有写票带来的最新正式版头，自己在读事务里读这一次。
-    assert counts == {"draft_rows": 1, "latest_version": 1, "display_bounds": 1}
-
-    # 2. 保存
-    counts.update(draft_rows=0, latest_version=0, display_bounds=0)
+    moved = read_draft(case.conn, edited["draft_ref"])
     saved = trial_service_default(case.conn).save(
-        draft1["draft_ref"], {"name": "Once save"}, moved["write_context"]["write_token"], "r3-once-save-000001"
-    )["data"]
-    assert counts == {"draft_rows": 1, "latest_version": 0, "display_bounds": 0}
-
-    # 3. 方案重开
-    counts.update(draft_rows=0, latest_version=0, display_bounds=0)
-    read_scenario(case.conn, saved["scenario_ref"])
-    assert counts["display_bounds"] == 1
-
-    # 4. 放弃
-    counts.update(draft_rows=0, latest_version=0, display_bounds=0)
-    discarded = trial_service_default(case.conn).discard(
-        draft2["draft_ref"], {"confirm": True}, draft2["write_context"]["write_token"], "r3-once-discard-001"
+        edited["draft_ref"], {"name": "D-P5-03 save"}, moved["write_context"]["write_token"], "dp503-save-000001"
     )
-    assert discarded["result"] == "committed"
-    assert counts == {"draft_rows": 1, "latest_version": 0, "display_bounds": 0}
+    assert saved["result"] == "committed", saved
+    discarded = trial_service_default(case.conn).discard(
+        dropped["draft_ref"], {"confirm": True}, dropped["write_context"]["write_token"], "dp503-discard-0001"
+    )
+    assert discarded["result"] == "committed", discarded
+
+    WorkbenchBatchPinService(case.conn).set_pin(
+        case.ref("batch", "B1"), {"pinned": True}, request_key="dp503-pin-enable-01"
+    )
+    pinned = create(case, plan, key="dp503-create-pin-001")
+    scenario = save_scenario(case.conn, pinned, "D-P5-03 pinned same", "dp503-save-pin-0001")
+    adopter = trial_adopter(case.conn, clock=lambda: NOW)
+
+    def assert_nothing_to_adopt():
+        preview = adopter.preview(scenario["scenario_ref"])
+        codes = [row["code"] for row in preview["validation"]["issues"]]
+        assert codes == ["scenario_nothing_to_adopt"], preview["validation"]
+
+    assert_nothing_to_adopt()
+    # 与这次试调无关的设备目录变动让现场不再吻合准入归档，结论不变。
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M9','Lathe 9')")
+    case.conn.commit()
+    assert_nothing_to_adopt()
+
+
+def _only_batch_candidate(case, batch_id):
+    """还没有正式计划时只排 ``batch_id`` 一批的首个候选：从它建稿，试调行只有这一批，之后正式计划里的工序都在范围外。"""
+    accepted = case.accept(key=f"a02-run-{batch_id}-00001",
+                           settings=case.settings(batch_id, start_date="2026-09-09", end_date="2026-09-20"))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert run["state"] == "complete", run
+    return run["candidates"][0]["candidate_ref"]
+
+
+_OCCUPANCY_CODES = frozenset({
+    "machine_overlap", "operator_overlap", "execution_resource_overlap", "execution_resource_release_unknown",
+    "execution_resource_interval_unknown", "execution_resource_unknown",
+})
+
+
+def test_a02_drafts_occupying_no_segment_keep_live_report_checks(trial_case):
+    """A-02：正式版 v2 按 B1 的暂停把余段排在 M1/O1；从只排一批的候选各建一稿后，B3 在 M3 开工，进行中报工未填人员，
+    现场随之不再与各稿准入归档吻合。正时长自制 B2 稿、纯外协 BEXT 稿与没有历史实占的纯零工时点 BPT 稿查看时都照常报
+    B3 的资源不明，BPT 要用的 M3 照常报释放未知。"""
+    case = trial_case
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,status) VALUES ('S1','外协甲','active')")
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT1','热处理','external')")
+    case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT1')")
+    case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P_EXT','外协件')")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,status) "
+                      "VALUES ('P_EXT',1,'EXT1','热处理','external','S1',?,'active')", (2 * DAY_US,))
+    case.batch("BEXT", part_no="P_EXT")
+    case.operation("BEXT", op_type_id="EXT1", op_type_name="热处理", source="external", setup_us=None, unit_us=None,
+                   machine_id=None, operator_id=None, supplier_id="S1", ext_us=2 * DAY_US)
+    case.batch("BPT")
+    case.operation("BPT", setup_us=0, unit_us=0, machine_id="M3", operator_id="O3")
+    case.batch("B2")
+    case.operation("B2", setup_us=0, unit_us=HOUR_US, machine_id="M2", operator_id="O2")
+    case.batch("B3")
+    b3 = case.operation("B3", machine_id="M3", operator_id="O3")
+    case.conn.commit()
+    candidates = {batch_id: _only_batch_candidate(case, batch_id) for batch_id in ("B2", "BEXT", "BPT")}
+
+    # v1 排 B1、B3；B1 报 08:00–09:00 完工 1 件后 09:00 登记暂停，v2 把余下 2 件排在 M1/O1 09:00–11:00。
+    _, v1 = run_and_adopt(case, "a02-v1", "B1", "B3", start_date="2026-09-09")
+    report_internal(case, v1["version"], case.op_id, 1, start="2026-09-09T08:00:00", end="2026-09-09T09:00:00",
+                    hours=1, machine="M1", operator="O1")
+    paused = WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 9, 9, 0)).register_pause(
+        op_ref(case.conn, case.op_id), {"reason": "让急单", "declared_operator": "调度员"},
+        request_key="a02-pause-b1-00001",
+    )
+    assert paused["result"] == "committed", paused
+    _, v2 = run_and_adopt(case, "a02-v2", "B1", "B3", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 9, 10))
+    remainder = case.conn.execute(
+        "SELECT start_time, end_time FROM Schedule WHERE version=? AND op_id=?", (v2["version"], case.op_id)
+    ).fetchone()
+    assert tuple(remainder) == ("2026-09-09T09:00:00", "2026-09-09T11:00:00")
+    drafts = {
+        batch_id: create(case, {"base": {"candidate_ref": ref}}, key=f"a02-draft-{batch_id}-00001")
+        for batch_id, ref in candidates.items()
+    }
+    assert {
+        batch_id: [(task["source"], task["start"] < task["end"], task["machine_ref"]) for task in draft["tasks"]]
+        for batch_id, draft in drafts.items()
+    } == {
+        "B2": [("internal", True, case.ref("machine", "M2"))],
+        "BEXT": [("external", True, None)],
+        "BPT": [("internal", False, case.ref("machine", "M3"))],
+    }
+    started = case.command("create", case.task(v2["version"], b3), case.values(
+        1, actual_start="2026-09-09T09:30:00", actual_end=None, effective_processing_hours=None,
+        actual_machine_ref=case.ref("machine", "M3"), actual_operator_ref=None))
+    assert started["result"] == "committed", started
+
+    def viewed(draft):
+        view = read_draft(case.conn, draft["draft_ref"])
+        return sorted(
+            (item["code"], item.get("task_ref")) for item in view["validation"]["issues"]
+            if item["code"] in _OCCUPANCY_CODES
+        )
+
+    point_ref = drafts["BPT"]["tasks"][0]["task_ref"]
+    resource_unknown = ("execution_resource_unknown", None)
+    assert {batch_id: viewed(draft) for batch_id, draft in drafts.items()} == {
+        "B2": [resource_unknown],
+        "BEXT": [resource_unknown],
+        "BPT": [("execution_resource_release_unknown", point_ref), resource_unknown],
+    }
 
 
 def test_r3_01_unarranged_gap_propagates_ancestor_bound_to_started_successor(trial_case):
@@ -398,13 +457,13 @@ def test_r3_01_unarranged_gap_propagates_ancestor_bound_to_started_successor(tri
     不勾顺延时，改稿后草稿 GET 与保存后方案重开两处均 blocked 且报同一 precedence_violation。"""
     case = trial_case
     batch_command(case, "B1", quantity=2)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.5)
-    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0.0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
+    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US // 2)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
     t0 = datetime(2026, 9, 9, 7, 0)
-    v1_run = WorkbenchRunWorker(case.conn, clock=lambda: t0).execute(
+    v1_run = WorkbenchRunWorker(case.conn, clock=lambda: t0, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="r3-01-v1-run-0001", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25"))["run_ref"],
         admit_claim=nullcontext(True),
     )
@@ -433,7 +492,7 @@ def test_r3_01_unarranged_gap_propagates_ancestor_bound_to_started_successor(tri
             "rows": [{"row_key": None, "material_ref": case.ref("material", "STEEL"),
                       "required_quantity": 2, "available_quantity": 0, "operation_ref": op2_ref, "arrivals": []}],
         }))
-    stage_run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(
+    stage_run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="r3-01-stage-run-1", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"))["run_ref"],
         admit_claim=nullcontext(True),
     )

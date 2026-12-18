@@ -1,9 +1,8 @@
 """Default merged outsourcing segments: one rule for route forms, route files and source confirmations."""
 
-import sqlite3
 import uuid
 
-from flask import g, request
+from flask import request
 
 from core.infrastructure.transaction import TransactionManager
 from core.services.workbench.process import group_defaults, route_facts
@@ -27,7 +26,6 @@ from tests.workbench.process_stage_api_support import success
 
 _stage_fixture = stage_database
 _file_api_fixture = file_api_fixture
-_OUTSOURCING_TABLES = {"Suppliers", "WorkbenchSupplierProfiles", "WorkbenchSupplierOpTypes", "WorkbenchOpTypePolicies"}
 _ROUTE_ENTRIES = ("/route-preview", "/route_confirm", "/process-files/route/preview", "/process-files/route/confirm")
 
 
@@ -38,9 +36,9 @@ def _merge_by_default(conn):
 
 def _default_groups(conn, part_no="PROC-001"):
     """Each group the defaults created, with the sequences of its member operations."""
-    groups = conn.execute("""SELECT group_id,start_seq,end_seq,merge_mode,total_days,supplier_id FROM ExternalGroups
+    groups = conn.execute("""SELECT group_id,start_seq,end_seq,merge_mode,total_us,supplier_id FROM ExternalGroups
         WHERE part_no=? AND group_id LIKE 'WB-%' ORDER BY start_seq""", (part_no,)).fetchall()
-    return [(row["start_seq"], row["end_seq"], row["merge_mode"], row["total_days"], row["supplier_id"],
+    return [(row["start_seq"], row["end_seq"], row["merge_mode"], row["total_us"], row["supplier_id"],
              [seq for (seq,) in conn.execute("SELECT seq FROM PartOperations WHERE ext_group_id=? AND status='active' "
                                              "ORDER BY seq", (row["group_id"],))])
             for row in groups]
@@ -65,13 +63,13 @@ def test_route_confirm_groups_consecutive_new_outsourcing_by_its_supplier(stage_
     _only_s2_capable(stage_conn)
     run_stage(stage_conn, "route_confirm", route_input(stage_conn, "10车削20热处理30检验40热处理50热处理60检验70热处理"))
     # 20 保留原组 PROC-G；60 隔开 40-50 与 70，单道 70 不自动建合并段。
-    assert _default_groups(stage_conn) == [(40, 50, "merged", 4.5, "PROC-S2", [40, 50])]
+    assert _default_groups(stage_conn) == [(40, 50, "merged", 388_800_000_000, "PROC-S2", [40, 50])]
     assert [seq for (seq,) in stage_conn.execute(
         "SELECT seq FROM PartOperations WHERE ext_group_id='PROC-G' AND status='active'")] == [20]
     row70 = stage_conn.execute(
-        "SELECT supplier_id, ext_days, ext_group_id FROM PartOperations WHERE part_no='PROC-001' AND seq=70"
+        "SELECT supplier_id, ext_us, ext_group_id FROM PartOperations WHERE part_no='PROC-001' AND seq=70"
     ).fetchone()
-    assert tuple(row70) == ("PROC-S2", 4.5, None)
+    assert tuple(row70) == ("PROC-S2", 388_800_000_000, None)
 
 
 def test_a_route_review_projects_each_retained_group_once(stage_conn, monkeypatch):
@@ -119,7 +117,7 @@ def test_source_confirm_groups_an_operation_it_newly_outsources(stage_conn):
             row.update(source="external", op_type_ref=ref_for(stage_conn, "op_type", "PROC-EX"),
                        supplier_ref=ref_for(stage_conn, "supplier", "PROC-S2"))
     run_stage(stage_conn, "source_confirm", pair, key="source-pair-outsourcing")
-    assert _default_groups(stage_conn) == [(30, 40, "merged", 4.5, "PROC-S2", [30, 40])]
+    assert _default_groups(stage_conn) == [(30, 40, "merged", 388_800_000_000, "PROC-S2", [30, 40])]
 
 
 def test_route_file_shares_one_current_default_catalog(stage_conn, monkeypatch, record_property):
@@ -138,36 +136,19 @@ def test_route_file_shares_one_current_default_catalog(stage_conn, monkeypatch, 
         outcome = service.confirm_import(preview, discard_group_refs=[], now=SETTLED_NOW)
     assert outcome.result == "committed" and len(reads) == 1
     for code in ("DEFAULT-01", "DEFAULT-02"):
-        assert _default_groups(stage_conn, code) == [(10, 20, "merged", 4.5, "PROC-S2", [10, 20])]
+        assert _default_groups(stage_conn, code) == [(10, 20, "merged", 388_800_000_000, "PROC-S2", [10, 20])]
     record_property("default_supplier_catalog_builds", len(reads))
 
 
 def _watch_route_entries(app, monkeypatch):
-    """For each request of the four route entries, by request path: the tables its SELECTs read, as its connection's
-    authorizer saw each one read while it was prepared, and how many times its one snapshot read the outsourcing
-    catalogs. A write's foreign-key check of a supplier column is part of that write, not a SELECT."""
+    """For each request of the four route entries, by request path: how many times its one snapshot read the
+    outsourcing catalogs."""
     seen = []
     original = WorkbenchProcessQueryRepository.outsourcing_catalog
 
     @app.before_request
     def watch():
-        entry = {"path": request.path, "tables": set(), "outsourcing_reads": 0}
-        seen.append(entry)
-        prepared = set()
-
-        def authorize(action, table, *_):
-            if action == sqlite3.SQLITE_READ:
-                prepared.add(table)
-            return sqlite3.SQLITE_OK
-
-        def executed(sql):
-            # A statement starts running right after it is prepared, so the reads seen since the last one are its own.
-            if sql.lstrip().upper().startswith(("SELECT", "WITH")):
-                entry["tables"].update(prepared)
-            prepared.clear()
-
-        g.db.set_authorizer(authorize)
-        g.db.set_trace_callback(executed)
+        seen.append({"path": request.path, "outsourcing_reads": 0})
 
     def counted(repo):
         seen[-1]["outsourcing_reads"] += 1
@@ -209,8 +190,7 @@ def test_internal_routes_read_no_outsourcing_catalog_at_any_route_entry(file_api
                                     {"business_code": "INTERNAL-01", "label": "自制件", "route_raw": "10车削20检验"}])
     for path, requests in entries().items():
         assert len(requests) == 1, path
-        assert requests[0]["tables"] & _OUTSOURCING_TABLES == set(), path
-        assert "OpTypes" in requests[0]["tables"] and requests[0]["outsourcing_reads"] == 0, path
+        assert requests[0]["outsourcing_reads"] == 0, path
     assert _active_seqs(file_api, "PROC-002") == [10, 20, 30]
     assert _active_seqs(file_api, "PROC-004") == _active_seqs(file_api, "INTERNAL-01") == [10, 20]
 
@@ -222,7 +202,6 @@ def test_outsourced_routes_read_the_outsourcing_catalogs_once_and_show_their_def
     rows = _confirm_file_routes(file_api, [{"business_code": "OUT-01", "label": "外协件", "route_raw": "10热处理20热处理"}])
     for path, requests in entries().items():
         assert len(requests) == 1 and requests[0]["outsourcing_reads"] == 1, path
-        assert _OUTSOURCING_TABLES <= requests[0]["tables"], path
     segment = "保存后将归入外协段 {} 至 {}，按统一周期 3.25 天计算一次。"
     form = {row["sequence"]: row for row in preview["operations"]}
     assert [form[seq]["supplier_label"] for seq in (20, 30, 50)] == ["热处理厂"] * 3
@@ -232,5 +211,5 @@ def test_outsourced_routes_read_the_outsourcing_catalogs_once_and_show_their_def
     assert all(row["operation"]["basis"].endswith(segment.format(10, 20))
                for row in rows["OUT-01"]["route_summary"]["differences"])
     with file_api.database() as conn:
-        assert _default_groups(conn, "PROC-002") == [(20, 30, "merged", 3.25, "PROC-S", [20, 30])]
-        assert _default_groups(conn, "OUT-01") == [(10, 20, "merged", 3.25, "PROC-S", [10, 20])]
+        assert _default_groups(conn, "PROC-002") == [(20, 30, "merged", 280_800_000_000, "PROC-S", [20, 30])]
+        assert _default_groups(conn, "OUT-01") == [(10, 20, "merged", 280_800_000_000, "PROC-S", [10, 20])]

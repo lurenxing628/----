@@ -2,9 +2,9 @@
 
 from datetime import datetime
 
-from core.services.execution.ledger_reader import ExecutionLedgerReader
-from core.services.scheduler.execution.execution_fact_provider import ExecutionFactProvider
-from core.services.scheduler.execution.execution_plan_identity import current_execution_plan
+from core.services.execution.ledger_reader import ExecutionLedgerReader, project_loaded_fact_map
+from core.services.execution.plan_identity import current_execution_plan
+from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
@@ -29,9 +29,9 @@ def read_facts(conn, version=1, *, evaluated_at=DEFAULT_EVALUATED_AT):
     refs = WorkbenchPlanIdentityRepository(conn).operation_refs_by_ids(rows)
     reader = ExecutionLedgerReader(conn, current_plan_provider=current_execution_plan)
     with reader.read_snapshot() as scope:
-        projections = reader.project_operation_map(scope, sorted(refs[op_id] for op_id in rows))
-        return ExecutionFactProvider(ledger=scope).facts_by_op_id_for_plan_rows(
-            rows, operations=operations, execution_projections=projections, evaluated_at=evaluated_at
+        projections = project_loaded_fact_map(reader.load(scope, sorted(refs[op_id] for op_id in rows), include_history=False))
+        return execution_facts_for_plan_rows(
+            scope, rows, operations=operations, execution_projections=projections, evaluated_at=evaluated_at
         )
 
 

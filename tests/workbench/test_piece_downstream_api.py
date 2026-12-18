@@ -3,6 +3,7 @@
 import csv
 import io
 
+from core.models.duration import HOUR_US
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from tests.workbench.piece_chain_support import adopt_candidate, piece_layout
@@ -35,7 +36,7 @@ def setup(case):
     for old, new in zip(("item-A", "item-B", "item-C"), PIECES):
         case.conn.execute("UPDATE BatchOperations SET piece_id=? WHERE piece_id=?", (new, old))
     case.batch("B2", quantity=1)
-    case.operation(batch="B2", seq=10, unit_hours=.5)
+    case.operation(batch="B2", seq=10, unit_us=HOUR_US // 2)
     case.conn.commit()
     for version in (1, 2, 3, 4):
         case.plan(version, [ids[None, 10]], end="2026-09-09T08:45:00")
@@ -54,7 +55,8 @@ def verify_chain(client, case, plan):
     formal = workspace(case.conn, plan['plan_ref'])
     svc = WorkbenchPlanQueryService(case.conn)
     with svc.read_snapshot() as context:
-        formal_graph = svc.gantt_graph(context, PlanReadScope(plan['plan_ref']))[0]['gantt_graph']
+        loaded = svc.gantt_graph(context, PlanReadScope(plan['plan_ref']))
+    formal_graph = loaded.project()['gantt_graph']
     field = read_body(client, FIELD + '/tasks', plan_ref=plan['plan_ref'])
     actual = read_body(client, ACTUAL, plan_ref=plan['plan_ref'])
     assert formal['gantt_graph']['nodes_complete'] is False

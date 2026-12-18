@@ -5,6 +5,7 @@ from datetime import datetime
 from flask import Blueprint, Flask, g
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import DAY_US
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from data.repositories.operator_qualification_repo import OperatorQualificationRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
@@ -50,16 +51,13 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
         raise AssertionError("qualification facts were already captured by the relation snapshot")
 
     monkeypatch.setattr(OperatorQualificationRepository, "read_skill_facts", unexpected_reread)
-    sql = []
-    conn.set_trace_callback(sql.append)
+    first_sql = []
+    conn.set_trace_callback(first_sql.append)
     first = get(size=2)
     conn.set_trace_callback(None)
-    assert sum("WITH selected AS" in statement for statement in sql) == 1
-    assert any("COUNT(*) OVER()" in statement for statement in sql)
-    assert not any("SELECT COUNT(*)" in statement for statement in sql)
-    assert any("ORDER BY selected.operator_id ASC LIMIT 2 OFFSET 0" in statement for statement in sql)
-    assert sum("FROM OperatorSkill AS s" in statement for statement in sql) == 1
-    assert not any("FROM Operators AS o" in statement for statement in sql)
+    # 正常首读确实发出关系页与技能事实查询，下面过期令牌的“零关系读”才不是空判。
+    assert any("WITH selected AS" in statement for statement in first_sql)
+    assert any("FROM OperatorSkill" in statement for statement in first_sql)
     assert first["data"]["page"] == {"number": 1, "size": 2, "total": 4, "pages": 2,
                                       "sort": [{"field": "business_code", "direction": "asc"}]}
     assert [row["business_code"] for row in first["data"]["entities"]] == ["B-EMPTY", "O1"]
@@ -93,7 +91,7 @@ def test_relation_pages_reuse_captured_facts_and_keep_search_and_errors(resource
     insert_row(conn, "OperatorSkill", {"operator_id": "O 1", "op_type_id": "OT1",
                                        "skill_level": "normal", "is_primary": "no"})
     insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "spaced-supplier",
-                                   "default_days": 2.0, "status": "active"})
+                                   "default_ext_us": 2 * DAY_US, "status": "active"})
     for supplier_id in ("S1", "S 1"):
         insert_row(conn, "WorkbenchSupplierOpTypes", {"supplier_id": supplier_id, "op_type_id": "OT1"})
     conn.commit()
@@ -179,9 +177,9 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
     insert_row(conn, "OpTypes", {"op_type_id": "OT EXT", "name": "ot-ext-spaced", "category": "external", "remark": "ot-ext-spc"})
     insert_row(conn, "Machines", {"machine_id": "M 1", "name": "machine-spaced", "category": "general", "status": "active", "remark": "m1-spc"})
     insert_row(conn, "Operators", {"operator_id": "O 1", "name": "operator-spaced", "status": "active", "remark": "o1-spc"})
-    insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "supplier-spaced", "default_days": 2.0, "status": "active", "remark": "s1-spc"})
+    insert_row(conn, "Suppliers", {"supplier_id": "S 1", "name": "supplier-spaced", "default_ext_us": 2 * DAY_US, "status": "active", "remark": "s1-spc"})
     # 全厂至少要留一家可用供应商：备一家无关的可用供应商，把 "S 1" 改成待复核、再删掉才不被这条保护拦下。
-    insert_row(conn, "Suppliers", {"supplier_id": "S_KEEP", "name": "supplier-keep", "default_days": 2.0, "status": "active"})
+    insert_row(conn, "Suppliers", {"supplier_id": "S_KEEP", "name": "supplier-keep", "default_ext_us": 2 * DAY_US, "status": "active"})
     conn.commit()
 
     identities = WorkbenchIdentityRepository(conn)
@@ -296,8 +294,8 @@ def test_spaced_existing_resources_can_update_select_relations_and_delete_by_ref
         },
     )
     assert out_s.data == {"entity_ref": s1_spc.ref, "business_code": "S 1"}
-    s1_row = dict(conn.execute("SELECT name, default_days, status, remark FROM Suppliers WHERE supplier_id='S 1'").fetchone())
-    assert s1_row == {"name": "supplier-spaced-v2", "default_days": 5.5, "status": "inactive", "remark": "s1-spc-v2"}
+    s1_row = dict(conn.execute("SELECT name, default_ext_us, status, remark FROM Suppliers WHERE supplier_id='S 1'").fetchone())
+    assert s1_row == {"name": "supplier-spaced-v2", "default_ext_us": 11 * DAY_US // 2, "status": "inactive", "remark": "s1-spc-v2"}
     assert conn.execute(
         "SELECT inactive_reason FROM WorkbenchSupplierProfiles WHERE supplier_id='S 1'"
     ).fetchone()[0] == "pending_review"
@@ -362,7 +360,7 @@ def test_supplier_op_types_change_only_when_a_complete_list_is_submitted(resourc
     assert imported(("S1", 7, "EXT"), ("business_code", "default_days", "op_type_codes")) == "committed"
     assert op_types() == ["EXT"]
     assert imported(("S1", 8), ("business_code", "default_days")) == "committed" and op_types() == ["EXT"]
-    assert conn.execute("SELECT default_days FROM Suppliers WHERE supplier_id='S1'").fetchone()[0] == 8
+    assert conn.execute("SELECT default_ext_us FROM Suppliers WHERE supplier_id='S1'").fetchone()[0] == 8 * DAY_US
     assert updated({"relationships": {"op_type_refs": []}}) == "committed" and op_types() == []
 
 

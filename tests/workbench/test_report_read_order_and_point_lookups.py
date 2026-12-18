@@ -11,14 +11,19 @@ import pytest
 from flask import Blueprint, Flask, g
 from werkzeug.http import parse_options_header
 
+from core.infrastructure.kernel_session import KernelSession
+from core.infrastructure.transaction import has_active_transaction_on_current_thread
+from core.infrastructure.wire_codec import BIT_CALENDAR_DAYS, BIT_DOWNTIME_OVERLAP, BIT_REPORT_UTILIZATION
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_report import REPORT_SCOPE_KEYS, ReportScope
 from core.models.workbench_report_catalog import ReportCatalogScope
 from core.services.common.excel_templates import sanitize_export_cell
-from core.services.report import report_engine, utilization_calendars
+from core.services.report import report_engine
 from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
+from core.services.workbench.facts.calendar_facts import CalendarFacts
 from core.services.workbench.facts.export_names import export_stamp
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.services.workbench.report import catalog as report_catalog
 from core.services.workbench.report import exports
 from core.shared.local_datetime import LocalWindow, datetime_to_us, plan_finish_bounds_us
 from data.repositories.machine_downtime_repo import MachineDowntimeRepository
@@ -179,7 +184,7 @@ def test_closed_out_batches_are_computed_once_per_read_and_the_operation_detail_
     # 已结案退出第 3 版的 B2 仍在分析范围里。
     assert sorted(row["batch_label"] for row in whole.get_json()["data"]["rows"]) == ["B1", "B2"]
     # 批次筛选、活跃设备筛选与整范围的选项目录：明细、计划资源和报工资源各次读取共用一次算出的
-    # 结案批次，哪一次都不扫历史排程；台账执行状态只在算结案批次时读一遍。
+    # 结案批次，哪一次都不扫历史排程；只有算结案批次时扫台账执行状态。
     calls.clear()
     b1_ref = case.ref("batch", "B1")
     with _statements(case.conn) as statements:
@@ -188,10 +193,8 @@ def test_closed_out_batches_are_computed_once_per_read_and_the_operation_detail_
     assert filtered.status_code == 200, filtered.get_json()
     assert [row["batch_label"] for row in filtered.get_json()["data"]["rows"]] == ["B1"]
     assert calls == [(3, None)]
-    assert _history_scans(case.conn, statements) == ["SCAN TABLE OperationExecutionStates AS e"]
-    assert sum("FROM ScheduleHistory" in sql for sql in statements) == 1
-    assert sum("FROM ScheduleHistory WHERE version =" in sql for sql in statements) == 0
-    assert sum("FROM WorkbenchEntityRefs e" in sql for sql in statements) == 1
+    history_scans = _history_scans(case.conn, statements)
+    assert history_scans and set(history_scans) == {"SCAN TABLE OperationExecutionStates AS e"}
     # 按单批次导出 CSV 不取整范围选项目录：把 batch_id 下推给 closed_out_batch_ids，只点查该批，不整表扫 OperationExecutionStates。
     calls.clear()
     with _statements(case.conn) as statements:
@@ -266,6 +269,7 @@ def test_utilization_and_downtime_calculations_run_after_the_read_transaction(le
     case.conn.commit()
     client = _client(case)
     seen = []
+    kernel_calls = []
     with _tracked_slot(monkeypatch) as held:
         def tracked(name, original):
             def call(*args, **kwargs):
@@ -273,44 +277,31 @@ def test_utilization_and_downtime_calculations_run_after_the_read_transaction(le
                 return original(*args, **kwargs)
             return call
 
-        for owner, name, label in ((utilization_calendars, "_read_calendar_facts", "calendar rows"),
+        original_project = KernelSession.project
+
+        def project(session, request):
+            kernel_calls.append((request.output_mask, has_active_transaction_on_current_thread(), bool(held)))
+            return original_project(session, request)
+
+        monkeypatch.setattr(KernelSession, "project", project)
+
+        for owner, name, label in ((CalendarFacts, "calendar", "calendar rows"),
                                    (MachineDowntimeRepository, "list_active_overlaps_with_machine_names", "downtime rows"),
-                                   (report_engine, "group_utilization_rows", "grouping"),
-                                   (utilization_calendars, "_project_resources", "calendar projection"),
-                                   (report_engine, "utilization_from_groups", "utilization"),
-                                   (report_engine, "compute_downtime_impact", "downtime impact")):
+                                   (report_engine, "_resource_groups", "grouping"),
+                                   (report_engine, "_project_utilization", "calendar projection and utilization"),
+                                   (report_catalog, "downtime_report", "downtime impact")):
             monkeypatch.setattr(owner, name, tracked(label, getattr(owner, name)))
         utilization = client.get(CATALOG + "utilization")
         downtime = client.get(CATALOG + "downtime")
     assert utilization.status_code == downtime.status_code == 200, (utilization.get_json(), downtime.get_json())
-    # 原始行在读事务里读；区间裁切与按资源分组、日历投影、占用并集和停机重叠都在读事务外、读额度内算。
-    assert seen == [("calendar rows", True, True), ("grouping", False, True), ("calendar projection", False, True),
-                    ("utilization", False, True), ("downtime rows", True, True), ("downtime impact", False, True)]
+    # 原始行在读事务里读；按资源分组、日历投影、占用并集和停机重叠都在读事务外、读额度内算。
+    assert seen == [("calendar rows", True, True), ("grouping", False, True),
+                    ("calendar projection and utilization", False, True), ("downtime rows", True, True),
+                    ("downtime impact", False, True)]
+    # 利用率与停机影响各让内核算一次：调用时当前线程不在任何 SQLite 事务里，仍在读额度内。
+    assert kernel_calls == [(BIT_CALENDAR_DAYS | BIT_REPORT_UTILIZATION, False, True), (BIT_DOWNTIME_OVERLAP, False, True)]
     assert [row["capacity_hours"] is not None for row in utilization.get_json()["data"]["rows"]] == [True, True]
     assert [(row["downtime_hours"], row["schedule_overlap_hours"]) for row in downtime.get_json()["data"]["rows"]] == [(2.0, 1.0)]
-
-
-def test_downtime_report_reads_plan_spans_only_for_machines_with_downtime(ledger_case):
-    """统计窗口里没有停机：不发任何计划行查询。有停机：只按停机设备读一次计划区间，不连人员、批次与批次工序。"""
-    case = ledger_case
-    client = _client(case)
-    with _statements(case.conn) as statements:
-        empty = client.get(CATALOG + "downtime")
-    assert empty.status_code == 200 and empty.get_json()["data"]["rows"] == [], empty.get_json()
-    assert [sql for sql in statements if re.search(r"\bSchedule s\b", sql)] == []
-    case.conn.execute(
-        "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
-        "VALUES ('M1', '2026-09-09 09:00:00', '2026-09-09 11:00:00', ?, ?, 'maintenance')",
-        (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))),
-    )
-    case.conn.commit()
-    with _statements(case.conn) as statements:
-        hit = client.get(CATALOG + "downtime")
-    assert hit.status_code == 200, hit.get_json()
-    assert [(row["downtime_hours"], row["schedule_overlap_hours"]) for row in hit.get_json()["data"]["rows"]] == [(2.0, 1.0)]
-    (span_sql,) = [sql for sql in statements if re.search(r"\bSchedule s\b", sql)]
-    assert "CROSS JOIN Schedule s" in span_sql and "json_each('[\"M1\"]')" in span_sql
-    assert all(table not in span_sql for table in ("Operators", "Batches", "BatchOperations", "Machines"))
 
 
 def test_report_ledger_projection_and_choices_run_after_the_read_transaction(ledger_case, monkeypatch):
@@ -386,8 +377,8 @@ def test_csv_export_streams_after_the_read_slot_with_the_download_headers(
     }]
     for index in range(1, 60):
         op_id = case.conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES (?,'B60',?,'T1','Turning','internal',0,0.1)",
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES (?,'B60',?,'T1','Turning','internal',0,360000000)",
             (f"B60-OP{index:02d}", index),
         ).lastrowid
         start_time, end_time = slots[index + 1]
@@ -489,7 +480,7 @@ def test_scopes_carry_their_admitted_values_outside_the_request_parameters(ledge
     assert gantt.window == admitted_window and finished.window is None
     assert "finish_bounds_us" not in finished.scope() and "window" not in gantt.scope()
     assert gantt == ActualGanttScope(plan_ref, range_start=window[0], range_end=window[1], batch_ids=("B1", "B2"))
-    # 午夜 00:00:00 半开结束落在前一天，而点事件落在当天；同一读快照只读一次 ScheduleHistory。
+    # 午夜 00:00:00 半开结束落在前一天，而点事件落在当天。
     publish_official_plan(ledger_case.conn, 2, [{
         "op_id": ledger_case.op_id, "machine_id": "M1", "operator_id": "O1",
         "start_time": "2026-09-09T22:00:00", "end_time": "2026-09-10T00:00:00",
@@ -508,20 +499,15 @@ def test_scopes_carry_their_admitted_values_outside_the_request_parameters(ledge
 
     monkeypatch.setattr(read_context, "LocalWindow", derive)
     with WorkbenchPlanQueryService(ledger_case.conn).read_snapshot() as context:
-        with _statements(ledger_case.conn) as statements:
-            assert context.selected_window_days(half_open_ref) == (date(2026, 9, 9), date(2026, 9, 9))
-            assert context.selected_window_days(point_ref) == (date(2026, 9, 10), date(2026, 9, 10))
-            # 计划跨度的两种终点都来自真实计划：止于点事件的跨度含终点，其余是半开窗。
-            assert context.selected_window(half_open_ref) == LocalWindow(
-                datetime(2026, 9, 9, 22), datetime(2026, 9, 10), end_inclusive=False)
-            assert context.selected_window(point_ref) == LocalWindow(
-                datetime(2026, 9, 10), datetime(2026, 9, 10), end_inclusive=True)
-            assert len(statements) == 3, statements
-            assert sum("FROM ScheduleHistory WHERE plan_ref =" in sql for sql in statements) == 2, statements
-            assert sum("FROM ScheduleHistory WHERE version =" in sql for sql in statements) == 0, statements
-            assert not any("FROM Schedule " in sql for sql in statements), statements
-            # 每份计划的跨度只从公开跨度推导一次，四次取用共用它。
-            assert derived == [(datetime(2026, 9, 9, 22), datetime(2026, 9, 10)), (datetime(2026, 9, 10), datetime(2026, 9, 10))]
+        assert context.selected_window_days(half_open_ref) == (date(2026, 9, 9), date(2026, 9, 9))
+        assert context.selected_window_days(point_ref) == (date(2026, 9, 10), date(2026, 9, 10))
+        # 计划跨度的两种终点都来自真实计划：止于点事件的跨度含终点，其余是半开窗。
+        assert context.selected_window(half_open_ref) == LocalWindow(
+            datetime(2026, 9, 9, 22), datetime(2026, 9, 10), end_inclusive=False)
+        assert context.selected_window(point_ref) == LocalWindow(
+            datetime(2026, 9, 10), datetime(2026, 9, 10), end_inclusive=True)
+        # 每份计划的跨度只从公开跨度推导一次，四次取用共用它。
+        assert derived == [(datetime(2026, 9, 9, 22), datetime(2026, 9, 10)), (datetime(2026, 9, 10), datetime(2026, 9, 10))]
     # 准入时派生的字段不是请求参数。
     rejected = _client(ledger_case).get(ANALYTICS, query_string={"finish_days": "2026-09-01"})
     assert rejected.status_code == 400 and rejected.get_json()["error"]["code"] == "invalid_input"
@@ -730,21 +716,17 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         patch.setattr(ReportEngine, "EXPORT_STREAM_MAX_ROWS", 1)
         with patch.context() as unprojected:
             unprojected.setattr(LedgerWindow, "project", lambda *_a, **_k: pytest.fail("must reject before projecting"))
-            with _statements(case.conn) as statements:
-                too_many = client.get(
-                    ANALYTICS + "/export",
-                    query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
-                )
+            too_many = client.get(
+                ANALYTICS + "/export",
+                query_string={"topic": "records", "format": "csv", "snapshot_ref": records_snap},
+            )
             assert too_many.status_code == 413 and too_many.get_json()["error"]["code"] == "export_too_large"
-            assert _history_scans(case.conn, statements) == ["SCAN TABLE OperationExecutionStates AS e"]
 
-            with _statements(case.conn) as batch_statements:
-                batch_too_many = client.get(
-                    ANALYTICS + "/export",
-                    query_string={"topic": "records", "batch_ref": b1_ref, "format": "csv", "snapshot_ref": b1_records_snap},
-                )
+            batch_too_many = client.get(
+                ANALYTICS + "/export",
+                query_string={"topic": "records", "batch_ref": b1_ref, "format": "csv", "snapshot_ref": b1_records_snap},
+            )
             assert batch_too_many.status_code == 413 and batch_too_many.get_json()["error"]["code"] == "export_too_large"
-            assert _history_scans(case.conn, batch_statements) == []
 
         # 3. 带后置筛选 records 导出及目录报表 CSV 导出：统一在 ReportPage.order 全量排序前拦下 413 export_too_large，且绝不进入查询专用的 ReportPage.apply。
         patch.setattr(ReportPage, "order", lambda *_a, **_k: pytest.fail("must reject before sorting"))

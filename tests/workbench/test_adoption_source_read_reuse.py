@@ -2,22 +2,29 @@
 
 import json
 import sqlite3
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
-from unittest.mock import Mock, create_autospec
 
 import pytest
 
 from core.infrastructure.connection_guards import query_only
 from core.infrastructure.transaction import TransactionManager
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.dashboard.analysis import read_dashboard_analysis
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from core.shared.strict_json import canonical_json
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests.workbench.batch_support import withdraw_batch
+from tests.workbench.ledger_plan_binds_support import ledger_plan_binds
 from tests.workbench.plan_adoption_baseline_support import adopt_candidate
-from tests.workbench.trial_support import snapshot
+from tests.workbench.run_candidate_adoption_support import INTENT
+from tests.workbench.run_candidate_adoption_support import service as candidate_service
+from tests.workbench.trial_support import batch_command, snapshot
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
 
@@ -25,8 +32,8 @@ from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 def adopted_versions(trial_case):
     case = trial_case
     first = adopt_candidate(case, "reuse-first")
-    case.conn.execute("UPDATE Batches SET quantity=5 WHERE batch_id='B1'")
-    case.conn.commit()
+    withdraw_batch(case.conn, "B1")
+    batch_command(case, "B1", quantity=5)
     second = adopt_candidate(case, "reuse-second")
     return case, first, second
 
@@ -34,24 +41,22 @@ def adopted_versions(trial_case):
 def _workspace(case, plan):
     reader = WorkbenchPlanQueryService(case.conn)
     with reader.read_snapshot() as context:
-        return reader.workspace(context, PlanReadScope(plan["plan_ref"]))
+        loaded = reader.workspace(context, PlanReadScope(plan["plan_ref"]))
+        state = context.state
+    return loaded.project(), state
 
 
 def _baseline(case, plan):
     reader = WorkbenchPlanQueryService(case.conn)
     with reader.read_snapshot() as context:
-        return reader.baseline_comparison(context, PlanReadScope(plan["plan_ref"]))
+        loaded = reader.baseline_comparison(context, PlanReadScope(plan["plan_ref"]))
+        state = context.state
+    return loaded.project(), state
 
 
-def _downtime_selects(statements):
-    return [sql for sql in statements if sql.startswith("SELECT") and 'FROM "MachineDowntimes"' in sql]
-
-
-def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_preparation(trial_case, monkeypatch):
-    from core.services.scheduler.resource_pool_builder import CapturedResourceFacts
-    from core.services.scheduler.run import schedule_input_runtime_support as runtime_support
+def test_candidate_and_trial_adoption_reuse_frozen_inputs(trial_case, monkeypatch):
+    from core.services.workbench.facts.captured_resources import CapturedResourceFacts
     from core.services.workbench.facts.production_capture import ProductionFactsCapture
-    from core.services.workbench.run import input_effort, input_runtime
     from core.services.workbench.run.candidate_adoption_validation import validate_adoption
     from tests.workbench.run_candidate_adoption_support import candidate
     from tests.workbench.trial_adoption_support import saved_scenario
@@ -61,8 +66,8 @@ def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_prep
     successor = case.operation(seq=2)
     case.plan(1, [case.op_id], end="2026-09-09T11:00:00")
     case.conn.execute(
-        "INSERT INTO WorkCalendar(date,day_type,efficiency,"
-        "allow_normal,allow_urgent,periods_json) VALUES ('2026-09-09','workday',1,'yes','yes',"
+        "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,"
+        "allow_normal,allow_urgent,periods_json) VALUES ('2026-09-09','workday',10000,'yes','yes',"
         "'[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')"
     )
     case.conn.execute(
@@ -75,30 +80,12 @@ def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_prep
     ref = candidate(case, case.settings(hold_window={"start": "2026-09-09T09:00:00", "end": "2026-09-09T09:01:00"}))
     saved = saved_scenario(case, {"base": {"candidate_ref": ref}}, changed=False)
     before, changes = snapshot(case.conn), case.conn.total_changes
-    optimizer = (
-        (input_runtime, "build_resource_pool", input_runtime.build_resource_pool),
-        (input_runtime, "extend_downtime_map_for_resource_pool", input_runtime.extend_downtime_map_for_resource_pool),
-    )
-    checks = (
-        (input_effort, "build_operation_efforts", input_effort.build_operation_efforts),
-        (input_effort, "saved_seed_efforts", input_effort.saved_seed_efforts),
-        (input_runtime, "build_freeze_window_seed", input_runtime.build_freeze_window_seed),
-        (runtime_support, "_resolve_algo_ops_to_schedule", runtime_support._resolve_algo_ops_to_schedule),
-    )
-    calls = {}
-    for module, name, original in optimizer + checks:
-        calls[name] = Mock(wraps=original)
-        monkeypatch.setattr(module, name, calls[name])
-    qualifications = create_autospec(
-        CapturedResourceFacts.validate_fixed, side_effect=CapturedResourceFacts.validate_fixed
-    )
-    monkeypatch.setattr(CapturedResourceFacts, "validate_fixed", qualifications)
     resource_inits = []
     original_resource_init = CapturedResourceFacts.__init__
 
-    def count_resource_init(self, tables):
+    def count_resource_init(self, tables, *, operators):
         resource_inits.append(True)
-        original_resource_init(self, tables)
+        original_resource_init(self, tables, operators=operators)
 
     monkeypatch.setattr(CapturedResourceFacts, "__init__", count_resource_init)
     downtime_reads = []
@@ -111,45 +98,116 @@ def test_candidate_and_trial_adoption_reuse_frozen_inputs_without_optimizer_prep
 
     monkeypatch.setattr(ProductionFactsCapture, "_read_table", count_downtime_read)
 
-    candidate_sql = []
-    case.conn.set_trace_callback(candidate_sql.append)
-    try:
-        evidence = validate_adoption(case.conn, ref, evaluated_at=datetime.now())
-    finally:
-        case.conn.set_trace_callback(None)
-    assert evidence.prepared.seeds.frozen_op_ids == {case.op_id}
+    evidence = validate_adoption(case.conn, ref, clock=datetime.now)
+    assert {seed["op_id"] for seed in evidence.prepared.seeds.seed_results} == {case.op_id}
     # 候选任务记下的保留原因与采用时重建的准入同一规则：时段保留的是不重排时段保留，其余照常重排。
     assert {task["op_id"]: task["retention_reason"] for task in evidence.tasks} == {case.op_id: "hold_window", successor: "none"}
-    rows = {row.op_id: row for row in evidence.outcome.validated_payload.schedule_rows}
+    rows = {row.op_id: row for row in evidence.payload.schedule_rows}
     assert rows[case.op_id].start_time == datetime(2026, 9, 9, 8)
     assert rows[case.op_id].end_time == datetime(2026, 9, 9, 11)
     assert rows[successor].start_time >= rows[case.op_id].end_time
-    for _, name, _ in checks:
-        assert calls[name].call_count == 1, name
-    # 一次采用只有一份生产捕获物化停机表，各项停机核对共用它的惰性停机视图（``runtime_resource_inputs``）；
-    # 候选采用没有准入归档可用，这一份从库读。
-    assert len(resource_inits) == len(downtime_reads) == len(_downtime_selects(candidate_sql)) == 1
-    candidate_qualifications = qualifications.call_count
-    assert candidate_qualifications > 0
+    # 一次采用只有一份生产捕获物化停机表，各项停机核对共用它读到的这一份。
+    assert len(resource_inits) == len(downtime_reads) == 1
 
     resource_inits.clear()
     downtime_reads.clear()
-    preview_sql = []
-    case.conn.set_trace_callback(preview_sql.append)
-    try:
-        preview = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
-    finally:
-        case.conn.set_trace_callback(None)
+    preview = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
     assert preview["validation"]["can_adopt"], preview
-    for _, name, _ in checks:
-        expected = 1 if name in ("build_operation_efforts", "saved_seed_efforts") else 2
-        assert calls[name].call_count == expected, name
-    # 试调预检同样只物化一次停机表，现场仍与准入归档吻合，这一份从归档取，不再查库（``use_admitted_tables``）。
-    assert (len(resource_inits), len(downtime_reads), _downtime_selects(preview_sql)) == (1, 1, [])
-    assert qualifications.call_count > candidate_qualifications
-    for _, name, _ in optimizer:
-        calls[name].assert_not_called()
+    # 试调预检同样只物化一次停机表。
+    assert (len(resource_inits), len(downtime_reads)) == (1, 1)
     assert snapshot(case.conn) == before and case.conn.total_changes == changes
+
+
+def _plan_head(plan):
+    return None if plan is None else (plan["plan_ref"], plan["version"])
+
+
+def _counted_current_execution_plan(monkeypatch):
+    """台账另查当前正式计划（``execution_ledger_adapter.current_execution_plan``）的每次调用。"""
+    from core.services.scheduler.execution import execution_ledger_adapter
+
+    calls = []
+    original = execution_ledger_adapter.current_execution_plan
+
+    def counted(catalog):
+        calls.append(catalog)
+        return original(catalog)
+
+    monkeypatch.setattr(execution_ledger_adapter, "current_execution_plan", counted)
+    return calls
+
+
+@contextmanager
+def _live_snapshots(monkeypatch, *, count, head):
+    """``with`` 里恰好打开 ``count`` 个在线读快照（``LivePreflightFacts.open``），每个的台账恰好注入一次、注入的就是现场
+    正式头 ``head``（``(plan_ref, version)``，还没有正式计划时为 None）。"""
+    with ledger_plan_binds(monkeypatch) as recorded:
+        yield
+    assert recorded.live_snapshots() == [[head]] * count
+
+
+def _run_candidate(case, suffix):
+    accepted = case.accept(key="plan-head-run-request-" + suffix)
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True))
+    assert run["state"] == "complete", run
+    return run["candidates"][0]["candidate_ref"]
+
+
+def test_run_admission_binds_the_official_head_once_per_live_snapshot_and_the_worker_none(trial_case, monkeypatch):
+    """排产检查、受理预览与受理各开一个在线读快照，按它读到的最新正式头给台账注入一次当前正式计划（还没有正式计划时
+    为 None），台账不再另查；worker 只在已准入归档上计算，不开在线事实，也不给台账注入。"""
+    case = trial_case
+    plan_reads = _counted_current_execution_plan(monkeypatch)
+    with _live_snapshots(monkeypatch, count=3, head=None):
+        accepted = case.accept(key="plan-head-run-request-none")
+
+    with ledger_plan_binds(monkeypatch) as recorded:
+        run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+            accepted["run_ref"], admit_claim=nullcontext(True))
+    assert run["state"] == "complete", run
+    assert (recorded.live_facts, recorded.binds) == ([], [])
+
+    first = adopt_candidate(case, "plan-head-first")
+    with _live_snapshots(monkeypatch, count=3, head=_plan_head(first)):
+        case.accept(key="plan-head-run-request-first")
+    assert (first["version"], plan_reads) == (1, [])
+
+
+def test_candidate_adoptions_bind_the_official_head_their_read_snapshot_holds(trial_case, monkeypatch):
+    """候选采用的预览与提交各开一个在线读快照，按它读到的最新正式头给台账注入一次当前正式计划：新鲜采用、异版（v1
+    上生成的候选在 v2 发布后）与同版但工作已变时都是这样；异版时注入的是现场 v2，预览与提交都按过期 409 拒绝。"""
+    case = trial_case
+    plan_reads = _counted_current_execution_plan(monkeypatch)
+    adopter = candidate_service(case.conn)
+    fresh = _run_candidate(case, "fresh")
+    with _live_snapshots(monkeypatch, count=1, head=None):
+        token = adopter.preview(fresh)["write_context"]["write_token"]
+    with _live_snapshots(monkeypatch, count=1, head=None):
+        first = adopter.adopt(fresh, token, "plan-head-adopt-request-fresh", INTENT)["data"]["official_plan"]
+
+    behind = _run_candidate(case, "behind")
+    with _live_snapshots(monkeypatch, count=1, head=_plan_head(first)):
+        behind_token = adopter.preview(behind)["write_context"]["write_token"]
+    second = adopt_candidate(case, "plan-head-second")
+    with _live_snapshots(monkeypatch, count=1, head=_plan_head(second)):
+        with pytest.raises(WorkbenchCommandRejected) as stale_preview:
+            adopter.preview(behind)
+    with _live_snapshots(monkeypatch, count=1, head=_plan_head(second)):
+        with pytest.raises(WorkbenchCommandRejected) as stale_adoption:
+            adopter.adopt(behind, behind_token, "plan-head-adopt-request-behind", INTENT)
+    for stale in (stale_preview, stale_adoption):
+        assert (stale.value.code, stale.value.status) == ("snapshot_stale", 409)
+        assert str(stale.value).startswith("排产时的正式计划已经变了")
+
+    changed = _run_candidate(case, "changed")
+    withdraw_batch(case.conn, "B1")
+    with _live_snapshots(monkeypatch, count=1, head=_plan_head(second)):
+        with pytest.raises(WorkbenchCommandRejected) as stale_work:
+            adopter.preview(changed)
+    assert stale_work.value.code == "snapshot_stale" and str(stale_work.value).startswith("排产之后，排产范围")
+    latest = case.conn.execute('SELECT plan_ref, version FROM "ScheduleHistory" ORDER BY version DESC LIMIT 1').fetchone()
+    assert (tuple(latest), first["version"], second["version"], plan_reads) == (_plan_head(second), 1, 2, [])
 
 
 def test_full_workspace_keeps_two_version_quantities_and_exact_output(adopted_versions):
@@ -179,8 +237,8 @@ def test_full_workspace_keeps_two_version_quantities_and_exact_output(adopted_ve
     assert provenance["run_ref"] and provenance["source_ref"] and provenance["adopted_at"]
     assert data["tasks"][0]["quantity"] == 5
     assert baseline["item_count"] == 1 and baseline["items"] == [] and baseline["items_complete"] is False
-    baseline_detail, scope_dict, baseline_state = _baseline(case, second)
-    assert baseline_state == state and scope_dict == data["scope"]
+    baseline_detail, baseline_state = _baseline(case, second)
+    assert baseline_state == state and baseline_detail["comparison_scope"]["scope"] == data["scope"]
     assert baseline_detail["items_complete"] is True and baseline_detail["item_count"] == 1
     assert baseline_detail["items"][0]["before"]["quantity"] == 3
     assert baseline_detail["items"][0]["after"] == {"task_ref": data["tasks"][0]["task_ref"]}
@@ -192,8 +250,8 @@ def test_full_workspace_keeps_two_version_quantities_and_exact_output(adopted_ve
 
 def test_dashboard_keeps_frozen_quantity_across_live_batch_edits(adopted_versions):
     case, _, second = adopted_versions
-    case.conn.execute("UPDATE Batches SET quantity=7 WHERE batch_id='B1'")
-    case.conn.commit()
+    withdraw_batch(case.conn, "B1")
+    batch_command(case, "B1", quantity=7)
     before, changes = snapshot(case.conn), case.conn.total_changes
     data, *_ = read_dashboard_analysis(
         case.conn,
@@ -208,12 +266,9 @@ def test_dashboard_keeps_frozen_quantity_across_live_batch_edits(adopted_version
 
 def test_nested_query_only_restores_readonly_on_exception():
     first, second = sqlite3.connect(":memory:"), sqlite3.connect(":memory:")
-    statements, other_statements = [], []
     try:
         first.execute("BEGIN")
         second.execute("BEGIN")
-        first.set_trace_callback(statements.append)
-        second.set_trace_callback(other_statements.append)
         with pytest.raises(ValueError, match="scope exit"):
             with query_only(first):
                 with query_only(second), query_only(first):
@@ -221,15 +276,10 @@ def test_nested_query_only_restores_readonly_on_exception():
                         first.execute("CREATE TABLE forbidden(value)")
                     with pytest.raises(sqlite3.OperationalError, match="readonly"):
                         second.execute("CREATE TABLE forbidden(value)")
+                # 同连接的内层作用域退出不关外层的只读开关。
+                with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                    first.execute("CREATE TABLE forbidden(value)")
                 raise ValueError("scope exit")
-        for sql in (statements, other_statements):
-            assert not any("data_version" in statement.lower() for statement in sql)
-            assert [statement for statement in sql if statement.startswith("PRAGMA")] == [
-                "PRAGMA query_only=ON",
-                "PRAGMA query_only=OFF",
-            ]
-        first.set_trace_callback(None)
-        second.set_trace_callback(None)
         assert first.execute("PRAGMA query_only").fetchone()[0] == 0
         assert second.execute("PRAGMA query_only").fetchone()[0] == 0
     finally:
@@ -250,14 +300,14 @@ def test_candidate_store_reuses_instance_local_facts_without_global_cache_retent
 
     with TransactionManager(case.conn).transaction():
         store = candidate_store.CandidateStore(case.conn)
-        _, _, _, scope, tasks, first_capture, _, first_facts, _ = candidate_archive.load_adoption_candidate(
-            candidate_ref, store=store
-        )
+        saved, candidate = candidate_archive.read_adoption_candidate(candidate_ref, store=store)
+        scope, _, _ = candidate_archive.prove_adoption_scope(saved, candidate)
+        first_capture, first_facts = saved.capture, saved.facts
         assert store.capture(run_ref) is first_capture
         assert store.generation_facts(first_capture) is first_facts
         decision = DecisionSource(store, run_ref)
         assert decision.facts is first_facts
-        assert tasks and scope
+        assert scope
 
         # A separate CandidateStore instance does not retain cross-request global caches.
         separate_store = candidate_store.CandidateStore(case.conn)

@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 from openpyxl import load_workbook
 
+from core.models.duration import DAY_US, HOUR_US
+from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_run_baseline import baseline_reason
 from core.models.workbench_terms import (
     ADMISSION_STATUS_LABELS,
@@ -26,7 +28,6 @@ from core.models.workbench_terms import (
     RECOMMENDATION_STATE_LABELS,
     RESOURCE_VIEW_LABELS,
 )
-from core.services.capacity.plan_calendar_intervals import instant
 from core.services.workbench.facts.decision_metrics import metric_definitions, metric_delta, metric_value
 from core.services.workbench.facts.decision_read_models import build_changeover_metrics
 from core.services.workbench.facts.decision_selection_explanation import selection_explanation
@@ -40,11 +41,13 @@ from core.services.workbench.run.decision_recommendation_export import (
     _explanations,
 )
 from core.services.workbench.run.decision_tradeoffs import aggregate_tradeoffs, changeover_supports, tradeoff_entry
+from tests._support.changeover_scan import MACHINE, WHOLE_DAY, at, changeovers, task
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests.workbench.batch_support import batch_route_client, post, withdraw_batch
 from tests.workbench.identity_metadata_support import insert_row
 from tests.workbench.run_candidate_support import BASE, api, compute
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_decision_support import operation_ref
-from tests.workbench.test_changeover_projection import MACHINE, WHOLE_DAY, at, changeovers, task
 from tests.workbench.test_run_decision_api import _assert_summary_matches_full, decision, decision_summary
 from tests.workbench.test_run_decision_impact_api import detail
 
@@ -107,8 +110,10 @@ def test_tradeoffs_prioritize_business_groups_and_keep_all_differences_and_neutr
             ("machine_utilization_ratio", 16.0, 15.95, 160.0, -0.0003125, "减少不到 0.1 个百分点"),  # 160 小时容量少占 3 分钟：0.03125
             ("machine_utilization_ratio", 4.0, 4.016, 8.0, 0.002, "增加 0.2 个百分点")):
         definition = catalog[key]
-        prev_metric = {**metric_value(prev_num / den, member_unit="machine"), "numerator_hours": prev_num, "denominator_hours": den}
-        sel_metric = {**metric_value(sel_num / den, member_unit="machine"), "numerator_hours": sel_num, "denominator_hours": den}
+        prev_metric = {**metric_value(prev_num / den, member_unit="machine"), "numerator_hours": prev_num, "denominator_hours": den,
+                       "numerator_us": round(prev_num * HOUR_US), "denominator_us": round(den * HOUR_US)}
+        sel_metric = {**metric_value(sel_num / den, member_unit="machine"), "numerator_hours": sel_num, "denominator_hours": den,
+                      "numerator_us": round(sel_num * HOUR_US), "denominator_us": round(den * HOUR_US)}
         delta = metric_delta(definition, sel_metric, prev_metric)
         item = tradeoff_entry(definition, delta, scope=definition["scope"], supporting_refs=[], compared_batch_refs=[])
         assert item["value"] == expected_diff and item["state"] == "comparable"
@@ -140,8 +145,8 @@ def test_changeover_supports_name_only_the_events_the_other_side_does_not_share(
                  task("f", "T2", "铣削", at("09:00:00"), at("10:00:00"), machine=third)]
     selected = [dict(reference[0], retention_reason="report_protected"), *reference[1:3], dict(reference[3], machine=MACHINE),
                 dict(reference[4], start=at("09:00:00"), end=at("10:00:00")), dict(reference[5], start=at("08:00:00"), end=at("09:00:00"))]
-    actual = {"row:a": ((instant(at("08:00:00")), instant(at("08:30:00")), MACHINE, operator),
-                        (instant(at("08:30:00")), instant(at("09:00:00")), MACHINE, operator))}
+    actual = {"row:a": ((datetime.fromisoformat(at("08:00:00")), datetime.fromisoformat(at("08:30:00")), MACHINE, operator),
+                        (datetime.fromisoformat(at("08:30:00")), datetime.fromisoformat(at("09:00:00")), MACHINE, operator))}
     scans = {"reference": changeovers(reference, **WHOLE_DAY), "selected": changeovers(selected, actual, **WHOLE_DAY)}
     shown = {name: [(event["machine_ref"], event["previous_operation_ref"], event["next_operation_ref"], event["previous_segment_index"])
                     for event in scans[name]["events"]] for name in scans}
@@ -207,27 +212,36 @@ def test_recommendation_export_note_adds_only_the_reason_its_sentence_leaves_out
 
 
 def test_selection_explanation_reads_the_saved_business_selection():
-    basis = {"primary_objective": "min_changeover",
-             "objective_field_order": {"min_changeover": ["failed_ops", "changeover_count", "makespan_hours"],
-                                       "min_overdue": ["failed_ops", "overdue_count"]},
-             "selected_score": [0, 1, None], "scoring_scope": {"is_complete": True, "components_known": True},
+    # 评分按生产口径（run/solve_candidates.card_candidate）：分量已知时每项都是数值，小时分量是微秒换算的小数；分量未知时
+    # 只有未安排工序数，其余补 None。
+    primary = "min_changeover"
+    field_order = {target: ["failed_ops", *OBJECTIVE_SPECS[target].metric_keys]
+                   for target in OBJECTIVE_SPECS[primary].target_objectives}
+    basis = {"primary_objective": primary, "objective_field_order": field_order,
+             "selected_score": [0, 1, 0, 0.0, 0.0, 12.5], "scoring_scope": {"is_complete": True, "components_known": True},
              "strategy_cards": None}
     candidates_by_ref = {"cand-1": {"candidate_ref": "cand-1", "strategy_role": None}}
     recorded = deepcopy(basis)
     explanation = selection_explanation(basis, candidates_by_ref)
     assert explanation["headline"] == "按“最少换型次数”推荐本次找到的最佳完整方案。"
     rows = {item["key"]: item for item in explanation["entries"]}
-    assert list(rows) == ["shared_objectives", "score_failed_ops", "score_changeover_count", "score_makespan_hours"]
+    assert list(rows) == ["shared_objectives", "score_failed_ops", "score_changeover_count", "score_overdue_count",
+                          "score_total_tardiness_hours", "score_weighted_tardiness_hours", "score_makespan_hours"]
     assert rows["shared_objectives"]["scope"] == "shared_search"
     assert (rows["score_changeover_count"]["label"], rows["score_changeover_count"]["selected_value"],
             rows["score_changeover_count"]["unit"]) == ("算法工种切换", 1, "次")
-    assert rows["score_makespan_hours"]["state"] == "unavailable" and rows["score_makespan_hours"]["selected_value"] is None
+    assert (rows["score_makespan_hours"]["state"], rows["score_makespan_hours"]["selected_value"],
+            rows["score_makespan_hours"]["unit"]) == ("complete", 12.5, "小时")
     assert explanation["issues"] == [] and basis == recorded
     partial = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": True}), candidates_by_ref)
     assert partial["headline"] == "在本次已安排工序和完整批次范围内，按“最少换型次数”推荐最佳方案。" and partial["issues"] == []
-    unknown = selection_explanation(dict(basis, scoring_scope={"is_complete": False, "components_known": False}), candidates_by_ref)
+    unknown = selection_explanation(dict(basis, selected_score=[2, None, None, None, None, None],
+                                         scoring_scope={"is_complete": False, "components_known": False}), candidates_by_ref)
     assert unknown["headline"] == "已保存算法选中的部分安排；所选范围缺少完整评分依据。"
     assert unknown["issues"] == [{"code": "score_components_unavailable", "message": "所选范围缺少完整评分分量。"}]
+    unknown_scores = [(item["key"], item["state"], item["selected_value"]) for item in unknown["entries"][1:]]
+    assert unknown_scores == [("score_failed_ops", "complete", 2)] + [
+        ("score_" + field, "unavailable", None) for field in field_order[primary][1:]]
 
     # 策略卡 A 不可用、实际仅生成 B/C 两套方案时，推荐说明按实际套数写“两套”，不硬编码“三套”。
     two_cards = {
@@ -237,48 +251,72 @@ def test_selection_explanation_reads_the_saved_business_selection():
     two_basis = {
         **basis,
         "selected_candidate_ref": "cand-b",
+        "objective_winners": {target: "cand-b" for target in OBJECTIVE_SPECS[primary].target_objectives},
         "strategy_cards": {
             "insert_only": {"available": False, "reason": "原计划冲突"},
             "rush_minimal_shift": {"available": True},
-            "global_reoptimize": {"available": True},
-            "objective_winner_candidate_ref": "cand-b",
+            "global_reoptimize": {"reused_from_role": None, "reused_label": None},
+            "primary_winner_relation": "same_candidate",
         },
     }
     two_exp = selection_explanation(two_basis, two_cards)
     assert "两套" in two_exp["headline"] and "三套" not in two_exp["headline"]
     assert "本轮生成两套候选方案" in two_exp["entries"][0]["text"]
+    assert (two_exp["entries"][1]["key"], two_exp["entries"][1]["label"]) == (
+        "primary_objective_winner", "主目标（最少换型次数）方向代表")
 
 
 def test_operation_supports_keep_known_changes_and_removed_reference_arrangements(candidate_case, monkeypatch):
     """调整工序的支撑证据与调整计数读同一份保存比较：正式计划之后新增的工序、正式计划里有而候选因缺料未排的工序与换设备
     工序各指向持有安排的一侧；两侧都没有安排的工序不算调整。"""
+    from datetime import date
+
+    from core.infrastructure.transaction import TransactionManager
+    from core.models.workbench_batch_material import normalize_material_changes
+    from core.services.workbench.batch.facts import BatchFacts
+    from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
+    from core.services.workbench.batch.scope import BatchFactScope
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.run.decision import operation_change_metrics_from_sql
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
-    from tests.workbench.run_decision_support import add_pair, representative_archive
-    from tests.workbench.test_material_stage_release import add_requirement
+    from tests.workbench.run_decision_support import add_pair, operator_shift
 
     case = candidate_case
     add_pair(case)
+    # 首版采用前定好结构：第一道工序不指定设备与人员、交自动派工，第二道工序固定在 M1/O1；O2 在 9 日休假，首版第一道
+    # 工序只能派到 M1/O1。
+    case.conn.execute("UPDATE BatchOperations SET machine_id=NULL, operator_id=NULL WHERE id=?", (case.op_id,))
     removed_id = case.operation(seq=2)
+    case.config(auto_assign_enabled="yes")
+    operator_shift(case, "O2", "2026-09-09", "08:00", "16:00", allow="no")
     case.conn.commit()
     accepted = case.accept(key="decision-support-run-000001")
-    first = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
+    first = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
     plan = service(case.conn).adopt(first, preview(case, first), "decision-support-adoption-01", INTENT)["data"]["official_plan"]
-    # 采用后第二道工序缺料：分段齐套时这次排产不排它；B2 是正式计划之后新加的批次。
-    add_requirement(case, removed_id, [])
+    # 采用后第二道工序登记缺料的物料需求：分段齐套时这次排产不排它；B2 是正式计划之后新加的批次；O2 9 日回来上班、
+    # O1 当天休假，第一道工序由自动派工改派到 M2/O2。
+    case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
+    case.conn.commit()
+    b1_ref = case.ref("batch", "B1")
+    with TransactionManager(case.conn).transaction():
+        scope = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat()), command=True,
+                               mode="single_instance", target_ref=b1_ref)
+        registered = WorkbenchBatchMaterialService(case.conn).apply_normalized(scope, b1_ref, normalize_material_changes({
+            "removed_keys": [], "rows": [{"row_key": None, "material_ref": case.ref("material", "STEEL"),
+                                          "required_quantity": 3, "available_quantity": 0,
+                                          "operation_ref": operation_ref(case, removed_id), "arrivals": []}]}))
+    assert registered.result == "committed", registered
     case.batch("B2")
     added_id = case.operation("B2")
+    operator_shift(case, "O2", "2026-09-09", "08:00", "16:00")
+    operator_shift(case, "O1", "2026-09-09", "08:00", "16:00", allow="no")
     case.conn.commit()
-
-    def change_machine(row):
-        if row["op_id"] == case.op_id:
-            row.update(machine_id="M2", operator_id="O2")
-
-    run_ref, refs = representative_archive(case, monkeypatch, case.settings("B1", "B2", material_strategy="stage"),
-                                           edits={0: change_machine})
+    accepted = case.accept(key="decision-support-run-000002", settings=case.settings("B1", "B2", material_strategy="stage"))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True))
+    run_ref, refs = finished["run_ref"], [row["candidate_ref"] for row in finished["candidates"]]
     selected = refs[0]
     added, removed, machine_changed = (operation_ref(case, op_id) for op_id in (added_id, removed_id, case.op_id))
     definition = next(row for row in metric_definitions() if row["key"] == "changed_operation_count")
@@ -289,6 +327,11 @@ def test_operation_supports_keep_known_changes_and_removed_reference_arrangement
             run_ref,
             admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=selected),
         )
+        # 前提：第一道工序在正式计划里是 M1/O1，推荐方案改派到 M2/O2；缺料的第二道工序推荐方案未排。
+        assert [(row["machine"]["ref"], row["operator"]["ref"]) for row in (
+            source.operation_arrangements(side)[machine_changed] for side in ("reference", selected))] == [
+            (case.ref("machine", "M1"), case.ref("operator", "O1")), (case.ref("machine", "M2"), case.ref("operator", "O2"))]
+        assert removed not in source.operation_arrangements(selected)
         supports = RecommendationSupport(source, selected)
         changed = supports.operations("changed_operation_count")
         assert {item["ref"]: item["side"] for item in changed} == {
@@ -303,11 +346,7 @@ def test_operation_supports_keep_known_changes_and_removed_reference_arrangement
         metrics = operation_change_metrics_from_sql(source, selected)
         assert (metrics["changed_operation_count"]["value"], metrics["changed_operation_count"]["unknown_count"]) == (3, 0)
         assert (metrics["machine_change_count"]["value"], metrics["machine_change_count"]["unknown_count"]) == (1, 0)
-        assert source.changeovers.events(selected) == []
-        event_definition = next(row for row in metric_definitions() if row["key"] == "type_changeover_count")
-        zero_events = supports.entries(event_definition, {"value": 0, "state": "comparable", "direction": "equal"})
-        assert len(zero_events) == 1 and zero_events[0]["kind"] == "collection"
-        assert zero_events[0]["drill"]["comparison_tab"] == "changeovers" and zero_events[0]["drill"]["detail_query"] == {}
+        source.materialize_changeovers(selected)
 
         # 以所选方案自身为同次比较基准：两侧安排相同，缺料两侧都未排也不算调整，支撑证据只剩明细集合入口。
         own = DecisionSource(
@@ -330,6 +369,12 @@ def test_operation_supports_keep_known_changes_and_removed_reference_arrangement
         assert own_entries[0]["candidate_ref"] == own_entries[0]["drill"]["selected_candidate_ref"] == selected
         assert own_entries[0]["drill"]["reference_candidate_ref"] == selected
         assert own_entries[0]["drill"]["comparison_tab"] == "operations" and own_entries[0]["drill"]["detail_query"] == {}
+    # 换型扫描是内核调用：快照里只登记，关快照后再投影。
+    assert source.changeovers.events(selected) == []
+    event_definition = next(row for row in metric_definitions() if row["key"] == "type_changeover_count")
+    zero_events = supports.entries(event_definition, {"value": 0, "state": "comparable", "direction": "equal"})
+    assert len(zero_events) == 1 and zero_events[0]["kind"] == "collection"
+    assert zero_events[0]["drill"]["comparison_tab"] == "changeovers" and zero_events[0]["drill"]["detail_query"] == {}
 
     basis = {"primary_objective": "min_changeover", "target_objectives": ["min_changeover"],
              "selected_candidate_ref": selected, "objective_winners": {"min_changeover": selected},
@@ -360,16 +405,16 @@ def test_batch_supports_open_the_batch_among_every_delivery_state(candidate_case
     case = candidate_case
     case.conn.execute("UPDATE Batches SET quantity=1, due_date='2026-09-09' WHERE batch_id='B1'")
     refs = []
-    for number, hours in ((1, 2), (2, 10)):
-        case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (hours, case.op_id))
+    for number, unit_us in ((1, 2 * HOUR_US), (2, 10 * HOUR_US)):
+        case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (unit_us, case.op_id))
         case.conn.commit()
         accepted = case.accept(key="rec-batch-support-run-" + str(number))
-        result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         refs.append(result["candidates"][0]["candidate_ref"])
         if number == 1:
             service(case.conn).adopt(refs[0], preview(case, refs[0]), "rec-batch-support-adoption", INTENT)
     window = {"range_start": "2026-09-09T00:00:00", "range_end": "2026-09-26T00:00:00"}
-    client, _ = api(case)
+    client = api(case)
     recommended = {row["metric_key"]: row for row in decision_summary(
         client, result["run_ref"], comparison_mode="admission_official", selected_candidate_ref=refs[1], **window,
     )["data"]["recommendation"]["current_comparison"]["all_differences"]}
@@ -395,7 +440,7 @@ def test_unspecified_due_is_excluded_from_common_completed_delivery(candidate_ca
     case.conn.execute("UPDATE Batches SET due_date='9999-12-31' WHERE batch_id='B1'")
     case.conn.commit()
     run_ref, refs = compute(case)
-    client, _ = api(case)
+    client = api(case)
     data = decision(client, run_ref, reference_candidate_ref=refs[-1], selected_candidate_ref=refs[0])["data"]
     _assert_summary_matches_full(decision_summary(client, run_ref,
         reference_candidate_ref=refs[-1], selected_candidate_ref=refs[0])["data"], data)
@@ -414,11 +459,11 @@ def test_unspecified_due_is_excluded_from_common_completed_delivery(candidate_ca
 def test_recommendation_exports_include_complete_remaining_work_and_preserve_view_snapshot(candidate_case, monkeypatch):
     case = candidate_case
     case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2,unit_hours=3 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000,unit_us=10800000000 WHERE id=?", (case.op_id,))
     operation_ids = {"B1": case.op_id}
     for number in range(2, 7):
         case.batch("B" + str(number), quantity=1, due_date="2026-09-10")
-        operation_ids["B" + str(number)] = case.operation("B" + str(number), setup_hours=3, unit_hours=3)
+        operation_ids["B" + str(number)] = case.operation("B" + str(number), setup_us=3 * HOUR_US, unit_us=3 * HOUR_US)
     case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
     run_ref, refs = compute(case, case.settings(*("B" + str(number) for number in range(1, 7)), end_date="2026-09-09"))
     assert 1 <= len(refs) <= 3
@@ -434,7 +479,7 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
 
     token_numbers = count(1)
     monkeypatch.setattr(public_token_registry.secrets, "token_urlsafe", lambda _size: "-" + format(next(token_numbers), "031x"))
-    client, _ = api(case)
+    client = api(case)
     document = decision_summary(client, run_ref, reference_candidate_ref=reference_ref, selected_candidate_ref=viewed_ref)
     data, snapshot = document["data"], document["meta"]["snapshot_ref"]
     recommendation = data["recommendation"]
@@ -612,7 +657,7 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
         book.close()
     all_response = client.get(path, query_string=dict(query, section="all", format="xlsx"))
     assert all_response.status_code == 200
-    process_sheets = ["共同计算", "目标预算", "进步事件", "搜索动作", "搜索阶段", "评价范围", "范围成员", "真实桥接"]
+    process_sheets = ["共同计算", "目标预算", "进步事件", "搜索阶段", "评价范围", "范围成员"]
     book = load_workbook(io.BytesIO(all_response.data), read_only=True, data_only=True)
     try:
         assert book.sheetnames == ["方案总览", "批次影响", "工序变化", "资源影响", "覆盖工序", "准备需求", "工种切换",
@@ -662,7 +707,7 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.dashboard_support import api as dashboard_api
     from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
-    from tests.workbench.run_decision_support import add_pair, representative_archive
+    from tests.workbench.run_decision_support import add_pair
 
     case = candidate_case
     day = "2026-09-09"
@@ -671,16 +716,14 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
     for machine_id in ("M1", "M2"):
         case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES (?,'T2')", (machine_id,))
     case.batch("B2", quantity=3)
-    op_b2 = case.operation("B2", seq=1, op_type_id="T2", op_type_name="精车", setup_hours=0, unit_hours=1)
+    # 精车的两道工序派在 M2/O2，B1 第 1 道在 M1/O1：正式计划里两台设备各自只做一种工种。
+    op_b2 = case.operation("B2", seq=1, op_type_id="T2", op_type_name="精车", setup_us=0, unit_us=HOUR_US,
+                           machine_id="M2", operator_id="O2")
     # B1 第 2 道（精车，未报工）让下一轮仍有可排工序。
-    op_finish = case.operation("B1", seq=2, op_type_id="T2", op_type_name="精车")
+    op_finish = case.operation("B1", seq=2, op_type_id="T2", op_type_name="精车", machine_id="M2", operator_id="O2")
     case.conn.commit()
 
-    def apart(row):
-        machine = "M1" if row["op_id"] == case.op_id else "M2"
-        row.update(machine_id=machine, operator_id="O" + machine[1])
-
-    _, first_refs = representative_archive(case, monkeypatch, case.settings("B1", "B2", start_date=day), edits={0: apart})
+    _, first_refs = compute(case, case.settings("B1", "B2", start_date=day))
     version = service(case.conn).adopt(first_refs[0], preview(case, first_refs[0]), "rec-changeover-seg-adopt-1",
                                        INTENT)["data"]["official_plan"]["version"]
     assert {row[0]: row[1] for row in case.conn.execute("SELECT op_id, machine_id FROM Schedule WHERE version=?", (version,))} == {
@@ -697,12 +740,12 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
         key="rec-changeover-seg-run-2",
         settings=case.settings("B1", "B2", start_date=day, completed_policy="preserve_actuals"),
     )
-    second_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    second_result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         second_accepted["run_ref"], admit_claim=nullcontext(True))
     assert second_result is not None and second_result["state"] == "complete", second_result
     run_ref = second_result["run_ref"]
     selected_ref = second_result["candidates"][0]["candidate_ref"]
-    client, statements = api(case)
+    client = api(case)
     names = ("type_changeover_count", "changed_machine_count")
 
     # 以推荐方案自身为基准：两侧事件相同，差值为 0，不定位具体切换。
@@ -715,12 +758,11 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
     # 对比正式计划：切换依据只读保存的事件与工序边界，不解码安排明细。
     official = {"selected_candidate_ref": selected_ref, "comparison_mode": "admission_official"}
     reads, orig_arr, orig_intervals = [], DecisionSource.operation_arrangements, DecisionSource.task_intervals
-    statements.clear()
     with monkeypatch.context() as patch:
         patch.setattr(DecisionSource, "operation_arrangements", lambda self, key: (reads.append(key), orig_arr(self, key))[1])
         patch.setattr(DecisionSource, "task_intervals", lambda self, key: (reads.append(key), orig_intervals(self, key))[1])
         summary_doc = decision_summary(client, run_ref, **official)
-    assert reads == [] and not any("arrangements_json" in sql for sql in statements)
+    assert reads == []
     data, snapshot = summary_doc["data"], summary_doc["meta"]["snapshot_ref"]
     recommended = data["recommendation"]["candidate_ref"]
     assert recommended == selected_ref
@@ -776,7 +818,7 @@ def test_recommendation_changeover_supports_locate_exact_gantt_segment_and_expor
 def test_recommendation_stability_supports_skip_arrangements_and_changeover_details_keep_point_and_predecessor_drills(
     candidate_case, monkeypatch
 ):
-    """稳定性证据在默认决策摘要上零加载 arrangements_json / operation_arrangements / task_intervals，逐字段与全量安排
+    """稳定性证据在默认决策摘要上零调用 operation_arrangements / task_intervals，逐字段与全量安排
     钻取一致；两侧切换次数相同，切换依据只给整页明细。保留点事件 +1us 边界与换型明细页范围外前序工序钻取。"""
     from datetime import timedelta
 
@@ -786,8 +828,7 @@ def test_recommendation_stability_supports_skip_arrangements_and_changeover_deta
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
-    from tests.workbench.run_decision_support import representative_archive
-
+    from tests.workbench.run_decision_support import operator_shift
     case = candidate_case
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Drilling')")
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','设备M2')")
@@ -797,51 +838,46 @@ def test_recommendation_stability_supports_skip_arrangements_and_changeover_deta
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T2')")
     case.conn.execute("UPDATE Batches SET quantity=1, due_date='2026-09-09' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET machine_id='M1', operator_id='O1', unit_hours=1.0 WHERE id=?", (case.op_id,))
-    # B1（T1）固定先排在 M1 作为正式计划的范围外前序；B2 只有 3 道工序（确保全量落在 LIMIT 3 内）：
-    # seq=1（T2 在 M1，正式计划里跟在 B1 后形成范围外前序换型）、
-    # seq=2（T1 在正式计划用 M2，第二轮挪到 M1 同时触发换设备与候选侧换型）、
-    # seq=3（采用后追加的零时长点事件工序）。
+    case.conn.execute("UPDATE BatchOperations SET machine_id='M1', operator_id='O1', unit_us=3600000000 WHERE id=?", (case.op_id,))
+    # 首版采用前定好全部结构。B1（T1）固定先排在 M1 作为正式计划的范围外前序；B2 只有 3 道工序（确保全量落在 LIMIT 3 内）：
+    # seq=1（T2 固定 M1/O1，正式计划里跟在 B1 后形成范围外前序换型）、
+    # seq=2（T1 交自动派工：O1 在 9 日只上 08:00–10:00，首版只能派到 M2/O2；第二轮 M2 不再做车削，改派到 M1/O1，同时触发
+    # 换设备与候选侧换型）、
+    # seq=3（零时长点事件，固定 M2/O2，紧跟第 2 道完工：首版在 9 日 11:00，第二轮随第 2 道推迟到 10 日）。
     case.batch("B2", quantity=1, due_date="2026-09-10")
-    op_first = case.operation("B2", seq=1, op_type_id="T2", op_type_name="Drilling", unit_hours=1.0, machine_id="M1", operator_id="O1")
-    op_changeover = case.operation("B2", seq=2, op_type_id="T1", op_type_name="Turning", unit_hours=1.0, machine_id="M2", operator_id="O2")
-    case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
+    op_first = case.operation("B2", seq=1, op_type_id="T2", op_type_name="Drilling", unit_us=HOUR_US, machine_id="M1", operator_id="O1")
+    op_changeover = case.operation("B2", seq=2, op_type_id="T1", op_type_name="Turning", unit_us=HOUR_US,
+                                   machine_id=None, operator_id=None)
+    op_point = case.operation("B2", seq=3, op_type_id="T2", op_type_name="Drilling", setup_us=0, unit_us=0,
+                              machine_id="M2", operator_id="O2")
+    case.config(dispatch_mode="batch_order", sort_strategy="due_date_first", auto_assign_enabled="yes")
+    operator_shift(case, "O1", "2026-09-09", "08:00", "10:00")
     case.conn.commit()
 
-    # 先采用一版正式计划（B1 -> B2.op_first 在 M1，B2.op_changeover 在 M2）。
+    # 先采用一版正式计划（M1：B1 -> B2.op_first；M2：B2.op_changeover -> B2.op_point）。
     first_accepted = case.accept(key="rec-zero-decode-v1", settings=case.settings("B1", "B2", start_date="2026-09-09"))
-    first_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    first_result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         first_accepted["run_ref"], admit_claim=nullcontext(True))
     assert first_result is not None and first_result["state"] == "complete"
     v1_ref = first_result["candidates"][0]["candidate_ref"]
     service(case.conn).adopt(v1_ref, preview(case, v1_ref), "rec-zero-decode-adopt-v1", INTENT)
 
-    from tests.workbench.batch_support import withdraw_batch
-
+    # 采用后经正规撤出命令撤出 B1，再取消 M2 的车削能力；第二轮排产只选 B2（总计 3 道工序），不改任何工序。
     withdraw_batch(case.conn, "B1")
-    # 采用后撤出 B1，再给 B2 追加一道零时长点事件工序（setup=0, unit=0），第二轮排产只选 B2（总计 3 道工序）。
-    op_point = case.operation("B2", seq=3, op_type_id="T2", op_type_name="Drilling", setup_hours=0.0, unit_hours=0.0,
-                              machine_id="M2", operator_id="O2")
+    case.conn.execute("DELETE FROM MachineOpTypes WHERE machine_id='M2' AND op_type_id='T1'")
     case.conn.commit()
-
-    def edit_candidate(row):
-        if row["op_id"] == op_point:
-            row.update(machine_id="M2", operator_id="O2")
-            row["end_time"] = row["start_time"]
-        elif row["op_id"] == op_first:
-            row.update(machine_id="M1", operator_id="O1")
-        elif row["op_id"] == op_changeover:
-            row.update(machine_id="M1", operator_id="O1")
-
-    run_ref, refs = representative_archive(
-        case, monkeypatch, case.settings("B2", start_date="2026-09-09"), edits={1: edit_candidate},
-    )
-    selected = refs[1]
+    accepted = case.accept(key="rec-zero-decode-run-2", settings=case.settings("B2", start_date="2026-09-09"))
+    run_ref = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True))["run_ref"]
+    # 推荐依据都出自本轮推荐的方案。
+    selected = json.loads(case.conn.execute(
+        "SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0])["selection"][
+        "selected_candidate_ref"]
     point_op_ref = operation_ref(case, op_point)
     changeover_op_ref = operation_ref(case, op_changeover)
 
-    # 默认决策摘要全程零读 arrangements_json / official_arrangements_json，零调用 operation_arrangements / task_intervals。
-    client, statements = api(case)
+    # 默认决策摘要全程零调用 operation_arrangements / task_intervals。
+    client = api(case)
     arr_calls, interval_calls = [], []
     orig_arr = DecisionSource.operation_arrangements
     orig_intervals = DecisionSource.task_intervals
@@ -853,7 +889,6 @@ def test_recommendation_stability_supports_skip_arrangements_and_changeover_deta
         )
     assert summary_doc["ok"] is True
     assert arr_calls == [] and interval_calls == []
-    assert not any("arrangements_json" in sql for sql in statements)
 
     diffs = {item["metric_key"]: item for item in summary_doc["data"]["recommendation"]["current_comparison"]["all_differences"]}
     stability_supports = diffs["changed_operation_count"]["supporting_refs"]
@@ -877,6 +912,11 @@ def test_recommendation_stability_supports_skip_arrangements_and_changeover_deta
         sel_intervals = source.task_intervals(selected)
         ref_arr = source.operation_arrangements("reference")
         ref_intervals = source.task_intervals("reference")
+        # 前提：换设备那道正式计划在 M2、推荐方案在 M1；点事件两侧都在 M2，推荐方案里随第 2 道推迟。
+        m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+        assert [arr[changeover_op_ref]["machine"]["ref"] for arr in (ref_arr, sel_arr)] == [m2_ref, m1_ref]
+        assert [arr[point_op_ref]["machine"]["ref"] for arr in (ref_arr, sel_arr)] == [m2_ref, m2_ref]
+        assert ref_intervals[ref_arr[point_op_ref]["row_ref"]][0] < sel_intervals[sel_arr[point_op_ref]["row_ref"]][0]
         for item in stability_supports:
             before = item["side"] == "reference"
             task = (ref_arr if before else sel_arr)[item["ref"]]
@@ -913,50 +953,53 @@ def test_recommendation_stability_supports_skip_arrangements_and_changeover_deta
         )
         assert narrow_point["drill"]["range_end"] == (point_dt + timedelta(microseconds=1)).isoformat()
         assert narrow_point["drill"]["drill_range_adjusted"] is True
+        for key in ("reference", selected):
+            source.materialize_changeovers(key)
 
-        # 换型明细页：所选侧与正式侧均能准确钻取前序与后序工序，正式侧范围外前序（B1）自动切到 full_candidate。
-        detail_events, total = source.changeovers.paged_impacts(
-            {"event_side": "all", "machine_ref": None, "sort": "next_start", "order": "asc"},
-            offset=0,
-            size=10,
-        )
-        assert total >= 2
-        sel_detail = next(row for row in detail_events if row["event_side"] == "selected")
-        assert sel_detail["drill"]["previous"]["operation_ref"] == operation_ref(case, op_first)
-        assert sel_detail["drill"]["previous"]["resource_view"] == "selected_batches"
-        assert sel_detail["drill"]["next"]["operation_ref"] == changeover_op_ref
-        assert sel_detail["drill"]["next"]["resource_view"] == "selected_batches"
-        ref_out_of_scope = next(
-            row for row in detail_events
-            if row["event_side"] == "reference" and row["previous"]["operation_ref"] == operation_ref(case, case.op_id)
-        )
-        assert ref_out_of_scope["drill"]["previous"]["resource_view"] == "full_candidate"
-        assert ref_out_of_scope["drill"]["previous"]["reference_view"] is True
-        assert ref_out_of_scope["drill"]["next"]["operation_ref"] == operation_ref(case, op_first)
-        assert ref_out_of_scope["drill"]["next"]["resource_view"] == "selected_batches"
+    # 换型明细页：所选侧与正式侧均能准确钻取前序与后序工序，正式侧范围外前序（B1）自动切到 full_candidate。
+    # 换型扫描是内核调用：快照里只登记两侧，关快照后再投影。
+    detail_events, total = source.changeovers.paged_impacts(
+        {"event_side": "all", "machine_ref": None, "sort": "next_start", "order": "asc"},
+        offset=0,
+        size=10,
+    )
+    assert total >= 2
+    sel_detail = next(row for row in detail_events if row["event_side"] == "selected")
+    assert sel_detail["drill"]["previous"]["operation_ref"] == operation_ref(case, op_first)
+    assert sel_detail["drill"]["previous"]["resource_view"] == "selected_batches"
+    assert sel_detail["drill"]["next"]["operation_ref"] == changeover_op_ref
+    assert sel_detail["drill"]["next"]["resource_view"] == "selected_batches"
+    ref_out_of_scope = next(
+        row for row in detail_events
+        if row["event_side"] == "reference" and row["previous"]["operation_ref"] == operation_ref(case, case.op_id)
+    )
+    assert ref_out_of_scope["drill"]["previous"]["resource_view"] == "full_candidate"
+    assert ref_out_of_scope["drill"]["previous"]["reference_view"] is True
+    assert ref_out_of_scope["drill"]["next"]["operation_ref"] == operation_ref(case, op_first)
+    assert ref_out_of_scope["drill"]["next"]["resource_view"] == "selected_batches"
 
 
 def test_requirement_exports_name_external_merge_rules_and_leave_internal_cells_empty(candidate_case):
     case = candidate_case
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=9000000000 WHERE id=?", (case.op_id,))
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="P1", start_seq=2, end_seq=3,
-               merge_mode="merged", total_days=1, supplier_id="S1"))
+               merge_mode="merged", total_us=DAY_US, supplier_id="S1"))
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG2", part_no="P1", start_seq=4, end_seq=4,
                merge_mode="separate", supplier_id="S1"))
     external = {}
-    for seq, group, days in ((2, "EG", None), (3, "EG", None), (4, "EG2", 1.0)):
+    for seq, group, cycle in ((2, "EG", None), (3, "EG", None), (4, "EG2", DAY_US)):
         insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=seq, op_type_id="EXT", op_type_name="Heat treatment",
-                   source="external", supplier_id="S1", ext_group_id=group, ext_days=days, setup_hours=None, unit_hours=None,
+                   source="external", supplier_id="S1", ext_group_id=group, ext_us=cycle, setup_us=None, unit_us=None,
                    status="active"))
         external[seq] = case.operation(seq=seq, op_type_id="EXT", op_type_name="Heat treatment", source="external",
-                                       supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None,
-                                       ext_days=days)
+                                       supplier_id="S1", machine_id=None, operator_id=None, setup_us=None, unit_us=None,
+                                       ext_us=cycle)
     case.conn.commit()
     run_ref, refs = compute(case, case.settings(end_date="2026-09-09"))
-    client, _ = api(case)
+    client = api(case)
     query = {"reference_candidate_ref": refs[0], "selected_candidate_ref": refs[0]}
     preparation = detail(client, run_ref, "preparation", **query)
     saved_modes = {row["sequence"]: row["after"]["external_merge_mode"] for row in preparation["data"]["items"]}
@@ -1002,7 +1045,7 @@ def test_recommendation_changeover_decrease_points_at_the_reference_candidate(ca
     case = candidate_case
     case.config(objective="min_changeover")
     run_ref, refs = compute_two_objectives(case)
-    client, _ = api(case)
+    client = api(case)
     recommended = decision_summary(client, run_ref)["data"]["recommendation"]["candidate_ref"]
     [reference_ref] = [ref for ref in refs if ref != recommended]
     query = {"selected_candidate_ref": recommended, "reference_candidate_ref": reference_ref}
@@ -1036,7 +1079,7 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
 
     def _run_key(key, settings):
         accepted = case.accept(key=key, settings=settings)
-        finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
             accepted["run_ref"], admit_claim=nullcontext(True)
         )
         assert finished is not None and finished["state"] in ("complete", "partial"), finished
@@ -1045,7 +1088,7 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
     case = candidate_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-09")
-    b2_op = case.operation("B2", seq=1, setup_hours=1, unit_hours=0)
+    b2_op = case.operation("B2", seq=1, setup_us=HOUR_US, unit_us=0)
     case.conn.commit()
     v1_run_ref, v1_refs = _run_key("r3-b2-rec-base-run-01", case.settings("B1", "B2"))
     adopter = adoption_service(case.conn)
@@ -1054,9 +1097,13 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
     adopted = adopter.adopt(v1_refs[0], checked["write_context"]["write_token"], "r3-b2-rec-adopt-official-v1", INTENT)
     assert adopted["result"] == "committed", adopted
 
-    # B2 工时超出窗口导致新排产中 B2 未排齐，同时次日起排令 B1 完工推迟、拖期恶化，使共同排齐集仅为 {B1}。
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=100.0 WHERE id=?", (b2_op,))
-    case.conn.commit()
+    # 正式计划里的批次结构冻结，先撤出 B2 再改工时：B2 工时超出窗口导致新排产中 B2 未排齐，同时次日起排令 B1 完工推迟、
+    # 拖期恶化，使共同排齐集仅为 {B1}。
+    withdraw_batch(case.conn, "B2")
+    response = post(batch_route_client(case.conn), "operation_update",
+                    {"operation_ref": operation_ref(case, b2_op), "fields": {"setup_hours": 100}},
+                    key="r3-b2-rec-hours-000001", ref=case.ref("batch", "B2"))
+    assert response.status_code == 200 and response.get_json()["result"] == "committed", response.get_json()
     run_ref, refs = _run_key("r3-b2-rec-cmp-run-02", case.settings("B1", "B2", start_date="2026-09-11"))
     selected = refs[0]
     b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
@@ -1068,9 +1115,8 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
             run_ref,
             admitted_query=admit_decision_query(comparison_mode="admission_official", selected_candidate_ref=selected),
         )
-        common = source.completion.common(selected)
+        source.completion.materialize_common(selected)
         assert set(source.batch_refs) == {b1_ref, b2_ref}
-        assert common["common_completed_batch_refs"] == [b1_ref]
 
         list_calls = []
         impact_ref_calls = []
@@ -1100,6 +1146,9 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
         assert impact_ref_calls == [[b1_ref]]
         assert delivery_ref_calls == []
         assert [item["ref"] for item in supports] == [b1_ref]
+    # 共同排齐批次的交期汇总是内核调用，关快照后再投影。
+    common = source.completion.common(selected)
+    assert common["common_completed_batch_refs"] == [b1_ref]
 
     # 无共同排齐批次（受理时无正式计划）：真实方向为 neutral，0 次 impacts / delivery 查询
     with store.snapshot():
@@ -1108,9 +1157,7 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
             v1_run_ref,
             admitted_query=admit_decision_query(comparison_mode="admission_official"),
         )
-        empty_common = empty_source.completion.common(empty_source.selected_ref)
-        assert empty_common["common_completed_batch_refs"] == []
-        assert empty_common["metric_deltas"]["total_tardiness_hours"]["direction"] == "neutral"
+        empty_source.completion.materialize_common(empty_source.selected_ref)
         empty_impact_calls = []
         empty_delivery_calls = []
         with monkeypatch.context() as mp:
@@ -1126,6 +1173,9 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
             )
             assert RecommendationSupport(empty_source, empty_source.selected_ref).batches("neutral", "total_tardiness_hours") == []
         assert empty_impact_calls == [] and empty_delivery_calls == []
+    empty_common = empty_source.completion.common(empty_source.selected_ref)
+    assert empty_common["common_completed_batch_refs"] == []
+    assert empty_common["metric_deltas"]["total_tardiness_hours"]["direction"] == "neutral"
 
     # C4-3：默认窗推荐候选与自身比较（资源指标零差值）时，window_row 与资源窗口批量测量 0 次
     from core.services.workbench.run.decision_resource_engine import DecisionResources
@@ -1143,7 +1193,7 @@ def test_r3_b2_recommendation_support_batches_reads_only_common_completed_batche
         prepare_calls.append((list(keys), [row["ref"] for row in resources]))
         return orig_prepare_windows(self, keys, resources, threshold)
 
-    client, _ = api(case)
+    client = api(case)
     with monkeypatch.context() as mp:
         mp.setattr(DecisionResources, "window_row", _tracked_window_row)
         mp.setattr(DecisionResources, "prepare_windows", _tracked_prepare_windows)
@@ -1176,7 +1226,7 @@ def test_default_window_resource_supports_measure_each_kind_in_one_batch(candida
 
     def _run(key):
         accepted = case.accept(key=key, settings=case.settings("B1", "B2"))
-        finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
             accepted["run_ref"], admit_claim=nullcontext(True)
         )
         assert finished is not None and finished["state"] == "complete", finished
@@ -1185,31 +1235,31 @@ def test_default_window_resource_supports_measure_each_kind_in_one_batch(candida
     case = candidate_case
     add_pair(case)
     case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=7200000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", unit_hours=4, machine_id="M2", operator_id="O2")
+    b2_op = case.operation("B2", unit_us=4 * HOUR_US, machine_id="M2", operator_id="O2")
     case.conn.commit()
     _, original = _run("r1-resource-support-v1")
     adopter = adoption_service(case.conn)
     preview = adopter.preview(original)
     assert preview["validation"]["can_adopt"], preview
     adopter.adopt(original, preview["write_context"]["write_token"], "r1-resource-support-adopt", INTENT)
-    for op_id, hours in ((case.op_id, 3), (b2_op, 7.5)):
-        case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (hours, op_id))
+    for op_id, unit_us in ((case.op_id, 3 * HOUR_US), (b2_op, 15 * HOUR_US // 2)):
+        case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (unit_us, op_id))
     case.conn.commit()
     run_ref, candidate = _run("r1-resource-support-again")
-    client, _ = api(case)
+    client = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": candidate}
 
     calendar_batches = []
-    orig_iter_calendars = ArchivedCalendar.iter_resource_calendars
+    orig_project = ArchivedCalendar.project
 
-    def _tracked_iter_calendars(self, resources, start, end):
+    def _tracked_project(self, resources, start, end, **options):
         calendar_batches.append(sorted(row["ref"] for row in resources))
-        return orig_iter_calendars(self, resources, start, end)
+        return orig_project(self, resources, start, end, **options)
 
     with monkeypatch.context() as mp:
-        mp.setattr(ArchivedCalendar, "iter_resource_calendars", _tracked_iter_calendars)
+        mp.setattr(ArchivedCalendar, "project", _tracked_project)
         default = decision_summary(client, run_ref, **query)["data"]["recommendation"]
     kind_refs = [sorted(case.ref(kind, code) for code in codes)
                  for kind, codes in (("machine", ("M1", "M2")), ("operator", ("O1", "O2")))]

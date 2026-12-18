@@ -4,89 +4,18 @@ from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
-from core.models.workbench_trial import issue
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.run.schedule_occupancy_constraints import scan_resource_overlaps
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_support import candidate_case as candidate_case  # noqa: F401
 from tests.workbench.trial_adoption_support import service as trial_adoption_service
 from tests.workbench.trial_support import changed, create, read_draft, service
 from tests.workbench.trial_support import trial_case as trial_case
-
-
-def test_overlap_issues_preserve_order_same_operation_exclusion_and_touching_edges():
-    start = datetime(2026, 10, 17, 8)
-
-    def interval(left, right, operation, task):
-        return start + timedelta(hours=left), start + timedelta(hours=right), operation, task, None if task else "outside"
-
-    intervals = [
-        interval(0, 4, "outside-a", None),
-        interval(1, 3, "trial-a", "task-a"),
-        interval(1, 4, "trial-a", "task-a"),
-        interval(2, 5, "outside-b", None),
-        interval(4, 6, "trial-b", "task-b"),
-    ]
-    expected = [
-        issue("machine_overlap", "设备安排重叠。", "task-a"),
-        issue("machine_overlap", "设备安排重叠。", "task-a"),
-        issue("machine_overlap", "设备安排重叠。", "task-a"),
-        issue("machine_overlap", "设备安排重叠。", "task-a"),
-        issue("machine_overlap", "设备安排重叠。", "task-b"),
-    ]
-    found = []
-    scan_resource_overlaps({("machine", "M1"): list(reversed(intervals))}, found.append)
-    assert found == expected
-
-
-def test_outside_intervals_are_never_paired_with_each_other():
-    class Operation:
-        def __init__(self, key, *, trial=False):
-            self.key, self.trial = key, trial
-
-        def __eq__(self, other):
-            assert self.trial or other.trial, "Outside work must not be compared with outside work"
-            return self.key == other.key
-
-        def __ne__(self, other):
-            assert self.trial or other.trial, "Outside work must not be compared with outside work"
-            return self.key != other.key
-
-    start = datetime(2026, 10, 17, 8)
-    outside = [(start, start + timedelta(hours=4), Operation(index), None, "outside") for index in range(100)]
-    trial = (start + timedelta(hours=4), start + timedelta(hours=5), Operation("trial", trial=True), "task", None)
-    found = []
-    scan_resource_overlaps({("machine", "unused"): outside, ("machine", "used"): outside + [trial]}, found.append)
-    assert found == []
-
-
-def test_real_production_ended_before_trial_work_is_never_compared():
-    class Production:
-        def __eq__(self, other):
-            raise AssertionError("Real production that ended before trial work must not be compared")
-
-        __ne__ = __eq__
-
-    start = datetime(2026, 10, 17, 8)
-    # 1000 段互相重叠的真实生产都在 1000 段互不重叠的试调开始前结束：一次时间扫描不做任何配对比较。
-    actual = [(start, start + timedelta(hours=1), Production(), None, "actual") for _ in range(1000)]
-    trial = [
-        (
-            start + timedelta(hours=1, minutes=index),
-            start + timedelta(hours=1, minutes=index + 1),
-            "trial-" + str(index),
-            "task-" + str(index),
-            None,
-        )
-        for index in range(1000)
-    ]
-    found = []
-    scan_resource_overlaps({("machine", "M1"): actual + trial}, found.append)
-    assert found == []
 
 
 def test_a3_outside_paused_remainder_claimed_by_frozen_pause_ref_across_backfilled_report(candidate_case):
@@ -112,13 +41,13 @@ def test_a3_outside_paused_remainder_claimed_by_frozen_pause_ref_across_backfill
         """
     )
     case.conn.execute("UPDATE Batches SET quantity=10 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.4 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1440000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=5)
-    case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.4)
+    case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=2 * HOUR_US // 5)
     case.conn.commit()
 
     # 先在无正式计划时生成只含 B2 的候选，再发布含 B1/B2 的正式计划，使试调只含 B2、B1 留在范围外底盘。
-    cand_b2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0)).execute(
+    cand_b2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="a3-b2-cand-req-0001", settings=case.settings("B2", start_date="2026-09-09", end_date="2026-09-20", hold_window=None))["run_ref"],
         admit_claim=nullcontext(True),
     )["candidates"][0]["candidate_ref"]
@@ -153,7 +82,7 @@ def test_a3_outside_paused_remainder_claimed_by_frozen_pause_ref_across_backfill
     rsvc = run_service(case.conn, clock=lambda: t_v2)
     rp = rsvc.preview(admit_preflight_input_token(input_ref), now=t_v2)
     acc = rsvc.accept(input_ref, rp["write_context"]["write_token"], "a3-pause-run-v2-0001")
-    comp = WorkbenchRunWorker(case.conn, clock=lambda: t_v2).execute(acc["run_ref"], admit_claim=nullcontext(True))
+    comp = WorkbenchRunWorker(case.conn, clock=lambda: t_v2, solve_host=SHARED_SOLVE_HOST).execute(acc["run_ref"], admit_claim=nullcontext(True))
     assert comp["state"] == "complete", comp
     v2_cand = comp["candidates"][0]["candidate_ref"]
     v2 = adoption_service(case.conn, clock=lambda: t_v2).adopt(
@@ -195,24 +124,63 @@ def test_a3_outside_paused_remainder_claimed_by_frozen_pause_ref_across_backfill
     assert not (codes2 & {"machine_overlap", "operator_overlap", "execution_resource_overlap"}), moved2["validation"]
 
 
-def test_preflight_overlap_short_circuit_blames_each_op_once_and_keeps_active_witness():
-    """Perf 2：预检归责短路保证每道归责工序只取首证，且已取证的续占在结束前仍能撞出第二道保留安排。"""
-    from core.services.workbench.run.preflight_held import _first_preflight_overlap_conflicts
+class _IdentityFacts:
+    """排产检查把原因换成公开问题的那一步（``PreflightFactsView.public_issue``）只留归责与处置工序主键。"""
+
+    @staticmethod
+    def public_issue(item, op, *, disposition_op=None):
+        return {"code": item["code"], "message": item["message"], "op": op["id"],
+                "disposition": None if disposition_op is None else disposition_op["id"]}
+
+
+def test_preflight_overlap_reasons_blame_the_held_arrangement_and_point_at_the_continuation():
+    """内核按资源扫描判出的重叠与续占尾段停机复原成阻断（``held_execution_overlap_reasons``）：续占撞上历史实占归责续占
+    本身；保留安排与续占尾段在设备或人员上重叠时，内核正向归责保留安排、对照段是续占尾段，阻断照内核归责落在保留安排上，
+    处置指向续占。"""
+    from core.infrastructure import wire_codec as wire
+    from core.services.workbench.facts.preflight_frame import PreflightFrame
+    from core.services.workbench.run.baseline_retention_seeds import BATCH_PINNED_SEED_SOURCE
+    from core.services.workbench.run.preflight_held import held_execution_overlap_reasons
+    from core.shared.local_datetime import datetime_to_us
 
     t = datetime(2026, 9, 9, 8)
-    timelines = {
-        ("machine_id", "M1"): (
-            (t, t + timedelta(hours=1), 99, True),       # 历史实占撞出续占 10
-            (t, t + timedelta(hours=4), 10, False),      # 续占 10（已被历史实占取证，但 08:00-12:00 仍活跃）
-            (t + timedelta(hours=1), t + timedelta(hours=2), 20, False),  # 保留安排 20
-            (t + timedelta(hours=2), t + timedelta(hours=3), 30, False),  # 保留安排 30
-        )
+    us = lambda hours: datetime_to_us(t + timedelta(hours=hours))  # noqa: E731
+    frame = PreflightFrame(wire.PREFLIGHT_MODE_EVALUATE, {"machine": {"M1": {}}, "operator": {"O1": {}}},
+                           machines=(), operators=(), work_types=())
+    ops = [{"id": 10}, {"id": 20}, {"id": 30}]
+    held_by_op = {
+        op_id: {"op_id": op_id, "seed_source": BATCH_PINNED_SEED_SOURCE,
+                "start_time": t + timedelta(hours=start), "end_time": t + timedelta(hours=start + 1)}
+        for op_id, start in ((20, 1), (30, 2))
     }
-    conflicts = _first_preflight_overlap_conflicts(timelines, held_op_ids=frozenset({20, 30}))
-    assert [(c.op_id, c.other_op_id, c.other_is_history) for c in conflicts] == [
-        (10, 99, True),
-        (20, 10, False),
-        (30, 10, False),
+    continuation = {"disposition_kind": "continuation", "continuation_tail_start": t,
+                    "continuation_eta": t + timedelta(hours=4), "actual_machine_id": "M1", "actual_operator_id": "O1"}
+    machine, operator = frame.machines["M1"], len(frame.machines) + frame.operators["O1"]
+    blockers = held_execution_overlap_reasons(
+        _IdentityFacts(), frame, ops,
+        tail_downtimes=[wire.PfTailDowntimeRow(0, us(3), us(5))],
+        scan_conflicts=[
+            wire.PfScanConflictRow(0, True, 0, us(0), us(1), machine),
+            wire.PfScanConflictRow(1, False, 0, us(0), us(4), machine),
+            wire.PfScanConflictRow(2, False, 0, us(0), us(4), operator),
+        ],
+        held_by_op=held_by_op, ledger_changes_by_op={10: continuation}, hold_window=None,
+    )
+    tail = "这道工序正在连续占机（2026-09-09 08:00:00 至 2026-09-09 12:00:00"
+    pinned = "这道工序在正式计划里排在 2026-09-09 {} 至 2026-09-09 {}，因所在批次已钉死保持原安排，但"
+    assert blockers == [
+        {"code": "locked_downtime_conflict", "op": 10, "disposition": 10,
+         "message": tail + "，设备 M1），但这台设备在 2026-09-09 11:00:00 至 2026-09-09 13:00:00 有停机。"
+                    "请到工作日历核对这条停机，或到现场记录调整预计完工时间或登记暂停。"},
+        {"code": "locked_execution_resource_overlap", "op": 10, "disposition": 10,
+         "message": tail + "），但设备 M1在 2026-09-09 08:00:00 至 2026-09-09 09:00:00 已有实际生产占用。"
+                    "请到现场记录核对报工时间，或调整预计完工时间或登记暂停。"},
+        {"code": "locked_execution_resource_overlap", "op": 20, "disposition": 10,
+         "message": pinned.format("09:00:00", "10:00:00") + "设备 M1在 2026-09-09 08:00:00 至 2026-09-09 12:00:00 "
+                    "已有在制续占占用。排产会原样保留这个安排，排出的方案都不能采用。请核对现场记录，或先解除该批次钉死。"},
+        {"code": "locked_execution_resource_overlap", "op": 30, "disposition": 10,
+         "message": pinned.format("10:00:00", "11:00:00") + "人员 O1在 2026-09-09 08:00:00 至 2026-09-09 12:00:00 "
+                    "已有在制续占占用。排产会原样保留这个安排，排出的方案都不能采用。请核对现场记录，或先解除该批次钉死。"},
     ]
 
 
@@ -227,7 +195,7 @@ def test_trial_sandbox_releases_deferred_old_reservation_but_keeps_actual_and_ad
     但该工序已有报工实占的时段照常冲突，正式采用仍按官方范围覆盖门槛拦下。"""
     case = trial_case
     case.batch("B2")
-    waiting = case.operation(batch="B2", setup_hours=0, unit_hours=1)
+    waiting = case.operation(batch="B2", setup_us=0, unit_us=HOUR_US)
     waiting_ref = _operation_ref(case, waiting)
     # 最新正式计划 v1 里 B1 占 M1/O1 08:00-11:00，B2 占 M2/O2 08:00-11:00。
     publish_official_plan(
@@ -278,7 +246,7 @@ def test_trial_sandbox_releases_deferred_old_reservation_but_keeps_actual_and_ad
 
     # 新排产 B1 + B2（stage）：B1 已安排，B2 的 waiting 参与、未安排、本次明确待料。
     accepted = case.accept(settings=case.settings("B1", "B2", material_strategy="stage"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "partial", run
@@ -353,9 +321,9 @@ def test_wip_continuation_and_planned_span_dedup_unordered_pair_and_attach_both_
     ② 对称冲突挂入两端任务的单工序抽屉 task['issues']。"""
     case = trial_case
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=3)
-    op2 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=1.0)
+    op2 = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,

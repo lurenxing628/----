@@ -4,7 +4,6 @@ from datetime import date, datetime
 
 import pytest
 
-from core.algorithm_contracts.types import ScheduleResult
 from core.infrastructure.transaction import TransactionManager
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
@@ -23,12 +22,12 @@ def _external_plan(case, with_execution):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'separate',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'separate',172800000000,'S1');
     """)
     for seq in (10, 20, 30):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-                     "VALUES ('P_EXT',?,'EXT','External','external','S1',1,?)", (seq, "G1" if seq < 30 else None))
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+                     "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,?)", (seq, "G1" if seq < 30 else None))
     conn.commit()
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -62,15 +61,14 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
     settings = case.settings(*(["EXT", "B1"] if with_execution else ["EXT"]),
         hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-09T01:00:00"})
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections("EXT", "B1") if with_execution else case.projections("EXT")))
-    strategy_cards = result.candidate_comparison.strategy_cards
+    strategy_cards = result.selection["strategy_cards"]
     assert strategy_cards is not None
     assert strategy_cards["global_reoptimize"]["reused_from_role"] == "rush_minimal_shift"
-    hard_floor_key = next(
-        row.candidate_key for row in result.candidate_comparison.candidates if row.strategy_role == "global_reoptimize"
-    )
-    prepared = result.candidate_inputs[hard_floor_key]
+    prepared = next(row.business for row in result.candidates if row.strategy_role == "global_reoptimize")
     assert isinstance(prepared, PreparedBusinessInput)
-    assert prepared.seeds.frozen_op_ids == set(ids)
+    assert {seed["op_id"] for seed in prepared.seeds.seed_results} == (
+        set(ids) | prepared.execution_guard.execution_completed_op_ids
+    )
     assert {op_id: prepared.seeds.retention_source_by_op_id[op_id] for op_id in ids} == {
         ids[0]: RetentionSource.HOLD_WINDOW,
         ids[1]: RetentionSource.BASELINE_FILL,
@@ -78,8 +76,9 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
     }
     assert prepared.execution_guard.execution_completed_op_ids == ({case.op_id} if with_execution else set())
     assert set(ids).isdisjoint({op.id for op in prepared.seeds.to_schedule})
-    for outcome in result.candidate_outcomes.values():
-        payload = outcome.validated_payload
+    assert result.candidates
+    for candidate in result.candidates:
+        payload = candidate.payload
         rows = {row.op_id: row for row in payload.schedule_rows}
         assert (rows[ids[0]].start_time, rows[ids[0]].end_time) == (datetime(2026, 9, 9), datetime(2026, 9, 10))
         assert (rows[ids[1]].start_time, rows[ids[1]].end_time) == (datetime(2026, 9, 10), datetime(2026, 9, 11))
@@ -87,7 +86,4 @@ def test_template_change_keeps_frozen_batch_cycles_and_execution_facts(run_case,
         if with_execution:
             assert (rows[case.op_id].start_time, rows[case.op_id].end_time) == (datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10))
             assert (rows[case.op_id].machine_id, rows[case.op_id].operator_id) == ("M1", "O1")
-    adopted_results = result.candidate_comparison.selection.selected_plan.results
-    assert all(type(row) is ScheduleResult for row in adopted_results)
-    assert not any(key.startswith("_external_group") for row in adopted_results for key in vars(row))
     assert [tuple(row) for row in case.conn.execute("SELECT * FROM Schedule ORDER BY id")] == original

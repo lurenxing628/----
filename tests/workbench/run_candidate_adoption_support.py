@@ -41,6 +41,14 @@ def preview(case, ref, *, clock=None):
     return data["write_context"]["write_token"]
 
 
+def adopt_public(case, ref, *, now, adopt_key):
+    """Adopt ``ref`` through the public preview and adoption at ``now``; returns the committed official plan."""
+    clock = lambda: now  # noqa: E731
+    adopted = service(case.conn, clock=clock).adopt(ref, preview(case, ref, clock=clock), adopt_key, INTENT)
+    assert adopted["result"] == "committed", adopted
+    return adopted["data"]["official_plan"]
+
+
 def snapshot(conn):
     result = {}
     for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):

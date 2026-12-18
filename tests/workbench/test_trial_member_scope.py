@@ -6,17 +6,19 @@ from contextlib import nullcontext
 from datetime import date, datetime
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario, saved_effective_members
+from core.services.workbench.facts.trial_scenario_archive import saved_effective_members
 from core.services.workbench.history_entries.conditions import production_conditions
 from core.services.workbench.history_entries.conditions_source import ConditionSource
 from core.services.workbench.history_entries.packets import TrialPacket
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.decision_history_support import api as history_api
 from tests.workbench.decision_history_support import read as history_read
@@ -28,6 +30,7 @@ from tests.workbench.trial_support import (
     batch_command,
     changed,
     create,
+    load_verified_scenario,
     read_draft,
     record_template_births,
     revise_template_hours,
@@ -46,7 +49,7 @@ def _operation_ref(case, op_id):
 
 def _run(case, key, *batch_ids, **settings):
     accepted = case.accept(key="member-scope-run-" + key, settings=case.settings(*batch_ids, **settings))
-    return WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    return WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
 
 
 def _candidate(case, key, *batch_ids, **settings):
@@ -81,7 +84,7 @@ def _adopt_scenario(case, saved, key):
 
 def _packet(case, saved):
     scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
-    return TrialPacket(saved["scenario_ref"], "scenario:" + saved["scenario_ref"], scenario.saved, scenario.head,
+    return TrialPacket(saved["scenario_ref"], scenario.saved, scenario.head,
                        scenario.rows, scenario.origin)
 
 
@@ -92,7 +95,7 @@ def _condition_entities(packet, category, field):
 
 def _adoption_entry(case, adopted, *metric_keys):
     """经公开的历史读取（GET decision-history 正式时间线）读这次试调采用的条目。"""
-    client, _statements = history_api(case)
+    client = history_api(case)
     return history_read(client, timeline="official", selected_entry_ref="adoption:" + adopted["receipt_ref"],
                         metric_keys=list(metric_keys))["data"]["selection"]["entry"]
 
@@ -100,8 +103,8 @@ def _adoption_entry(case, adopted, *metric_keys):
 def _template_route(case):
     """P1 的工艺模板只有一道车削，B1 的工序生于它；之后工艺把单件工时改成半小时，B1 的工序没改过，经公开同步时按模板
     替换。"""
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                      " VALUES ('P1',1,'T1','Turning','internal',0,1)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                      " VALUES ('P1',1,'T1','Turning','internal',0,3600000000)")
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     revise_template_hours(case.conn, "member-scope-template-hours", {1: {"unit_hours": 0.5}})
@@ -131,7 +134,7 @@ def test_operations_synced_in_before_the_draft_stay_out_of_the_trial_work_and_it
     case = trial_case
     _template_route(case)
     case.batch("B2", quantity=1)
-    b2 = case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=2 / 3)
+    b2 = case.operation("B2", machine_id="M2", operator_id="O2", unit_us=2 * HOUR_US // 3)
     case.conn.commit()
     old = _candidate(case, "synced-scope", "B1", "B2")
     sync_operations(case, "B1", "member-scope-sync-01")
@@ -313,12 +316,12 @@ def _merged_external_batch(case):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'merged',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'merged',172800000000,'S1');
     """)
     for seq in (10, 20):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-                     "ext_group_id) VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1')", (seq,))
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+                     "ext_group_id) VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,'G1')", (seq,))
     conn.commit()
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -423,32 +426,40 @@ def test_overdue_batch_replaced_after_the_draft_leaves_the_saved_current_deliver
         assert _delivery_counts(data) == (1, 1, 0, 0, ["B1", "B2"], 2)
 
 
+def _replaced_middle_b1(case, key):
+    """B1 三道各 1 小时的工序（1 件），先排进候选并经候选采用成正式版 v1；之后撤出 B1、按模板改第 2 道工时并同步替换它，
+    再只采用 B2：从这份候选或 v1 建稿，B1 的三道工序都有排程行，第 2 道那一行已退出（工序身份已变）。返回
+    ``(候选, v1, 第 2 道永久编号, 第 3 道永久编号)``。"""
+    batch_command(case, "B1", quantity=1)
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
+    for seq in (1, 2, 3):
+        case.conn.execute(
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',?,'T1','Turning','internal',0,3600000000)", (seq,),
+        )
+    case.batch("B2", quantity=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    case.conn.commit()
+    settle_part_template(case.conn)
+    record_template_births(case.conn, "B1")
+    op2_ref, op3_ref = _operation_ref(case, op2), _operation_ref(case, op3)
+    cand_ref = _candidate(case, key, "B1")
+    v1 = _adopt_candidate(case, key, cand_ref)
+    withdraw_batch(case.conn, "B1")
+    revise_template_hours(case.conn, key + "-rev-01", {2: {"unit_hours": 0.5}})
+    sync_operations(case, "B1", key + "-sync-01")
+    _adopt_candidate(case, key + "-v2", _candidate(case, key + "-v2", "B2"))
+    return cand_ref, v1, op2_ref, op3_ref
+
+
 def test_replaced_middle_predecessor_reports_predecessor_inactive_and_keeps_ancestor_bound(trial_case):
     """R6-A4 双来源回归（候选 + 正式版）：中间第 2 道经模板同步替换后建稿、编辑第 3 道、再 GET、保存并重开，第 3 道报
     predecessor_inactive（related_task_ref 指向草稿内旧第 2 道卡片，不报 predecessor_missing），saved_effective_members
     保留第 3 道为有效成员，同时第 1 道的真实完工下界仍穿透保护第 3 道。R12-A2：B1 当前交付以三道来源成员为分母，冻结退出的
     第 2 道计 1 道普通未排，已排只算仍有效的两道（op_total=2）。"""
     case = trial_case
-    batch_command(case, "B1", quantity=1)
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
-    for seq in (1, 2, 3):
-        case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',?,'T1','Turning','internal',0,1)", (seq,),
-        )
-    case.batch("B2", quantity=1)
-    case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    case.conn.commit()
-    settle_part_template(case.conn)
-    record_template_births(case.conn, "B1")
-    op2_ref, op3_ref = _operation_ref(case, op2), _operation_ref(case, op3)
-    cand_ref = _candidate(case, "pred-inactive", "B1")
-    v1 = _adopt_candidate(case, "pred-inactive", cand_ref)
-    withdraw_batch(case.conn, "B1")
-    revise_template_hours(case.conn, "pred-inactive-rev-01", {2: {"unit_hours": 0.5}})
-    sync_operations(case, "B1", "pred-inactive-sync-01")
-    _adopt_candidate(case, "pred-inactive-v2", _candidate(case, "pred-inactive-v2", "B2"))
+    cand_ref, v1, op2_ref, op3_ref = _replaced_middle_b1(case, "pred-inactive")
 
     for base, tag in (({"candidate_ref": cand_ref}, "cand"), ({"plan_ref": v1["plan_ref"]}, "off")):
         draft = create(case, {"base": base}, key=f"pred-inactive-create-{tag}")
@@ -483,3 +494,37 @@ def test_replaced_middle_predecessor_reports_predecessor_inactive_and_keeps_ance
         scenario = load_verified_scenario(case.conn, saved["scenario_ref"])
         _rows, active_refs, effective_refs = saved_effective_members(scenario.saved, scenario.rows, scenario.origin)
         assert op3_ref in active_refs and op3_ref in effective_refs and op2_ref not in effective_refs
+
+
+def test_cascade_over_a_batch_whose_every_member_has_a_row_builds_no_source_graph(trial_case, monkeypatch):
+    """B-02：B1 三道工序都有排程行、第 2 道那一行已退出（工序身份已变）且没有无槽工序。勾选顺延把第 1 道拖到 10:30，
+    批次前后关系直接取三行（含已退出那行）建稿时记下的前序，不按来源全批重建前序图（0 次 ``source_predecessors``）；
+    第 3 道照常穿过已退出的第 2 道被推到第 1 道新完工 11:30 之后。"""
+    from core.services.workbench.trial import topology as trial_topology
+    from core.services.workbench.trial import validation as trial_validation
+
+    case = trial_case
+    _cand_ref, v1, _op2_ref, op3_ref = _replaced_middle_b1(case, "cascade-rows")
+    draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-rows-create")
+    b1 = {task["sequence"]: task for task in draft["tasks"] if task["batch_id"] == "B1"}
+    assert b1[3]["operation_ref"] == op3_ref and b1[3]["start"] < "2026-09-09T11:30:00", b1[3]
+
+    graph_builds = []
+    build_graph = trial_topology.source_predecessors
+
+    def counting(origin):
+        graph_builds.append(origin)
+        return build_graph(origin)
+
+    monkeypatch.setattr(trial_topology, "source_predecessors", counting)
+    monkeypatch.setattr(trial_validation, "source_predecessors", counting)
+    trial = service(case.conn)
+    outcome = trial.change(draft["draft_ref"], {
+        "task_ref": b1[1]["task_ref"], "machine_ref": b1[1]["machine_ref"], "operator_ref": b1[1]["operator_ref"],
+        "start": "2026-09-09T10:30:00", "cascade_downstream": True,
+    }, draft["write_context"]["write_token"], "cascade-rows-change")
+    assert outcome["ok"] is True, outcome
+    pushed = {task["sequence"]: task for task in read_draft(case.conn, draft["draft_ref"])["tasks"] if task["batch_id"] == "B1"}
+    assert (pushed[1]["start"], pushed[1]["end"]) == ("2026-09-09T10:30:00", "2026-09-09T11:30:00"), pushed[1]
+    assert pushed[3]["start"] == "2026-09-09T11:30:00", pushed[3]
+    assert graph_builds == []

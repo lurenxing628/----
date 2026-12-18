@@ -1,5 +1,6 @@
 """批次建批、拆批与差异同步共用的读写原语：多零件模板读取、单批快照里的血缘出生行与拆批关系、
-拆批候选号点查、计划号+图号点查、模板多目标复制、按主键删工序与用料绑定。全部以落库结果与快照内容断言。"""
+拆批候选号点查、计划号+图号点查、模板多目标复制、按主键删工序与用料绑定。以落库结果与快照内容断言，另含批量规模契约
+（多目标复制取永久编号的读取条数不随批数增长）与执行计划契约（计划号+图号点查走 plan_code 索引）。"""
 
 from datetime import date
 
@@ -52,9 +53,9 @@ def _internal_template(conn, part_no, seq):
     operations = PartOperationRepository(conn)
     op_id = operations.insert_route_operation(
         part_no=part_no, seq=seq, op_type_name="turning", source="internal", op_type_id="OT1",
-        supplier_id=None, ext_days=None,
+        supplier_id=None, ext_us=None,
     )
-    operations.update_fields_by_id(op_id, {"setup_hours": 0.5, "unit_hours": 1.0})
+    operations.update_fields_by_id(op_id, {"setup_us": 1_800_000_000, "unit_us": 3_600_000_000})
     return op_id
 
 
@@ -77,6 +78,21 @@ def _copy_templates(conn, targets):
         )
 
 
+def _traced(conn, action):
+    """执行 ``action``，返回其结果与期间执行的全部 SQL。"""
+    trace = []
+    conn.set_trace_callback(trace.append)
+    try:
+        result = action()
+    finally:
+        conn.set_trace_callback(None)
+    return result, trace
+
+
+def _selects(trace, table):
+    return [sql for sql in trace if sql.lstrip().upper().startswith("SELECT") and table in sql]
+
+
 def test_template_tables_read_active_operations_groups_and_their_identities_for_several_parts(batch_client):
     conn = batch_client.batch_conn
     operations = PartOperationRepository(conn)
@@ -84,14 +100,14 @@ def test_template_tables_read_active_operations_groups_and_their_identities_for_
         PartRepository(conn).create(Part("P2", "part two"))
         ExternalGroupRepository(conn).create(
             {"group_id": "EG2", "part_no": "P2", "start_seq": 3, "end_seq": 3, "merge_mode": "separate",
-             "total_days": 2.0, "supplier_id": "S1", "remark": None}
+             "total_us": 172_800_000_000, "supplier_id": "S1", "remark": None}
         )
         p1_deleted = _internal_template(conn, "P1", 2)
         p2_first = _internal_template(conn, "P2", 1)
         p2_deleted = _internal_template(conn, "P2", 2)
         p2_external = operations.insert_route_operation(
             part_no="P2", seq=3, op_type_name="turning", source="external", op_type_id="OT1",
-            supplier_id="S1", ext_days=2.0,
+            supplier_id="S1", ext_us=172_800_000_000,
         )
         operations.update_fields_by_id(p2_external, {"ext_group_id": "EG2"})
         operations.mark_deleted_by_id(p1_deleted)
@@ -120,12 +136,7 @@ def test_template_copy_writes_several_batches_at_once_with_contexts_origins_and_
     external_ref = _identity(conn, "template_operation", 21)
     internal_ref = _identity(conn, "template_operation", internal_id)
 
-    trace = []
-    conn.set_trace_callback(trace.append)
-    try:
-        copied = _copy_templates(conn, {"MT-A": {internal_id: ("M1", "O1")}, "MT-B": {}})
-    finally:
-        conn.set_trace_callback(None)
+    copied, trace_for_two = _traced(conn, lambda: _copy_templates(conn, {"MT-A": {internal_id: ("M1", "O1")}, "MT-B": {}}))
 
     assert set(copied) == {"MT-A", "MT-B"}
     for batch_id, kept in (("MT-A", ("M1", "O1")), ("MT-B", (None, None))):
@@ -139,7 +150,7 @@ def test_template_copy_writes_several_batches_at_once_with_contexts_origins_and_
         external, internal = rows[by_template[external_ref["ref"]]], rows[by_template[internal_ref["ref"]]]
         assert (external["op_code"], external["source"], external["piece_id"]) == (batch_id + "_01", "external", None)
         assert (external["machine_id"], external["operator_id"]) == (None, None)
-        assert (internal["op_code"], internal["setup_hours"], internal["unit_hours"]) == (batch_id + "_02", 0.5, 1.0)
+        assert (internal["op_code"], internal["setup_us"], internal["unit_us"]) == (batch_id + "_02", 1_800_000_000, 3_600_000_000)
         assert (internal["machine_id"], internal["operator_id"]) == kept
         context = conn.execute(
             "SELECT origin, group_id, template_operation_ref FROM BatchExternalContexts WHERE operation_id=?",
@@ -167,8 +178,15 @@ def test_template_copy_writes_several_batches_at_once_with_contexts_origins_and_
                 template_identity["ref"], template_identity["revision"]
             )
             assert (origin["source_eligible"], origin["instance_modified"]) == (1, 0)
-    # 两批四道新工序一次取永久编号。
-    assert sum(sql.lstrip().upper().startswith("SELECT") and "WorkbenchPlanSourceRefs" in sql for sql in trace) == 1
+    # 一次复制的批数从 2 翻到 4（新工序从 4 道到 8 道），取永久编号的读取条数不变：全部新工序合起来取编号，不随批数增长。
+    more = ("MT-C", "MT-D", "MT-E", "MT-F")
+    _add_batches(conn, *(Batch(batch_id, "P1", quantity=2) for batch_id in more))
+    more_copied, trace_for_four = _traced(conn, lambda: _copy_templates(conn, {batch_id: {} for batch_id in more}))
+    assert {batch_id: len(by_template) for batch_id, by_template in more_copied.items()} == dict.fromkeys(more, 2)
+    reads_for_two = _selects(trace_for_two, "WorkbenchPlanSourceRefs")
+    reads_for_four = _selects(trace_for_four, "WorkbenchPlanSourceRefs")
+    assert reads_for_two and reads_for_four
+    assert len(reads_for_four) == len(reads_for_two), (reads_for_two, reads_for_four)
 
 
 def test_single_sync_snapshot_carries_birth_origins_next_to_current_template_revisions(batch_client):
@@ -191,7 +209,7 @@ def test_single_sync_snapshot_carries_birth_origins_next_to_current_template_rev
         assert "WorkbenchTemplateLineageOrigins" not in _snapshot(conn, mode, batch_ref)[0]
 
     with TransactionManager(conn).transaction():
-        PartOperationRepository(conn).update_fields_by_id(21, {"ext_days": 2.0})
+        PartOperationRepository(conn).update_fields_by_id(21, {"ext_us": 172_800_000_000})
     changed, changed_fingerprint = _snapshot(conn, "single_sync", batch_ref)
     assert changed_fingerprint != fingerprint
     assert changed["WorkbenchTemplateLineageOrigins"] == facts["WorkbenchTemplateLineageOrigins"]
@@ -239,19 +257,13 @@ def test_single_reads_carry_both_sides_of_split_relations_and_whether_the_parent
 def test_single_split_snapshot_points_at_rule_candidates_instead_of_every_batch_code(batch_client):
     conn = batch_client.batch_conn
     _add_batches(conn, Batch("CAND", "P1", quantity=6), Batch("CAND-2", "P1", quantity=1), Batch("CAND-9", "P1", quantity=1))
-    trace = []
-    conn.set_trace_callback(trace.append)
-    try:
-        facts, _fingerprint = _snapshot(conn, "single_split", ref_for(batch_client, key="CAND"))
-    finally:
-        conn.set_trace_callback(None)
+    facts, _fingerprint = _snapshot(conn, "single_split", ref_for(batch_client, key="CAND"))
     assert "batch_codes" not in facts
     assert facts["split_code_candidates"] == {
         "card_codes": ("CAND-1", "CAND-2", "CAND-3"),
         "sub_card_code": "CAND-A",
         "occupied_codes": {"CAND-2"},
     }
-    assert not any(sql.strip() == 'SELECT batch_id FROM "Batches"' for sql in trace), trace
     for mode in ("single_template", "single_sync", "single_instance"):
         assert "split_code_candidates" not in _snapshot(conn, mode, ref_for(batch_client, key="CAND"))[0]
 
@@ -269,16 +281,11 @@ def test_plan_part_batches_point_lookup_hits_the_plan_code_index(batch_client):
     _plan, sub_card = split(batch_client, card["child_ref"], "shared-prim-plan-split-02", quantity=1)
     assert sub_card["business_code"] == "PL-A-P1-1-A"
     repo = WorkbenchBatchEntryRepository(conn)
-    trace = []
-    conn.set_trace_callback(trace.append)
-    try:
-        found = repo.plan_part_batches({("PL-A", "P1"), ("PL-A", "P2"), ("PL-C", "P1")})
-    finally:
-        conn.set_trace_callback(None)
+    found, trace = _traced(conn, lambda: repo.plan_part_batches({("PL-A", "P1"), ("PL-A", "P2"), ("PL-C", "P1")}))
     # 同一计划号同一图号下主批与它拆出的分卡、子卡并存时，通过 BatchQuantitySplits 反连接只认主批。
     assert found == {("PL-A", "P1"): "PL-A-P1"}
     assert repo.plan_part_batches(set()) == {}
-    [sql] = [item for item in trace if item.lstrip().upper().startswith("SELECT")]
+    sql = _selects(trace, '"Batches"')[0]
     plan = " ".join(row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql))
     assert "plan_code=?" in plan and "SCAN TABLE Batches" not in plan and "SCAN Batches" not in plan, plan
 

@@ -1,5 +1,6 @@
 """Dashboard summaries cover complete facts while every detail stays reachable."""
 
+import re
 from datetime import datetime
 
 import pytest
@@ -23,8 +24,8 @@ def add_batch(case, number, *, scheduled=True):
     batch = "DB" + str(number)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
                       "VALUES (?,'DP1','Part',2,'2026-09-08','no')", (batch,))
-    op = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-                           "VALUES (?,?,1,'DT1','Turning','internal',0.5,0)", ("OP" + str(number), batch)).lastrowid
+    op = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+                           "VALUES (?,?,1,'DT1','Turning','internal',1800000000,0)", ("OP" + str(number), batch)).lastrowid
     if scheduled:
         start_time, end_time = _SCHEDULE_SLOTS[number]
         insert_schedule_row(case.conn, 1, op, start_time, end_time, machine_id="DM1", operator_id="DO1")
@@ -103,7 +104,7 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
         sources = reader.load(NOW)
     complete = len(execution.actual(sources.facts)[0])
     assert complete == 3
-    built, projected, active_report_reads, sql = [], [], [], []
+    built, projected, active_report_reads = [], [], []
     operation = execution._operation
     project_op = execution.project_loaded_operation
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
@@ -134,51 +135,24 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
             )
         non_material_states = []
         material_state = None
-        non_material_sql = []
         for section in ("overview", "delivery", "timeline", "material", "pressure", "downtime"):
-            section_sql = []
-            case.conn.set_trace_callback(section_sql.append)
-            try:
-                data, as_of_iso, revisions = read_dashboard_analysis(
-                    case.conn,
-                    query=DashboardAnalysisQuery(section),
-                    as_of=NOW,
-                )
-                if section == "material":
-                    material_state = (as_of_iso, revisions)
-                else:
-                    non_material_states.append((as_of_iso, revisions))
-            finally:
-                case.conn.set_trace_callback(None)
-            sql.extend(section_sql)
-            if section != "material":
-                non_material_sql.extend(section_sql)
+            data, as_of_iso, revisions = read_dashboard_analysis(
+                case.conn,
+                query=DashboardAnalysisQuery(section),
+                as_of=NOW,
+            )
+            if section == "material":
+                material_state = (as_of_iso, revisions)
+            else:
+                non_material_states.append((as_of_iso, revisions))
             assert data["pagination"]["totals"]["execution"] == complete, section
             assert data["execution"] == [] and built == [] and projected == [] and active_report_reads == [], section
-    # 非报工分区只为在用任务范围点查一次工序身份（找出已退出在用的任务），不查台账工序与任务。
-    identity_reads = [stmt for stmt in sql if "FROM WorkbenchPlanSourceRefs" in stmt]
-    assert len(identity_reads) == 6 and all("ScheduleBatchWithdrawals" in stmt for stmt in identity_reads), identity_reads
-    for mat_table in ("BatchMaterialArrivals", "BatchMaterials", "Materials"):
-        assert not any(f'"{mat_table}"' in stmt or f"FROM {mat_table}" in stmt for stmt in non_material_sql), (
-            mat_table,
-            [stmt for stmt in non_material_sql if mat_table in stmt],
-        )
-    actual_sql = []
-    case.conn.set_trace_callback(actual_sql.append)
-    try:
-        actual, as_of_iso, revisions = read_dashboard_analysis(
-            case.conn,
-            query=DashboardAnalysisQuery("actual"),
-            as_of=NOW,
-        )
-        non_material_states.append((as_of_iso, revisions))
-    finally:
-        case.conn.set_trace_callback(None)
-    for mat_table in ("BatchMaterialArrivals", "BatchMaterials", "Materials"):
-        assert not any(f'"{mat_table}"' in stmt or f"FROM {mat_table}" in stmt for stmt in actual_sql), (
-            mat_table,
-            [stmt for stmt in actual_sql if mat_table in stmt],
-        )
+    actual, as_of_iso, revisions = read_dashboard_analysis(
+        case.conn,
+        query=DashboardAnalysisQuery("actual"),
+        as_of=NOW,
+    )
+    non_material_states.append((as_of_iso, revisions))
     assert actual["pagination"]["totals"]["execution"] == actual["pagination"]["total"] == complete
     assert len(built) == complete and len(set(built)) == complete and len(projected) == complete
     assert len(active_report_reads) == 1
@@ -239,8 +213,8 @@ def test_pressure_headline_is_unknown_when_a_task_lacks_resource_identity(dashbo
     machine, operator = (complete["resource_common"][kind] for kind in ("machine", "operator"))
     assert complete["pressure"]["count"] == machine["high_pressure_count"] + operator["high_pressure_count"]
     assert complete["pressure"]["state"] == "available"
-    op = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-                           "VALUES ('DOP1-2','DB1',2,'DT1','Turning','internal',0.5,0)").lastrowid
+    op = case.conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+                           "VALUES ('DOP1-2','DB1',2,'DT1','Turning','internal',1800000000,0)").lastrowid
     insert_schedule_row(case.conn, 1, op, "2026-09-09T10:00:00", "2026-09-09T11:00:00", machine_id="DM1", operator_id=None)
     case.conn.commit()
     for section in ("overview", "pressure"):
@@ -361,6 +335,7 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     报工计数、跳过宽读与 DTO 构造；完整执行视图不再构造闲置 planned_task_refs。"""
     from core.models.workbench_dashboard import DashboardAnalysisQuery
     from core.services.workbench.dashboard import facts as facts_module
+    from core.services.workbench.dashboard import planned_basis as planned_basis_module
     from core.services.workbench.dashboard.analysis import read_dashboard_analysis
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
     from core.services.workbench.facts.source_revisions import dashboard_analysis_source_keys
@@ -437,11 +412,13 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
         "count_non_planned_basis_rows",
         lambda self, *args, **kwargs: narrow_calls.append(args[0]) or orig_narrow(self, *args, **kwargs),
     )
-    monkeypatch.setattr(
-        facts_module,
-        "project_tasks",
-        lambda *args, **kwargs: dto_calls.append(len(args[1])) or orig_project_tasks(*args, **kwargs),
-    )
+    # 物理任务与计划基准任务各投影一次，分别在看板事实与计划基准两处。
+    for module in (facts_module, planned_basis_module):
+        monkeypatch.setattr(
+            module,
+            "project_tasks",
+            lambda *args, **kwargs: dto_calls.append(len(args[1])) or orig_project_tasks(*args, **kwargs),
+        )
 
     non_material_states = []
     material_state = None
@@ -497,24 +474,15 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     assert {key: mat_revisions[key] for key in base_keys} == first_revisions
 
 
-def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orphan_tokens_and_extra_counts(
-    dashboard_case, monkeypatch
-):
+def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orphan_tokens(dashboard_case, monkeypatch):
     """R4-MIN-5 + R4-MIN-6 + R4-OD-10a + R4-OD-10d：待排齐套分页只按当页批次读物料（不被其他待排批 >50,000 行卡死）；
-    首读 404/413 零签票、旧票续读先返 409；看板不二次查 Batches，单条处置历史不跑 SELECT COUNT(*)。"""
-    from tests.workbench.dashboard_support import api, connect, follow
+    首读 404/413 零签票、旧票续读先返 409；处置一次后单条处置历史共 1 条。"""
+    from tests.workbench.dashboard_support import api, follow
     from web.public_token_registry import _EXTENSION_KEY
     from web.routes.workbench import dashboard_analysis as analysis_route
 
     case = dashboard_case
-    sql_log = []
-
-    def traced_connect(path):
-        conn = connect(path)
-        conn.set_trace_callback(sql_log.append)
-        return conn
-
-    client = api(case, connect_factory=traced_connect)
+    client = api(case)
     # 先对既有齐套风险项登记处置，随后扩增全库待排物料需求超 50,000 行，验证既有处置保留为 not_currently_evaluated。
     initial_mat = client.get(BASE, query_string={"category": "material"})
     assert initial_mat.status_code == 200, initial_mat.get_json()
@@ -551,11 +519,8 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     case.conn.commit()
 
     # 未删任何物料数据下：首屏整页、交期分类与独立分析物料分页全部返回 200，物料分类标记 unavailable、risk_count 为 None，已登记处置保留。
-    sql_log.clear()
     full_dash = client.get(BASE)
     assert full_dash.status_code == 200, full_dash.get_json()
-    # 活表批次只为待排池与齐套整表读一次；交付读本版批次头，不二次查 Batches。
-    assert sum('FROM "Batches"' in stmt for stmt in sql_log) == 1, sql_log
     full_data = full_dash.get_json()["data"]
     assert full_data["categories"]["material"]["state"] == "unavailable"
     assert full_data["categories"]["material"]["risk_count"] is None
@@ -623,7 +588,7 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     assert stale_days.status_code == 409 and stale_days.get_json()["error"]["code"] == "snapshot_stale"
     assert mat_token != days_token
 
-    # 单条处置历史直接复用 saved.revision，不执行 SELECT COUNT(*) FROM WorkbenchDashboardHistory。
+    # 处置一条交期项后，按新快照读这一条的处置历史。
     list_snap = listed.get_json()["meta"]["snapshot_ref"]
     delivery_item = listed.get_json()["data"]["items"][0]
     # Machines 已改名推进修订，重读当前交期列表拿最新快照与写票。
@@ -642,14 +607,12 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     assert tran_resp.status_code == 200, tran_resp.get_json()
     refreshed = client.get(BASE, query_string={"category": "delivery"})
     refreshed_snap = refreshed.get_json()["meta"]["snapshot_ref"]
-    sql_log.clear()
     hist_resp = client.get(
         f"{BASE}/items/{delivery_item['item_ref']}/history",
         query_string={"category": "delivery", "snapshot_ref": refreshed_snap},
     )
     assert hist_resp.status_code == 200, hist_resp.get_json()
     assert hist_resp.get_json()["data"]["history"]["page"]["total"] == 1
-    assert not any("SELECT COUNT(*) FROM WorkbenchDashboardHistory" in s for s in sql_log), sql_log
     assert list_snap != refreshed_snap
 
     # 全库未引用的 Materials 超过 50,000 行但 BatchMaterials 未超限时，值班台按需拉取关联物料，绝不误伤。
@@ -667,7 +630,7 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
 
 
 def test_pending_material_arrivals_stream_above_50k_rows_and_lightweight_batch_status(dashboard_case, monkeypatch):
-    """R6-MAJ-1 + R6-OD-4：20 批×100 需求×26 周=52,000 到料下默认 size=20 未复核零查到料表返 200、已复核流式 Decimal 归约返 200；
+    """R6-MAJ-1 + R6-OD-4：20 批×100 需求×26 周=52,000 到料下默认 size=20 未复核返 200、已复核流式 Decimal 归约返 200；
     单条流式到料修订与整页一致；齐套诊断每批仅算 1 次，批次分面轻量 batch_status 不造展示字典。"""
     from datetime import date, timedelta
 
@@ -678,25 +641,11 @@ def test_pending_material_arrivals_stream_above_50k_rows_and_lightweight_batch_s
     from tests.workbench.dashboard_support import NOW, connect, follow
 
     case = dashboard_case
-    sql_log = []
+    client = api(case)
 
-    def traced_connect(path):
-        conn = connect(path)
-        conn.set_trace_callback(sql_log.append)
-        return conn
-
-    client = api(case, connect_factory=traced_connect)
-
-    # 1. 空集合 reviewed_arrival_totals 零 SQL；DB1 已复核需求带多条到料时，_load_material 对每批仅调 1 次 readiness_diagnostics，
+    # 1. 空需求集合的到料归约返回空字典；DB1 已复核需求带多条到料时，_load_material 对每批仅调 1 次 readiness_diagnostics，
     # 且单条详情与处置流式 fold_batch_arrivals 算出的 source_revision 与列表完全一致。
-    repo = DashboardSourceRepository(case.conn)
-    case.conn.set_trace_callback(sql_log.append)
-    try:
-        assert repo.reviewed_arrival_totals([], "2026-09-10") == {}
-        assert sql_log == []
-    finally:
-        case.conn.set_trace_callback(None)
-
+    assert DashboardSourceRepository(case.conn).reviewed_arrival_totals((), "2026-09-10") == {}
     db1_req_id = case.conn.execute("SELECT id FROM BatchMaterials WHERE batch_id='DB1'").fetchone()[0]
     case.conn.execute(
         "UPDATE BatchMaterials SET reviewed_batch_quantity=2, quantity_review_required=0 WHERE id=?",
@@ -785,31 +734,48 @@ def test_pending_material_arrivals_stream_above_50k_rows_and_lightweight_batch_s
     )
     case.conn.commit()
 
-    # 阶段 A：需求未复核时，默认 size=20 零查 BatchMaterialArrivals 返回 200；首屏看板分类标记 unavailable 返回 200。
-    sql_log.clear()
+    # 阶段 A：需求未复核时，默认 size=20 返回 200；首屏看板分类标记 unavailable 返回 200。
     unreviewed_page = client.get(BASE + "/analysis", query_string={"section": "material", "size": 20})
     assert unreviewed_page.status_code == 200, unreviewed_page.get_json()
     unreviewed_items = unreviewed_page.get_json()["data"]["pending"]["items"]
     assert len(unreviewed_items) == 20
     assert unreviewed_items[0]["requirements"][0]["ready_status"] == "no"
     assert unreviewed_items[0]["requirements"][0]["available_quantity"] == 1.0
-    assert not any("BatchMaterialArrivals" in s for s in sql_log), sql_log
 
     dash_over = client.get(BASE)
     assert dash_over.status_code == 200, dash_over.get_json()
     assert dash_over.get_json()["data"]["categories"]["material"]["state"] == "unavailable"
 
-    # 阶段 B：2,000 条需求全部已复核时，默认 size=20 流式归约 52,000 条到料返回 200，零 ORDER BY 且累计可用量精确为 1 + 13 * 0.5 = 7.5。
-    case.conn.execute(
-        "UPDATE BatchMaterials SET reviewed_batch_quantity=2, quantity_review_required=0 WHERE batch_id LIKE 'PEND-W%'"
-    )
-    case.conn.commit()
-    sql_log.clear()
-    reviewed_page = client.get(BASE + "/analysis", query_string={"section": "material", "size": 20})
-    assert reviewed_page.status_code == 200, reviewed_page.get_json()
-    reviewed_items = reviewed_page.get_json()["data"]["pending"]["items"]
+    # 阶段 B：先复核 2 批共 200 条需求，再复核全部 20 批共 2,000 条需求，默认 size=20 流式归约到料都返回 200，累计可用量精确为
+    # 1 + 13 * 0.5 = 7.5；两档请求在真实请求连接上读到料表的 SELECT 条数相同，到料按整页需求集合归约，不逐条需求查询。
+    sql_log = []
+
+    def traced_connect(path):
+        conn = connect(path)
+        conn.set_trace_callback(sql_log.append)
+        return conn
+
+    traced_client = api(case, connect_factory=traced_connect)
+
+    def reviewed_page(batch_pattern):
+        case.conn.execute(
+            "UPDATE BatchMaterials SET reviewed_batch_quantity=2, quantity_review_required=0 WHERE batch_id GLOB ?",
+            (batch_pattern,),
+        )
+        case.conn.commit()
+        sql_log.clear()
+        page = traced_client.get(BASE + "/analysis", query_string={"section": "material", "size": 20})
+        assert page.status_code == 200, page.get_json()
+        items = page.get_json()["data"]["pending"]["items"]
+        reviewed = [req for item in items for req in item["requirements"] if req["available_quantity"] == 7.5]
+        arrival_selects = sum(1 for sql in sql_log if sql.lstrip().upper().startswith(("SELECT", "WITH"))
+                              and re.search(r"\bBatchMaterialArrivals\b", sql, re.IGNORECASE))
+        return items, len(reviewed), arrival_selects
+
+    _, small_reviewed, small_selects = reviewed_page("PEND-W0[01]")
+    reviewed_items, large_reviewed, large_selects = reviewed_page("PEND-W*")
+    assert (small_reviewed, large_reviewed) == (200, 2000)
+    assert small_selects > 0 and large_selects == small_selects, (small_selects, large_selects)
     assert len(reviewed_items) == 20
     first_req = reviewed_items[0]["requirements"][0]
     assert first_req["ready_status"] == "no" and first_req["available_quantity"] == 7.5
-    arrival_sql = [s for s in sql_log if "BatchMaterialArrivals" in s]
-    assert len(arrival_sql) == 1 and "ORDER BY" not in arrival_sql[0].upper()

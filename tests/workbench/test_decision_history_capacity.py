@@ -25,10 +25,10 @@ def history_case(history_template, tmp_path):
 
 def test_page_reads_past_the_export_cap_and_export_counts_only_the_filtered_rows(history_case, monkeypatch):
     monkeypatch.setattr(history_queries, "MAX_HISTORY_EXPORT_ROWS", 2)
-    client, _ = api(history_case)
+    client = api(history_case)
     with retained(history_case.conn):
         page = read(client, timeline="official")
-        assert page["data"]["totals"] == {"run": 1, "official": 3, "filtered": 3} and len(page["data"]["entries"]) == 3
+        assert page["data"]["totals"] == {"run": 2, "official": 3, "filtered": 3} and len(page["data"]["entries"]) == 3
 
         rejected = client.get(BASE + "/export", query_string={
             "timeline": "official", "snapshot_ref": page["meta"]["snapshot_ref"], "format": "csv", "section": "entries"})
@@ -36,9 +36,9 @@ def test_page_reads_past_the_export_cap_and_export_counts_only_the_filtered_rows
         error = rejected.get_json()["error"]
         assert (error["code"], error["message"]) == ("history_capacity_exceeded", CAPACITY_MESSAGE)
 
-        # 目录共 4 条，超过上限；只要筛选出的条数在上限内就照常导出。
+        # 目录共 5 条，超过上限；只要筛选出的条数在上限内就照常导出。
         narrow = read(client, timeline="run", state="complete")
-        assert narrow["data"]["totals"]["filtered"] == 1
+        assert narrow["data"]["totals"]["filtered"] == 2
         narrowed = client.get(BASE + "/export", query_string={
             "timeline": "run", "state": "complete", "snapshot_ref": narrow["meta"]["snapshot_ref"], "format": "csv",
             "section": "entries"})

@@ -9,6 +9,7 @@ import io
 import openpyxl
 import pytest
 
+from core.models.duration import HOUR_US
 from tests.workbench.execution_ledger_support import LedgerCase, current_database, publish_official_plan
 from tests.workbench.point_downstream_support import ACTUAL, app_for, read, read_body
 
@@ -26,12 +27,12 @@ def _client(case):
     return app_for(case).test_client()
 
 
-def _timed_op(case, code, *, batch, seq=1, unit_hours=1.0):
+def _timed_op(case, code, *, batch, unit_us):
     """排正时长区间的自制工序显式带正定额工时，不造零工时定额排正时长的假夹具。"""
     return case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES (?,?,?,'T1','Turning','internal',0,?)",
-        (code, batch, seq, unit_hours),
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES (?,?,1,'T1','Turning','internal',0,?)",
+        (code, batch, unit_us),
     ).lastrowid
 
 
@@ -47,7 +48,7 @@ def timed_ledger_case(tmp_path):
     conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Part')")
     conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B1','P1',10)")
     case = LedgerCase(conn)
-    case.op_id = _timed_op(case, "OP1", batch="B1", unit_hours=0.2)
+    case.op_id = _timed_op(case, "OP1", batch="B1", unit_us=HOUR_US // 5)
     case.plan(1, [case.op_id], start=PLANNED_START, end=PLANNED_END)
     yield case
     conn.close()
@@ -69,7 +70,7 @@ def _rerun_with_execution_seed(case, start=ACTUAL_START, end=ACTUAL_END, others=
     extra = list(others)
     if not extra:
         case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_ACTIVE','P1',5)")
-        active = _timed_op(case, "OP_ACTIVE", batch="B_ACTIVE", unit_hours=0.2)
+        active = _timed_op(case, "OP_ACTIVE", batch="B_ACTIVE", unit_us=HOUR_US // 5)
         extra.append({
             "op_id": active, "machine_id": "M2", "operator_id": "O1",
             "start_time": "2026-09-10T08:00:00", "end_time": "2026-09-10T09:00:00",
@@ -128,7 +129,7 @@ def test_execution_seed_keeps_the_v1_planned_basis_and_jumps_to_the_v2_task(ledg
 def test_closed_out_batch_stays_in_the_report_with_its_last_plan_identity(ledger_case):
     case = ledger_case
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    other = _timed_op(case, "OP2", batch="B2", unit_hours=0.4)
+    other = _timed_op(case, "OP2", batch="B2", unit_us=2 * HOUR_US // 5)
     publish_official_plan(case.conn, 2, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": PLANNED_START, "end_time": PLANNED_END},
@@ -186,7 +187,7 @@ def test_actual_gantt_scopes_and_orders_a_cross_day_execution_seed_by_its_v1_pla
     9 日的原计划算，不按 10 日的实际。"""
     case = ledger_case
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    other = _timed_op(case, "OP2", batch="B2", unit_hours=1.4)
+    other = _timed_op(case, "OP2", batch="B2", unit_us=7 * HOUR_US // 5)
     # B2 的工序在 v2 新排：9 日 09:00 开工、10 日 08:00 完工。
     seed_task, plan_ref = _rerun_with_execution_seed(case, "2026-09-10T09:00:00", "2026-09-10T11:30:00", others=[
         {"op_id": other, "machine_id": "M1", "operator_id": "O1",
@@ -247,7 +248,8 @@ def test_dashboard_keeps_v1_planned_basis_for_execution_seed_in_list_detail_and_
 
     # 单条详情与整窗一致：重排执行种子按计划基准计算偏差，不回退到实绩起止。
     with reader.read_snapshot():
-        detail = reader.read_command_item(actual_item["item_ref"], NOW)
+        captured = reader.load_command_item(actual_item["item_ref"], reader.item_identity(actual_item["item_ref"]), NOW)
+    detail = reader.project_command_item(captured)
     assert detail["source_state"] == "current"
     assert detail["risk"]["active"] is True and detail["risk"]["code"] == "finish_late"
     assert (detail["source"]["planned_start"], detail["source"]["planned_end"]) == (PLANNED_START, PLANNED_END)
@@ -276,12 +278,11 @@ def test_dashboard_keeps_v1_planned_basis_for_execution_seed_in_list_detail_and_
 
 
 def test_execution_seed_exempt_from_constraints_and_dashboard_downtime_risk(ledger_case):
-    """历史 execution_seed 行在 TaskConstraints 中豁免（不因班外/停机/撤权报错），且值班台停机重叠仅评估 planned 内部工序。"""
+    """历史 execution_seed 行在计划行约束中豁免（不因班外/停机/撤权报错），且值班台停机重叠仅评估 planned 内部工序。"""
     from datetime import datetime
 
     from core.models.workbench_dashboard import DashboardAnalysisQuery
     from core.models.workbench_plan_scope import PlanReadScope
-    from core.services.workbench.dashboard.downtime import downtime_overlap_count
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
     from core.services.workbench.plan.queries import WorkbenchPlanQueryService
     from core.shared.local_datetime import datetime_to_us
@@ -293,7 +294,7 @@ def test_execution_seed_exempt_from_constraints_and_dashboard_downtime_risk(ledg
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
     )
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_ACTIVE','P1',5)")
-    active = _timed_op(case, "OP_ACTIVE", batch="B_ACTIVE", unit_hours=0.2)
+    active = _timed_op(case, "OP_ACTIVE", batch="B_ACTIVE", unit_us=HOUR_US // 5)
     case.conn.commit()
     # execution_seed 故意落在 18:00-20:00（班表外）、M2（稍后撤权并加停机）；B_ACTIVE 直接排在 M1 08:00-09:00（完全合规）。
     task_ref, plan_ref = _rerun_with_execution_seed(
@@ -319,7 +320,8 @@ def test_execution_seed_exempt_from_constraints_and_dashboard_downtime_risk(ledg
     # 1. 正式计划占用校验：execution_seed 豁免停机与撤权约束。
     plan_svc = WorkbenchPlanQueryService(case.conn)
     with plan_svc.read_snapshot() as context:
-        cap, _, _ = plan_svc.capacity_projections(context, PlanReadScope(plan_ref))
+        loaded = plan_svc.capacity_projections(context, PlanReadScope(plan_ref))
+    cap = loaded.project()
     assert cap["occupancy"]["issues"] == []
 
     # 2. 值班台压力约束、停机重叠列表、计数与单条详情均豁免 execution_seed。
@@ -327,10 +329,10 @@ def test_execution_seed_exempt_from_constraints_and_dashboard_downtime_risk(ledg
     with reader.read_snapshot():
         sources = reader.load(NOW)
     assert sources.facts.pressure["issues"] == []
-    assert downtime_overlap_count(sources.facts) == 0
+    assert sources.facts.downtime_overlap_count() == 0
     data = reader.project(sources)
     downtime_items = [item for item in data["items"] if item["category"] == "downtime"]
-    assert all(item["source"]["task_ref"] != task_ref for item in downtime_items)
+    assert downtime_items == []
     downtime_analysis = reader.analysis(sources, DashboardAnalysisQuery("downtime"))
     assert downtime_analysis["overlaps"] == []
 
@@ -358,7 +360,7 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Operator 2')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_hours=0.2)
+    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_us=HOUR_US // 5)
     case.conn.execute(
         "INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
@@ -424,8 +426,9 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
     # 1. 正式计划 workspace 与 capacity_projections 均按分段展开，M1/O1 与 B2 0 重叠，M2/O2 被纳入日历与占用。
     plan_svc = WorkbenchPlanQueryService(case.conn)
     with plan_svc.read_snapshot() as context:
-        cap, _, _ = plan_svc.capacity_projections(context, PlanReadScope(plan_ref))
-        ws, _ = plan_svc.workspace(context, PlanReadScope(plan_ref))
+        capacity = plan_svc.capacity_projections(context, PlanReadScope(plan_ref))
+        workspace = plan_svc.workspace(context, PlanReadScope(plan_ref))
+    cap, ws = capacity.project(), workspace.project()
 
     b1_v2_task = case.task(2, case.op_id)
     b2_v2_task = case.task(2, b2_op)
@@ -465,9 +468,9 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
     # 正式计划占用与值班台压力均精确保留累计工时、并集占用且 0 排程冲突。
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B3','P1',5)")
-    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_hours=0.4)
+    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_us=2 * HOUR_US // 5)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B4','P1',10)")
-    b4_op = _timed_op(case, "OP_B4", batch="B4", unit_hours=0.2)
+    b4_op = _timed_op(case, "OP_B4", batch="B4", unit_us=HOUR_US // 5)
     case.conn.commit()
     publish_official_plan(
         case.conn,
@@ -552,7 +555,8 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
     )
     case.conn.commit()
     with plan_svc.read_snapshot() as context:
-        cap4, _, _ = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(4)))
+        loaded = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(4)))
+    cap4 = loaded.project()
     o1_row = next(
         row for row in cap4["occupancy"]["resources"]
         if row["kind"] == "operator" and row["resource_ref"] == refs["operator", "O1"]
@@ -600,7 +604,7 @@ def test_utilization_and_downtime_catalog_reports_use_planned_basis_and_planned_
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_hours=0.2)
+    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_us=HOUR_US // 5)
     case.conn.execute(
         "INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
@@ -663,14 +667,14 @@ def test_utilization_and_downtime_catalog_reports_use_planned_basis_and_planned_
     assert util["metric_source"] == "planned"
     assert [row["machine_id"] for row in util["machines"]] == ["M1"]
     assert [row["operator_id"] for row in util["operators"]] == ["O1"]
-    assert util["machines"][0]["occupied_hours"] == 3.0
+    assert util["machines"][0]["hours"] == 3.0
     assert util["machines"][0]["overlap_hours"] == 0.0
-    assert util["operators"][0]["occupied_hours"] == 3.0
+    assert util["operators"][0]["hours"] == 3.0
     assert util["operators"][0]["overlap_hours"] == 0.0
 
     # MAJOR 2: 独立不与既有实绩重叠的真实链路——B3 原排 M1(13:00-15:00)、实际在 M2 完工、v3 保留种子在 M2 并补登 M2 停机 -> 停机报表 0 次 0 小时计划重叠。
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B3','P1',10)")
-    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_hours=0.2)
+    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_us=HOUR_US // 5)
     case.conn.commit()
     publish_official_plan(
         case.conn,
@@ -761,11 +765,11 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
     )
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_PT','P1',10)")
     pt_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP_PT','B_PT',1,'T1','Turning','internal',0.0,0.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP_PT','B_PT',1,'T1','Turning','internal',0,0)"
     ).lastrowid
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_hours=0.2)
+    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_us=HOUR_US // 5)
     case.conn.commit()
     publish_official_plan(
         case.conn,
@@ -826,7 +830,8 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
     case.conn.commit()
     plan_svc = WorkbenchPlanQueryService(case.conn)
     with plan_svc.read_snapshot() as context:
-        cap, _, _ = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(3)))
+        loaded = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(3)))
+    cap = loaded.project()
     assert cap["calendar"]["state"] == "available"
     assert cap["occupancy"]["state"] == "available"
     m1_row = next(row for row in cap["occupancy"]["resources"] if row["kind"] == "machine")
@@ -870,11 +875,11 @@ def test_cross_day_seed_default_utilization_window_and_midnight_boundaries(ledge
     # 午夜边界：正区间 2026-09-09 22:00 - 2026-09-10 00:00 归属 2026-09-09；点事件 2026-09-10 00:00 归属 2026-09-10。
     repo = SchedulePlannedBasisRepository(case.conn)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_MID','P1',2)")
-    mid_op = _timed_op(case, "OP_MID", batch="B_MID", unit_hours=1.0)
+    mid_op = _timed_op(case, "OP_MID", batch="B_MID", unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_PT0','P1',1)")
     pt_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP_PT0','B_PT0',1,'T1','Turning','internal',0.0,0.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP_PT0','B_PT0',1,'T1','Turning','internal',0,0)"
     ).lastrowid
     case.conn.commit()
     publish_official_plan(
@@ -911,9 +916,9 @@ def test_plan_occupancy_conflict_segments_carry_exact_participating_task_refs(le
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Operator 2')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',5)")
-    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_hours=0.2)
+    b2_op = _timed_op(case, "OP_B2", batch="B2", unit_us=HOUR_US // 5)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B3','P1',5)")
-    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_hours=0.2)
+    b3_op = _timed_op(case, "OP_B3", batch="B3", unit_us=HOUR_US // 5)
     case.conn.execute(
         "INSERT INTO WorkbenchCalendarDefaults(singleton,periods_json) VALUES (1,?)",
         ('[{"start":"08:00","end":"16:00","day_offset":0}]',),
@@ -978,7 +983,8 @@ def test_plan_occupancy_conflict_segments_carry_exact_participating_task_refs(le
     case.conn.commit()
     plan_svc = WorkbenchPlanQueryService(case.conn)
     with plan_svc.read_snapshot() as context:
-        cap, _, _ = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(2)))
+        loaded = plan_svc.capacity_projections(context, PlanReadScope(case.plan_ref(2)))
+    cap = loaded.project()
     m1 = next(
         row for row in cap["occupancy"]["resources"]
         if row["kind"] == "machine" and row["resource_ref"] == case.ref("machine", "M1")
@@ -1003,11 +1009,11 @@ def test_downtime_catalog_default_window_respects_midnight_half_open_and_point_e
 
     case = ledger_case
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_MID','P1',2)")
-    mid_op = _timed_op(case, "OP_MID", batch="B_MID", unit_hours=1.0)
+    mid_op = _timed_op(case, "OP_MID", batch="B_MID", unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_PT0','P1',1)")
     pt_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP_PT0','B_PT0',1,'T1','Turning','internal',0.0,0.0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP_PT0','B_PT0',1,'T1','Turning','internal',0,0)"
     ).lastrowid
     case.conn.execute(
         "INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail,status) "
@@ -1082,16 +1088,16 @@ def test_downtime_catalog_default_window_respects_midnight_half_open_and_point_e
     assert past_midnight["rows"][0]["downtime_count"] == 1
 
 
-def test_schedule_row_columns_exposes_basis_unit_hours_and_basis_quantity_from_planned_basis(ledger_case):
+def test_schedule_row_columns_exposes_basis_unit_us_and_basis_quantity_from_planned_basis(ledger_case):
     """契约 1：schedule_row_columns 显式投影计划基准冻结单件工时与目标数量；
     execution_seed 与原计划定额不同时，计划读取取自身行，计划基准读取取 v1 计划基准行冻结值。"""
     from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
     from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
     case = ledger_case
-    # v1 计划基准冻结：unit_hours=0.2, quantity=10。重排 v2 前改大工序单件工时与批次数量。
+    # v1 计划基准冻结：unit_us=0.2h, quantity=10。重排 v2 前改大工序单件工时与批次数量。
     _complete_on_m2(case, case.task(1, case.op_id))
-    case.conn.execute("UPDATE BatchOperations SET unit_hours = 0.5 WHERE id = ?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us = ? WHERE id = ?", (HOUR_US // 2, case.op_id))
     case.conn.execute("UPDATE Batches SET quantity = 12 WHERE batch_id = 'B1'")
     case.conn.commit()
     publish_official_plan(
@@ -1111,11 +1117,11 @@ def test_schedule_row_columns_exposes_basis_unit_hours_and_basis_quantity_from_p
 
     [self_row] = SchedulePlanQueryRepository(case.conn).list_schedule_rows(version=2)
     assert self_row["task_ref"] == v2_task_ref
-    assert (self_row["unit_hours"], self_row["quantity"]) == (0.5, 12)
-    assert (self_row["basis_unit_hours"], self_row["basis_quantity"]) == (0.5, 12)
+    assert (self_row["unit_us"], self_row["quantity"]) == (HOUR_US // 2, 12)
+    assert (self_row["basis_unit_us"], self_row["basis_quantity"]) == (HOUR_US // 2, 12)
 
     [basis_row] = SchedulePlannedBasisRepository(case.conn).list_rows(
         2, window=None, finish_bounds_us=None, batch_ids=(), task_ref=v2_task_ref
     )
-    assert (basis_row["unit_hours"], basis_row["quantity"]) == (0.5, 12)
-    assert (basis_row["basis_unit_hours"], basis_row["basis_quantity"]) == (0.2, 10)
+    assert (basis_row["unit_us"], basis_row["quantity"]) == (HOUR_US // 2, 12)
+    assert (basis_row["basis_unit_us"], basis_row["basis_quantity"]) == (HOUR_US // 5, 10)

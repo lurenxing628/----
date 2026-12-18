@@ -217,7 +217,7 @@ def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51])
+@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53])
 def test_outdated_schema_version_is_rejected_without_silent_migration(tmp_path: Path, outdated_version: int) -> None:
     db_path = build_fresh_database(tmp_path / f"v{outdated_version}")
     conn = get_connection(str(db_path))
@@ -695,12 +695,38 @@ def test_v49_inline_confirmations_lineage_flip_and_outsourcing_receipt_guards(tm
             (lineage_ref, op_ref, tmpl_ref),
         )
         assert conn.execute("SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)).fetchone()[0] == 0
-        conn.execute("UPDATE BatchOperations SET unit_hours=2.5 WHERE id=20")
+        conn.execute("UPDATE BatchOperations SET unit_us=9000000000 WHERE id=20")
         assert conn.execute("SELECT instance_modified FROM WorkbenchTemplateLineageOrigins WHERE lineage_ref=?", (lineage_ref,)).fetchone()[0] == 1
         with pytest.raises(sqlite3.IntegrityError, match="template lineage is append-only"):
             conn.execute("UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=0 WHERE lineage_ref=?", (lineage_ref,))
     finally:
         conn.close()
+
+
+#: v53 的浮点工时、外协天数、效率列与两条 0 写入僵尸列；v54 起整数微秒 ``*_us`` 与万分比 ``efficiency_bp`` 取代它们。
+_V53_RETIRED_COLUMNS = frozenset({
+    "setup_hours", "unit_hours", "ext_days", "default_days", "total_days", "default_hours", "delay_hours",
+    "shift_hours", "slack_hours", "old_unit_hours", "new_unit_hours", "required_hours", "efficiency",
+})
+
+
+def test_v54_schema_has_no_v53_float_duration_or_efficiency_columns(tmp_path: Path) -> None:
+    """新库任何表都不再有 v53 的浮点工时/天数/效率列；效率万分比只在两本日历上，班次档、默认时段与报工台账不带效率列。"""
+    conn = get_connection(str(build_fresh_database(tmp_path)))
+    try:
+        columns = {
+            table: {row[1]: row[2] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+            for table in _user_tables(conn)
+        }
+    finally:
+        conn.close()
+    assert {"WorkCalendar", "OpTypes", "WorkbenchRunSideBatches", "WorkbenchProductionReports"} <= set(columns)
+    assert {table: sorted(set(cols) & _V53_RETIRED_COLUMNS) for table, cols in columns.items()
+            if set(cols) & _V53_RETIRED_COLUMNS} == {}
+    assert {table: cols["efficiency_bp"] for table, cols in columns.items() if "efficiency_bp" in cols} == {
+        "OperatorCalendar": "INTEGER",
+        "WorkCalendar": "INTEGER",
+    }
 
 
 def test_schema_contract_checks_schema_version_ddl_and_rejects_unexpected_objects(tmp_path: Path) -> None:

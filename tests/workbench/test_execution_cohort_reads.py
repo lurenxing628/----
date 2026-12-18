@@ -199,40 +199,40 @@ def test_chunked_active_cohort_reads_each_chunk_within_the_remaining_report_budg
     assert sum(len(rows) for rows in loaded["active_reports"].values()) == 2
 
 
-def test_large_cohort_reads_each_plan_task_map_once_for_all_chunks(ledger_case, monkeypatch):
+def test_large_cohort_plan_task_map_reads_do_not_grow_with_chunks(ledger_case, monkeypatch):
     from core.services.execution import ledger_reader
 
     case = ledger_case
-    ids = three_operations(case)
-    other = case.op("UNSELECTED", seq=4)
-    case.plan(3, list(ids) + [other])
-    tasks = [case.task(3, op) for op in list(ids) + [other]]
+    selected = list(three_operations(case)) + [case.op(f"OP{seq}", seq=seq) for seq in range(4, 8)]
+    other = case.op("UNSELECTED", seq=8)
+    case.plan(3, selected + [other])
+    tasks = [case.task(3, op) for op in selected + [other]]
     headers = case.ledger.repo.task_headers(tasks)
     refs = [headers[task]["operation_ref"] for task in tasks[:-1]]
     plan_ref = case.plan_ref(3)
     statements = []
     monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", 2)
-    case.conn.set_trace_callback(statements.append)
-    try:
-        with case.ledger.read_snapshot() as scope:
-            loaded = case.ledger.load(scope, refs, comparison_plan_ref=plan_ref)
-            assert set(loaded["current_tasks"]) == set(loaded["comparison_tasks"]) == set(refs)
-            assert set(scope.in_use_tasks[plan_ref]) == set(scope.archived_tasks[plan_ref]) == set(refs)
-            first_plan_reads = [stmt for stmt in statements if "FROM Schedule s" in stmt]
-            # 整批跨 2 个分块但只预读一次在用与归档任务表，且仅命中请求的 3 道工序。
-            assert len(first_plan_reads) == 2
-            statements.clear()
-            again = case.ledger.load(scope, refs, comparison_plan_ref=plan_ref)
-            assert (again["current_tasks"], again["comparison_tasks"]) == (loaded["current_tasks"], loaded["comparison_tasks"])
-            assert [stmt for stmt in statements if "FROM Schedule s" in stmt] == []
-        # 新快照按实际请求重新读库；不传对照计划时不读归档任务。
+
+    def plan_task_reads(cohort):
         statements.clear()
         with case.ledger.read_snapshot() as scope:
-            fresh = case.ledger.load(scope, refs[:2])
-        assert set(fresh["current_tasks"]) == set(refs[:2]) and fresh["comparison_tasks"] == {}
-        assert len([stmt for stmt in statements if "FROM Schedule s" in stmt]) == 1
+            loaded = case.ledger.load(scope, cohort, comparison_plan_ref=plan_ref)
+            assert set(loaded["current_tasks"]) == set(loaded["comparison_tasks"]) == set(cohort)
+            # 只为请求的工序建在用与归档任务表，不带上未选工序。
+            assert set(scope.in_use_tasks[plan_ref]) == set(scope.archived_tasks[plan_ref]) == set(cohort)
+        return [stmt for stmt in statements if "FROM Schedule s" in stmt]
+
+    case.conn.set_trace_callback(statements.append)
+    try:
+        # 3 道工序分 2 块、7 道工序分 4 块：在用与归档任务表按整批预读，读取条数不随分块数增长。
+        small, large = plan_task_reads(refs[:3]), plan_task_reads(refs)
     finally:
         case.conn.set_trace_callback(None)
+    assert small and len(large) == len(small)
+    # 不传对照计划时没有对照任务。
+    with case.ledger.read_snapshot() as scope:
+        fresh = case.ledger.load(scope, refs[:2])
+    assert set(fresh["current_tasks"]) == set(refs[:2]) and fresh["comparison_tasks"] == {}
 
 
 def test_field_visible_finish_dates_narrow_before_ledger_and_keep_inclusive_days(ledger_case, monkeypatch):

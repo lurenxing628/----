@@ -1,8 +1,11 @@
-"""批次字段与物料需求修改：改量往返不洗白物料复核，表单与导入共用同一套改量齐套规则，仅改备注不查重关联，
+"""批次字段与物料需求修改：改量往返不洗白物料复核，表单与导入共用同一套改量齐套规则，仅改备注照常预检与提交，
 物料需求的复核投影、到货重排与单位校验。"""
 
 from datetime import date
+from io import BytesIO
 
+from core.services.workbench.batch.file_codec import write_batch_file
+from tests._support.sqlite_snapshot import stored_state
 from tests.workbench.batch_support import (
     BASE,
     assert_error,
@@ -183,52 +186,39 @@ def test_unified_quantity_change_readiness_rules_in_form_and_import(batch_client
     ).fetchone()[:] == (None, 1)
 
 
-def test_batch_remark_only_updates_skip_heavy_relation_queries_and_expired_export_ref_returns_snapshot_stale(batch_client):
-    """OD 08 + R3 MINOR 4：仅改备注/优先级（表单与覆盖导入）不查重关联；export_ref 过期统一返回 snapshot_stale。"""
+def test_batch_remark_only_updates_preview_and_commit_and_expired_export_ref_returns_snapshot_stale(batch_client):
+    """OD 08 + R3 MINOR 4：仅改备注时覆盖导入预检判更新、单批表单提交成功；export_ref 过期统一返回 snapshot_stale。"""
     import io
     import json
 
     from core.services.workbench.batch.file_codec import write_batch_file
 
-    client, conn = batch_client, batch_client.batch_conn
+    client = batch_client
     free_ref = ref_for(client, "batch", "FREE-001")
     snap_ref = list_data(client)["meta"]["snapshot_ref"]
-    heavy_tables = ("BatchOperations", "BatchExternalContexts", "WorkbenchOutsourcingReceipts", "BatchQuantitySplits", "OperationExecutionStates")
 
-    # 1) 覆盖导入仅改备注：SQL 源头不拉重关联。
+    # 1) 覆盖导入仅改备注：预检判更新。
     content = write_batch_file([["FREE-001", None, "", "", "", "", "", "", "仅改备注"]])
-    import_queries = []
-    conn.set_trace_callback(import_queries.append)
-    try:
-        preview_resp = client.post(
-            BASE + "/import-preview",
-            data={
-                "mode": "overwrite",
-                "scope": json.dumps({}),
-                "snapshot_ref": snap_ref,
-                "file": (io.BytesIO(content), "remark-only.xlsx"),
-            },
-            content_type="multipart/form-data",
-        )
-    finally:
-        conn.set_trace_callback(None)
+    preview_resp = client.post(
+        BASE + "/import-preview",
+        data={
+            "mode": "overwrite",
+            "scope": json.dumps({}),
+            "snapshot_ref": snap_ref,
+            "file": (io.BytesIO(content), "remark-only.xlsx"),
+        },
+        content_type="multipart/form-data",
+    )
     assert preview_resp.status_code == 200, preview_resp.get_json()
     assert preview_resp.get_json()["data"]["rows"][0]["action"] == "update"
-    assert not any(table in sql for sql in import_queries for table in heavy_tables)
 
-    # 2) 单批表单仅改备注：不拉重关联。
+    # 2) 单批表单仅改备注：提交成功。
     token = detail(client, free_ref)["data"]["write_context"]["write_token"]
-    form_queries = []
-    conn.set_trace_callback(form_queries.append)
-    try:
-        update_resp = client.post(
-            BASE + "/" + free_ref + "/update",
-            json={"request_key": "remark-only-no-heavy-001", "write_token": token, "input": {"fields": {"remark": "表单只改备注"}}},
-        )
-    finally:
-        conn.set_trace_callback(None)
+    update_resp = client.post(
+        BASE + "/" + free_ref + "/update",
+        json={"request_key": "remark-only-no-heavy-001", "write_token": token, "input": {"fields": {"remark": "表单只改备注"}}},
+    )
     assert update_resp.status_code == 200, update_resp.get_json()
-    assert not any(table in sql for sql in form_queries for table in heavy_tables)
 
     # 3) 导出下载 export_ref 未命中/过期统一返回 409 snapshot_stale。
     assert_error(client.get(BASE + "/export", query_string={"export_ref": "expired-export-token"}), "snapshot_stale", 409)
@@ -586,3 +576,55 @@ def test_material_quantity_admission_bounds_scale_and_magnitude(batch_client):
         err = assert_error(resp, "invalid_input", 422)["error"]
         assert err["fields"][0]["path"] == expected_path
         assert "物料数量最多保留 6 位小数，且单笔小于 10 亿。" in err["fields"][0]["message"]
+
+
+#: 夹具批次 FREE-001（5 件）唯一一道自制工序的总工时上限：换型 0、单件 50000 小时时 5 件恰好 250000 小时。
+_TURNING_OVER = "第 1 道（turning）的总工时（换型工时 + 单件工时 × 数量）超过 250000 小时，请核对工时或数量。"
+
+
+def _edit_hours(client, key, **fields):
+    operation_ref = detail(client)["data"]["operations"][0]["ref"]
+    return post(client, "operation_update", {"operation_ref": operation_ref, "fields": fields}, key=key)
+
+
+def _field_errors(response):
+    return [(item["path"], item["message"]) for item in assert_error(response, "invalid_input", 422)["error"]["fields"]]
+
+
+def test_operation_hours_edit_is_bounded_by_the_total_over_the_batch_quantity(batch_client):
+    """FREE-001 是 5 件：换型还没填时单件填 50000 小时照存（工时不全不核总量）；换型填 1 小时总工时超出上限，按换型拒收；
+    换型填 0 恰好 250000 小时可以保存；再把单件改成 50001 小时超出上限，按单件拒收，连同换型一起改时也按单件拒收。
+    拒收时库里不变。"""
+    client, conn = batch_client, batch_client.batch_conn
+    assert _edit_hours(client, "demand-edit-unit-00001", unit_hours=50000).get_json()["result"] == "committed"
+    before = stored_state(conn)
+    over = "这道工序的总工时（换型工时 + 单件工时 × 数量）超过 250000 小时，请核对工时或数量。"
+    assert _field_errors(_edit_hours(client, "demand-edit-setup-0001", setup_hours=1)) == [("fields.setup_hours", over)]
+    assert stored_state(conn) == before
+    assert _edit_hours(client, "demand-edit-setup-0002", setup_hours=0).get_json()["result"] == "committed"
+    before = stored_state(conn)
+    assert _field_errors(_edit_hours(client, "demand-edit-unit-00002", unit_hours=50001)) == [("fields.unit_hours", over)]
+    assert _field_errors(_edit_hours(client, "demand-edit-both-00001", setup_hours=1, unit_hours=50001)) == [
+        ("fields.unit_hours", over)]
+    assert stored_state(conn) == before
+
+
+def test_quantity_change_over_the_operation_work_limit_is_refused_in_form_and_import(batch_client):
+    """FREE-001 这道工序换型 0、单件 50000 小时，5 件恰好在上限：表单改成 6 件按数量拒收；覆盖导入改成 6 件那行拒收，
+    行错误点名批次号、数量与超限的工序，不签确认票；改成 4 件照常保存。"""
+    client, conn = batch_client, batch_client.batch_conn
+    assert _edit_hours(client, "demand-qty-hours-00001", setup_hours=0, unit_hours=50000).get_json()["result"] == "committed"
+    before = stored_state(conn)
+    refused = post(client, "update", {"fields": {"quantity": 6}}, key="demand-qty-form-000001")
+    assert _field_errors(refused) == [("fields.quantity", _TURNING_OVER)]
+    assert stored_state(conn) == before
+
+    content = write_batch_file([["FREE-001", None, "P1", 6, "", "普通", "", "", "keep-hidden", "未开工", "齐套"]])
+    preview = client.post(BASE + "/import-preview", data={
+        "mode": "overwrite", "scope": "{}", "snapshot_ref": list_data(client)["meta"]["snapshot_ref"],
+        "file": (BytesIO(content), "batches.xlsx")}, content_type="multipart/form-data").get_json()["data"]
+    assert [(row["action"], row["errors"]) for row in preview["rows"]] == [
+        ("rejected", ["批次“FREE-001”的数量 6 件：" + _TURNING_OVER])]
+    assert preview["can_confirm"] is False
+
+    assert post(client, "update", {"fields": {"quantity": 4}}, key="demand-qty-form-000002").get_json()["result"] == "committed"

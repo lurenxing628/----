@@ -46,8 +46,8 @@ def lineage_case(ledger_case):
     case = ledger_case
     with TransactionManager(case.conn).transaction(begin_immediate=True):
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',1,'T1','Turning','internal',0,1)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',1,'T1','Turning','internal',0,3600000000)"
         )
         settle_part_workflows(case.conn, ["P1"], now=NOW)
     case.lineage_repo = WorkbenchTemplateLineageRepository(case.conn)

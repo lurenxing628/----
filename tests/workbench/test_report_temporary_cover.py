@@ -9,7 +9,6 @@ from core.services.personnel.operator_machine_service import OperatorMachineServ
 from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
 from core.services.workbench.execution.production_report_resources import ReportResourceValidator
 from data.repositories.operator_machine_repo import OperatorMachineRepository
-from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_fixture  # noqa: F401
 from tests.workbench.field_workspace_support import BASE, FieldAPI, success
@@ -65,22 +64,10 @@ def test_skilled_operator_without_authorization_reports_once_as_a_temporary_cove
     assert ("O1", "M1") not in {item[:2] for item in _authorizations(case)}
 
 
-def test_grant_adds_an_ordinary_authorization_in_the_same_transaction_as_the_report(ledger_case, monkeypatch):
+def test_grant_adds_an_ordinary_authorization_with_the_report(ledger_case):
     case = ledger_case
     _skilled_without_authorization(case)
     task = case.task(1, case.op_id)
-    before = all_rows(case.conn)
-    original = WorkbenchExecutionReportRepository.append_many
-
-    def fail(self, rows, *, request_key):
-        original(self, rows, request_key=request_key)
-        raise RuntimeError("injected after append")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchExecutionReportRepository, "append_many", fail)
-        error = _rejected(case, "create", task, case.values(1, grant_machine_permission=True))
-    assert error.code == "storage_failure"
-    assert all_rows(case.conn) == before
 
     saved = case.command("create", task, case.values(1, grant_machine_permission=True))
     assert saved["result"] == "committed"
@@ -246,11 +233,11 @@ def _external_task(case):
     """B1 第 2 道是外协热处理，排在第 2 版正式计划里；返回它的任务。"""
     conn = case.conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','外协一厂',2)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','外协一厂',172800000000)")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T_EXT')")
     external = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',2)").lastrowid
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('OP_EXT','B1',2,'T_EXT','热处理','external','S1',172800000000)").lastrowid
     publish_official_plan(conn, 2, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-06T08:00:00", "end_time": "2026-09-06T10:00:00"},

@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked
@@ -22,9 +23,10 @@ from core.services.workbench.trial import validation as trial_validation
 from core.services.workbench.trial.adoption import (
     WorkbenchTrialAdoptionService,
     WorkbenchTrialSaveAndAdoptService,
-    _validate_draft_save_and_adopt,
+    _preview_save_and_adopt,
 )
 from core.services.workbench.trial.adoption_validation import validate_trial_adoption
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.piece_chain_support import piece_layout
 from tests.workbench.run_candidate_adoption_support import INTENT as CANDIDATE_INTENT
 from tests.workbench.trial_adoption_support import api as adoption_api
@@ -33,6 +35,7 @@ from tests.workbench.trial_support import (
     NOW,
     api,
     batch_command,
+    candidate,
     create,
     read_draft,
     record_template_births,
@@ -60,7 +63,7 @@ def _op_ref(conn, op_id: int) -> str:
 def _run_and_adopt(case, key: str, *batch_ids: str, start_date: str, evaluated_at: datetime = NOW):
     settings = case.settings(*batch_ids, start_date=start_date, end_date="2026-09-25")
     accepted = case.accept(key=f"cascade-run-{key}", settings=settings)
-    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     cand_ref = run["candidates"][0]["candidate_ref"]
     adopter = WorkbenchRunCandidateAdoptionService(
@@ -94,10 +97,10 @@ def test_cascade_shifts_batch_successors_keeps_unrelated_and_records_one_history
     case = trial_case
     batch_command(case, "B1", quantity=1)
     op_a = case.op_id
-    op_b = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op_c = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_b = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_c = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.batch("B2", quantity=1)
-    op_other = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op_other = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "basic-v1", "B1", "B2", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-basic-create")
@@ -131,8 +134,8 @@ def test_cascade_weekend_rollover_and_point_successor_keeps_zero_duration(trial_
     case = trial_case
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1", ('[{"start":"08:00","end":"17:00","day_offset":0}]',))
     batch_command(case, "B1", quantity=1)
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=0)
-    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=0)
+    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "wknd-v1", "B1", start_date="2026-09-11", evaluated_at=datetime(2026, 9, 11, 7, 0))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-wknd-create")
@@ -154,8 +157,8 @@ def test_cascade_stops_when_successor_already_later_and_unchecked_keeps_preceden
     """T5 第 2 条：后继已更晚则止步；不勾顺延只改 A（cascaded=[]）并保留 precedence_violation。"""
     case = trial_case
     batch_command(case, "B1", quantity=1)
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "stop-v1", "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-stop-create")
@@ -170,11 +173,40 @@ def test_cascade_stops_when_successor_already_later_and_unchecked_keeps_preceden
     assert any(item["code"] == "precedence_violation" for item in step3["validation"]["issues"])
 
 
+def test_in_place_drag_with_only_a_new_work_basis_writes_it_and_pushes_no_overlapped_successor(trial_case):
+    """把第 1 道不勾顺延挪到 09:30（压住 09:00 开工的第 2 道），批次再从 1 件改成 2 件：原需求仍是 1 件 1 小时，只有本次
+    执行目标量变了。勾着顺延原位再拖第 1 道（设备人员与起止都不变）：写入它按 2 件执行目标的新工时依据，第 2 道不顺延，
+    先后冲突照旧。"""
+    case = trial_case
+    batch_command(case, "B1", quantity=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    case.conn.commit()
+    draft = create(case, candidate(case), key="cascade-basis-create")
+    overlapped = _moved(case, draft, _task_of(draft, "B1", 1), start="2026-09-09T09:30:00", key="cascade-basis-0001")
+    first, second = _task_of(overlapped, "B1", 1), _task_of(overlapped, "B1", 2)
+    assert (first["start"], first["end"], second["start"]) == ("2026-09-09T09:30:00", "2026-09-09T10:30:00", "2026-09-09T09:00:00")
+    assert first["operation_effort"]["after"]["execution_target_quantity"] == 1
+    batch_command(case, "B1", quantity=2)
+    stale = read_draft(case.conn, draft["draft_ref"])
+    res = _post_change(case, stale, _task_of(stale, "B1", 1), start="2026-09-09T09:30:00", cascade_downstream=True,
+                       key="cascade-basis-0002")
+    assert res["result"] == "committed" and res["data"]["cascaded_successor_count"] == 0, res
+    data = read_draft(case.conn, draft["draft_ref"])
+    after_first, after_second = _task_of(data, "B1", 1), _task_of(data, "B1", 2)
+    assert (after_first["start"], after_first["end"]) == (first["start"], first["end"])
+    assert after_first["operation_effort"]["after"]["execution_target_quantity"] == 2
+    assert after_first["operation_effort"]["after"]["required_standard_hours"] == 1
+    assert (after_second["start"], after_second["end"]) == (second["start"], second["end"])
+    entry = data["change_history"][-1]
+    assert entry["task_ref"] == first["task_ref"] and entry["cascaded"] == []
+    assert any(item["code"] == "precedence_violation" for item in data["validation"]["issues"])
+
+
 def test_cascade_rejects_whole_edit_when_successor_is_protected(trial_case):
     """T5 第 3 条：受保护后继需挪时原子拒 422 cascade_blocked 并点名，草稿不变。"""
     case = trial_case
     batch_command(case, "B1", quantity=1)
-    op_b = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op_b = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "prot-v1", "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-prot-create")
@@ -197,7 +229,7 @@ def test_cascade_rejects_whole_edit_when_successor_estimate_fails(trial_case):
     """T5 第 4 条：建稿后后继人员班次改为全休致估时失败，原子拒 422 cascade_blocked 并点名。"""
     case = trial_case
     batch_command(case, "B1", quantity=1)
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "est-v1", "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="cascade-est-create")
@@ -221,11 +253,11 @@ def test_cascade_shifts_merged_external_group_together_and_keeps_dragged_member_
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) VALUES ('G','P1',2,4,'merged',2,'S1')")
-    for seq, unit_hours in ((1, 1), (5, 1)):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_hours))
+    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) VALUES ('G','P1',2,4,'merged',172800000000,'S1')")
+    for seq, unit_us in ((1, HOUR_US), (5, HOUR_US)):
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_us))
     for seq in (2, 3, 4):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,setup_hours,unit_hours) VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,))
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,setup_us,unit_us) VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,))
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     sync_operations(case, "B1", "cascade-ext-sync-0001")
@@ -259,8 +291,8 @@ def test_cascade_paused_remainder_successor_respects_release_time_and_remaining_
     """T5 第 6 条：暂停余段后继顺延后不早于释放时刻且按暂停剩余工时估时。"""
     case = trial_case
     batch_command(case, "B1", quantity=10)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.1 WHERE id=?", (case.op_id,))
-    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=360000000 WHERE id=?", (case.op_id,))
+    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "pause-v1", "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
     assert case.command("create", case.task(v1["version"], op_2), case.values(
@@ -299,13 +331,13 @@ def test_cascade_excludes_exited_background_successor_without_false_block(trial_
     """A03 回归 1：已退出背景后道（exited_refs）排除出顺延图，不误报 422 cascade_blocked。"""
     case = trial_case
     batch_command(case, "B1", quantity=1)
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     for seq in (1, 2):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) VALUES ('P1',?,'T1','Turning','internal',0,1)", (seq,))
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) VALUES ('P1',?,'T1','Turning','internal',0,3600000000)", (seq,))
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     accepted = case.accept(key="cascade-exit-run-01", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25"))
-    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0)).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     revise_template_hours(case.conn, "cascade-exit-rev-01", {2: {"unit_hours": 0.5}})
     sync_operations(case, "B1", "cascade-exit-sync-01")
@@ -323,8 +355,8 @@ def test_cascade_blocks_protected_continuation_successor_by_actual_start(trial_c
     """A03 回归 2：续占后道按 TrialRowFacts.start（first_actual_start）识别受挤并返回 422 cascade_blocked。"""
     case = trial_case
     batch_command(case, "B1", quantity=10)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.1 WHERE id=?", (case.op_id,))
-    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=360000000 WHERE id=?", (case.op_id,))
+    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "cont-v1", "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
     assert case.command("create", case.task(v1["version"], op_2), case.values(
@@ -347,8 +379,8 @@ def test_unarranged_started_successor_enforces_precedence_and_blocks_cascade(tri
     """R2-A02：未排已首开参与后道（报工+暂停+工序级缺料）纳入前后序与顺延拓扑。"""
     case = trial_case
     batch_command(case, "B1", quantity=2)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=1.0)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op_2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "unarr-v1", "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
@@ -364,7 +396,7 @@ def test_unarranged_started_successor_enforces_precedence_and_blocks_cascade(tri
             "removed_keys": [], "rows": [{"row_key": None, "material_ref": case.ref("material", "STEEL"),
                                           "required_quantity": 2, "available_quantity": 0, "operation_ref": op2_ref, "arrivals": []}]}))
     accepted = case.accept(key="cascade-unarr-run", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"))
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "partial", run
     draft = create(case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key="cascade-unarr-create")
     task_1, = draft["tasks"]
@@ -397,10 +429,10 @@ def test_split_piece_unarranged_started_preserves_distinct_conflicts_and_cascade
     case = trial_case
     batch_command(case, "B1", quantity=1)
     case.batch("B2", quantity=2)
-    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=0.5)
-    op_c2 = case.operation("B2", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
-    op_a3 = case.operation("B2", seq=3, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
-    op_b3 = case.operation("B2", seq=3, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1.0)
+    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US // 2)
+    op_c2 = case.operation("B2", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_a3 = case.operation("B2", seq=3, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_b3 = case.operation("B2", seq=3, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "piece-v1", "B1", "B2", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
@@ -428,7 +460,7 @@ def test_split_piece_unarranged_started_preserves_distinct_conflicts_and_cascade
             ]}))
 
     acc = case.accept(key="piece-r8a4-stage-run", settings=case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"))
-    stage_run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(acc["run_ref"], admit_claim=nullcontext(True))
+    stage_run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(acc["run_ref"], admit_claim=nullcontext(True))
     assert stage_run["state"] == "partial", stage_run
     spies, topology = [], trial_validation.draft_predecessor_topology
 
@@ -481,12 +513,12 @@ def test_split_piece_unarranged_started_preserves_distinct_conflicts_and_cascade
         _assert_two_piece_conflicts(bucket, related_ref=sc_c1_ref)
 
     with pytest.raises(TrialAdoptionBlocked) as sa_err:
-        _validate_draft_save_and_adopt(case.conn, draft["draft_ref"], name="Blocked SA", evaluated_at=NOW, confirm_snapshot=lambda _snap: None)
+        _preview_save_and_adopt(case.conn, draft["draft_ref"], clock=lambda: NOW, expected_revision=moved["revision"])
     assert sa_err.value.status == 409
     _assert_two_piece_conflicts(sa_err.value.conflicts, related_ref=draft_c1_ref)
 
     with pytest.raises(TrialAdoptionBlocked) as ad_err:
-        validate_trial_adoption(case.conn, saved["scenario_ref"], evaluated_at=NOW)
+        validate_trial_adoption(case.conn, saved["scenario_ref"], clock=lambda: NOW)
     assert ad_err.value.status == 409
     _assert_two_piece_conflicts(ad_err.value.conflicts, related_ref=sc_c1_ref)
     assert {tuple(call.args[0] for call in spy.__getitem__.call_args_list) for spy in spies} == {(op_c2_ref,)}
@@ -514,8 +546,8 @@ def test_cascade_downstream_advances_paused_successor_to_pause_release_at(trial_
     并求首个合法班段，不误报 cascade_blocked / before_execution_release；手动直接把暂停工序拖早于 pause_release_at 仍返 422。"""
     case = trial_case
     batch_command(case, "B1", quantity=3)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=1.0)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     # v1: seq1 为 08:00-09:30（3 件 × 0.5h = 1.5h），seq2 为 09:30-13:30（3 件 × 1h = 3h）。
     # 现场给 seq2 在 11:00-12:00 报工 1 件并在 15:00 登记暂停让机 -> first_actual_start=11:00, pause_release_at=15:00, 余段 2 件（2h）。

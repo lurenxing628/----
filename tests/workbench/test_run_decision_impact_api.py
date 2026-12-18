@@ -8,22 +8,26 @@ from datetime import datetime
 import pytest
 from openpyxl import load_workbook
 
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_run_baseline import baseline_reason
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_metrics import project_official_core_metrics
+from core.services.workbench.facts.delivery_projection import delivery_summary
 from core.services.workbench.run.decision_queries import (
     admit_detail_filters,
     decision_details,
+    load_decision_details,
     normalize_filters,
-    read_decision_details,
+    read_detail_page,
 )
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.plan_catalog_support import update_schedule_rows
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import BASE, api, compute
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_decision_support import add_pair, operation_ref, representative_archive
+from tests.workbench.run_decision_support import add_pair, operation_ref, read_view, reassigned_cards
 from tests.workbench.test_material_stage_release import add_requirement
 from tests.workbench.test_run_decision_api import _assert_summary_matches_full, decision, decision_summary
 
@@ -41,10 +45,10 @@ def many_batches(case):
         due = "9999-12-31" if code == "B25" else None if code in ("B26", "B27") else "2026-09-25"
         # 批次 000001 的零件名称是数字样式文本：导出按文本写（CSV 加撇），不按表头猜。
         case.batch(code, due_date=due, part_name="0012" if code == "000001" else r"零件'甲\N")
-        case.operation(code, unit_hours=0.05)
+        case.operation(code, unit_us=HOUR_US // 20)
     case.conn.execute("UPDATE Batches SET part_name=? WHERE batch_id='B1'", (r"零件'甲\N",))
     case.conn.execute("UPDATE Parts SET part_name=? WHERE part_no='P1'", (r"零件'甲\N",))
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.05 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=180000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     run_ref, refs = compute(case, case.settings(*codes))
     return run_ref, refs, codes
@@ -53,7 +57,7 @@ def many_batches(case):
 def test_mixed_due_values_keep_nulls_last_and_permanent_ties_across_pages(candidate_case):
     case = candidate_case
     run_ref, refs, codes = many_batches(case)
-    client, _ = api(case)
+    client = api(case)
     query = {"selected_candidate_ref": refs[-1], "reference_candidate_ref": refs[-1],
              "sort": "after_delay_hours", "order": "desc"}
     with CandidateStore(case.conn).snapshot():
@@ -66,9 +70,10 @@ def test_mixed_due_values_keep_nulls_last_and_permanent_ties_across_pages(candid
             ),
         )
         for section in ("batches", "operations"):
-            decision_details(batch_source, admit_detail_filters(batch_source, section, normalize_filters(section)))
+            decision_details(batch_source, read_detail_page(
+                batch_source, admit_detail_filters(batch_source, section, normalize_filters(section))))
         # Both detail tabs page the saved comparison rows; neither reloads the archive or the candidate tasks.
-        assert batch_source._saved_run is None
+        assert batch_source._archive is None
     first = detail(client, run_ref, "batches", **query)
     assert first["data"]["candidate"]["candidate_ref"] == refs[-1]
     page = first["data"]["page"]
@@ -126,14 +131,14 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
     else:
         # Eleven hours of real work in one eight-hour shift: the candidate leaves B2 unplanned.
         case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
-        case.conn.execute("UPDATE BatchOperations SET unit_hours=5 WHERE id=?", (case.op_id,))
+        case.conn.execute("UPDATE BatchOperations SET unit_us=18000000000 WHERE id=?", (case.op_id,))
         case.batch("B2", quantity=1, due_date="2026-09-10")
-        second_id = case.operation("B2", unit_hours=6)
+        second_id = case.operation("B2", unit_us=6 * HOUR_US)
         case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
         run_ref, refs = compute(case, case.settings("B1", "B2", end_date="2026-09-09"))
         batch = "B2"
     selected = reference = refs[0]
-    client, _ = api(case)
+    client = api(case)
     query = {"selected_candidate_ref": selected, "reference_candidate_ref": reference}
     batch_ref, second_ref = case.ref("batch", batch), operation_ref(case, second_id)
     batches_doc = detail(client, run_ref, "batches", **dict(query, batch_ref=batch_ref))
@@ -191,7 +196,7 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
         assert unknown["items"] == []
         assert missing["before_state"]["status"] == "deferred"
         assert missing["changed_fields"] == [] and missing["change_kinds"] == ["unchanged"]
-        current, _ = read_decision_details(
+        current, _ = read_view(load_decision_details,
             case.conn,
             run_ref,
             "batches",
@@ -208,7 +213,7 @@ def test_operation_filters_preserve_identity_and_distinguish_material_deferral(c
             case.operation(seq=seq)
         case.conn.commit()
         accepted = case.accept(key="impact-stage-paged-run", settings=case.settings(material_strategy="stage"))
-        paged_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        paged_result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         paged_run_ref, paged_selected = paged_result["run_ref"], paged_result["candidates"][0]["candidate_ref"]
         paged_workspace = client.get(BASE + "/candidates/" + paged_selected).get_json()["data"]
         paged_unplanned = {row["operation_ref"]: row["reason"] for row in paged_workspace["unplanned_operations"]}
@@ -305,14 +310,14 @@ def test_admission_official_details_and_gantt_keep_archived_facts_after_live_cha
     official = adopted["data"]["official_plan"]
     old = case.conn.execute("SELECT start_time,end_time FROM Schedule WHERE version=? AND op_id=?",
                             (official["version"], case.op_id)).fetchone()
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1",
                      ('[{"start":"07:15","end":"16:00","day_offset":0}]',))
     case.conn.commit()
     accepted = case.accept(key="impact-second-real-run")
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
     before = detail(client, run_ref, "operations", **query)
     batches = detail(client, run_ref, "batches", **query)
@@ -357,7 +362,7 @@ def test_absent_official_reference_preserves_selected_facts_and_null_differences
     candidate_case.conn.execute("UPDATE Batches SET part_name='Original part' WHERE batch_id='B1'")
     candidate_case.conn.commit()
     run_ref, refs = compute(candidate_case)
-    client, _ = api(candidate_case)
+    client = api(candidate_case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": refs[0]}
     overview = decision(client, run_ref, **query)["data"]
     _assert_summary_matches_full(decision_summary(client, run_ref, **query)["data"], overview)
@@ -406,7 +411,7 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Other operator')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     case.batch("B2", quantity=1)
-    second_id = case.operation("B2", unit_hours=6, machine_id="M2", operator_id="O2")
+    second_id = case.operation("B2", unit_us=6 * HOUR_US, machine_id="M2", operator_id="O2")
     case.conn.commit()
     _, first_refs = compute(case, case.settings("B1", "B2"))
     adopter = service(case.conn)
@@ -426,9 +431,9 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
 
     withdraw_batch(case.conn, "B2")
     accepted = case.accept(key="impact-scope-b1-only-run", settings=case.settings("B1"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
     overview = decision(client, run_ref, **query)["data"]
     _assert_summary_matches_full(decision_summary(client, run_ref, **query)["data"], overview)
@@ -471,6 +476,7 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
         source.reference_deferred_refs,
         True,
         source.delivery("reference"),
+        delivery_summary(source.delivery("reference")),
         task_intervals=source.task_intervals("reference"),
         closed_out_refs=frozenset(),
     )
@@ -481,7 +487,7 @@ def test_official_reference_uses_only_the_current_admission_scope(candidate_case
 
 def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(candidate_case):
     run_ref, refs, _ = many_batches(candidate_case)
-    client, _ = api(candidate_case)
+    client = api(candidate_case)
     query = {"selected_candidate_ref": refs[0], "reference_candidate_ref": refs[0],
              "change_kind": "unchanged", "sort": "batch_id", "order": "asc",
              "delivery_filter": "all", "selected_batch_ref": candidate_case.ref("batch", "B27")}
@@ -582,8 +588,8 @@ def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(c
     book = load_workbook(io.BytesIO(all_book.data), read_only=True, data_only=True)
     try:
         assert book.sheetnames == ["方案总览", "批次影响", "工序变化", "资源影响", "覆盖工序", "准备需求", "工种切换",
-                                  "推荐说明", "工序安排", "剩余需求", "共同计算", "目标预算", "进步事件", "搜索动作", "搜索阶段",
-                                  "评价范围", "范围成员", "真实桥接", "指标计算方式", "比较范围"]
+                                  "推荐说明", "工序安排", "剩余需求", "共同计算", "目标预算", "进步事件", "搜索阶段",
+                                  "评价范围", "范围成员", "指标计算方式", "比较范围"]
         assert len(list(book["批次影响"].iter_rows(values_only=True))) - 1 == 25
         assert len(list(book["工序变化"].iter_rows(values_only=True))) - 1 == 27
         # 「比较范围」附页：所选页签写工作表名，筛选条件逐项写“项目：值”，所选批次写页面上显示的批次号（它不在导出的
@@ -603,18 +609,15 @@ def test_detail_snapshot_downloads_all_filtered_pages_and_preserves_cell_types(c
     assert stale.status_code == 409 and stale.get_json()["error"]["code"] == "snapshot_stale"
 
 
-def test_unselected_point_operation_resources_stay_in_filter_options_without_task_decode(candidate_case, monkeypatch):
+def test_unselected_point_operation_resources_stay_in_filter_options_without_task_decode(candidate_case):
+    """零时长点事件在 A 卡留在 M1/O1、在 C 卡改派到 M2/O2（``reassigned_cards``）：只读所选候选时，筛选项仍列出
+    未选候选用到的 M2/O2，且不为它解码安排。"""
     case = candidate_case
     add_pair(case)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0,unit_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0,unit_us=0 WHERE id=?", (case.op_id,))
     case.conn.commit()
-    run_ref, refs = representative_archive(
-        case,
-        monkeypatch,
-        count=2,
-        edits={-1: lambda row: row.update(machine_id="M2", operator_id="O2")},
-    )
-    client, _ = api(case)
+    run_ref, refs = reassigned_cards(case, "point-filter-options")
+    client = api(case)
     m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
     expected_resources = {m1_ref, m2_ref, o1_ref, o2_ref}
@@ -650,13 +653,13 @@ def test_multisegment_actuals_share_one_resource_identity_across_details_filters
     """原安排 M1/O1 单段，候选按两段实绩 M1/O1、M2/O2 固定：工序明细、资源筛选、调整计数、推荐依据与导出同用全段资源。"""
     case, day = candidate_case, "2026-09-09"
     add_pair(case, "M2", "O2")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", start_date=day))
     v1_preview = adopter.preview(v1_refs[0])
     v1 = adopter.adopt(v1_refs[0], v1_preview["write_context"]["write_token"], "decision-multi-seg-v1", INTENT)["data"]["official_plan"]
-    added_id = case.operation("B1", seq=3, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    added_id = case.operation("B1", seq=3, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.conn.commit()
     m1, m2, o1, o2 = case.ref("machine", "M1"), case.ref("machine", "M2"), case.ref("operator", "O1"), case.ref("operator", "O2")
     for quantity, (start, end, machine, operator) in ((1, ("08", "09", m1, o1)), (2, ("09", "10", m2, o2))):
@@ -664,9 +667,9 @@ def test_multisegment_actuals_share_one_resource_identity_across_details_filters
             quantity, actual_start=f"{day}T{start}:00:00", actual_end=f"{day}T{end}:00:00", effective_processing_hours=1.0,
             actual_machine_ref=machine, actual_operator_ref=operator))
     accepted = case.accept(key="decision-multi-seg-run-02", settings=case.settings("B1", start_date=day, completed_policy="preserve_actuals"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, cand_ref = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     labels = {ref: case.conn.execute(f"SELECT name FROM {table} WHERE {key}=?", (code,)).fetchone()[0]
               for ref, table, key, code in ((m1, "Machines", "machine_id", "M1"), (m2, "Machines", "machine_id", "M2"),
                                             (o1, "Operators", "operator_id", "O1"), (o2, "Operators", "operator_id", "O2"))}
@@ -786,7 +789,7 @@ def test_actual_segments_merge_adjacent_same_machine_and_keep_switch_back_order(
     在 M1、M2、M1 各报 1 件：三段实占，设备按时间顺序列 M1、M2、M1（换回不并入前面），设备变了。"""
     case, day = candidate_case, "2026-09-09"
     add_pair(case, "M2", "O2")
-    case.operation("B1", seq=2, unit_hours=1.0, machine_id="M1", operator_id="O1")
+    case.operation("B1", seq=2, unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_refs = compute(case, case.settings("B1", start_date=day))
@@ -799,9 +802,9 @@ def test_actual_segments_merge_adjacent_same_machine_and_keep_switch_back_order(
             actual_machine_ref=case.ref("machine", machine), actual_operator_ref=case.ref("operator", operator)))
     accepted = case.accept(key="decision-merged-seg-run-01",
                            settings=case.settings("B1", start_date=day, completed_policy="preserve_actuals"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, cand_ref = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     labels = [case.conn.execute("SELECT name FROM Machines WHERE machine_id=?", (code,)).fetchone()[0] for code in machines]
     op_ref = operation_ref(case, case.op_id)
     query = {"selected_candidate_ref": cand_ref, "comparison_mode": "admission_official"}
@@ -862,7 +865,7 @@ def test_official_stability_metrics_and_changed_filter_count_only_active_operati
     仍在计划里的工序：差值可比，分别为 +1 与 0；工序明细筛“有调整”只列 B2，筛“移除”仍能查到结案退出的 B1。"""
     case = candidate_case
     case.batch("B2", due_date="2026-09-20")
-    op_b2 = case.operation("B2", unit_hours=1.0)
+    op_b2 = case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     adopter = service(case.conn)
     _, v1_cands = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
@@ -873,9 +876,9 @@ def test_official_stability_metrics_and_changed_filter_count_only_active_operati
         3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T10:00:00", effective_processing_hours=2.0))
     assert reported["result"] == "committed", reported
     accepted = case.accept(key="active-scope-closeout-run-02", settings=case.settings("B1", "B2", start_date="2026-09-10"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     query = {"comparison_mode": "admission_official", "selected_candidate_ref": selected}
     overview = decision(client, run_ref, **query)["data"]
     candidate = next(row for row in overview["candidates"] if row["candidate_ref"] == selected)
@@ -916,9 +919,9 @@ def test_official_changeover_out_of_scope_predecessor_drills_into_full_reference
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','精车')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
     case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=1, due_date="2026-09-10")
-    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="精车", unit_hours=1.0, machine_id="M1", operator_id="O1")
+    op_b2 = case.operation("B2", op_type_id="T2", op_type_name="精车", unit_us=HOUR_US, machine_id="M1", operator_id="O1")
     case.config(dispatch_mode="batch_order", sort_strategy="due_date_first")
     case.conn.commit()
     _, first_refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09"))
@@ -940,9 +943,9 @@ def test_official_changeover_out_of_scope_predecessor_drills_into_full_reference
 
     withdraw_batch(case.conn, "B1")
     accepted = case.accept(key="changeover-pred-b2-only", settings=case.settings("B2", start_date="2026-09-09"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     op_b1_ref, op_b2_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
     changeovers = detail(
         client,
@@ -1010,10 +1013,10 @@ def test_one_operation_pair_changing_over_on_two_machines_keeps_one_event_per_ma
             assert outcome["result"] == "committed", outcome
     accepted = case.accept(key="pair-two-machines-run-2",
                            settings=case.settings("B1", "B2", start_date=day, completed_policy="preserve_actuals"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "complete", result
     run_ref, selected = result["run_ref"], result["candidates"][0]["candidate_ref"]
-    client, _ = api(case)
+    client = api(case)
     query = {"selected_candidate_ref": selected, "reference_candidate_ref": selected}
     changeovers = detail(client, run_ref, "changeovers", **dict(query, event_side="selected"))["data"]
     previous_ref, next_ref = operation_ref(case, case.op_id), operation_ref(case, op_b2)
@@ -1038,23 +1041,26 @@ def test_one_operation_pair_changing_over_on_two_machines_keeps_one_event_per_ma
     assert summary["value"] == 2
 
     # 同一对工序跨两台设备产生 2 条换型（4 个端点）：分页钻取的包络读保存占用里两道安排各自的边界，导出不带钻取。
+    # 读快照里只登记两侧的换型扫描，扫描与投影在快照外。
     with CandidateStore(case.conn).snapshot():
         src = DecisionSource(
             CandidateStore(case.conn),
             run_ref,
             admitted_query=admit_decision_query(selected_candidate_ref=selected, reference_candidate_ref=selected),
         )
-        co_filters = {"event_side": "all", "machine_ref": None, "sort": "next_start", "order": "asc"}
-        exported = src.changeovers.impacts(co_filters)
-        assert len(exported) == 4 and all("drill" not in row for row in exported)
-        paged, total = src.changeovers.paged_impacts(co_filters, offset=0, size=20)
-        assert total == 4 and [row["event_ref"] for row in paged] == [row["event_ref"] for row in exported]
-        assert all(row["drill"][name] is not None for row in paged for name in ("previous", "next"))
-        # 每道安排的包络跨它在两台设备上的两段实绩。
-        saved = src.side_occupancy(selected)
-        assert [saved.row(ref)["bounds"] for ref in (previous_ref, next_ref)] == [
-            (datetime.fromisoformat(f"{day}T{low:02d}:00:00"), datetime.fromisoformat(f"{day}T{low + 2:02d}:00:00"))
-            for low in (8, 9)]
+        for key in ("reference", selected):
+            src.materialize_changeovers(key)
+    co_filters = {"event_side": "all", "machine_ref": None, "sort": "next_start", "order": "asc"}
+    exported = src.changeovers.impacts(co_filters)
+    assert len(exported) == 4 and all("drill" not in row for row in exported)
+    paged, total = src.changeovers.paged_impacts(co_filters, offset=0, size=20)
+    assert total == 4 and [row["event_ref"] for row in paged] == [row["event_ref"] for row in exported]
+    assert all(row["drill"][name] is not None for row in paged for name in ("previous", "next"))
+    # 每道安排的包络跨它在两台设备上的两段实绩。
+    saved = src.side_occupancy(selected)
+    assert [saved.row(ref)["bounds"] for ref in (previous_ref, next_ref)] == [
+        (datetime.fromisoformat(f"{day}T{low:02d}:00:00"), datetime.fromisoformat(f"{day}T{low + 2:02d}:00:00"))
+        for low in (8, 9)]
 
 
 def test_batches_anchor_free_snapshot_cache_isolation_paged_delivery_and_operation_resource_codes(
@@ -1098,31 +1104,31 @@ def test_batches_anchor_free_snapshot_cache_isolation_paged_delivery_and_operati
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('SUP1','T_EXT')")
     case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P_EXT','外协零件')")
     case.conn.execute(
-        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-        "VALUES ('EG-SUP1','P_EXT',2,2,'separate',1,'SUP1')"
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('EG-SUP1','P_EXT',2,2,'separate',86400000000,'SUP1')"
     )
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,unit_hours) "
-        "VALUES ('P_EXT',1,'T1','Turning','internal',1.0)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,unit_us) "
+        "VALUES ('P_EXT',1,'T1','Turning','internal',3600000000)"
     )
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-        "VALUES ('P_EXT',2,'T_EXT','电镀','external','SUP1','EG-SUP1',1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+        "VALUES ('P_EXT',2,'T_EXT','电镀','external','SUP1','EG-SUP1',86400000000)"
     )
     case.batch("B2", part_no="P_EXT", due_date="2026-09-25")
-    case.operation("B2", seq=1, unit_hours=1.0, machine_id="M2", operator_id="O2")
+    case.operation("B2", seq=1, unit_us=HOUR_US, machine_id="M2", operator_id="O2")
     case.operation(
         "B2",
         seq=2,
         source="external",
         supplier_id="SUP1",
-        ext_days=1,
+        ext_us=DAY_US,
         machine_id=None,
         operator_id=None,
         op_type_id="T_EXT",
         op_type_name="电镀",
-        unit_hours=None,
-        setup_hours=None,
+        unit_us=None,
+        setup_us=None,
     )
     case.conn.commit()
     run_ref, refs = compute(case, case.settings("B1", "B2"))
@@ -1130,7 +1136,7 @@ def test_batches_anchor_free_snapshot_cache_isolation_paged_delivery_and_operati
     m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1_ref, o2_ref = case.ref("operator", "O1"), case.ref("operator", "O2")
     sup1_ref = case.ref("supplier", "SUP1")
-    client, _ = api(case)
+    client = api(case)
 
     # 3. /decision/batches 响应缓存区分不同 selected_batch_ref，且共享去锚 snapshot_ref 翻页
     doc_b1 = detail(
@@ -1176,15 +1182,15 @@ def test_batches_anchor_free_snapshot_cache_isolation_paged_delivery_and_operati
             run_ref,
             admitted_query=admit_decision_query(selected_candidate_ref=refs[0], reference_candidate_ref=refs[0]),
         )
-        batch_data = decision_details(
+        batch_data = decision_details(src, read_detail_page(
             src, admit_detail_filters(src, "batches", normalize_filters("batches", selected_batch_ref=b2_ref)), page=1, size=1
-        )
+        ))
         assert len(batch_data["items"]) == 1 and batch_data["selected_batch"]["batch_ref"] == b2_ref
-        op_data = decision_details(
+        op_data = decision_details(src, read_detail_page(
             src, admit_detail_filters(src, "operations", normalize_filters("operations", batch_ref=b2_ref)), page=1, size=20
-        )
+        ))
         codes = op_data["resource_business_codes"]
         assert codes[m1_ref] == "M1" and codes[m2_ref] == "M2"
         assert codes[o1_ref] == "O1" and codes[o2_ref] == "O2"
         assert codes[sup1_ref] == "SUP1"
-        assert src._saved_run is None
+        assert src._archive is None

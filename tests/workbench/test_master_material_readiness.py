@@ -293,8 +293,8 @@ def test_overview_resource_states_use_the_shared_status_words_and_rule(overview_
 ])
 def test_overview_snapshot_binds_only_the_tables_it_reads(overview_client, change, status):
     conn = overview_client.batch_conn
-    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,"
-                 "periods_json) VALUES ('O1','2026-12-01','workday',1,'yes','yes','原备注','[]')")
+    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,"
+                 "periods_json) VALUES ('O1','2026-12-01','workday',10000,'yes','yes','原备注','[]')")
     conn.commit()
     listed, _ = _overview(overview_client)
     conn.execute(change)

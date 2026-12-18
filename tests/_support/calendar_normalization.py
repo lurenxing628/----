@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-from core.models.calendar_periods import DEFAULT_WORK_PERIODS, admit_periods, decode_period_facts
-from core.services.scheduler.calendar.admin import WorkCalendarNormalizationContext
-from core.services.scheduler.calendar.defaults import validate_default_periods
-from data.repositories.calendar_defaults_repo import CalendarDefaultsRepository
+import logging
+
+from core.services.workbench.resource.calendar_admin import (
+    WorkCalendarNormalizationContext,
+    read_holiday_efficiency_value,
+)
+from core.services.workbench.resource.calendar_defaults import WorkbenchCalendarDefaultsService
+
+_LOGGER = logging.getLogger(__name__)
 
 
-def _default_periods_json(conn) -> str:
-    row = CalendarDefaultsRepository(conn).get()
-    facts = admit_periods(DEFAULT_WORK_PERIODS) if row is None else decode_period_facts(row["periods_json"])
-    validate_default_periods(facts.periods)
-    return facts.periods_json
-
-
-def work_calendar_normalization_context(conn, logger=None) -> WorkCalendarNormalizationContext:
+def work_calendar_normalization_context(conn) -> WorkCalendarNormalizationContext:
+    """The context the calendar page builds: the stored holiday efficiency and the snapshot's decoded default periods."""
     return WorkCalendarNormalizationContext(
-        conn,
-        logger=logger,
-        periods_json_reader=lambda: _default_periods_json(conn),
+        read_holiday_efficiency_value(conn, _LOGGER),
+        WorkbenchCalendarDefaultsService(conn).snapshot().facts,
     )

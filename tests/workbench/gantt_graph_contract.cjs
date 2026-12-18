@@ -2866,11 +2866,10 @@ async function overlapPickAndWindowClip(h, assert) {
       generation: { run_ref: runRef, accepted_at: '2026-05-11T07:00:00', finished_at: '2026-05-11T07:01:00',
         algorithm: {
           mode_label: '标准', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'],
-          first_found_elapsed_ms: 1200, representative_objectives: ['min_overdue'],
-          origin: { search_objective: 'min_overdue', origin: 'search', phase: 'main', strategy: 'default', dispatch_mode: 'standard', dispatch_rule: 'fifo', request_id: 'req-1', execution_kind: 'single', repair_decision: false },
-          search_evidence_ref: { run_ref: runRef, source_event_id: null },
+          first_found_seq: 12, representative_objectives: ['min_overdue'],
+          origin: { search_objective: 'min_overdue', phase: 'construct', strategy: 'priority_first', dispatch_mode: 'sgs', dispatch_rule: 'slack' },
         },
-        input: { start_date: '2026-05-11', end_date: '2026-05-12', time_budget_seconds: 10, material_strategy: 'strict', ready_check: true, hold_window: null, missing_resource_policy: 'skip', completed_policy: 'keep' },
+        input: { start_date: '2026-05-11', end_date: '2026-05-12', search_depth_tier: 'standard', material_strategy: 'strict', ready_check: true, hold_window: null, missing_resource_policy: 'skip', completed_policy: 'keep' },
         baseline: { version: null, captured_task_count: 0, captured_at: null } },
     };
     const mockRcGantt = Object.assign(
@@ -4606,11 +4605,10 @@ async function stage54bR4ShardCContracts(h, assert) {
           run_ref: runRef, accepted_at: '2026-05-11T07:00:00', finished_at: '2026-05-11T07:01:00',
           algorithm: {
             mode_label: '标准', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'],
-            first_found_elapsed_ms: 1200, representative_objectives: ['min_overdue'],
-            origin: { search_objective: 'min_overdue', origin: 'search', phase: 'main', strategy: 'default', dispatch_mode: 'standard', dispatch_rule: 'fifo', request_id: 'req-1', execution_kind: 'single', repair_decision: false },
-            search_evidence_ref: { run_ref: runRef, source_event_id: null },
+            first_found_seq: 12, representative_objectives: ['min_overdue'],
+            origin: { search_objective: 'min_overdue', phase: 'construct', strategy: 'priority_first', dispatch_mode: 'sgs', dispatch_rule: 'slack' },
           },
-          input: { start_date: '2026-05-11', end_date: '2026-05-12', time_budget_seconds: 10, material_strategy: 'strict', ready_check: true, hold_window: null, missing_resource_policy: 'skip', completed_policy: 'keep' },
+          input: { start_date: '2026-05-11', end_date: '2026-05-12', search_depth_tier: 'standard', material_strategy: 'strict', ready_check: true, hold_window: null, missing_resource_policy: 'skip', completed_policy: 'keep' },
           baseline: { version: 1, captured_task_count: 1, captured_at: '2026-05-11T07:00:00' },
         },
       },
@@ -5372,7 +5370,7 @@ async function r6Cluster2Contracts(h, assert) {
       representative_objectives: ['min_overdue'],
       evaluations: { min_overdue: { field_order: minOverdueFields, score: [0, 0, 0, 0, 6, 0], scoring_scope: { scheduled_operation_count: 6, complete_batch_count: 2, objective_scope: 'all_batches', components_known: true, is_complete: true } } },
       origin: { search_objective: 'min_overdue', phase: 'construct', origin: 'greedy', dispatch_mode: null, dispatch_rule: null, strategy: 'priority_first', repair_decision: null },
-      first_found_elapsed_ms: 10, search_evidence_ref: { run_ref: runRef, source_event_id: null },
+      first_found_seq: 10,
     };
     const mkCandPayload = (cRef, label) => ({
       meta: { as_of: '2026-10-12T07:00:00', snapshot_ref: 's'.repeat(32) },
@@ -5382,7 +5380,7 @@ async function r6Cluster2Contracts(h, assert) {
         generation: {
           run_ref: runRef, accepted_at: '2026-10-12T07:00:00', finished_at: '2026-10-12T07:01:00',
           metadata_basis: 'captured_at_run_admission', execution_basis: 'captured_at_run_admission',
-          input: { start_date: '2026-10-12', end_date: '2026-10-15', ready_check: false, missing_resource_policy: 'exclude', completed_policy: 'preserve_actuals', material_strategy: 'strict', time_budget_seconds: 10 },
+          input: { start_date: '2026-10-12', end_date: '2026-10-15', ready_check: false, missing_resource_policy: 'exclude', completed_policy: 'preserve_actuals', material_strategy: 'strict', search_depth_tier: 'standard' },
           algorithm: { mode: 'greedy', mode_label: '快速计算', strategy: 'priority_first', strategy_label: '优先级优先', primary_objective: 'min_overdue', target_objectives: ['min_overdue'], ...businessFields },
           baseline: { baseline_ref: h.reference(4190), version: 1, kind: 'admission_official', captured_at: '2026-10-12T07:00:00', captured_task_count: 6 },
         },
@@ -5804,7 +5802,7 @@ async function r6Cluster2Contracts(h, assert) {
       sequence: idx * 10, process_label: proc, piece_id: null, quantity: 5, batch_quantity: 5, priority: 1,
       due_date: '2026-10-15', due_state: 'specified', due_issue: null, source: 'internal', supplier_label: null, external_group: null,
       machine_ref: mRef, machine_label: mLabel, operator_ref: o1, operator_label: '张三',
-      start, end, changed, locked: false, issues: [], data_gaps: [],
+      start, end, changed, change_kind: changed ? 'trial_edit' : 'unchanged', machine_change_pending: false, locked: false, issues: [], data_gaps: [],
       occupancy: [{ start, end, machine_ref: mRef, operator_ref: o1 }],
       original: { row_ref: h.reference(4380 + idx), machine_ref: origMRef, operator_ref: o1, machine_label: origMLabel, operator_label: '张三', start: origStart, end: origEnd },
       edit_context: { can_change: false, blocked_reasons: [], pause_constraint: null },
@@ -5817,8 +5815,8 @@ async function r6Cluster2Contracts(h, assert) {
     const tM1 = mkTrialOp(1, b1, 'B1', '精车', '2026-10-12T08:00:00', '2026-10-12T10:00:00', m1, 'M1车床', '2026-10-12T08:00:00', '2026-10-12T10:00:00', mOrig, 'M_orig旧床', true);
     // tM2: B1 在 sourceFilter 内，未变更，现 M2
     const tM2 = mkTrialOp(2, b1, 'B1', '精车', '2026-10-12T10:00:00', '2026-10-12T12:00:00', m2, 'M2车床', '2026-10-12T10:00:00', '2026-10-12T12:00:00', m2, 'M2车床', false);
-    // tMOut: B2 不在 sourceFilter 内（sourceFilter 只放行 b1），但匹配 query='精车' 且已变更，现 M_out
-    const tMOut = mkTrialOp(3, b2, 'B2', '精车', '2026-10-12T12:00:00', '2026-10-12T14:00:00', mOut, 'M_out床', '2026-10-12T12:00:00', '2026-10-12T14:00:00', mOut, 'M_out床', true);
+    // tMOut: B2 不在 sourceFilter 内（sourceFilter 只放行 b1），但匹配 query='精车' 且已变更，仍在 M_out，现 12:00 原 14:00
+    const tMOut = mkTrialOp(3, b2, 'B2', '精车', '2026-10-12T12:00:00', '2026-10-12T14:00:00', mOut, 'M_out床', '2026-10-12T14:00:00', '2026-10-12T16:00:00', mOut, 'M_out床', true);
     const trialResources = {
       machines: [
         { ref: m1, business_code: 'M1', label: 'M1车床' },
@@ -6166,8 +6164,8 @@ async function r6Cluster2Contracts(h, assert) {
           candidate: { candidate_ref: cRef, run_ref: runRef, label: cRef === candB ? '候选B' : '候选A', status: 'completed', task_count: tasks.length },
           generation: {
             run_ref: runRef, accepted_at: '2026-10-12T06:00:00', finished_at: '2026-10-12T06:01:00',
-            input: { start_date: '2026-10-12', end_date: '2026-10-14', time_budget_seconds: 10, material_strategy: 'soft', ready_check: true, missing_resource_policy: 'auto_assign', completed_policy: 'keep', hold_window: null },
-            algorithm: { mode_label: '混合', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'], origin: { origin: 'search', phase: 'main', strategy: 'default', dispatch_mode: 'auto', dispatch_rule: 'fifo', search_objective: 'min_overdue', request_id: 'r1', execution_kind: 'local', repair_decision: false }, representative_objectives: ['min_overdue'], first_found_elapsed_ms: 100, search_evidence_ref: { run_ref: runRef, source_event_id: 1 } },
+            input: { start_date: '2026-10-12', end_date: '2026-10-14', search_depth_tier: 'standard', material_strategy: 'soft', ready_check: true, missing_resource_policy: 'auto_assign', completed_policy: 'keep', hold_window: null },
+            algorithm: { mode_label: '混合', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'], origin: { search_objective: 'min_overdue', phase: 'construct', strategy: 'priority_first', dispatch_mode: 'sgs', dispatch_rule: 'slack' }, representative_objectives: ['min_overdue'], first_found_seq: 10 },
             baseline: { version: 1, captured_at: '2026-10-12T06:00:00', captured_task_count: tasks.length },
           },
           blocked_reasons: [],
@@ -6769,8 +6767,8 @@ async function r6Cluster2Contracts(h, assert) {
             candidate: { candidate_ref: candA, run_ref: runRef, label: '候选R8', status: 'partial', task_count: tasks.length },
             generation: {
               run_ref: runRef, accepted_at: '2026-10-12T06:00:00', finished_at: '2026-10-12T06:01:00',
-              input: { start_date: '2026-10-12', end_date: '2026-10-14', time_budget_seconds: 10, material_strategy: 'soft', ready_check: true, missing_resource_policy: 'auto_assign', completed_policy: 'keep', hold_window: null },
-              algorithm: { mode_label: '混合', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'], origin: { origin: 'search', phase: 'main', strategy: 'default', dispatch_mode: 'auto', dispatch_rule: 'fifo', search_objective: 'min_overdue', request_id: 'r1', execution_kind: 'local', repair_decision: false }, representative_objectives: ['min_overdue'], first_found_elapsed_ms: 100, search_evidence_ref: { run_ref: runRef, source_event_id: 1 } },
+              input: { start_date: '2026-10-12', end_date: '2026-10-14', search_depth_tier: 'standard', material_strategy: 'soft', ready_check: true, missing_resource_policy: 'auto_assign', completed_policy: 'keep', hold_window: null },
+              algorithm: { mode_label: '混合', strategy_label: '默认', primary_objective: 'min_overdue', target_objectives: ['min_overdue'], origin: { search_objective: 'min_overdue', phase: 'construct', strategy: 'priority_first', dispatch_mode: 'sgs', dispatch_rule: 'slack' }, representative_objectives: ['min_overdue'], first_found_seq: 10 },
               baseline: { version: 1, captured_at: '2026-10-12T06:00:00', captured_task_count: tasks.length },
             },
             blocked_reasons: [],

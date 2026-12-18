@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from core.models.schedule_config_runtime_fields import default_snapshot_values
 from core.services.common.excel_validators import get_batch_row_validate_and_normalize
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.shared.strict_parse import JS_SAFE_INT_MAX, parse_required_int
+from tests._support.runtime_config_defaults import default_snapshot_values
 
 
 def _expect_validation(label, func, field, message_contains=None, forbidden_message_text=None):
@@ -71,12 +71,6 @@ def test_strict_integer_parse_keeps_integers_beyond_float_precision_exact() -> N
     assert validator(max_safe_row) is None and max_safe_row["数量"] == JS_SAFE_INT_MAX
     over_limit_row = {"批次号": "B1", "图号": "P001", "数量": str(exact), "优先级": "普通", "维护齐套标记": "齐套"}
     assert validator(over_limit_row) == f"“数量”不能超过 {JS_SAFE_INT_MAX}"
-    # The config snapshot reads stored integer text through the min_value path.
-    rows = [
-        {"config_key": key, "config_value": value}
-        for key, value in {**default_snapshot_values(), "time_budget_seconds": str(exact)}.items()
-    ]
-    assert build_schedule_config_snapshot(rows=rows).time_budget_seconds == exact
 
     # Float-shaped input keeps the float route and its integer-float rejection.
     assert parse_required_int("1.0", field="工序编号") == 1

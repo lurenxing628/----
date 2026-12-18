@@ -27,7 +27,7 @@ def create_batch_client(schema_conn, database_path=None):
     insert_row(schema_conn, "Batches", dict(batch_id="FREE-001", part_no="P1", quantity=5, part_name="historical-copy-name",
                                           priority="normal", ready_status="no", remark="keep-hidden"))
     insert_row(schema_conn, "BatchOperations", dict(op_code="FREE-001_01", batch_id="FREE-001", seq=1,
-                op_type_id="OT1", op_type_name="turning", source="internal", setup_hours=None, unit_hours=0))
+                op_type_id="OT1", op_type_name="turning", source="internal", setup_us=None, unit_us=0))
     record_template_birth(schema_conn, "FREE-001_01")
     schema_conn.commit()
     client = batch_route_client(schema_conn)

@@ -8,9 +8,11 @@ from io import StringIO
 
 import pytest
 
+from core.models.duration import DAY_US, HOUR_US
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.plan_adoption_baseline_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.plan_adoption_baseline_support import two_versions
 from tests.workbench.plan_read_support import make_api
@@ -93,14 +95,14 @@ def test_cross_page_catalog_workspace_and_strict_dto(trial_case, tmp_path, sourc
 def test_formal_supplier_identity_and_baseline_resource_names_follow_their_adoptions(trial_case, tmp_path):
     case = trial_case
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT','Heat treatment','external')")
-    case.conn.executemany("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES (?,?,2)",
+    case.conn.executemany("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES (?,?,172800000000)",
                          (("XS1", "First supplier"), ("XS2", "Second supplier"), ("XS3", "Current replacement")))
     case.conn.executemany("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES (?,'XT')",
                          (("XS1",), ("XS2",), ("XS3",)))
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-                      "VALUES ('P1',2,'XT','Heat treatment','external','XS1',2)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                      "VALUES ('P1',2,'XT','Heat treatment','external','XS1',172800000000)")
     external = case.operation(seq=2, op_type_id="XT", op_type_name="Heat treatment", source="external",
-                              supplier_id="XS1", ext_days=2, machine_id=None, operator_id=None)
+                              supplier_id="XS1", ext_us=2 * DAY_US, machine_id=None, operator_id=None)
     case.conn.commit()
     _, refs = compute(case)
     adopter = candidate_adopter(case.conn)
@@ -179,7 +181,7 @@ def _rename(case, suffix):
 def _run(case, key, at):
     settings = case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20")
     accepted = case.accept(key="segment-names-run-" + key, settings=settings)
-    run = WorkbenchRunWorker(case.conn, clock=lambda: at).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: at, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return run["candidates"][0]["candidate_ref"]
 
@@ -208,8 +210,8 @@ def test_official_names_follow_each_segment_owner_after_renames_between_draft_an
     case = trial_case
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
     case.batch("B2")
-    seed = case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1)
-    wip = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", unit_hours=1)
+    seed = case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
+    wip = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", unit_us=HOUR_US)
     case.conn.commit()
     v1_at = datetime(2026, 9, 10, 7)
     v1 = _adopt(case, _run(case, "v1-0001", v1_at), "v1-0001", v1_at)

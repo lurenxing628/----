@@ -21,7 +21,7 @@ from core.models.workbench_dashboard_input import validate_handling
 from core.models.workbench_downtime import normalize_downtime
 from core.models.workbench_field_report_file import FIELDS as REPORT_FILE_FIELDS
 from core.models.workbench_outsourcing_input import factory_time as outsourcing_factory_time
-from core.models.workbench_preflight import normalize_preflight_input
+from core.models.workbench_preflight import admit_preflight_input
 from core.models.workbench_run_candidate import local_time
 from core.models.workbench_run_history import local_date, local_datetime
 from core.services.execution.ledger_reader import project_loaded_operation
@@ -32,7 +32,6 @@ from core.shared.strict_json import canonical_json
 from core.shared.strict_parse import (
     is_exact_non_negative_number,
     is_exact_positive_int,
-    is_external_days,
     is_stored_number,
 )
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
@@ -80,9 +79,9 @@ def test_stored_dates_accept_fractional_seconds_and_reject_relaxed_py311_forms()
     assert stored_day("2026-10-18") == date(2026, 10, 18)
     assert stored_day("20261018") is None
     assert stored_day(date(2026, 10, 18)) is None
-    assert stored_date(date(2026, 10, 18)) == "2026-10-18"
-    assert stored_date(datetime(2026, 10, 18, 8, 30)) is None
-    assert stored_date("20261018") is None
+    assert stored_date("2026-10-18") == "2026-10-18"
+    for relaxed in ("20261018", "2026-10-18 08:30", "2026-02-30", "2026/10/18"):
+        assert stored_date(relaxed) is None
 
     expected_half_sec = datetime(2026, 10, 18, 8, 30, 0, 500000)
     assert stored_local_iso_datetime("2026-10-18T08:30:00.5") == expected_half_sec
@@ -242,7 +241,7 @@ def test_workbench_datetime_inputs_reject_hour_24_and_preserve_error_tiers(entry
         assert exc.value.field == "completed_at" and exc.value.message == expected_message
     elif entry == "preflight_hold_window":
         with pytest.raises(WorkbenchCommandRejected) as exc:
-            normalize_preflight_input(
+            admit_preflight_input(
                 {
                     "batch_refs": ["a" * 48],
                     "start_date": "2026-09-09",
@@ -310,16 +309,6 @@ def test_stored_instant_bounds_are_the_instants_a_datetime_holds():
     assert us_to_datetime(_INSTANT_MIN) == datetime.min and us_to_datetime(_INSTANT_MAX) == datetime.max
 
 
-@pytest.mark.parametrize(("value", "admitted"), [
-    (36500, True), (36500.0, True), (0.25, True), (1e-9, True),
-    (0, False), (0.0, False), (-1, False), (36500.5, False), (36501, False),
-    (float("inf"), False), (float("nan"), False), (True, False), ("3", False), (None, False),
-])
-def test_external_days_are_admitted_in_one_century_range(value, admitted):
-    """外协周期、合并周期与供应商默认周期写入共用的值域：(0, 36500] 天的 int/float；NaN 进库会成 NULL，只能这里拒。"""
-    assert is_external_days(value) is admitted
-
-
 @pytest.mark.parametrize(("text", "value"), [
     ("0", 0), ("0.0", 0.0), ("2", 2), ("2.5", 2.5), ("1e-20", 1e-20), (str((1 << 53) - 1), (1 << 53) - 1),
 ])
@@ -383,11 +372,11 @@ def test_exact_hours_text_is_canonical_decimal_text(amount, text):
 
 def test_totals_and_derived_hours_are_not_held_to_the_one_entry_bound():
     largest = (1 << 53) - 1
-    quantity, setup, unit_hours = 2, 0, largest
-    derived = quantity * unit_hours + setup
+    quantity, setup, unit = 2, 0, largest
+    derived = quantity * unit + setup
     assert not is_stored_number(derived) and is_exact_non_negative_number(derived)
-    saved = read_stored_json(canonical_json({"processing_standard_hours": derived}), dict)
-    assert type(saved["processing_standard_hours"]) is int and saved["processing_standard_hours"] == derived
+    saved = read_stored_json(canonical_json({"processing_standard_us": derived}), dict)
+    assert type(saved["processing_standard_us"]) is int and saved["processing_standard_us"] == derived
     total_text = exact_hours_text(sum_hours([largest, largest]).total)
     assert total_text == "18014398509481982" and stored_exact_hours(total_text) == Decimal(derived)
 

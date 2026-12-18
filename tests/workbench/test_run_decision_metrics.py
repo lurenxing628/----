@@ -7,46 +7,48 @@ from datetime import datetime, timedelta
 import pytest
 
 from core.models.batch import parse_stored_due_date
+from core.models.duration import HOUR_US
 from core.services.workbench.facts.candidate_delivery import closed_out_delivery
 from core.services.workbench.facts.candidate_facts import GenerationFacts
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.common_completed_delivery import (
     common_completed_delivery_with_comparability,
 )
-from core.services.workbench.facts.decision_delivery import project_decision_delivery
+from core.services.workbench.facts.decision_delivery import admit_decision_delivery
 from core.services.workbench.facts.decision_metrics import delivery_coverage, metric_definitions, metric_difference
 from core.services.workbench.facts.decision_read_models import span_bounds
-from core.services.workbench.facts.delivery_projection import delivery_pair_comparable
+from core.services.workbench.facts.delivery_projection import DeliveryRequest
 from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
-from core.services.workbench.run.decision import operation_change_metrics_from_sql, read_run_decision
-from core.services.workbench.run.decision_session import decision_read
+from core.services.workbench.run.decision import load_run_decision, operation_change_metrics_from_sql
 from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute, compute_two_objectives
+from tests.workbench.run_decision_support import read_view, snapshot_source
 from tests.workbench.test_material_stage_release import add_requirement
 
 
 def test_saved_hours_differences_subtract_restored_microseconds():
-    """方案对比与历史对照共用的差值：总拖期 41.2 → 40.8 小时、设备班内已占 6.1 → 5.7 小时都按还原的整数微秒相减，
-    严格是 -0.4；资源占用比例按分子/分母工时经 Fraction 精确相减，同班表 6.1/8 → 5.7/8 严格是 -0.05，
+    """方案对比与历史对照共用的差值：总拖期 41.2 → 40.8 小时、设备班内已占 6.1 → 5.7 小时都按保存的整数微秒相减，
+    严格是 -0.4；资源占用比例按分子/分母微秒经 Fraction 精确相减，同班表 6.1/8 → 5.7/8 严格是 -0.05，
     2.4/6 → 4.8/6 严格是 0.4。"""
     by_key = {row["key"]: row for row in metric_definitions()}
-    assert metric_difference(by_key["total_tardiness_hours"], {"value": 40.8}, {"value": 41.2}) == -0.4
-    assert metric_difference(by_key["machine_occupied_hours"], {"value": 5.7}, {"value": 6.1}) == -0.4
+
+    def hours(value):
+        return {"value": value, "value_us": round(value * HOUR_US)}
+
+    def ratio(numerator, denominator):
+        return {"value": numerator / denominator, "numerator_hours": numerator, "denominator_hours": denominator,
+                "numerator_us": round(numerator * HOUR_US), "denominator_us": round(denominator * HOUR_US)}
+
+    assert metric_difference(by_key["total_tardiness_hours"], hours(40.8), hours(41.2)) == -0.4
+    assert metric_difference(by_key["machine_occupied_hours"], hours(5.7), hours(6.1)) == -0.4
     ratio_def = by_key["machine_utilization_ratio"]
-    step = metric_difference(
-        ratio_def,
-        {"value": 5.7 / 8.0, "numerator_hours": 5.7, "denominator_hours": 8.0},
-        {"value": 6.1 / 8.0, "numerator_hours": 6.1, "denominator_hours": 8.0},
-    )
+    step = metric_difference(ratio_def, ratio(5.7, 8.0), ratio(6.1, 8.0))
     assert step == -0.05 and repr(step) == "-0.05"
-    exact_6h = metric_difference(
-        ratio_def,
-        {"value": 4.8 / 6.0, "numerator_hours": 4.8, "denominator_hours": 6.0},
-        {"value": 2.4 / 6.0, "numerator_hours": 2.4, "denominator_hours": 6.0},
-    )
+    exact_6h = metric_difference(ratio_def, ratio(4.8, 6.0), ratio(2.4, 6.0))
     assert exact_6h == 0.4 and repr(exact_6h) == "0.4"
 
 
@@ -89,7 +91,7 @@ def test_admitted_due_dates_and_closed_out_work_are_prepared_once_per_source(can
     for name, module in tuple(sys.modules.items()):
         if name.startswith("core.services.workbench.") and vars(module).get("parse_stored_due_date") is parse_stored_due_date:
             monkeypatch.setattr(module, "parse_stored_due_date", counted_parse(name))
-    build_closed_out, project_delivery = decision_read_model.closed_out_delivery, decision_read_model.project_decision_delivery
+    build_closed_out, admit_delivery = decision_read_model.closed_out_delivery, decision_read_model.admit_decision_delivery
 
     def counted_closed_out(*args, **kwargs):
         closed_outs.append(build_closed_out(*args, **kwargs))
@@ -97,10 +99,10 @@ def test_admitted_due_dates_and_closed_out_work_are_prepared_once_per_source(can
 
     def candidate_delivery(*args, **kwargs):
         shared.append(kwargs["closed_out"])
-        return project_delivery(*args, **kwargs)
+        return admit_delivery(*args, **kwargs)
 
     monkeypatch.setattr(decision_read_model, "closed_out_delivery", counted_closed_out)
-    monkeypatch.setattr(decision_read_model, "project_decision_delivery", candidate_delivery)
+    monkeypatch.setattr(decision_read_model, "admit_decision_delivery", candidate_delivery)
     case = candidate_case
     _, refs = compute_two_objectives(case)
     batch_codes = ("B1", "B2", "B3", "B4")
@@ -113,9 +115,11 @@ def test_admitted_due_dates_and_closed_out_work_are_prepared_once_per_source(can
     queued = case.accept(key="decision-unbased-due-once", settings=case.settings(*batch_codes))["run_ref"]
     assert parsed == once
     parsed.clear()
-    with decision_read(case.conn, queued, admitted_query=admit_decision_query()) as source:
-        delivery = source.missing_reference["delivery"]
-    assert [row["batch_ref"] for row in delivery] == source.batch_refs
+    with snapshot_source(case.conn, queued, admitted_query=admit_decision_query()) as source:
+        batch_refs = source.batch_refs
+    # 无基线参照的交付是内核调用，在读快照之外投影。
+    delivery = source.delivery("reference")
+    assert len(batch_refs) == len(batch_codes) and [row["batch_ref"] for row in delivery] == batch_refs
     assert all("no_admission_baseline" in row["issues"] for row in delivery)
     assert parsed == once
 
@@ -131,7 +135,7 @@ def test_unspecified_due_is_excluded_while_invalid_due_keeps_delivery_unknown(ca
     def capture_facts() -> GenerationFacts:
         capture = ProductionFactsCapture(case.conn)
         capture.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs))
-        archive = capture.scoped_archive(batch_refs, baseline_version=None, busy_operation_refs=())
+        archive = capture.scoped_archive(capture.prepare_scoped_archive(batch_refs, baseline_version=None, busy_operations={}))
         return GenerationFacts({"facts": archive, "execution": []})
 
     facts = capture_facts()
@@ -148,24 +152,33 @@ def test_unspecified_due_is_excluded_while_invalid_due_keeps_delivery_unknown(ca
     }
 
     def project(target_facts):
-        return project_decision_delivery(
-            target_facts, tasks, batch_refs, deferred_refs=frozenset(), incomplete_batch_ids=frozenset(),
+        """The rows, their summary and each batch's comparability with itself, from one delivery request."""
+        request = DeliveryRequest()
+        indices = admit_decision_delivery(
+            request, target_facts, tasks, batch_refs, deferred_refs=frozenset(), incomplete_batch_ids=frozenset(),
             intervals=intervals, closed_out=closed_out_delivery(target_facts, frozenset()), actual_refs=frozenset(),
         )
+        pairs, group = [request.pair(index, index) for index in indices], request.summary(indices)
+        projected = request.project()
+        items = projected.rows(indices)
+        comparable = {row["batch_ref"]: projected.impact(index, pair)["comparison"][0]
+                      for row, index, pair in zip(items, indices, pairs)}
+        return items, projected.summary(group), comparable
 
-    coverage, values = delivery_coverage(project(facts))
+    items, summary, _comparable = project(facts)
+    coverage, values = delivery_coverage(summary, items)
     assert coverage["state"] == "complete" and coverage["excluded_due_count"] == 1
     assert values["overdue_count"]["value"] == 1 and values["total_tardiness_hours"]["value"] == 10
     case.conn.execute("UPDATE Batches SET due_date='9999-12-31' WHERE batch_id='B2'")
     case.conn.commit()
     facts = capture_facts()
-    items = project(facts)
-    _, values = delivery_coverage(items)
+    items, summary, comparable = project(facts)
+    _, values = delivery_coverage(summary, items)
     assert values["total_tardiness_hours"]["state"] == "not_applicable"
     assert values["total_tardiness_hours"]["value"] is None
     by_ref = {row["batch_ref"]: row for row in items}
     pair = common_completed_delivery_with_comparability(
-        by_ref, by_ref, {ref: delivery_pair_comparable(row, row) for ref, row in by_ref.items()}
+        by_ref, by_ref, comparable
     )
     common = pair["common_delivery"]
     assert common["before"]["excluded_due_count"] == common["after"]["excluded_due_count"] == 2
@@ -179,13 +192,13 @@ def test_unspecified_due_is_excluded_while_invalid_due_keeps_delivery_unknown(ca
     # 含已清空交期的批次（排产受理只放行这一种无效交期）：差值的状态与方向照 metric_delta 原样，原因码 common_due_invalid。
     case.conn.executemany("UPDATE Batches SET due_date=? WHERE batch_id=?", (("9999-12-31", "B1"), (None, "B2")))
     case.conn.commit()
-    items = project(capture_facts())
-    coverage, values = delivery_coverage(items)
+    items, summary, comparable = project(capture_facts())
+    coverage, values = delivery_coverage(summary, items)
     assert coverage["invalid_due_count"] == coverage["unknown_due_count"] == 1
     assert values["total_tardiness_hours"]["value"] is None
     by_ref = {row["batch_ref"]: row for row in items}
     pair = common_completed_delivery_with_comparability(
-        by_ref, by_ref, {ref: delivery_pair_comparable(row, row) for ref, row in by_ref.items()}
+        by_ref, by_ref, comparable
     )
     common = pair["common_delivery"]
     assert common["before"]["invalid_due_count"] == common["after"]["unknown_due_count"] == 1
@@ -200,7 +213,7 @@ def test_point_operation_compares_and_drills_by_its_saved_instant(candidate_case
     """零工时工序是一个时刻：同次候选比较两侧安排相同就持平；资源下钻按保存的时刻，时刻落在范围终点也留在下钻范围内。
     含零工时工序的方案不能采用，正式计划里没有这种时刻。"""
     case = candidate_case
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0,unit_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0,unit_us=0 WHERE id=?", (case.op_id,))
     case.conn.commit()
     run_ref, refs = compute(case)
     selected = refs[0]
@@ -250,8 +263,8 @@ def test_material_ready_after_formal_adoption_compares_delivery_without_equating
     case.conn.execute("UPDATE BatchMaterials SET available_qty=required_qty")
     case.conn.commit()
     accepted = case.accept(settings=case.settings(material_strategy="stage"), key="decision-ready-run-000001")
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    data, _ = read_run_decision(
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    data, _ = read_view(load_run_decision,
         case.conn,
         result["run_ref"],
         bind_snapshot=lambda scope, state: state,
@@ -280,7 +293,7 @@ def test_weighted_tardiness_coverage_excludes_closed_out_batches(candidate_case)
     case = candidate_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
 
     adopter = service(case.conn)
@@ -296,8 +309,8 @@ def test_weighted_tardiness_coverage_excludes_closed_out_batches(candidate_case)
     from core.services.workbench.facts.candidate_store import CandidateStore
 
     accepted = case.accept(key="metrics-closeout-run-02", settings=case.settings("B1", "B2", start_date="2026-09-10"))
-    run_ref = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))["run_ref"]
-    data, _ = read_run_decision(
+    run_ref = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))["run_ref"]
+    data, _ = read_view(load_run_decision,
         case.conn,
         run_ref,
         bind_snapshot=lambda scope, state: state,
@@ -337,17 +350,19 @@ def test_weighted_tardiness_coverage_excludes_closed_out_batches(candidate_case)
                 assert cand["deltas"][key]["state"] == "different_coverage"
                 assert cand["deltas"][key]["value"] is None
                 assert cand["deltas"][key]["direction"] == "neutral"
-            # 共同完成交付与排齐集合排除已结案退出实绩 B1，只包含候选真正排齐的活跃批次 B2。
-            common = source.completion.common(cand["candidate_ref"])
-            assert common["common_completed_batch_refs"] == [b2_ref]
-            assert common["common_delivery"]["delay_delta_hours"] == 0.0
-            scope = source.completion.scope(cand["candidate_ref"])
-            assert scope["complete_batch_refs"] == [b2_ref]
-            assert scope["closed_out_batch_refs"] == [b1_ref]
-            assert scope["incomplete_batch_refs"] == []
+            source.completion.materialize_common(cand["candidate_ref"])
+    # 共同完成交付与排齐集合排除已结案退出实绩 B1，只包含候选真正排齐的活跃批次 B2（交期汇总是内核调用，在读快照之外投影）。
+    for cand in data["candidates"]:
+        common = source.completion.common(cand["candidate_ref"])
+        assert common["common_completed_batch_refs"] == [b2_ref]
+        assert common["common_delivery"]["delay_delta_hours"] == 0.0
+        scope = source.completion.scope(cand["candidate_ref"])
+        assert scope["complete_batch_refs"] == [b2_ref]
+        assert scope["closed_out_batch_refs"] == [b1_ref]
+        assert scope["incomplete_batch_refs"] == []
     # 同轮候选互比（双方结案集合一致）仍正常比较，差值为 0 / equal。
     ref_cand = data["candidates"][0]["candidate_ref"]
-    cand_cmp, _ = read_run_decision(
+    cand_cmp, _ = read_view(load_run_decision,
         case.conn,
         run_ref,
         bind_snapshot=lambda scope, state: state,

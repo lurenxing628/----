@@ -39,14 +39,14 @@ def external_case(dashboard_case):
     conn = get_connection(str(dashboard_case.path))
     conn.execute("BEGIN")
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT1','Heat treatment','external')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('XS1','Supplier',2)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('XS1','Supplier',172800000000)")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT1')")
     conn.execute("INSERT INTO Parts(part_no,part_name,remark) VALUES ('XP1','Part',?)", (b"original\x00\xff",))
     conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date,ready_status) "
                  "VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01','yes')")
     for index in range(1, 4):
-        conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-                     "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',2)", ("XO" + str(index), index))
+        conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                     "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',172800000000)", ("XO" + str(index), index))
     conn.commit()
     case = ExternalCase(dashboard_case.path, conn, dashboard_case.op)
     yield case

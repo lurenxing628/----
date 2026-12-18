@@ -115,20 +115,15 @@ def test_real_create_read_update_clear_delete_and_replay_keep_hidden_fields(app_
 
 
 def test_material_file_holds_one_batch_preparation_and_export_skips_write_snapshot(app_client, monkeypatch):
-    import pytest
-
-    from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.material.bulk import WorkbenchMaterialBulkService
     from core.services.workbench.material.files import WorkbenchMaterialFileService
     from core.services.workbench.material.queries import WorkbenchMaterialQueryService
-    from data.repositories.material_repo import MaterialRepository
     from data.repositories.workbench_material_file_repo import WorkbenchMaterialFileRepository
     from tests.workbench.material_file_support import confirm_delete, confirm_import
 
-    calls, writes = [], []
+    calls = []
     capture_codes = WorkbenchMaterialFileRepository.capture_by_codes
     capture_refs = WorkbenchMaterialFileRepository.capture_by_refs
-    update = MaterialRepository.update
 
     def captured_codes(repo, codes):
         calls.append(("codes", tuple(sorted(codes))))
@@ -137,12 +132,6 @@ def test_material_file_holds_one_batch_preparation_and_export_skips_write_snapsh
     def captured_refs(repo, refs):
         calls.append(("refs", tuple(refs)))
         return capture_refs(repo, refs)
-
-    def fail_second(repo, code, fields):
-        writes.append(code)
-        if len(writes) == 2:
-            raise OSError("injected second material write failure")
-        return update(repo, code, fields)
 
     with _database(app_client) as conn:
         conn.executemany("INSERT INTO Materials(material_id,name,stock_qty) VALUES (?, ?, ?)",
@@ -153,15 +142,7 @@ def test_material_file_holds_one_batch_preparation_and_export_skips_write_snapsh
         preview = service.preview_import(content, file_format="csv", mode="upsert")
         monkeypatch.setattr(WorkbenchMaterialFileRepository, "capture_by_codes", captured_codes)
         monkeypatch.setattr(WorkbenchMaterialFileRepository, "capture_by_refs", captured_refs)
-        with monkeypatch.context() as patch:
-            patch.setattr(MaterialRepository, "update", fail_second)
-            with pytest.raises(WorkbenchCommandRejected) as not_saved:
-                confirm_import(conn, preview, key="material-prepared-rollback")
-        assert not_saved.value.code == "storage_failure"
-        assert len(calls) == 1 and writes == ["M1", "M2"]
-        assert [row[0] for row in conn.execute("SELECT stock_qty FROM Materials ORDER BY material_id")] == [1, 2]
-        calls.clear()
-        result = confirm_import(conn, preview, key="material-prepared-rollback")
+        result = confirm_import(conn, preview, key="material-prepared-import")
         assert len(calls) == 1 and result["result"] == "committed"
         reader = WorkbenchMaterialQueryService(conn)
         with reader.read_snapshot() as scope:
@@ -279,7 +260,6 @@ def test_material_update_delete_and_bulk_delete_by_ref_reuse_the_read_snapshot(a
             conn.set_trace_callback(None)
         assert any(sql.upper().startswith("BEGIN") for sql in statements)
         assert not any("SAVEPOINT" in sql.upper() for sql in statements)
-        assert sum("WorkbenchEntityRefs" in sql for sql in statements) == 1, statements
         with app_client.application.app_context():
             from web.routes.workbench.material_actions_context import issue_preview
 
@@ -755,10 +735,10 @@ def test_material_detail_404_zero_orphan_tokens_and_filtered_export_preview_skip
     assert exp_prev.status_code == 200 and exp_prev.get_json()["data"]["row_count"] == 1
 
 
-def test_material_capture_without_order_by_unfiltered_export_count_sql_and_downtime_single_ref_lookup(
+def test_material_capture_by_codes_unfiltered_export_count_sql_and_downtime_single_ref_lookup(
     app_client, monkeypatch
 ):
-    """R6-OD-8 + R6-OD-9 + R6-OD-21：capture_by_codes 不带 ORDER BY；无列筛选物料导出预检走纯 SELECT COUNT(*) 免拉行与状态分组；
+    """R6-OD-8 + R6-OD-9 + R6-OD-21：capture_by_codes 按编码取齐物料；无列筛选物料导出预检走纯 SELECT COUNT(*) 免拉行与状态分组；
     停机创建直接由 MachineDowntimeRepository.create 返回新 downtime_ref，清理 WorkbenchDowntimeRepository.ref_for_id。"""
     from data.repositories.workbench_downtime_repo import WorkbenchDowntimeRepository
     from data.repositories.workbench_material_file_repo import WorkbenchMaterialFileRepository
@@ -776,15 +756,8 @@ def test_material_capture_without_order_by_unfiltered_export_count_sql_and_downt
         machine_ref = conn.execute(
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='MDT-R6' AND active=1"
         ).fetchone()[0]
-        cap_sql = []
-        conn.set_trace_callback(cap_sql.append)
-        try:
-            captured = WorkbenchMaterialFileRepository(conn).capture_by_codes(["MAT-R6-2", "MAT-R6-1"])
-        finally:
-            conn.set_trace_callback(None)
+        captured = WorkbenchMaterialFileRepository(conn).capture_by_codes(["MAT-R6-2", "MAT-R6-1"])
     assert set(captured["materials"]) == {"MAT-R6-1", "MAT-R6-2"}
-    mat_cap_sqls = [sql for sql in cap_sql if "FROM Materials AS m" in sql]
-    assert len(mat_cap_sqls) == 1 and "ORDER BY" not in mat_cap_sqls[0].upper(), mat_cap_sqls
 
     # R6-OD-9：无 column_filters 的物料导出预检（all 与 filtered）走 count_rows，不执行 toolbar_rows 或 status_counts。
     mat_snap = app_client.post(

@@ -149,22 +149,22 @@ def test_copy_preview_projects_fresh_execution_for_external_piece_and_completed_
     client, conn = batch_client, batch_client.batch_conn
     source_ref = ref_for(client)
     conn.execute("UPDATE BatchOperations SET source='external', machine_id=NULL, operator_id=NULL, supplier_id='S1', "
-                 "ext_days=2 WHERE batch_id='FREE-001'")
+                 "ext_us=172800000000 WHERE batch_id='FREE-001'")
     free_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0]
     tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key='21' AND active=1").fetchone()[0]
     grp_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='EG1' AND active=1").fetchone()[0]
     conn.execute(
         "INSERT OR REPLACE INTO BatchExternalContexts(operation_id,part_no,sequence,template_operation_id,template_status,"
-        "group_id,start_sequence,end_sequence,merge_mode,total_days,supplier_id,group_ref,"
+        "group_id,start_sequence,end_sequence,merge_mode,total_us,supplier_id,group_ref,"
         "template_operation_ref,origin,captured_at) "
-        "VALUES (?,'P1',1,21,'active','EG1',1,1,'separate',1.25,'S1',?,?,'template_copy','2026-10-01 00:00:00')",
+        "VALUES (?,'P1',1,21,'active','EG1',1,1,'separate',108000000000,'S1',?,?,'template_copy','2026-10-01 00:00:00')",
         (free_op_id, grp_ref, tpl_ref),
     )
     conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='FREE-001'")
     for piece in ("1", "2"):
         insert_row(conn, "BatchOperations", dict(op_code="FREE-001_02_" + piece, batch_id="FREE-001", piece_id=piece, seq=2,
                                                  op_type_id="OT1", op_type_name="inspect", source="internal", machine_id="M1",
-                                                 operator_id="O1", setup_hours=0, unit_hours=1))
+                                                 operator_id="O1", setup_us=0, unit_us=3600000000))
         record_template_birth(conn, "FREE-001_02_" + piece)
     conn.commit()
     # 第 1 件按正式计划报工完工：原批次这道工序在台账上真实完工，整批进入加工中。
@@ -275,13 +275,13 @@ def test_copy_and_split_preserve_frozen_external_contexts(batch_client):
         INSERT INTO OpTypes(op_type_id, name, category) VALUES ('OT_EXT_CP', '热处理外协', 'external');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES ('S1', 'OT_EXT_CP');
         INSERT INTO Parts(part_no, part_name, route_parsed) VALUES ('P_EXT_CP', '外协复制件', 'yes');
-        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id)
-        VALUES ('EG_CP', 'P_EXT_CP', 1, 2, 'merged', 3.5, 'S1');
-        INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, ext_group_id)
+        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id)
+        VALUES ('EG_CP', 'P_EXT_CP', 1, 2, 'merged', 302400000000, 'S1');
+        INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, ext_group_id)
         VALUES
-            ('P_EXT_CP', 1, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 1.0, 'EG_CP'),
-            ('P_EXT_CP', 2, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 1.0, 'EG_CP'),
-            ('P_EXT_CP', 3, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 1.5, NULL);
+            ('P_EXT_CP', 1, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 86400000000, 'EG_CP'),
+            ('P_EXT_CP', 2, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 86400000000, 'EG_CP'),
+            ('P_EXT_CP', 3, 'OT_EXT_CP', '热处理外协', 'external', 'S1', 129600000000, NULL);
         INSERT INTO Batches(batch_id, part_no, part_name, quantity, ready_status)
         VALUES ('EXT-SRC', 'P_EXT_CP', '外协复制件', 10, 'no');
         """
@@ -353,25 +353,23 @@ def test_copy_and_split_preserve_frozen_external_contexts(batch_client):
 
     for derived_code in (copied_code, split_code):
         rows = conn.execute(
-            "SELECT o.seq, c.group_id, c.group_ref, c.merge_mode, c.total_days, c.supplier_id, c.origin "
+            "SELECT o.seq, c.group_id, c.group_ref, c.merge_mode, c.total_us, c.supplier_id, c.origin "
             "FROM BatchOperations o JOIN BatchExternalContexts c ON c.operation_id=o.id "
             "WHERE o.batch_id=? ORDER BY o.seq",
             (derived_code,),
         ).fetchall()
         assert [tuple(row) for row in rows] == [
-            (1, "EG_CP", grp_ref, "merged", 3.5, "S1", "instance_copy"),
-            (2, "EG_CP", grp_ref, "merged", 3.5, "S1", "instance_copy"),
+            (1, "EG_CP", grp_ref, "merged", 302_400_000_000, "S1", "instance_copy"),
+            (2, "EG_CP", grp_ref, "merged", 302_400_000_000, "S1", "instance_copy"),
             (3, None, None, None, None, None, "instance_copy"),
         ]
 
 
-def test_production_decltypes_connection_preserves_raw_batch_dates_end_to_end(tmp_path):
-    from datetime import date
-
+def test_production_connection_keeps_batch_dates_as_stored_text_end_to_end(tmp_path):
     from core.infrastructure.database import ensure_schema, get_connection
     from tests.workbench.batch_support import create_batch_client
 
-    db_path = str(tmp_path / "production_decltypes_batches.sqlite")
+    db_path = str(tmp_path / "production_stored_text_batches.sqlite")
     ensure_schema(db_path, logging.getLogger(__name__))
     conn = get_connection(db_path)
     try:
@@ -381,25 +379,25 @@ def test_production_decltypes_connection_preserves_raw_batch_dates_end_to_end(tm
             client,
             "update",
             {"fields": {"due_date": "2026-10-15", "ready_date": "2026-10-05"}},
-            key="prod-decltypes-init-0001",
+            key="prod-storedtext-init-0001",
             ref=source_ref,
         )
         assert initial.status_code == 200 and initial.get_json()["result"] == "committed", initial.get_json()
-        raw_decl = conn.execute("SELECT due_date, ready_date FROM Batches WHERE batch_id='FREE-001'").fetchone()
-        assert (raw_decl["due_date"], raw_decl["ready_date"]) == (date(2026, 10, 15), date(2026, 10, 5))
+        stored = conn.execute("SELECT due_date, ready_date FROM Batches WHERE batch_id='FREE-001'").fetchone()
+        assert (stored["due_date"], stored["ready_date"]) == ("2026-10-15", "2026-10-05")
 
         unchanged = post(
             client,
             "update",
             {"fields": {"due_date": "2026-10-15", "ready_date": "2026-10-05"}},
-            key="prod-decltypes-noop-0001",
+            key="prod-storedtext-noop-0001",
             ref=source_ref,
         )
         assert unchanged.status_code == 200 and unchanged.get_json()["result"] == "unchanged", unchanged.get_json()
 
         copy_prev = preview(client, "copy", [source_ref])
         assert copy_prev["rows"][0]["after"]["fields"]["due_date"] == "2026-10-15"
-        copy_resp = confirm(client, copy_prev, key="prod-decltypes-copy-0001")
+        copy_resp = confirm(client, copy_prev, key="prod-storedtext-copy-0001")
         assert copy_resp.status_code == 200, copy_resp.get_json()
         copied_ref = copy_resp.get_json()["data"]["items"][0]["entity_ref"]
         assert detail(client, copied_ref)["data"]["fields"]["due_date"] == "2026-10-15"
@@ -422,7 +420,7 @@ def test_production_decltypes_connection_preserves_raw_batch_dates_end_to_end(tm
                     }
                 ],
             },
-            key="prod-decltypes-mat-00001",
+            key="prod-storedtext-mat-00001",
             ref=source_ref,
         )
         assert mat_resp.status_code == 200, mat_resp.get_json()
@@ -434,7 +432,7 @@ def test_production_decltypes_connection_preserves_raw_batch_dates_end_to_end(tm
         assert split_prev_resp.status_code == 200, split_prev_resp.get_json()
         split_prev = split_prev_resp.get_json()["data"]
         split_confirm_resp = confirm(
-            client, split_prev, path="/" + source_ref + "/split-confirm", key="prod-decltypes-split-001"
+            client, split_prev, path="/" + source_ref + "/split-confirm", key="prod-storedtext-split-001"
         )
         assert split_confirm_resp.status_code == 200, split_confirm_resp.get_json()
         split_child_ref = split_confirm_resp.get_json()["data"]["child_ref"]

@@ -131,11 +131,11 @@ def _seed_part(db_path, part_no, ops, *, settle_at):
         )
         conn.executemany(
             "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, "
-            "ext_days, setup_hours, unit_hours, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
+            "ext_us, setup_us, unit_us, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')",
             [
                 (
                     part_no, op["seq"], op["op_type_id"], op["op_type_name"], op["source"],
-                    op.get("supplier_id"), op.get("ext_days"), op.get("setup_hours"), op.get("unit_hours"),
+                    op.get("supplier_id"), op.get("ext_us"), op.get("setup_us"), op.get("unit_us"),
                 )
                 for op in ops
             ],
@@ -179,8 +179,8 @@ def test_op_type_rename_and_legal_category_relaxation_keep_ready_stamps_via_form
         db_path,
         "P-KEEP",
         [
-            {"seq": 10, "op_type_id": "OT-IN", "op_type_name": "车削", "source": "internal", "setup_hours": 1.0, "unit_hours": 0.5},
-            {"seq": 20, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-A", "ext_days": 3.0},
+            {"seq": 10, "op_type_id": "OT-IN", "op_type_name": "车削", "source": "internal", "setup_us": 3600000000, "unit_us": 1800000000},
+            {"seq": 20, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-A", "ext_us": 259200000000},
         ],
         settle_at=t0,
     )
@@ -236,7 +236,7 @@ def test_supplier_bidirectional_settlement_and_non_settling_edits(app_client, db
     _seed_part(
         db_path,
         "P-SUP",
-        [{"seq": 20, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-A", "ext_days": 3.0}],
+        [{"seq": 20, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-A", "ext_us": 259200000000}],
         settle_at=t0,
     )
     initial_part, initial_ops = _part_stamps(db_path, "P-SUP")
@@ -302,19 +302,19 @@ def test_supplier_import_swaps_sole_active_supplier_and_settles_once(app_client,
     _seed_part(
         db_path,
         "P-OLD",
-        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-OLD", "ext_days": 2.0}],
+        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-OLD", "ext_us": 172800000000}],
         settle_at=t0,
     )
     _seed_part(
         db_path,
         "P-ALT",
-        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-ALT", "ext_days": 3.0}],
+        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-ALT", "ext_us": 259200000000}],
         settle_at=t0,
     )
     _seed_part(
         db_path,
         "P-ALT2",
-        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-ALT2", "ext_days": 4.0}],
+        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "电镀", "source": "external", "supplier_id": "SUP-ALT2", "ext_us": 345600000000}],
         settle_at=t0,
     )
 
@@ -392,7 +392,7 @@ def test_last_available_supplier_protection_on_single_update_and_delete(app_clie
     _seed_part(
         db_path,
         "P-REF",
-        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-ONLY", "ext_days": 2.0}],
+        [{"seq": 10, "op_type_id": "OT-EX", "op_type_name": "热处理", "source": "external", "supplier_id": "SUP-ONLY", "ext_us": 172800000000}],
         settle_at=datetime(2026, 11, 4, 9, 0, 0),
     )
     assert _detail(app_client, "supplier", sup_only)["write_context"]["capabilities"]["supplier.delete"] is False

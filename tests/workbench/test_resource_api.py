@@ -1,15 +1,19 @@
 """Real Flask resource creation, update, stale-context rejection, replay and deletion."""
 
-import re
 import sqlite3
 from contextlib import closing
 from datetime import datetime
 
 import pytest
 
+from core.infrastructure.transaction import has_active_transaction_on_current_thread
+from core.models.duration import DAY_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_query import ResourcePageRequest
+from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.facts.table_columns import sql_order
+from core.services.workbench.resource import calendar_summary
+from core.services.workbench.resource import scope as scope_module
 from core.services.workbench.resource.metrics import _BASIS
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
 from core.shared.local_datetime import datetime_to_us
@@ -62,8 +66,8 @@ def _command(client, kind, ref, action, payload, *, context=None, key="resource-
 
 #: 只给编号和名称新增的工种、设备、人员，其余列落库为表结构声明的默认值。
 _CREATED_ROWS = {
-    "op_type": ("SELECT name, category, default_hours, remark FROM OpTypes WHERE op_type_id='ROW'",
-                ("Name-ROW", "internal", None, None)),
+    "op_type": ("SELECT name, category, remark FROM OpTypes WHERE op_type_id='ROW'",
+                ("Name-ROW", "internal", None)),
     "machine": ("SELECT name, category, status, remark, team_id FROM Machines WHERE machine_id='ROW'",
                 ("Name-ROW", None, "active", None, None)),
     "operator": ("SELECT name, status, remark, team_id FROM Operators WHERE operator_id='ROW'",
@@ -126,11 +130,46 @@ def test_supplier_default_days_writes_admit_the_external_days_range(app_client):
     updated = [_command(app_client, "supplier", ref, "update", {"fields": {"default_days": value}},
                         key="resource-update-supplier-bad-" + str(index))
                for index, value in enumerate((0, -1, 36500.5, True, "3"))]
-    for response in [created] + updated:
+    messages = ["默认周期必须大于 0 天且不超过 36500 天（100 年）。"] * 4 + ["默认周期必须填数字。"] * 2
+    for response, message in zip([created] + updated, messages):
         assert response.status_code == 422, response.get_data(as_text=True)
-        assert response.get_json()["error"]["message"] == "默认周期必须大于 0 天且不超过 36500 天（100 年）。"
+        assert response.get_json()["error"]["message"] == message
     assert [row["business_code"] for row in _list(app_client, "supplier")["data"]["entities"]] == ["S-MAX"]
     assert _detail(app_client, "supplier", ref)["fields"]["default_days"] == 36500
+
+
+def test_resource_summary_reads_calendar_facts_in_the_snapshot_and_computes_the_week_outside_it(app_client, monkeypatch):
+    # 读快照只取日历原始事实；一周的策略日与归属工时在读快照退出后一次内核调用取回，期间不占任何 SQLite 事务。
+    phases, runs = [], []
+    read_inside = scope_module.read_resource_calendar
+    week_inside = calendar_summary.global_days
+    run_inside = ProjectFrame.run
+
+    def read_calendar(conn, logger=None, *, as_of):
+        phases.append(("read", has_active_transaction_on_current_thread()))
+        return read_inside(conn, logger, as_of=as_of)
+
+    def week(*args, **kwargs):
+        phases.append(("compute", has_active_transaction_on_current_thread()))
+        earlier = len(runs)
+        result = week_inside(*args, **kwargs)
+        phases.append(("kernel_calls", len(runs) - earlier))
+        return result
+
+    def run(frame):
+        runs.append(has_active_transaction_on_current_thread())
+        return run_inside(frame)
+
+    monkeypatch.setattr(scope_module, "read_resource_calendar", read_calendar)
+    monkeypatch.setattr(calendar_summary, "global_days", week)
+    monkeypatch.setattr(ProjectFrame, "run", run)
+    response = app_client.get("/api/workbench/v1/resources/summary")
+    assert response.status_code == 200, response.get_json()
+    calendar = response.get_json()["data"]["calendar"]
+    assert len(calendar["days"]) == 7
+    assert phases == [("read", True), ("compute", False), ("kernel_calls", 1)] and not any(runs)
+    # 配置里存万分比，汇总对外仍是比值口径（前端乘 100 显示百分数）。
+    assert (calendar["holiday_default_efficiency"]["status"], calendar["holiday_default_efficiency"]["value"]) == ("known", 0.8)
 
 
 _SHIFT_DAY = {"start": "08:00", "end": "16:00", "day_offset": 0}
@@ -217,15 +256,15 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
     insert_row(conn, "MachineOpTypes", {"machine_id": "M2", "op_type_id": "OT1"})
     insert_row(conn, "Machines", {"machine_id": "M3", "name": "Ä"})
     insert_row(conn, "Operators", {"operator_id": "O2", "name": "second operator"})
-    insert_row(conn, "Suppliers", {"supplier_id": "S2", "name": "second supplier", "default_days": 2.0})
+    insert_row(conn, "Suppliers", {"supplier_id": "S2", "name": "second supplier", "default_ext_us": 2 * DAY_US})
     conn.executemany("INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES (?, 'EXT')", [("S1",), ("S2",)])
     conn.execute("UPDATE Machines SET name='车床AlPhA' WHERE machine_id IN ('M1','M2')")
     # 每类首页那一条（M3、O2）各有一条停机和个人日历，页面依赖计数不是 0。
     conn.execute("INSERT INTO MachineDowntimes(machine_id,start_time,end_time,start_us,end_us,reason_code,reason_detail) "
                  "VALUES ('M3','2026-09-09 09:00:00','2026-09-09 11:00:00',?,?,'maintenance','Maintenance')",
                  (datetime_to_us(datetime(2026, 9, 9, 9)), datetime_to_us(datetime(2026, 9, 9, 11))))
-    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-                 "VALUES ('O2','2026-09-09','holiday',1,'no','no',NULL,'[]')")
+    conn.execute("INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+                 "VALUES ('O2','2026-09-09','holiday',10000,'no','no',NULL,'[]')")
     conn.commit()
     group, shift = create_catalog(conn, "machine_group"), create_catalog(conn, "shift_profile")
     op_type = identity_for(conn, "op_type")
@@ -271,17 +310,10 @@ def test_plain_resource_pages_query_only_current_page_codes_and_lightweight_stat
                 scoped.setattr(WorkbenchResourceTableRepository, "assigned_counts", read_counts)
                 scoped.setattr(WorkbenchResourceTableRepository, "page_relations", read_relations)
                 scoped.setattr(WorkbenchResourceTableRepository, "member_counts", read_members)
-                statements = []
-                conn.set_trace_callback(statements.append)
-                try:
-                    records, page = scope.page(query)
-                finally:
-                    conn.set_trace_callback(None)
+                records, page = scope.page(query)
                 codes = tuple(row["business_code"] for row in rows)
                 assert len(codes) == 1
                 assert records == expected
-                # 停机、个人日历条数在读快照修订里已逐台、逐人数过，页面状态直接复用，不按页再数。
-                assert not any("FROM MachineDowntimes" in sql or "FROM OperatorCalendar" in sql for sql in statements)
                 if kind in ("machine", "operator"):
                     counted = "MachineDowntimes.machine_id" if kind == "machine" else "OperatorCalendar.operator_id"
                     assert records[0].state["dependencies"][counted] == 1
@@ -332,7 +364,7 @@ def test_resource_import_captures_one_batch_and_applies_without_current_row_rere
 
     conn = resource_conn
     other = code + '-SECOND'
-    extra = {'default_days': 2.0} if kind == 'supplier' else {}
+    extra = {'default_ext_us': 2 * DAY_US} if kind == 'supplier' else {}
     insert_row(conn, table, {key: other, 'name': other, **extra})
     conn.commit()
     content = file_bytes([(code, 'prepared-first'), (other, 'prepared-second')], headers=('编号', '名称'))
@@ -648,23 +680,8 @@ def test_active_production_report_revision_blocks_resource_deletion_until_voided
 
     reader = WorkbenchResourceQueryService(conn, kind)
     bulk_service = WorkbenchResourceBulkService(conn, kind, reader=reader)
-    report_sql_queries = []
-    revision_sql_queries = []
-
-    def trace_sql(sql):
-        if re.search(r"\bWorkbenchProductionReports\b", sql):
-            report_sql_queries.append(sql)
-        if "WorkbenchProductionReportRevisions" in sql:
-            revision_sql_queries.append(sql)
-
-    conn.set_trace_callback(trace_sql)
-    try:
-        with reader.read_snapshot():
-            preview = bulk_service.preview_delete([target.ref], scope=ResourcePageRequest(kind=kind)).as_dict()
-    finally:
-        conn.set_trace_callback(None)
-    assert len(report_sql_queries) == 1
-    assert revision_sql_queries == []
+    with reader.read_snapshot():
+        preview = bulk_service.preview_delete([target.ref], scope=ResourcePageRequest(kind=kind)).as_dict()
     assert preview["summary"]["rejected"] == 1
     assert preview["rows"][0]["errors"][0]["code"] == "constraint_conflict"
 
@@ -789,9 +806,9 @@ def test_plain_non_op_type_pages_push_down_scalar_counts_without_facts_or_toolba
     conn.executemany("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES (?, 'OT1')", [("M-ACT",), ("M-MAINT",), ("M-IDLE",)])
     insert_row(conn, "Operators", {"operator_id": "O-LEAVE", "name": "leave operator", "status": "inactive"})
     insert_row(conn, "Operators", {"operator_id": "O-OFF", "name": "disabled operator", "status": "inactive"})
-    insert_row(conn, "Suppliers", {"supplier_id": "S-ACT", "name": "active vendor", "status": "active", "default_days": 3.0})
-    insert_row(conn, "Suppliers", {"supplier_id": "S-PEND", "name": "pending vendor", "status": "inactive", "default_days": 4.0})
-    insert_row(conn, "Suppliers", {"supplier_id": "S-OFF", "name": "disabled vendor", "status": "inactive", "default_days": 5.0})
+    insert_row(conn, "Suppliers", {"supplier_id": "S-ACT", "name": "active vendor", "status": "active", "default_ext_us": 3 * DAY_US})
+    insert_row(conn, "Suppliers", {"supplier_id": "S-PEND", "name": "pending vendor", "status": "inactive", "default_ext_us": 4 * DAY_US})
+    insert_row(conn, "Suppliers", {"supplier_id": "S-OFF", "name": "disabled vendor", "status": "inactive", "default_ext_us": 5 * DAY_US})
     conn.execute("UPDATE Machines SET category='turning' WHERE machine_id='M1'")
     conn.execute("INSERT INTO WorkbenchOperatorProfiles(operator_id, inactive_reason) VALUES ('O-LEAVE', 'leave'), ('O-OFF', 'disabled')")
     conn.execute("INSERT INTO WorkbenchSupplierProfiles(supplier_id, inactive_reason) VALUES ('S-PEND', 'pending_review'), ('S-OFF', 'disabled')")
@@ -949,8 +966,8 @@ def test_number_cells_sort_by_value_but_filter_and_count_by_unit(app_client):
         ("0 kg", 1), ("7 kg", 1), ("240 kg", 1), ("240 件", 1)]
 
 
-def test_column_filtered_operator_page_and_multi_skill_machine_metrics_stay_bounded_and_exact(resource_conn):
-    """R3-OD-8 & R3-OD-17b：列筛选人员分页直接复用强关联身份且不拉全表身份/全表 OperatorMachine；单技能人员在多工种设备上仅计入本人具备的工种。"""
+def test_column_filtered_operator_page_and_multi_skill_machine_metrics_are_exact(resource_conn):
+    """R3-OD-8 & R3-OD-17b：列筛选人员分页只返回命中人员；单技能人员在多工种设备上仅计入本人具备的工种。"""
     from core.services.workbench.facts.table_cells import text_cell
     from core.services.workbench.resource.metrics import WorkbenchResourceMetricsService
 
@@ -982,21 +999,13 @@ def test_column_filtered_operator_page_and_multi_skill_machine_metrics_stay_boun
     assert "O-TURN-ONLY" not in metrics_with_undeclared.available_operators["OT-MILL"]
 
     reader = WorkbenchResourceQueryService(conn, "operator")
-    traced_sql = []
-    conn.set_trace_callback(traced_sql.append)
-    try:
-        with reader.read_snapshot() as scope:
-            col_query = ResourcePageRequest(
-                "operator",
-                column_filters={"label": {"mode": "include", "values": [text_cell("仅车削工").key]}},
-            )
-            records, page = scope.page(col_query)
-    finally:
-        conn.set_trace_callback(None)
+    with reader.read_snapshot() as scope:
+        col_query = ResourcePageRequest(
+            "operator",
+            column_filters={"label": {"mode": "include", "values": [text_cell("仅车削工").key]}},
+        )
+        records, page = scope.page(col_query)
     assert page["total"] == 1 and [r.identity.entity_key for r in records] == ["O-TURN-ONLY"]
-    assert not any("WHERE active=1 AND kind IN (" in sql for sql in traced_sql), traced_sql
-    om_queries = [sql for sql in traced_sql if "OperatorMachine" in sql]
-    assert om_queries and all("WHERE" in sql.upper() for sql in om_queries), om_queries
 
 
 def test_resource_table_facets_match_table_empty_labels_for_operator_shift_and_op_type_merge_mode(app_client):

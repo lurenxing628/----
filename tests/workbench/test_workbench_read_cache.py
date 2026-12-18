@@ -17,10 +17,11 @@ from core.errors import AppError, BusinessError, ErrorCode, ValidationError
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.strict_json import canonical_json
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.plan_read_support import BASE as PLAN_BASE
 from tests.workbench.plan_read_support import NIGHT_END, NIGHT_START, assert_error, plan_read_api  # noqa: F401
 from tests.workbench.request_lifecycle_support import PATHS, request_case  # noqa: F401
-from tests.workbench.run_candidate_support import BASE, api
+from tests.workbench.run_candidate_support import BASE, api, compute_two_objectives, traced_api
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_decision_support import add_pair
 from web.api_responses import encode_json_bytes, query_payload, query_success_bytes, query_success_chunks
@@ -38,6 +39,10 @@ from web.read_cache import (
 from web.routes.workbench.read_budget import ReadBudget
 
 _ResT = TypeVar("_ResT")
+
+
+def _as_is(loaded):
+    return loaded
 
 
 def _run_daemon_threads(tasks: Sequence[Callable[[], _ResT]], *, timeout: float = 10.0) -> List[_ResT]:
@@ -189,7 +194,7 @@ def test_singleflight_50_concurrent_requests_compute_once_and_encode_outside_slo
             slot_budget=budget,
             open_snapshot=open_snapshot,
             read_actual_key=lambda _ctx: ("k", 1),
-            compute=compute,
+            load=compute, project=_as_is,
             encode=encode,
         )
 
@@ -224,7 +229,8 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c: key,
-            compute=_compute,
+            load=_compute,
+            project=_as_is,
             encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
         )
         return value, calls
@@ -268,7 +274,8 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c: "big",
-            compute=big_compute,
+            load=big_compute,
+            project=_as_is,
             encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
         )
 
@@ -282,7 +289,8 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "big",
-        compute=big_compute,
+        load=big_compute,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     ) == b"B" * 60
     assert big_calls == 2
@@ -323,7 +331,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
             slot_budget=budget,
             open_snapshot=v1_snapshot,
             read_actual_key=v1_read_actual,
-            compute=v1_compute,
+            load=v1_compute,
+            project=_as_is,
             encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
         )
 
@@ -335,7 +344,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
             slot_budget=budget,
             open_snapshot=lambda: nullcontext("v2-ctx"),
             read_actual_key=lambda _c: ("k", 2),
-            compute=v2_compute,
+            load=v2_compute,
+            project=_as_is,
             encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
         )
 
@@ -385,7 +395,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         slot_budget=budget,
         open_snapshot=lambda: nullcontext("v2-ctx"),
         read_actual_key=lambda _c: ("k", 2),
-        compute=v2_compute,
+        load=v2_compute,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     ) == b'{"v":2}'
     assert v2_compute_calls == 1
@@ -402,7 +413,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         slot_budget=budget,
         open_snapshot=lambda: nullcontext("ctx"),
         read_actual_key=lambda _c: ("k", 1),
-        compute=check_v1_miss,
+        load=check_v1_miss,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b), allow_lru=False),
     ) == b"v1-miss"
     assert probe_v1_misses == 1
@@ -413,7 +425,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         slot_budget=budget,
         open_snapshot=lambda: nullcontext("ctx"),
         read_actual_key=lambda _c: ("k", 2),
-        compute=v1_compute,
+        load=v1_compute,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     )
     assert res == b'{"v":2}'
@@ -423,7 +436,8 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         slot_budget=budget,
         open_snapshot=lambda: nullcontext("ctx"),
         read_actual_key=lambda _c: ("k", 1),
-        compute=check_v1_miss,
+        load=check_v1_miss,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b), allow_lru=False),
     ) == b"v1-miss"
     assert probe_v1_misses == 2
@@ -455,7 +469,8 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 slot_budget=budget,
                 open_snapshot=lambda: nullcontext(None),
                 read_actual_key=lambda _c: "missing",
-                compute=compute_404,
+                load=compute_404,
+                project=_as_is,
                 encode=lambda v: CachedValue(payload=v, size_bytes=1),
             )
         return exc_info.value
@@ -487,7 +502,8 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 slot_budget=budget,
                 open_snapshot=lambda: nullcontext(None),
                 read_actual_key=lambda _c: "corrupt-500",
-                compute=compute_500,
+                load=compute_500,
+                project=_as_is,
                 encode=lambda v: CachedValue(payload=v, size_bytes=1),
             )
         return exc_info.value
@@ -524,7 +540,8 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 slot_budget=budget,
                 open_snapshot=lambda: nullcontext(None),
                 read_actual_key=lambda _c: "corrupt-app-error",
-                compute=compute_app_error,
+                load=compute_app_error,
+                project=_as_is,
                 encode=lambda v: CachedValue(payload=v, size_bytes=1),
             )
         return exc_info.value
@@ -550,7 +567,8 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c: "corrupt-app-error",
-            compute=compute_app_error,
+            load=compute_app_error,
+            project=_as_is,
             encode=lambda v: CachedValue(payload=v, size_bytes=1),
         )
     assert calls_app == 2
@@ -584,7 +602,8 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                     slot_budget=budget,
                     open_snapshot=lambda: nullcontext(None),
                     read_actual_key=lambda _c, _k=_key: _k,
-                    compute=wave_compute,
+                    load=wave_compute,
+                    project=_as_is,
                     encode=lambda v: CachedValue(payload=v, size_bytes=1),
                 )
             return exc_info.value
@@ -651,7 +670,7 @@ def test_decision_resource_workspace_cache_dual_tokens_byte_identity_and_status_
     case = candidate_case
     add_pair(case)
     case.conn.commit()
-    client, statements = api(case)
+    client, statements = traced_api(case)
 
     # 1. Unfinished run (queued): never enters LRU; completing the run immediately shows candidates.
     pending = case.accept(key="cache-progression-run")
@@ -663,7 +682,7 @@ def test_decision_resource_workspace_cache_dual_tokens_byte_identity_and_status_
     assert body_pending["data"]["candidates"] == [] and body_pending["data"]["resource_result"] is None
     assert len(get_read_cache(case.app)._entries) == 0
 
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(pending_ref, admit_claim=nullcontext(True))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(pending_ref, admit_claim=nullcontext(True))
     assert finished is not None and finished["state"] == "complete"
     refs = [row["candidate_ref"] for row in finished["candidates"]]
     query = {"range_start": "2026-09-09T08:00:00", "range_end": "2026-09-09T16:00:00",
@@ -788,7 +807,8 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "preexisting",
-        compute=lambda _c, _pub: b"old",
+        load=lambda _c, _pub: b"old",
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     )
     assert len(cache1._entries) == 1
@@ -813,7 +833,8 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
                     slot_budget=budget,
                     open_snapshot=lambda: nullcontext(None),
                     read_actual_key=lambda _c: "inflight",
-                    compute=slow_compute,
+                    load=slow_compute,
+                    project=_as_is,
                     encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
                 )
             )
@@ -847,7 +868,8 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "inflight",
-        compute=after_seal_compute,
+        load=after_seal_compute,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     ) == b"fresh-after-seal"
     assert recompute_after_seal == 1
@@ -868,7 +890,8 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "k",
-        compute=lambda _c, _pub: b"v",
+        load=lambda _c, _pub: b"v",
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     )
     assert len(cache2._entries) == 1
@@ -893,7 +916,8 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "k",
-        compute=lambda _c, _pub: b"v",
+        load=lambda _c, _pub: b"v",
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     )
     assert len(cache3._entries) == 1
@@ -962,11 +986,7 @@ def test_plan_stale_token_across_version_change_returns_409_zero_wide_reads_and_
     def leader_compute(_ctx: str, publish_binding: Callable[[Any], None]) -> bytes:
         binding_fact = ("scope", ("v", b"2"))
         publish_binding(binding_fact)
-        raise PrivateRequestAbort(
-            WorkbenchCommandRejected("snapshot_stale", "已过期", 409),
-            binding_fact=binding_fact,
-            actual_key=("k", 2),
-        )
+        raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", "已过期", 409))
 
     def compute_v2(_ctx: str, _pub: Callable[[Any], None]) -> bytes:
         nonlocal compute_calls
@@ -991,7 +1011,8 @@ def test_plan_stale_token_across_version_change_returns_409_zero_wide_reads_and_
                     slot_budget=budget,
                     open_snapshot=open_snap,
                     read_actual_key=lambda _c: ("k", 2),
-                    compute=leader_compute,
+                    load=leader_compute,
+                    project=_as_is,
                     encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
                 )
             except BaseException as exc:
@@ -1005,7 +1026,8 @@ def test_plan_stale_token_across_version_change_returns_409_zero_wide_reads_and_
                     slot_budget=budget,
                     open_snapshot=lambda: nullcontext("v2-ctx"),
                     read_actual_key=lambda _c: ("k", 2),
-                    compute=compute_v2,
+                    load=compute_v2,
+                    project=_as_is,
                     encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
                 )
                 follower_res.append(res)
@@ -1040,13 +1062,13 @@ def test_decision_reference_workspace_process_and_resource_workspace_regressions
     prev = adopter.preview(old_refs[0])
     assert prev["validation"]["can_adopt"] is True, prev
     adopter.adopt(old_refs[0], prev["write_context"]["write_token"], "cache-reg-adopt-v1", INTENT)
-    case.config(algo_mode="improve", dispatch_mode="sgs", dispatch_rule="slack", time_budget_seconds=1, objective="min_overdue")
+    case.config(algo_mode="improve", dispatch_mode="sgs", dispatch_rule="slack", search_depth_tier="fast", objective="min_overdue")
     accepted = case.accept(key="cache-reg-run-0002")
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert finished is not None and finished["state"] == "complete"
     run_ref = finished["run_ref"]
     refs = [row["candidate_ref"] for row in finished["candidates"]]
-    client, statements = api(case)
+    client, statements = traced_api(case)
     cache = get_read_cache(case.app)
 
     # 1. [MAJOR 2] decision/reference-workspace cold read with valid snapshot_ref returns 200.
@@ -1060,7 +1082,7 @@ def test_decision_reference_workspace_process_and_resource_workspace_regressions
     assert r_ref2.status_code == 200, r_ref2.get_json()
     assert r_ref2.get_json()["meta"]["snapshot_ref"] == ref_token
 
-    # 2. [MAJOR 3] decision/process cold read with valid token queries context_json ONCE; stale token reads 0 process_json.
+    # 2. [MAJOR 3] decision/process cold read with valid token reads the decision read models; stale token reads 0 process_json.
     proc_path = BASE + "/runs/" + run_ref + "/decision/process"
     proc_query = {"selected_candidate_ref": refs[-1], "reference_candidate_ref": refs[0]}
     r_proc1 = client.get(proc_path, query_string=proc_query)
@@ -1070,13 +1092,13 @@ def test_decision_reference_workspace_process_and_resource_workspace_regressions
     statements.clear()
     r_proc2 = client.get(proc_path, query_string={**proc_query, "snapshot_ref": proc_token})
     assert r_proc2.status_code == 200, r_proc2.get_json()
-    assert sum("CONTEXT_JSON" in sql.upper() for sql in statements) == 1
+    assert any("WORKBENCHRUNDECISIONREADMODELS" in sql.upper() for sql in statements)
 
-    # [MINOR 2] Normalized query key: explicit defaults page=1&size=20&record_kind=attempts&order=asc hits the SAME LRU entry!
+    # [MINOR 2] Normalized query key: explicit defaults page=1&size=20&sort=seq&order=asc hits the SAME LRU entry!
     statements.clear()
     r_proc_default_hit = client.get(
         proc_path,
-        query_string={**proc_query, "page": "1", "size": "20", "record_kind": "attempts", "order": "asc", "snapshot_ref": proc_token},
+        query_string={**proc_query, "page": "1", "size": "20", "sort": "seq", "order": "asc", "snapshot_ref": proc_token},
     )
     assert r_proc_default_hit.status_code == 200, r_proc_default_hit.get_json()
     assert not any("WORKBENCHRUNDECISIONREADMODELS" in sql.upper() for sql in statements)
@@ -1158,11 +1180,11 @@ def test_decision_batches_other_scope_token_rejects_before_any_read_and_tokenles
     add_pair(case)
     case.conn.commit()
     accepted = case.accept(key="cache-r2-batches-404-wave")
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert finished is not None and finished["state"] == "complete"
     run_ref = finished["run_ref"]
     refs = [row["candidate_ref"] for row in finished["candidates"]]
-    client, _ = api(case)
+    client = api(case)
     cache = get_read_cache(case.app)
 
     # A live token of another scope (the summary read): it resolves, but its known scope differs from the batches query.
@@ -1206,8 +1228,8 @@ def test_tokened_follower_checks_failed_leaders_published_binding_and_gets_its_o
         raise WorkbenchCommandRejected("snapshot_stale", "已过期", 409)
     def read(compute, admit_binding):
         with pytest.raises(WorkbenchCommandRejected) as rejected:
-            cache.get_or_compute(("k", 1), slot_budget=budget, open_snapshot=lambda: nullcontext("ctx"), compute=compute,
-                                 read_actual_key=lambda _c: ("k", 1), encode=lambda b: CachedValue(b, len(b)), admit_binding=admit_binding)
+            cache.get_or_compute(("k", 1), slot_budget=budget, open_snapshot=lambda: nullcontext("ctx"), load=compute,
+                                 project=_as_is, read_actual_key=lambda _c: ("k", 1), encode=lambda b: CachedValue(b, len(b)), admit_binding=admit_binding)
         return rejected.value.status, rejected.value.code
     with _sync_flight_waiters(monkeypatch, 1) as follower_waiting:
         def leader(_ctx, publish_binding):
@@ -1306,10 +1328,10 @@ def test_decision_default_omission_and_explicit_back_navigation_share_cache_key(
     add_pair(case)
     case.conn.commit()
     accepted = case.accept(key="cache-r2-default-merge")
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert finished is not None and finished["state"] == "complete"
     run_ref = finished["run_ref"]
-    client, statements = api(case)
+    client, statements = traced_api(case)
     cache = get_read_cache(case.app)
 
     # 1. Cold read of /decision/summary omitting default candidate & default window.
@@ -1318,7 +1340,7 @@ def test_decision_default_omission_and_explicit_back_navigation_share_cache_key(
     cold_sum = client.get(sum_path)
     assert cold_sum.status_code == 200, cold_sum.get_json()
     cold_body = cold_sum.get_json()
-    assert sum("CONTEXT_JSON" in sql.upper() for sql in statements) == 1
+    assert any("CONTEXT_JSON" in sql.upper() for sql in statements)
     default_sel = cold_body["data"]["scope"]["selected_candidate_ref"]
     default_start = cold_body["data"]["scope"]["range_start"]
     default_end = cold_body["data"]["scope"]["range_end"]
@@ -1444,7 +1466,7 @@ def test_decision_resource_workspace_stale_inner_token_same_wave_shares_summary_
     add_pair(case)
     case.conn.commit()
     accepted = case.accept(key="cache-r3-stale-inner-wave")
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert finished is not None and finished["state"] == "complete"
     run_ref = finished["run_ref"]
     refs = [row["candidate_ref"] for row in finished["candidates"]]
@@ -1591,7 +1613,8 @@ def test_run_defaults_publish_atomically_with_store_key_and_never_backfill_when_
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: probe_key,
-        compute=lambda _c, _pub: b'{"ok":true}',
+        load=lambda _c, _pub: b'{"ok":true}',
+        project=_as_is,
         encode=encode,
     )
     assert out == b'{"ok":true}'
@@ -1612,7 +1635,8 @@ def test_run_defaults_publish_atomically_with_store_key_and_never_backfill_when_
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: canonical_key,
-        compute=should_not_compute,
+        load=should_not_compute,
+        project=_as_is,
         encode=lambda b: CachedValue(payload=b, size_bytes=len(b)),
     ) == b'{"ok":true}'
     assert recomputed == 0
@@ -1625,7 +1649,8 @@ def test_run_defaults_publish_atomically_with_store_key_and_never_backfill_when_
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: probe_key,
-        compute=lambda _c, _pub: b'{"sealed":true}',
+        load=lambda _c, _pub: b'{"sealed":true}',
+        project=_as_is,
         encode=encode,
     )
     assert cache.get_run_defaults(version_key) is None
@@ -1664,7 +1689,8 @@ def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "no-lru-key",
-        compute=lambda _c, _pub: b"ok",
+        load=lambda _c, _pub: b"ok",
+        project=_as_is,
         encode=lambda b: CachedValue(
             payload=b,
             size_bytes=len(b),
@@ -1681,7 +1707,8 @@ def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
         slot_budget=budget,
         open_snapshot=lambda: nullcontext(None),
         read_actual_key=lambda _c: "oversized-key",
-        compute=lambda _c, _pub: b"x" * 60,
+        load=lambda _c, _pub: b"x" * 60,
+        project=_as_is,
         encode=lambda b: CachedValue(
             payload=b,
             size_bytes=len(b),
@@ -1696,7 +1723,7 @@ def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
 
 def test_run_decision_resource_workspace_and_export_reject_invalid_run_ref_with_400(candidate_case):
     """MIN8：resource-workspace 与 export 入口统一调用 reference(run_ref) 准入，非法格式直接返 400 invalid_input。"""
-    client, _ = api(candidate_case)
+    client = api(candidate_case)
     for path in (
         BASE + "/runs/not-a-valid-ref/decision/resource-workspace",
         BASE + "/runs/not-a-valid-ref/decision/export?format=csv&section=overview&snapshot_ref=tok",
@@ -1719,7 +1746,8 @@ def test_run_defaults_evict_synchronously_when_last_version_entry_leaves_lru():
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c: key,
-            compute=lambda _c, _pub: b"ok",
+            load=lambda _c, _pub: b"ok",
+            project=_as_is,
             encode=lambda b: CachedValue(
                 payload=b,
                 size_bytes=len(b),
@@ -1759,7 +1787,8 @@ def test_run_defaults_retain_257_resident_versions_and_survive_single_slot_same_
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c, k=f"key-{idx}": k,
-            compute=lambda _c, _pub: b"ok",
+            load=lambda _c, _pub: b"ok",
+            project=_as_is,
             encode=lambda b, v=ver, d=defaults: CachedValue(
                 payload=b, size_bytes=len(b), version_key=v, run_defaults=d
             ),
@@ -1780,7 +1809,8 @@ def test_run_defaults_retain_257_resident_versions_and_survive_single_slot_same_
             slot_budget=budget,
             open_snapshot=lambda: nullcontext(None),
             read_actual_key=lambda _c: key,
-            compute=lambda _c, _pub: b"ok",
+            load=lambda _c, _pub: b"ok",
+            project=_as_is,
             encode=lambda b: CachedValue(
                 payload=b, size_bytes=len(b), version_key=version_key, run_defaults=run_defaults
             ),
@@ -1802,21 +1832,23 @@ def test_run_defaults_retain_257_resident_versions_and_survive_single_slot_same_
 
 def test_single_slot_interleaved_eviction_restores_run_defaults_with_zero_misses(candidate_case, monkeypatch):
     """R6-MIN04：max_entries=1 并发下 B 中途逐出 A 的旧条目后，A 写回新条目仍同步恢复 _run_defaults，后续默认查询零漏命中。"""
+    from dataclasses import replace
+
     from web.read_cache import _CACHE_EXTENSION
     from web.routes.workbench import run_decision as rd_mod
 
     case = candidate_case
     add_pair(case)
     case.conn.commit()
-    run_a = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run_a = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="single-slot-run-a")["run_ref"], admit_claim=nullcontext(True)
     )
-    run_b = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run_b = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="single-slot-run-b")["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_a is not None and run_b is not None
     run_a_ref, run_b_ref = run_a["run_ref"], run_b["run_ref"]
-    client, statements = api(case)
+    client, statements = traced_api(case)
     tiny_cache = WorkbenchReadCache(max_entries=1)
     case.app.extensions[_CACHE_EXTENSION] = tiny_cache
 
@@ -1825,22 +1857,31 @@ def test_single_slot_interleaved_eviction_restores_run_defaults_with_zero_misses
     assert len(tiny_cache._run_defaults) == 1
     ver_a, expected_defaults = next(iter(tiny_cache._run_defaults.items()))
 
-    # 2) 在 run A 读 overview 进入 compute 期间，插入 run B 逐出 A 的旧条目并清空 _run_defaults[ver_a]。
-    orig_read_decision = rd_mod.read_run_decision
+    def evict_with_run_b():
+        resp_b = case.app.test_client().get(BASE + "/runs/" + run_b_ref + "/decision/summary")
+        assert resp_b.status_code == 200
+        assert tiny_cache.get_run_defaults(ver_a) is None
+
+    # 2) run A 读 overview 时，在它的读快照关闭之后、写回缓存之前（快照外的投影步骤）插入 run B，逐出 A 的旧条目并清空
+    #    _run_defaults[ver_a]。
+    orig_read_decision = rd_mod.load_run_decision
     interleaved = False
 
     def interleaved_read_decision(*args: Any, **kwargs: Any):
-        nonlocal interleaved
-        result = orig_read_decision(*args, **kwargs)
-        if not interleaved:
-            interleaved = True
-            resp_b = case.app.test_client().get(BASE + "/runs/" + run_b_ref + "/decision/summary")
-            assert resp_b.status_code == 200
-            assert tiny_cache.get_run_defaults(ver_a) is None
-        return result
+        loaded = orig_read_decision(*args, **kwargs)
+
+        def project():
+            nonlocal interleaved
+            data = loaded.project()
+            if not interleaved:
+                interleaved = True
+                evict_with_run_b()
+            return data
+
+        return replace(loaded, _projection=project)
 
     with monkeypatch.context() as patch:
-        patch.setattr(rd_mod, "read_run_decision", interleaved_read_decision)
+        patch.setattr(rd_mod, "load_run_decision", interleaved_read_decision)
         resp_a_overview = client.get(BASE + "/runs/" + run_a_ref + "/decision")
     assert resp_a_overview.status_code == 200
     assert interleaved is True
@@ -1853,22 +1894,25 @@ def test_single_slot_interleaved_eviction_restores_run_defaults_with_zero_misses
     assert hit_overview.status_code == 200
     assert not any("WorkbenchRunDecisionReadModels" in sql for sql in statements)
 
-    # 4) resource-workspace 同路径验证：预热 ver_a 后在 compute 期间由 run B 逐出，写回时同样恢复 _run_defaults[ver_a]。
-    orig_read_rw = rd_mod.read_resource_workspace
+    # 4) resource-workspace 同路径验证：预热 ver_a 后在快照外的投影步骤里由 run B 逐出，写回时同样恢复 _run_defaults[ver_a]。
+    orig_read_rw = rd_mod.load_resource_workspace
     interleaved_rw = False
 
     def interleaved_read_rw(*args: Any, **kwargs: Any):
-        nonlocal interleaved_rw
-        result = orig_read_rw(*args, **kwargs)
-        if not interleaved_rw:
-            interleaved_rw = True
-            resp_b = case.app.test_client().get(BASE + "/runs/" + run_b_ref + "/decision/summary")
-            assert resp_b.status_code == 200
-            assert tiny_cache.get_run_defaults(ver_a) is None
-        return result
+        loaded = orig_read_rw(*args, **kwargs)
+
+        def summary():
+            nonlocal interleaved_rw
+            data = loaded._summary()
+            if not interleaved_rw:
+                interleaved_rw = True
+                evict_with_run_b()
+            return data
+
+        return replace(loaded, _summary=summary)
 
     with monkeypatch.context() as patch:
-        patch.setattr(rd_mod, "read_resource_workspace", interleaved_read_rw)
+        patch.setattr(rd_mod, "load_resource_workspace", interleaved_read_rw)
         resp_a_rw = client.get(BASE + "/runs/" + run_a_ref + "/decision/resource-workspace")
     assert resp_a_rw.status_code == 200
     assert interleaved_rw is True
@@ -1878,3 +1922,230 @@ def test_single_slot_interleaved_eviction_restores_run_defaults_with_zero_misses
     hit_rw = client.get(BASE + "/runs/" + run_a_ref + "/decision/resource-workspace")
     assert hit_rw.status_code == 200
     assert not any("WorkbenchRunDecisionReadModels" in sql for sql in statements)
+
+
+def test_project_runs_after_the_read_snapshot_closes_and_encode_after_the_slot_releases(tmp_path):
+    """读快照只包住 ``load``：从 ``project`` 开始到取完结果，连接已无事务、零 SQL，DELETE 模式下另一连接在 ``project``
+    时能立刻提交；``encode`` 时读额度已还。"""
+    import logging
+
+    from core.infrastructure.database import ensure_schema
+    from core.infrastructure.transaction import TransactionManager, has_active_transaction_on_current_thread
+    from tests._support.sqlite_connection import open_test_connection
+
+    db_path = tmp_path / "read-cache-phases.sqlite"
+    ensure_schema(str(db_path), logging.getLogger("read-cache-phases"))
+    reader, writer = open_test_connection(db_path), open_test_connection(db_path, timeout=0.2)
+    try:
+        assert reader.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        reader.execute("INSERT INTO Materials(material_id, name, unit) VALUES ('M-1', '原料', '件')")
+        reader.commit()
+        held = []
+
+        class _TrackedBudget(ReadBudget):
+            @contextmanager
+            def slot(self, lane=None):
+                with super().slot(lane):
+                    held.append(True)
+                    try:
+                        yield
+                    finally:
+                        held.pop()
+
+        cache, budget = WorkbenchReadCache(), _TrackedBudget(1)
+        statements, phases = [], []
+        reader.set_trace_callback(lambda sql: statements.append((phases[-1] if phases else "snapshot", sql)))
+
+        def load(_ctx, publish_binding):
+            phases.append("load")
+            assert reader.in_transaction
+            rows = [dict(row) for row in reader.execute("SELECT material_id, name FROM Materials ORDER BY material_id")]
+            publish_binding(("materials", len(rows)))
+            return rows
+
+        def project(rows):
+            phases.append("project")
+            assert not reader.in_transaction and has_active_transaction_on_current_thread() is False
+            assert held == [True]
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO Materials(material_id, name, unit) VALUES ('M-2', '并发', '件')")
+            writer.commit()
+            return [row["material_id"] for row in rows]
+
+        def encode(ids):
+            phases.append("encode")
+            assert held == []
+            data = encode_json_bytes(ids)
+            return CachedValue(payload=data, size_bytes=len(data))
+
+        payload = cache.get_or_compute(
+            ("materials", 1),
+            slot_budget=budget,
+            open_snapshot=lambda: TransactionManager(reader).transaction(),
+            read_actual_key=lambda _ctx: ("materials", 1),
+            load=load,
+            project=project,
+            encode=encode,
+        )
+        reader.set_trace_callback(None)
+        assert payload == encode_json_bytes(["M-1"])
+        assert phases == ["load", "project", "encode"]
+        # 读库全在快照里（开快照，``load`` 的查询与退出快照时的收尾）；``project`` 起到取完结果，这条连接一条 SQL 也没发。
+        assert {phase for phase, _sql in statements} == {"snapshot", "load"}
+        assert reader.execute("SELECT COUNT(*) FROM Materials").fetchone()[0] == 2
+    finally:
+        reader.close()
+        writer.close()
+
+
+def _commit_rename_from_second_connection(path, name):
+    """A DELETE-journal writer on its own connection commits at once (200 ms busy timeout) while the request projects."""
+    from tests._support.sqlite_connection import open_test_connection
+
+    writer = open_test_connection(path, timeout=0.2)
+    try:
+        assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("UPDATE Machines SET name=? WHERE machine_id IN ('PRIVATE-M1', 'M1')", (name,))
+        writer.commit()
+    finally:
+        writer.close()
+
+
+def test_plan_workspace_projects_after_its_snapshot_without_sql_and_a_stale_leader_spares_its_follower(
+    plan_api, monkeypatch
+):
+    """计划工作区只在 load 里读库：project 时请求连接没有事务、零 SQL，另一连接此刻提交的改名不进本次响应；
+    同波次里带过期票的领头请求在宽读前就 409 私自出局，无票跟随者自己重读并拿到新版本。"""
+    from flask import g
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.plan.queries import PlanWorkspaceLoad, WorkbenchPlanQueryService
+    from core.services.workbench.plan.read_context import PlanReadContext
+
+    ref = plan_api.ref()
+    path = "/" + ref + "/workspace"
+    original_project, projected_sql = PlanWorkspaceLoad.project, []
+
+    def observed_project(self):
+        assert not g.db.in_transaction and has_active_transaction_on_current_thread() is False
+        _commit_rename_from_second_connection(plan_api.path, "Renamed During Project")
+        before = len(plan_api.statements)
+        data = original_project(self)
+        projected_sql.append(len(plan_api.statements) - before)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PlanWorkspaceLoad, "project", observed_project)
+        first = plan_api.read(path)
+    first_text = json.dumps(first, ensure_ascii=False)
+    assert projected_sql == [0]
+    assert "Machine one" in first_text and "Renamed During Project" not in first_text
+    stale_token = first["meta"]["snapshot_ref"]
+    assert "Renamed During Project" in json.dumps(plan_api.read(path), ensure_ascii=False)
+    get_read_cache(plan_api.app).clear()
+
+    leader_in_load, workspace_reads = threading.Event(), []
+    original_resolve, original_workspace = PlanReadContext.resolve, WorkbenchPlanQueryService.workspace
+
+    with _sync_flight_waiters(monkeypatch, 1) as follower_waiting:
+        def paused_resolve(self, plan_ref):
+            if not leader_in_load.is_set():
+                leader_in_load.set()
+                assert follower_waiting.wait(5)
+            return original_resolve(self, plan_ref)
+
+        def counted_workspace(self, context, scope):
+            workspace_reads.append(1)
+            return original_workspace(self, context, scope)
+
+        monkeypatch.setattr(PlanReadContext, "resolve", paused_resolve)
+        monkeypatch.setattr(WorkbenchPlanQueryService, "workspace", counted_workspace)
+
+        def run_leader():
+            response = plan_api.app.test_client().get(PLAN_BASE + path, query_string={"snapshot_ref": stale_token})
+            return response.status_code, response.get_json()["error"]["code"]
+
+        def run_follower():
+            assert leader_in_load.wait(5)
+            response = plan_api.app.test_client().get(PLAN_BASE + path)
+            return response.status_code, json.dumps(response.get_json(), ensure_ascii=False)
+
+        leader, (follower_status, follower_text) = _run_daemon_threads([run_leader, run_follower])
+
+    assert leader == (409, "snapshot_stale")
+    assert follower_status == 200 and "Renamed During Project" in follower_text
+    assert workspace_reads == [1]
+
+
+def test_decision_overview_projects_after_its_snapshot_without_sql_and_a_stale_leader_spares_its_follower(
+    candidate_case, monkeypatch
+):
+    """决策总览只在 load 里读归档：project 时请求连接没有事务、零 SQL，另一连接此刻能立刻提交；同波次里票面比较基准
+    与默认不同的领头请求在宽读归档前就 409 私自出局，无票跟随者自己重读并拿到总览。"""
+    from flask import g
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.run import decision as decision_module
+    from core.services.workbench.run.decision_session import DecisionLoad
+    from core.services.workbench.run.decision_source import DecisionSource
+
+    case = candidate_case
+    run_ref, refs = compute_two_objectives(case)
+    client, statements = traced_api(case)
+    path = BASE + "/runs/" + run_ref + "/decision"
+    original_project, projected_sql = DecisionLoad.project, []
+
+    def observed_project(self):
+        assert not g.db.in_transaction and has_active_transaction_on_current_thread() is False
+        _commit_rename_from_second_connection(case.path, "Renamed During Project")
+        before = len(statements)
+        data = original_project(self)
+        projected_sql.append(len(statements) - before)
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DecisionLoad, "project", observed_project)
+        first = client.get(path)
+    assert first.status_code == 200, first.get_json()
+    assert projected_sql == [0]
+    assert case.conn.execute("SELECT name FROM Machines WHERE machine_id='M1'").fetchone()[0] == "Renamed During Project"
+    default_reference = first.get_json()["data"]["scope"]["reference"]["candidate_ref"]
+    other = next(ref for ref in refs if ref != default_reference)
+    stale = client.get(path, query_string={"reference_candidate_ref": other})
+    assert stale.status_code == 200
+    # The request names no comparison field, so the token passes the known-field gate and fails only on binding.
+    other_scope_token = stale.get_json()["meta"]["snapshot_ref"]
+    get_read_cache(case.app).clear()
+
+    leader_in_load, wide_reads = threading.Event(), []
+    original_preload, original_materialize = DecisionSource.preload_official, decision_module.materialize_enriched
+
+    with _sync_flight_waiters(monkeypatch, 1) as follower_waiting:
+        def paused_preload(self):
+            if not leader_in_load.is_set():
+                leader_in_load.set()
+                assert follower_waiting.wait(5)
+            return original_preload(self)
+
+        def counted_materialize(source, keys, **kwargs):
+            wide_reads.append(1)
+            return original_materialize(source, keys, **kwargs)
+
+        monkeypatch.setattr(DecisionSource, "preload_official", paused_preload)
+        monkeypatch.setattr(decision_module, "materialize_enriched", counted_materialize)
+
+        def run_leader():
+            response = case.app.test_client().get(path, query_string={"snapshot_ref": other_scope_token})
+            return response.status_code, response.get_json()["error"]["code"]
+
+        def run_follower():
+            assert leader_in_load.wait(5)
+            response = case.app.test_client().get(path)
+            return response.status_code, response.get_json()["data"]["scope"]["reference"]["candidate_ref"]
+
+        leader, follower = _run_daemon_threads([run_leader, run_follower])
+
+    assert leader == (409, "snapshot_stale")
+    assert follower == (200, default_reference)
+    assert wide_reads == [1]

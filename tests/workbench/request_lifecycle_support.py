@@ -33,7 +33,7 @@ class LifecycleCase:
         self.app = Flask("cf-request-lifecycle")
         self.app.config.update(DATABASE_PATH=self.path, TESTING=True)
         self.gate = install_workbench_request_lifecycle(self.app)
-        self.opened, self.closed, self.statements = [], [], []
+        self.opened, self.closed = [], []
         self.entered, self.release = threading.Event(), threading.Event()
         self.close_entered, self.close_release = threading.Event(), threading.Event()
         self.close_release.set()
@@ -46,7 +46,6 @@ class LifecycleCase:
         def open_db():
             conn = open_test_connection(self.path, timeout=10, factory=self.connection_factory)
             track_workbench_request_connection(conn)
-            conn.set_trace_callback(self.statements.append)
             g.db = conn
             self.opened.append(request.path)
 

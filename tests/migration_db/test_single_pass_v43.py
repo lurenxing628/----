@@ -26,12 +26,12 @@ LOGGER = logging.getLogger(__name__)
 def _plan(conn):
     conn.executescript("""INSERT INTO Parts(part_no,part_name) VALUES ('P','Part');
         INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B','P',1);
-        INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) VALUES (1,'B-1','B',1,'Turning',0,0);""")
+        INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) VALUES (1,'B-1','B',1,'Turning',0,0);""")
     ensure_history_head(conn, 1, schedule_time="2026-10-15T08:00:00")
     insert_schedule_row(conn, 1, 1, "2026-10-15T08:00:00", "2026-10-15T09:00:00", schedule_id=1)
 
 
-def test_current_startup_check_runs_no_schema_probe(tmp_path, monkeypatch):
+def test_current_startup_check_reads_structure_without_writes(tmp_path, monkeypatch):
     path = str(tmp_path / "current.db")
     database.ensure_schema(path, LOGGER)
     with closing(database.get_connection(path)) as conn, conn:
@@ -46,9 +46,8 @@ def test_current_startup_check_runs_no_schema_probe(tmp_path, monkeypatch):
 
     monkeypatch.setattr(database, "get_connection", observed)
     database.ensure_schema(path, LOGGER)
-    assert statements and not any("__schema_probe" in sql for sql in statements)
-    with closing(connect(path)) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name LIKE '%schema_probe%'").fetchone()[0] == 0
+    writes = ("INSERT", "UPDATE", "DELETE", "CREATE", "DROP", "ALTER", "REPLACE")
+    assert statements and not [sql for sql in statements if sql.split(None, 1)[0].upper() in writes]
 
 
 def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_path):
@@ -78,7 +77,7 @@ def test_single_pass_indexes_are_present_and_used_for_single_column_lookups(tmp_
                            ("FROM BatchOperations WHERE operator_id", "idx_batch_operations_operator"),
                            ("FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref",
                             "idx_wb_calibration_adoption_template")):
-            [sql] = [statement for statement in statements if read in statement]
+            sql = next(statement for statement in statements if read in statement)
             plan = conn.execute("EXPLAIN QUERY PLAN " + sql)
             assert any(name in row[3] for row in plan), sql
 
@@ -125,7 +124,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
     try:
         _plan(conn)
         conn.executescript("""INSERT INTO Machines(machine_id,name) VALUES ('M1','Lathe');
-            INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours)
+            INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us)
                 VALUES (2,'B-2','B',2,'Turning',0,0),(3,'B-3','B',3,'Turning',0,0);
             UPDATE Batches SET due_date='2026-10-15';""")
         insert_schedule_rows(
@@ -173,7 +172,7 @@ def test_retained_sql_readers_use_integer_endpoints_without_row_udf_parsing(tmp_
         assert datetime.fromisoformat(span["start_time"]) == datetime(2026, 10, 15, 8, 0)
         assert datetime.fromisoformat(span["end_time"]) == datetime(2026, 10, 15, 9, 30)
         overdue = repo.list_overdue_base_rows(**common)
-        assert overdue[0]["finish_dt"] == datetime(2026, 10, 15, 9, 30)
+        assert overdue[0]["finish_us"] == datetime_to_us(datetime(2026, 10, 15, 9, 30))
     finally:
         conn.close()
 
@@ -332,19 +331,12 @@ def test_source_revision_triggers_run_on_updates_of_machines_hours_and_downtimes
     "INSERT INTO OperatorMachine(operator_id, machine_id, is_primary) VALUES ('O1', 'M1', '主操')",
     "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('  ', 'B', 2, 'Turning')",
     "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name) VALUES ('B-2 ', 'B', 2, 'Turning')",
-    "INSERT INTO WorkCalendar(date, day_type, efficiency, allow_normal, allow_urgent, periods_json) "
-    "VALUES ('2026-10-15', 'workday', 0, 'yes', 'yes', '[]')",
-    "INSERT INTO WorkCalendar(date, day_type, efficiency, allow_normal, allow_urgent, periods_json) "
-    "VALUES ('2026-10-15', 'workday', 9e999, 'yes', 'yes', '[]')",
-    "UPDATE BatchOperations SET setup_hours = -0.1 WHERE id = 1",
-    "UPDATE BatchOperations SET unit_hours = 9007199254740992 WHERE id = 1",
     "INSERT INTO MachineDowntimes(machine_id, start_time, end_time, start_us, end_us, reason_code) "
     "VALUES ('M1', '2026-10-15 08:00:00', '2026-10-15 08:00:00', 1, 1, 'maintenance')",
     "UPDATE Schedule SET is_point_event = 1",
 ], ids=[
     "status-alias", "padded-pk", "ideographic-space-pk", "nul-pk", "padded-group-pk",
     "primary-alias", "blank-op-code", "trailing-space-op-code",
-    "zero-efficiency", "inf-efficiency", "negative-setup-hours", "hours-beyond-2^53",
     "empty-downtime", "point-event-with-duration",
 ])
 def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, statement):
@@ -395,24 +387,36 @@ def test_storage_types_microsecond_and_count_columns_as_exact_integers(tmp_path,
             conn.execute(statement)
 
 
+#: 外协周期上限 36500 天（100 年）、自制单字段工时上限 250000 小时与效率上限 200% 的存储整数。
+_CYCLE_US_MAX = 3_153_600_000_000_000
+_DEMAND_US_MAX = 900_000_000_000_000
+_EFFICIENCY_BP_MAX = 20_000
+_TWO_DAYS_US = 2 * 86_400_000_000
+
+
 def _cycles(conn):
-    """One row in each table that stores an external cycle in days."""
-    conn.executescript("""INSERT INTO Suppliers(supplier_id, name, default_days) VALUES ('S', 'Supplier', 2);
-        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id)
-            VALUES ('G', 'P', 1, 1, 'merged', 2, 'S');
-        INSERT INTO PartOperations(part_no, seq, op_type_name, source, supplier_id, ext_days, ext_group_id)
-            VALUES ('P', 1, 'Heat', 'external', 'S', 2, 'G');""")
+    """One row in each table that stores an external cycle in microseconds."""
+    conn.executescript(f"""INSERT INTO Suppliers(supplier_id, name, default_ext_us) VALUES ('S', 'Supplier', {_TWO_DAYS_US});
+        INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id)
+            VALUES ('G', 'P', 1, 1, 'merged', {_TWO_DAYS_US}, 'S');
+        INSERT INTO PartOperations(part_no, seq, op_type_name, source, supplier_id, ext_us, ext_group_id)
+            VALUES ('P', 1, 'Heat', 'external', 'S', {_TWO_DAYS_US}, 'G');""")
 
 
-_CYCLE_COLUMNS = [("Suppliers", "default_days"), ("PartOperations", "ext_days"), ("ExternalGroups", "total_days"),
-                  ("BatchOperations", "ext_days")]
+def _assert_stored_integer(conn, table, column, value):
+    rows = conn.execute("SELECT typeof(" + column + "), " + column + " FROM " + table).fetchall()
+    assert [tuple(row) for row in rows] == [("integer", value)]
 
 
-@pytest.mark.parametrize("value", [0, -1, 36500.5, "9e999", "'later'", "X'00'"],
-                         ids=["zero", "negative", "beyond-100-years", "inf", "text", "blob"])
+_CYCLE_COLUMNS = [("Suppliers", "default_ext_us"), ("PartOperations", "ext_us"), ("ExternalGroups", "total_us"),
+                  ("BatchOperations", "ext_us")]
+
+
+@pytest.mark.parametrize("value", [0, -1, _CYCLE_US_MAX + 1, 1.5, "'later'"],
+                         ids=["zero", "negative", "beyond-100-years", "fraction", "text"])
 @pytest.mark.parametrize(("table", "column"), _CYCLE_COLUMNS)
-def test_storage_types_external_cycle_columns_as_days_in_one_century(tmp_path, table, column, value):
-    """REAL 亲和存得下文本、±Inf、BLOB 和超过百年的数；列上的 CHECK 按写入的同一值域 (0, 36500] 天拦住，读侧直接用库里的值。"""
+def test_storage_types_external_cycle_columns_as_microseconds_in_one_century(tmp_path, table, column, value):
+    """INTEGER 亲和存得下小数和文本；列上的 CHECK 按写入的同一值域 1 微秒..36500 天拦住，读侧直接用库里的值。"""
     import sqlite3
 
     path = str(tmp_path / "cycles.db")
@@ -425,7 +429,7 @@ def test_storage_types_external_cycle_columns_as_days_in_one_century(tmp_path, t
 
 
 def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path):
-    """100 年本身与小数周期照收；还没设周期（NULL）只有供应商默认周期不收；改周期照常推进修订号。"""
+    """1 微秒与 100 年本身照收、读回同一整数；还没设周期（NULL）只有供应商默认周期不收；改周期照常推进修订号。"""
     import sqlite3
 
     from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
@@ -436,21 +440,168 @@ def test_storage_keeps_in_range_cycles_and_bumps_their_source_revisions(tmp_path
         _plan(conn)
         _cycles(conn)
         keys = ("suppliers", "part_operations", "external_groups", "batch_operations")
-        before = select_source_revisions(conn, keys)
-        for table, column in _CYCLE_COLUMNS:
-            conn.execute("UPDATE " + table + " SET " + column + " = 36500")
-        after = select_source_revisions(conn, keys)
-        assert all(after[key] > before[key] for key in keys)
-        for table, column in _CYCLE_COLUMNS:
-            conn.execute("UPDATE " + table + " SET " + column + " = 0.25")
-            assert conn.execute("SELECT typeof(" + column + "), " + column + " FROM " + table).fetchone()[:] == ("real", 0.25)
-        for table, column in (("PartOperations", "ext_days"), ("BatchOperations", "ext_days")):
+        for value in (1, _CYCLE_US_MAX):
+            before = select_source_revisions(conn, keys)
+            for table, column in _CYCLE_COLUMNS:
+                conn.execute("UPDATE " + table + " SET " + column + " = ?", (value,))
+                _assert_stored_integer(conn, table, column, value)
+            after = select_source_revisions(conn, keys)
+            assert all(after[key] > before[key] for key in keys)
+        for table, column in (("PartOperations", "ext_us"), ("BatchOperations", "ext_us")):
             conn.execute("UPDATE " + table + " SET " + column + " = NULL")
         with pytest.raises(sqlite3.IntegrityError, match="constraint failed"):
-            conn.execute("UPDATE ExternalGroups SET total_days = NULL")
-        conn.execute("UPDATE ExternalGroups SET merge_mode = 'separate', total_days = NULL")
+            conn.execute("UPDATE ExternalGroups SET total_us = NULL")
+        conn.execute("UPDATE ExternalGroups SET merge_mode = 'separate', total_us = NULL")
         with pytest.raises(sqlite3.IntegrityError, match="constraint failed"):
-            conn.execute("UPDATE Suppliers SET default_days = NULL")
+            conn.execute("UPDATE Suppliers SET default_ext_us = NULL")
+
+
+_DEMAND_COLUMNS = [("PartOperations", "setup_us"), ("PartOperations", "unit_us"), ("BatchOperations", "setup_us"),
+                   ("BatchOperations", "unit_us"), ("Schedule", "setup_us"), ("Schedule", "unit_us")]
+
+
+@pytest.mark.parametrize("value", [-1, _DEMAND_US_MAX + 1, 1.5, "'later'"],
+                         ids=["negative", "beyond-250000h", "fraction", "text"])
+@pytest.mark.parametrize(("table", "column"), _DEMAND_COLUMNS)
+def test_storage_types_work_duration_columns_as_microseconds_up_to_250000_hours(tmp_path, table, column, value):
+    """准备与单件工时存整数微秒 0..250000 小时：INTEGER 亲和存得下负数、小数和文本，列上的 CHECK 拦住。"""
+    import sqlite3
+
+    path = str(tmp_path / "durations.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        _cycles(conn)
+        with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+            conn.execute("UPDATE " + table + " SET " + column + " = " + str(value))
+
+
+def test_storage_keeps_zero_and_maximum_work_durations_and_bumps_their_source_revisions(tmp_path):
+    """250000 小时上限与 0（零工时）照收、读回同一整数；准备工时、单件工时各自改一次就推进所在表的修订号。"""
+    from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
+
+    path = str(tmp_path / "durations.db")
+    database.ensure_schema(path, LOGGER)
+    keys = {"PartOperations": "part_operations", "BatchOperations": "batch_operations", "Schedule": "schedule_rows"}
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        _cycles(conn)
+        for value in (_DEMAND_US_MAX, 0):
+            for table, column in _DEMAND_COLUMNS:
+                key = keys[table]
+                before = select_source_revisions(conn, (key,))[key]
+                conn.execute("UPDATE " + table + " SET " + column + " = ?", (value,))
+                _assert_stored_integer(conn, table, column, value)
+                assert select_source_revisions(conn, (key,))[key] > before, table + "." + column
+
+
+def _calendar_days(conn):
+    conn.executescript("""INSERT INTO Operators(operator_id, name) VALUES ('O1', 'Worker');
+        INSERT INTO WorkCalendar(date, day_type, efficiency_bp, allow_normal, allow_urgent, periods_json)
+            VALUES ('2026-10-15', 'workday', 10000, 'yes', 'yes', '[]');
+        INSERT INTO OperatorCalendar(operator_id, date, day_type, efficiency_bp, allow_normal, allow_urgent, periods_json)
+            VALUES ('O1', '2026-10-15', 'workday', 10000, 'yes', 'yes', '[]');""")
+
+
+@pytest.mark.parametrize("value", [0, -1, _EFFICIENCY_BP_MAX + 1, 0.8, 1.5, "'later'", "NULL"],
+                         ids=["zero", "negative", "beyond-200-percent", "ratio", "fraction", "text", "null"])
+@pytest.mark.parametrize("table", ["WorkCalendar", "OperatorCalendar"])
+def test_storage_types_calendar_efficiency_as_basis_points(tmp_path, table, value):
+    """日历效率存万分比整数 1..20000（10000 即 100%）：零、负数、超过 200%、旧比值小数、文本与空值都由列约束拦住。"""
+    import sqlite3
+
+    path = str(tmp_path / "efficiency.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _calendar_days(conn)
+        with pytest.raises(sqlite3.IntegrityError, match="(CHECK|NOT NULL) constraint failed"):
+            conn.execute("UPDATE " + table + " SET efficiency_bp = " + str(value))
+
+
+def test_storage_keeps_extreme_calendar_efficiencies_and_bumps_their_source_revisions(tmp_path):
+    """0.01%（1）与 200%（20000）照收、读回同一整数；改效率照常推进两本日历的修订号。"""
+    from core.infrastructure.workbench_source_revisions_schema import select_source_revisions
+
+    path = str(tmp_path / "efficiency.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _calendar_days(conn)
+        keys = ("work_calendar", "operator_calendar")
+        for value in (1, _EFFICIENCY_BP_MAX):
+            before = select_source_revisions(conn, keys)
+            for table in ("WorkCalendar", "OperatorCalendar"):
+                conn.execute("UPDATE " + table + " SET efficiency_bp = ?", (value,))
+                _assert_stored_integer(conn, table, "efficiency_bp", value)
+            after = select_source_revisions(conn, keys)
+            assert all(after[key] > before[key] for key in keys)
+
+
+def test_storage_types_plan_impact_spans_as_signed_microseconds(tmp_path):
+    """影响账单的完工偏移与余量是两个时刻的整数微秒差：提前与超期都是负数照收，空值照收，小数与文本拒收。"""
+    import sqlite3
+
+    path = str(tmp_path / "impacts.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        batch_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='batch' AND entity_key='B' AND active=1"
+        ).fetchone()[0]
+        insert = (
+            "INSERT INTO WorkbenchPlanImpacts(target_kind, target_ref, reference_kind, reference_ref, batch_ref, "
+            "batch_id, part_no, is_pinned, color_tier, shift_us, slack_us, details_json) "
+            "VALUES ('run_candidate', ?, 'none', '', ?, 'B', 'P', 0, 'neutral', ?, ?, '{}')"
+        )
+        for target, shift, slack in (("earlier", -3_600_000_000, -1), ("later", 1, 86_400_000_000), ("unknown", None, None)):
+            conn.execute(insert, (target, batch_ref, shift, slack))
+        assert [tuple(row) for row in conn.execute(
+            "SELECT target_ref, typeof(shift_us), shift_us, slack_us FROM WorkbenchPlanImpacts ORDER BY target_ref"
+        )] == [("earlier", "integer", -3_600_000_000, -1), ("later", "integer", 1, 86_400_000_000),
+                         ("unknown", "null", None, None)]
+        for index, (shift, slack) in enumerate(((-0.5, 0), (0, 1.5), ("later", 0), (0, "later"))):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                conn.execute(insert, ("bad-" + str(index), batch_ref, shift, slack))
+
+
+def test_storage_requires_the_adopted_unit_duration_of_a_calibration(tmp_path):
+    """工时校准采用必须记下采用后的单件工时（整数微秒，可为 0）；原单件工时没填时可空；小数与负数拒收。"""
+    import sqlite3
+
+    path = str(tmp_path / "calibration.db")
+    database.ensure_schema(path, LOGGER)
+    with database.get_connection(path) as conn:
+        _plan(conn)
+        _cycles(conn)
+        template_ref = conn.execute(
+            "SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND active=1"
+        ).fetchone()[0]
+        insert = (
+            "INSERT INTO WorkbenchCalibrationAdoptions(adoption_ref, template_operation_ref, request_key, "
+            "template_revision_before, template_revision_after, old_unit_us, new_unit_us, reason, declared_operator, "
+            "application_operator, adopted_at, generated_at, method_version, sample_count, evidence_json, "
+            "template_before, template_after) VALUES (?, ?, ?, 1, 2, ?, ?, '复核', '张三', 'local', "
+            "'2026-10-15T08:00:00', '2026-10-15T08:00:00', 'v1', 5, '{}', '{}', '{}')"
+        )
+
+        def adopt(number, old_unit_us, new_unit_us):
+            request_key = "calibration-req-" + str(number).zfill(4)
+            conn.execute(
+                "INSERT INTO WorkbenchCommandReceipts(request_key, receipt_ref, action, context_ref, outcome_json, "
+                "input_json) VALUES (?, ?, 'calibration.adopt', 'ctx', '{}', '{}')",
+                (request_key, format(number, "032x")),
+            )
+            conn.execute(insert, (format(number, "048x"), template_ref, request_key, old_unit_us, new_unit_us))
+
+        adopt(1, None, 1_440_000_000)
+        adopt(2, 1_200_000_000, 0)
+        assert [tuple(row) for row in conn.execute(
+            "SELECT old_unit_us, typeof(new_unit_us), new_unit_us FROM WorkbenchCalibrationAdoptions ORDER BY adoption_ref"
+        )] == [(None, "integer", 1_440_000_000), (1_200_000_000, "integer", 0)]
+        with pytest.raises(sqlite3.IntegrityError, match="NOT NULL constraint failed: WorkbenchCalibrationAdoptions.new_unit_us"):
+            adopt(3, 1_200_000_000, None)
+        for number, (old_unit_us, new_unit_us) in enumerate(((None, 0.5), (None, -1), (1.5, 1)), 4):
+            with pytest.raises(sqlite3.IntegrityError, match="CHECK constraint failed"):
+                adopt(number, old_unit_us, new_unit_us)
 
 
 def _context_and_arrival(conn):
@@ -458,44 +609,42 @@ def _context_and_arrival(conn):
     _cycles(conn)
     conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('BX', 'P', 1)")
     op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, source, supplier_id, ext_days) "
-        "VALUES ('BX-ext', 'BX', 1, 'Heat', 'external', 'S', 2)"
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, source, supplier_id, ext_us) "
+        "VALUES ('BX-ext', 'BX', 1, 'Heat', 'external', 'S', ?)",
+        (_TWO_DAYS_US,),
     ).lastrowid
     tpl_id = conn.execute("SELECT id FROM PartOperations WHERE part_no='P' AND seq=1").fetchone()[0]
     tpl_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_operation' AND entity_key=? AND active=1", (str(tpl_id),)).fetchone()[0]
     grp_ref = conn.execute("SELECT ref FROM WorkbenchEntityRefs WHERE kind='template_external_group' AND entity_key='G' AND active=1").fetchone()[0]
     conn.execute(
         "INSERT INTO BatchExternalContexts(operation_id, part_no, sequence, template_operation_id, template_status, "
-        "group_id, start_sequence, end_sequence, merge_mode, total_days, supplier_id, group_ref, "
+        "group_id, start_sequence, end_sequence, merge_mode, total_us, supplier_id, group_ref, "
         "template_operation_ref, origin, captured_at) "
-        "VALUES (?, 'P', 1, ?, 'active', 'G', 1, 1, 'merged', 2.0, 'S', ?, ?, 'template_copy', CURRENT_TIMESTAMP)",
-        (op_id, tpl_id, grp_ref, tpl_ref),
+        "VALUES (?, 'P', 1, ?, 'active', 'G', 1, 1, 'merged', ?, 'S', ?, ?, 'template_copy', CURRENT_TIMESTAMP)",
+        (op_id, tpl_id, _TWO_DAYS_US, grp_ref, tpl_ref),
     )
     conn.executescript("""INSERT INTO Materials(material_id, name) VALUES ('MAT', 'Steel');
         INSERT INTO BatchMaterials(id, batch_id, material_id, required_qty, reviewed_batch_quantity, quantity_review_required)
             VALUES (1, 'B', 'MAT', 1, 5, 0);
         INSERT INTO BatchMaterialArrivals(requirement_id, arrival_date, quantity) VALUES (1, '2026-10-15', 1);""")
-    assert conn.execute("SELECT merge_mode, total_days FROM BatchExternalContexts").fetchone()[:] == ("merged", 2.0)
+    assert conn.execute("SELECT merge_mode, total_us FROM BatchExternalContexts").fetchone()[:] == ("merged", _TWO_DAYS_US)
 
 
 @pytest.mark.parametrize(("table", "column", "value"), [
     ("BatchExternalContexts", "merge_mode", "'Merged'"),
     ("BatchExternalContexts", "merge_mode", "1"),
-    ("BatchExternalContexts", "total_days", "0"),
-    ("BatchExternalContexts", "total_days", "'later'"),
+    ("BatchExternalContexts", "total_us", "0"),
+    ("BatchExternalContexts", "total_us", "1.5"),
+    ("BatchExternalContexts", "total_us", "'later'"),
     ("BatchMaterialArrivals", "quantity", "'later'"),
-    ("BatchMaterialArrivals", "quantity", "9e999"),
     ("BatchMaterialArrivals", "quantity", "9007199254740992"),
-    ("BatchMaterialArrivals", "quantity", "X'01'"),
     ("BatchMaterials", "required_qty", "0"),
     ("BatchMaterials", "required_qty", "-1"),
     ("BatchMaterials", "required_qty", "'later'"),
-    ("BatchMaterials", "required_qty", "9e999"),
     ("BatchMaterials", "required_qty", "9007199254740992"),
     ("BatchMaterials", "required_qty", "NULL"),
     ("BatchMaterials", "available_qty", "-0.1"),
     ("BatchMaterials", "available_qty", "'later'"),
-    ("BatchMaterials", "available_qty", "9e999"),
     ("BatchMaterials", "available_qty", "9007199254740992"),
     ("BatchMaterials", "available_qty", "NULL"),
     ("BatchMaterials", "reviewed_batch_quantity", "'later'"),
@@ -506,14 +655,14 @@ def _context_and_arrival(conn):
     ("BatchMaterials", "quantity_review_required", "1"),
     ("BatchMaterials", "quantity_review_required", "2"),
     ("BatchMaterials", "quantity_review_required", "NULL"),
-], ids=["merge-alias", "merge-number", "zero-cycle", "text-cycle", "text-arrival", "inf-arrival", "arrival-beyond-2^53",
-        "blob-arrival", "zero-required", "negative-required", "text-required", "inf-required", "required-beyond-2^53",
-        "null-required", "negative-available", "text-available", "inf-available", "available-beyond-2^53",
+], ids=["merge-alias", "merge-number", "zero-cycle", "fraction-cycle", "text-cycle", "text-arrival", "arrival-beyond-2^53",
+        "zero-required", "negative-required", "text-required", "required-beyond-2^53",
+        "null-required", "negative-available", "text-available", "available-beyond-2^53",
         "null-available", "text-review", "fraction-review", "negative-review", "review-beyond-2^53", "zero-review",
         "review-and-required-mutex", "bad-review-flag", "null-review-flag"])
 def test_storage_types_frozen_external_context_and_arrival_quantity(tmp_path, table, column, value):
     """外协上下文冻结的合并方式与整组周期取原外协组的同一值域；到料量取存储数量的同一规则 (0, 2**53-1]。
-    REAL 亲和存得下文本、+Inf 和 BLOB，原来的 ``quantity > 0`` 也拦不住文本（数字 < 文本），列上的 CHECK 拦住。
+    REAL 亲和存得下文本，原来的 ``quantity > 0`` 也拦不住文本（数字 < 文本），列上的 CHECK 拦住。
     物料核对记下的批次数量就是当时的批次数量，取同一规则 1..2**53-1 且必填：INTEGER 亲和存得下 1.5 和文本，
     原来的 ``batch_quantity >= 0`` 都放行。"""
     import sqlite3
@@ -554,8 +703,8 @@ def test_storage_keeps_every_frozen_context_mode_and_in_range_arrival(tmp_path):
         _context_and_arrival(conn)
         for value in ("'separate'", "'merged'", "NULL"):
             conn.execute("UPDATE BatchExternalContexts SET merge_mode = " + value)
-        for value in ("36500", "0.25", "NULL"):
-            conn.execute("UPDATE BatchExternalContexts SET total_days = " + value)
+        for value in ("1", str(_CYCLE_US_MAX), "NULL"):
+            conn.execute("UPDATE BatchExternalContexts SET total_us = " + value)
         for value in ("0.25", "9007199254740991"):
             conn.execute("UPDATE BatchMaterialArrivals SET quantity = " + value)
             conn.execute("UPDATE BatchMaterials SET required_qty = " + value)

@@ -15,7 +15,13 @@ from core.services.workbench.execution.field_report_files_codec import decode_re
 from core.services.workbench.facts.file_source import UNCACHED_FORMULA_MESSAGE
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.execution_ledger_support import END, START, publish_official_plan
-from tests.workbench.field_workspace_support import BASE, _ledger_fixture, report_export_row, success  # noqa: F401
+from tests.workbench.field_workspace_support import (  # noqa: F401
+    BASE,
+    _ledger_fixture,
+    report_export_row,
+    success,
+    traced_statements,
+)
 from tests.workbench.field_workspace_support import field_api as _field_api  # noqa: F401
 
 
@@ -1108,26 +1114,29 @@ def test_template_resource_codes_exclude_unexported_historical_partial_report_re
     assert m2_ref not in queried_refs[0]
 
 
-def test_template_1000_incomplete_ops_with_51_complete_reports_each_returns_200_zero_report_table_reads(
+def test_template_1000_incomplete_ops_with_51_complete_reports_each_returns_200_and_reads_as_for_10_ops(
     field_api, monkeypatch
 ):
-    """R6-MAJ-2 (1)：1,000 道未完工工序各有 51 条已填齐报工（共 51,000 条 > MAX_FACT_ROWS），
-    下载分次报工模板返回 200（精确 1,000 行空白模板行），且零查 WorkbenchProductionReports、零调 ledger.load。"""
+    """R6-MAJ-2 (1)：1,000 道未完工工序各有 51 条已填齐报工（共 51,000 条 > MAX_FACT_ROWS），下载分次报工模板返回 200
+    （精确 1,000 行空白模板行），不调 ledger.load、不查缺项报工明细；读语句条数与只有 10 道这样的工序时相同。"""
     from core.services.workbench.execution.ledger import ExecutionLedgerService
     from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
+    from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
 
     api, case = field_api, field_api.case
+    statements = traced_statements(api)
     conn = case.conn
     conn.execute("UPDATE Batches SET quantity = 100 WHERE batch_id = 'B1'")
-    extra_op_ids = []
-    for seq in range(2, 1001):
-        cur = conn.execute(
-            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
-            "VALUES (?, 'B1', ?, 'T1', 'Turning', 'internal', 0, 1)",
-            (f"B1-OP-{seq:04d}", seq),
-        )
-        extra_op_ids.append(cur.lastrowid)
-    all_op_ids = [case.op_id] + extra_op_ids
+    conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',100)")
+    all_op_ids = [case.op_id]
+    for batch_id, seqs in (("B1", range(2, 1001)), ("B2", range(1, 11))):
+        for seq in seqs:
+            cur = conn.execute(
+                "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+                "VALUES (?, ?, ?, 'T1', 'Turning', 'internal', 0, 3600000000)",
+                (f"{batch_id}-OP-{seq:04d}", batch_id, seq),
+            )
+            all_op_ids.append(cur.lastrowid)
     plan_ref = publish_official_plan(
         conn,
         2,
@@ -1141,7 +1150,7 @@ def test_template_1000_incomplete_ops_with_51_complete_reports_each_returns_200_
     sched_rows = conn.execute(
         "SELECT task_ref, operation_ref FROM Schedule WHERE version = 2 ORDER BY seq ASC"
     ).fetchall()
-    assert len(sched_rows) == 1000
+    assert len(sched_rows) == 1010
 
     report_rows = []
     idx = 0
@@ -1185,43 +1194,37 @@ def test_template_1000_incomplete_ops_with_51_complete_reports_each_returns_200_
     )
     WorkbenchExecutionReportRepository(conn)._sync_operation_states([op_ref for _, op_ref in sched_rows])
     conn.commit()
-    assert conn.execute("SELECT COUNT(*) FROM WorkbenchProductionReports").fetchone()[0] == 51000
+    assert conn.execute("SELECT COUNT(*) FROM WorkbenchProductionReports").fetchone()[0] == 1010 * 51
     assert not conn.execute("PRAGMA foreign_key_check").fetchall()
 
-    from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
+    def template(batch_id):
+        """下载只含 ``batch_id`` 一批的分次报工模板，连同这次请求发出的读语句。"""
+        reading = api.read(batch_ids=[batch_id])
+        body = {**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]}
+        statements.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                ExecutionLedgerService,
+                "load",
+                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("模板下载不应调用 ledger.load")),
+            )
+            mp.setattr(
+                WorkbenchFieldQueryRepository,
+                "incomplete_template_reports",
+                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("全填齐报工模板下载不应查询缺项报工明细")),
+            )
+            response = api.client.post(BASE + "/files/template", json=body)
+        assert response.status_code == 200, response.get_data(as_text=True)
+        return response, [sql for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
 
-    reading = api.read()
-    body = {**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]}
-    api.app.ak_statements.clear()
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            ExecutionLedgerService,
-            "load",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("模板下载不应调用 ledger.load")),
-        )
-        mp.setattr(
-            WorkbenchFieldQueryRepository,
-            "incomplete_template_reports",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("全填齐报工模板下载不应查询缺项报工明细")),
-        )
-        tpl_resp = api.client.post(BASE + "/files/template", json=body)
-    traced_sql = list(api.app.ak_statements)
-
-    assert tpl_resp.status_code == 200
+    small_resp, small_reads = template("B2")
+    tpl_resp, reads = template("B1")
+    assert small_resp.headers["X-Workbench-Row-Count"] == "10"
     assert tpl_resp.headers["X-Workbench-Row-Count"] == "1000"
     decoded = decode_reports(tpl_resp.data, parsed_times={})
     assert len(decoded) == 1000
     assert all(row["values"]["report_no"].startswith("BG-T-") for row in decoded)
-    assert traced_sql
-    count_queries = [
-        sql for sql in traced_sql if "OPERATIONEXECUTIONSTATES" in sql.upper() and "COUNT(*)" in sql.upper()
-    ]
-    assert len(count_queries) == 1, traced_sql
-    assert [
-        sql
-        for sql in traced_sql
-        if sql not in count_queries and "WORKBENCHPRODUCTIONREPORTS" in sql.upper()
-    ] == [], traced_sql
+    assert small_reads and len(reads) == len(small_reads), (small_reads, reads)
 
 
 def test_template_single_op_5001_incomplete_reports_rejects_422_zero_row_fetch(field_api, monkeypatch):
@@ -2161,7 +2164,7 @@ def test_field_file_confirm_skips_preview_deltas_and_resource_preload_narrows_to
     from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 
     confirm_preparations = []
-    orig_prepare = WorkbenchProductionReportService.prepare_batch_in_scope
+    orig_prepare = WorkbenchProductionReportService.prepare_file_batch
 
     def track_prepare(self, *args, **kwargs):
         prepared = orig_prepare(self, *args, **kwargs)
@@ -2169,12 +2172,68 @@ def test_field_file_confirm_skips_preview_deltas_and_resource_preload_narrows_to
         return prepared
 
     monkeypatch.setattr(ReportResourceValidator, "preload", track_preload)
-    monkeypatch.setattr(WorkbenchProductionReportService, "prepare_batch_in_scope", track_prepare)
+    monkeypatch.setattr(WorkbenchProductionReportService, "prepare_file_batch", track_prepare)
     monkeypatch.setattr(frf_mod, "_build_row_delta", lambda *_a, **_kw: pytest.fail("confirm 不得构造展示 delta"))
     confirmed = success(api.client.post(BASE + "/files/confirm", json=api.confirm_body(preview)))
     assert confirmed["result"] == "committed"
     assert len(confirm_preparations) == 1 and confirm_preparations[0].preview_deltas is None
     assert preloaded_sets and all(m_hist_ref not in s and o_hist_ref not in s for s in preloaded_sets)
+
+
+@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+def test_field_file_confirm_prepares_outside_any_transaction_while_another_writer_commits(field_api, monkeypatch, drifts):
+    """三段式导入确认：读快照外核对整批报工时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE 回滚日志
+    模式下另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：漂移
+    一轮时锁外重读重算后照常写入这批报工；连续两轮漂移返回 snapshot_stale，报工与命令回执一行都不写。"""
+    import sqlite3
+    from contextlib import closing
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+
+    api = field_api
+    statements = traced_statements(api)
+    [row] = _template_rows(api)
+    preview = success(api.upload(encode_reports([_filled(row)], summaries=(), metadata=())))
+    assert preview["data"]["can_confirm"] is True
+    windows, prepare = [], WorkbenchProductionReportService.prepare_file_batch
+
+    def prepare_outside_transactions(service, *args, **kwargs):
+        window = {"in_transaction": has_active_transaction_on_current_thread() or service.conn.in_transaction}
+        traced = len(statements)
+        try:
+            if len(windows) < drifts:
+                with closing(sqlite3.connect(api.path, timeout=0.2, isolation_level=None)) as other:
+                    other.execute("PRAGMA busy_timeout = 200")
+                    window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("INSERT INTO Suppliers(supplier_id,name) VALUES (?,?)",
+                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute("COMMIT")
+            return prepare(service, *args, **kwargs)
+        finally:
+            window["sql"] = statements[traced:]
+            windows.append(window)
+
+    monkeypatch.setattr(WorkbenchProductionReportService, "prepare_file_batch", prepare_outside_transactions)
+    body = api.confirm_body(preview)
+    response = api.client.post(BASE + "/files/confirm", json=body)
+
+    assert statements
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
+    conn = api.case.conn
+    assert conn.execute("SELECT COUNT(*) FROM Suppliers WHERE supplier_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
+    reports = conn.execute("SELECT COUNT(*) FROM WorkbenchProductionReports").fetchone()[0]
+    receipts = conn.execute("SELECT COUNT(*) FROM WorkbenchCommandReceipts WHERE request_key=?",
+                            (body["request_key"],)).fetchone()[0]
+    if drifts == 1:
+        assert success(response)["result"] == "committed"
+        assert (reports, receipts) == (1, 1)
+    else:
+        assert response.status_code == 409, response.get_data(as_text=True)
+        assert response.get_json()["error"]["code"] == "snapshot_stale"
+        assert (reports, receipts) == (0, 0)
 
 
 def test_field_file_preview_blank_template_and_rejected_rows_publish_exact_blocked_reasons(field_api):

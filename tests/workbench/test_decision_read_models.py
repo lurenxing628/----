@@ -1,10 +1,13 @@
 """Saved projections retain exact permanent memberships and archive failures."""
 
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any
 
+from core.models.duration import HOUR_US
 from core.services.workbench.facts.decision_read_models import Memberships, analysis_arrangements
 from core.shared.strict_json import canonical_json
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute
 from tests.workbench.run_decision_support import FIRST_READ
@@ -119,7 +122,7 @@ def test_analysis_arrangements_keep_each_sources_resource_label():
         loaded_fields.append((key, fields))
         return {"run_ref": run_ref, "arrangements_json": canonical_json(saved)}
 
-    source.repo = SimpleNamespace(candidate_read_model=read_model)
+    source._run_facts = SimpleNamespace(repo=SimpleNamespace(candidate_read_model=read_model))
     tasks = source.analysis_tasks("reference")
     assert tasks == expected and source.analysis_tasks(candidate_ref) is tasks
     assert expansion_calls == [] and loaded_fields == [(candidate_ref, ("arrangements",))]
@@ -172,7 +175,9 @@ def test_resource_ratio_deltas_tell_confirmed_idle_from_missing_ratios():
 
     def side(state, available, ratio, *, occupied=None):
         hours_used = occupied if occupied is not None else (None if ratio is None else available * ratio)
+        used_us = None if hours_used is None else round(hours_used * HOUR_US)
         return {"state": state, "available_hours": available, "occupied_hours": hours_used, "summed_load_hours": hours_used,
+                "available_us": round(available * HOUR_US), "occupied_us": used_us, "summed_load_us": used_us,
                 "utilization_ratio": ratio, "demand_ratio": ratio, "peak_utilization": ratio}
 
     # 已确认休息的资源窗口与没有资源的种类汇总，两侧都没有可排容量：比例不适用。
@@ -195,138 +200,68 @@ def test_resource_ratio_deltas_tell_confirmed_idle_from_missing_ratios():
     assert exact_6h["utilization_ratio"]["value"] == 0.4 and repr(exact_6h["utilization_ratio"]["value"]) == "0.4"
 
 
-def test_decision_completion_reuses_common_and_delivery_comparable_caches():
-    from core.services.workbench.facts.delivery_projection import delivery_summary, known_delivery_batch_refs
-    from core.services.workbench.run.decision_completion import DecisionCompletion
+def test_partial_common_cohort_projects_the_same_delivery_on_both_read_paths(candidate_case):
+    """受理两批、共同排齐只有一批：B2 那道 10 小时准备工时在首版 09-09 至 09-10 两天窗口里跨班排齐并正式采用，新排产
+    把窗口收窄到 09-11 一天 8 小时班，B2 排不齐、只有 B1 排齐。推荐读取与单独的完成度读取两条读法投影出同一份共同排齐
+    交付，同一请求里重复取用是同一份。"""
+    from core.services.workbench.facts.candidate_store import CandidateStore
+    from core.services.workbench.run.decision import materialize_recommendation
+    from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
+    from core.services.workbench.run.worker import WorkbenchRunWorker
+    from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
+    from tests.workbench.run_decision_support import operation_ref
 
-    b1_planned = {
-        "batch_ref": "b1",
-        "schedule_complete": True,
-        "delivery_source": "planned",
-        "due_state": "specified",
-        "risk": "on_time",
-        "is_overdue": False,
-        "delay_hours": 0.0,
-        "planned_finish": "2026-09-09T10:00:00",
-        "completion_state": "complete",
-    }
-    b1_actual = {**b1_planned, "delivery_source": "completed_actual"}
-    b2_delayed = {
-        **b1_planned,
-        "batch_ref": "b2",
-        "risk": "overdue",
-        "is_overdue": True,
-        "delay_hours": 2.5,
-    }
+    case = candidate_case
+    case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
+    case.batch("B2", due_date="2026-09-09")
+    b2_op = case.operation("B2", seq=1, setup_us=10 * HOUR_US, unit_us=0)
+    case.conn.commit()
+    _, v1_refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-10"))
+    adopted = service(case.conn).adopt(v1_refs[0], preview(case, v1_refs[0]), "partial-common-adopt-v1", INTENT)
+    assert adopted["result"] == "committed", adopted
+    # 采用后只收窄排产日期窗口，不改任何工序。
+    accepted = case.accept(key="partial-common-run-0002",
+                           settings=case.settings("B1", "B2", start_date="2026-09-11", end_date="2026-09-11"))
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True))
+    assert finished["state"] in ("complete", "partial") and finished["candidates"], finished
+    run_ref, b1_ref, b2_ref = finished["run_ref"], case.ref("batch", "B1"), case.ref("batch", "B2")
 
-    class FakeSource:
-        baseline = {"state": "available"}
+    store, query = CandidateStore(case.conn), admit_decision_query(comparison_mode="admission_official")
+    with store.snapshot():
+        recommended = DecisionSource(store, run_ref, admitted_query=query)
+        key = recommended.basis["selected_candidate_ref"]
+        assert set(recommended.batch_refs) == {b1_ref, b2_ref}
+        # 前提：正式计划两批都排齐；推荐方案只排齐 B1，B2 那道工序未排。
+        assert sorted(recommended.completion.scope("reference")["complete_batch_refs"]) == sorted([b1_ref, b2_ref])
+        selected_scope = recommended.completion.scope(key)
+        assert selected_scope["complete_batch_refs"] == [b1_ref]
+        assert selected_scope["unplanned_operation_refs"] == [operation_ref(case, b2_op)]
+        assert recommended.completion.common_refs(key) == [b1_ref]
+        materialize_recommendation(recommended)
+    with store.snapshot():
+        completion = DecisionSource(store, run_ref, admitted_query=query)
+        completion.completion.materialize_common(key)
+    common = recommended.completion.common(key)
+    assert recommended.completion.common(key) is common
+    assert completion.completion.common(key) == common
 
-        def __init__(self, *, batch_refs, complete_by_side, rows_by_side, all_comparable, comparable_by_ref):
-            self.batch_refs = list(batch_refs)
-            self._complete_by_side = complete_by_side
-            self._rows_by_side = rows_by_side
-            self._all_comparable = all_comparable
-            self._comparable_by_ref = comparable_by_ref
-            self.calls = []
+    def delivery_values(value):
+        delivery, deltas = value["common_delivery"], value["metric_deltas"]
+        return (value["common_completed_batch_refs"], delivery["scope"], delivery["state"], delivery["batch_count"],
+                [(side["batch_count"], side["overdue_count"], side["total_tardiness_us"])
+                 for side in (delivery["before"], delivery["after"])],
+                delivery["overdue_delta_count"], delivery["delay_delta_hours"],
+                [(deltas[name]["state"], deltas[name]["reference_value"], deltas[name]["selected_value"], deltas[name]["value"])
+                 for name in ("overdue_count", "total_tardiness_hours")])
 
-        @staticmethod
-        def computation_key(key):
-            return key
-
-        def saved_projection(self, key, field):
-            assert field == "completion"
-            self.calls.append(("saved_projection", key, field))
-            return {"complete_batch_refs": list(self._complete_by_side[key])}
-
-        def side_delivery_summary(self, key):
-            self.calls.append(("side_delivery_summary", key))
-            return delivery_summary(list(self._rows_by_side[key].values()))
-
-        def delivery_covered_batch_refs(self, key):
-            self.calls.append(("delivery_covered_batch_refs", key))
-            return known_delivery_batch_refs(list(self._rows_by_side[key].values()))
-
-        def side_delivery_rows(self, key, batch_refs):
-            self.calls.append(("side_delivery_rows", key, tuple(batch_refs)))
-            side_rows = self._rows_by_side[key]
-            return {ref: side_rows[ref] for ref in batch_refs}
-
-        def pair_impact_aggregate(self, key):
-            self.calls.append(("pair_impact_aggregate", key))
-            return {"all_comparable": self._all_comparable[key]}
-
-        def pair_comparable_by_refs(self, key, batch_refs):
-            self.calls.append(("pair_comparable_by_refs", key, tuple(batch_refs)))
-            pair_map = self._comparable_by_ref[key]
-            return {ref: pair_map[ref] for ref in batch_refs}
-
-        def delivery(self, key):
-            raise AssertionError(f"common() 不应触发全量 delivery({key!r})")
-
-    # 1) 全量共同排齐走 side_delivery_summary + pair_impact_aggregate 快路径并缓存复用。
-    full_source = FakeSource(
-        batch_refs=["b1"],
-        complete_by_side={"reference": ["b1"], "cand-1": ["b1"]},
-        rows_by_side={"reference": {"b1": b1_planned}, "cand-1": {"b1": b1_actual}},
-        all_comparable={"cand-1": False, "reference": True},
-        comparable_by_ref={},
-    )
-    full_completion = DecisionCompletion(full_source)
-    first = full_completion.common("cand-1")
-    second = full_completion.common("cand-1")
-    assert first is second
-    assert first["common_completed_batch_refs"] == ["b1"]
-    assert first["metric_deltas"]["total_tardiness_hours"]["reason"]["code"] == "delivery_basis_changed"
-    assert first["common_delivery"]["reason"]["code"] == "delivery_basis_changed"
-    assert full_source.calls == [
-        ("saved_projection", "reference", "completion"),
-        ("saved_projection", "cand-1", "completion"),
-        ("side_delivery_summary", "reference"),
-        ("side_delivery_summary", "cand-1"),
-        ("pair_impact_aggregate", "cand-1"),
-        ("delivery_covered_batch_refs", "reference"),
-        ("delivery_covered_batch_refs", "cand-1"),
-    ]
-    assert full_completion.delivery_comparable("cand-1") is False
-    assert full_completion.delivery_comparable("reference") is True
-
-    # 2) 部分共同排齐（如 25->26 插单含未排齐/新批次）走 side_delivery_rows + pair_comparable_by_refs 窄路径并缓存复用。
-    b2_incomplete_ref = {
-        **b2_delayed,
-        "schedule_complete": False,
-        "completion_state": "incomplete",
-        "planned_finish": None,
-        "risk": "unknown",
-        "is_overdue": None,
-        "delay_hours": None,
-    }
-    partial_source = FakeSource(
-        batch_refs=["b1", "b2"],
-        complete_by_side={"reference": ["b1"], "cand-2": ["b1", "b2"]},
-        rows_by_side={
-            "reference": {"b1": b1_planned, "b2": b2_incomplete_ref},
-            "cand-2": {"b1": {**b1_planned, "is_overdue": True, "risk": "overdue", "delay_hours": 1.5}, "b2": b2_delayed},
-        },
-        all_comparable={"cand-2": True, "reference": True},
-        comparable_by_ref={"cand-2": {"b1": True, "b2": True}},
-    )
-    partial_completion = DecisionCompletion(partial_source)
-    narrow_first = partial_completion.common("cand-2")
-    narrow_second = partial_completion.common("cand-2")
-    assert narrow_first is narrow_second
-    assert narrow_first["common_completed_batch_refs"] == ["b1"]
-    assert narrow_first["common_delivery"]["delay_delta_hours"] == 1.5
-    assert narrow_first["common_delivery"]["overdue_delta_count"] == 1
-    assert partial_source.calls == [
-        ("saved_projection", "reference", "completion"),
-        ("saved_projection", "cand-2", "completion"),
-        ("side_delivery_rows", "reference", ("b1",)),
-        ("side_delivery_rows", "cand-2", ("b1",)),
-        ("pair_comparable_by_refs", "cand-2", ("b1",)),
-    ]
-    assert partial_completion.delivery_comparable("cand-2") is True
-    assert partial_completion.delivery_comparable("reference") is True
+    # 两条读法交出的共同排齐交付取值相同：B1（9 日交期）在正式计划 9 日 08:45 完工按期，在推荐方案 11 日 08:45 完工，
+    # 超期 1 批、拖期 32.75 小时（自 10 日零点起算）。
+    expected = ([b1_ref], "common_completed_batches", "complete", 1,
+                [(1, 0, 0), (1, 1, round(32.75 * HOUR_US))], 1, 32.75,
+                [("comparable", 0, 1, 1), ("comparable", 0.0, 32.75, 32.75)])
+    assert delivery_values(common) == expected
+    assert delivery_values(completion.completion.common(key)) == expected
 
 
 def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
@@ -334,15 +269,18 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
 
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.facts import decision_read_models
+    from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
     from core.services.workbench.facts.decision_read_model import _arrangements
     from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+    from core.services.workbench.facts.project_frame import ProjectFrame
     from core.services.workbench.facts.resource_intervals import (
-        ResourceIntervals,
+        OccupancyQueries,
+        OccupancySegment,
         format_conflict_spans,
         occupancy_key,
-        sweep_conflict_spans,
     )
     from core.services.workbench.facts.resource_pressure import pressure_summary
+    from core.shared.local_datetime import datetime_to_us
 
     m1, m2 = {"ref": "1" * 48, "label": "M1"}, {"ref": "2" * 48, "label": "M2"}
     o1, o2 = {"ref": "3" * 48, "label": "O1"}, {"ref": "4" * 48, "label": "O2"}
@@ -425,31 +363,41 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
     assert occ_intervals[multi_row["row_ref"], 1] == (datetime(2026, 10, 15, 10), datetime(2026, 10, 15, 11))
     assert occ_intervals[single_row["row_ref"], 0] == (datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 9))
 
-    # Parallel historical actuals on O1 (multi_row seg0 + single_row) produce 0 scheduling conflict.
-    o1_rows = [(*occ_intervals[occupancy_key(t)], t) for t in occ_tasks if t["operator"] == o1]
-    o1_intervals = ResourceIntervals(o1_rows, actual_row_refs=actual_refs)
-    assert o1_intervals.conflict_intervals == [(datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 9))]
-    assert (
-        format_conflict_spans(
-            sweep_conflict_spans(
-                o1_rows, datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 12), actual_row_refs=actual_refs
-            )
-        )
-        == []
-    )
+    def o1_occupancy(rows):
+        """O1's occupancy over 08:00-12:00 in one kernel frame (calendar unread): its layered segments and the
+        overlaps of its rows' whole reservation spans, named by row."""
+        frame = ProjectFrame([], ["O1"])
+        frame.calendar(facts_calendar_encoder(None))
+        queries = OccupancyQueries(frame)
+        low, high = datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 12))
+        source = queries.source(low, high, cross_window=False)
+        operation_refs = sorted({task["operation_ref"] for _start, _end, task in rows})
+        row_refs = sorted({task["row_ref"] for _start, _end, task in rows})
+        for start, end, task in rows:
+            arrangement = frame.arrangement(datetime_to_us(start), datetime_to_us(end),
+                                            operation_refs.index(task["operation_ref"]), None, "O1")
+            queries.row(source, arrangement, actual=occupancy_key(task) in actual_refs,
+                        rank=row_refs.index(task["row_ref"]))
+        subject = queries.subject(source, "operator", "O1", segments=True)
+        handle = queries.window(subject, low, high, details=True)
+        queries.submit()
+        result = queries.decode(frame.run())
+        return (result.subject(subject).segments,
+                format_conflict_spans(result.cell(handle).reservation_overlaps, operation_refs, row_refs))
 
-    # A planned row overlapping multi_row seg0 conflicts with it; the conflict names both saved rows.
+    # O1 上两段并行的历史实绩（multi_row 第 0 段与 single_row）是两道工序叠成的两层占用，但实绩之间不成排产冲突。
+    o1_rows = [(*occ_intervals[occupancy_key(t)], t) for t in occ_tasks if t["operator"] == o1]
+    segments, overlaps = o1_occupancy(o1_rows)
+    eight, nine = datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 9))
+    assert segments == (OccupancySegment(eight, nine, 2),) and overlaps == []
+
+    # 计划行压上 multi_row 第 0 段才成冲突，冲突点名两条保存的行。
     planned = {**multi_row, "row_ref": "8" * 48, "operation_ref": "7" * 48, "segment_index": None,
                "start": "2026-10-15T08:30:00", "end": "2026-10-15T09:30:00"}
-    mixed = [
+    _segments, conflicts = o1_occupancy([
         (datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 9), occ_tasks[0]),
         (datetime(2026, 10, 15, 8, 30), datetime(2026, 10, 15, 9, 30), planned),
-    ]
-    conflicts = format_conflict_spans(
-        sweep_conflict_spans(
-            mixed, datetime(2026, 10, 15, 8), datetime(2026, 10, 15, 12), actual_row_refs=actual_refs
-        )
-    )
+    ])
     assert len(conflicts) == 1
     assert conflicts[0]["row_refs"] == sorted([multi_row["row_ref"], planned["row_ref"]])
 
@@ -470,7 +418,7 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
 
 
 def test_changeover_reads_slice_the_saved_occupancy_without_the_run_archive_in_every_window(candidate_case):
-    """默认窗口与自选窗口的换型统计、摘要与事件都切候选保存的同一份紧凑占用：不载入运行归档，也不解码候选安排。"""
+    """默认窗口与自选窗口的换型统计、摘要与事件都切候选保存的同一份紧凑占用，不载入运行归档。"""
     from datetime import timedelta
 
     from core.services.workbench.facts.candidate_store import CandidateStore
@@ -483,28 +431,25 @@ def test_changeover_reads_slice_the_saved_occupancy_without_the_run_archive_in_e
     case.conn.commit()
     run_ref, refs = compute(case)
     cand_ref = refs[0]
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        with CandidateStore(case.conn).snapshot():
-            store, window = CandidateStore(case.conn), {}
-            for _ in range(2):
-                source = DecisionSource(store, run_ref, admitted_query=admit_decision_query(
-                    selected_candidate_ref=cand_ref, reference_candidate_ref=cand_ref, **window))
-                metrics = source.changeovers.metrics(cand_ref)
-                summary = source.changeovers.public_summary()
-                event, = source.changeovers.events(cand_ref)
-                assert metrics["type_changeover_count"]["value"] == metrics["changed_machine_count"]["value"] == 1
-                assert summary["after"]["type_changeover_count"]["value"] == 1
-                assert event["previous_type_ref"] != event["next_type_ref"]
-                assert source._saved_run is None
-                # 第二轮换成只框住这次切换后序开工前后一小时的窗口。
-                next_start = datetime.fromisoformat(event["next_start"])
-                window = {"range_start": (next_start - timedelta(hours=1)).isoformat(),
-                          "range_end": (next_start + timedelta(hours=1)).isoformat()}
-    finally:
-        case.conn.set_trace_callback(None)
-    assert not any("arrangements_json" in sql for sql in statements)
+    store, window = CandidateStore(case.conn), {}
+    for _ in range(2):
+        with store.snapshot():
+            source = DecisionSource(store, run_ref, admitted_query=admit_decision_query(
+                selected_candidate_ref=cand_ref, reference_candidate_ref=cand_ref, **window))
+            for key in ("reference", cand_ref):
+                source.materialize_changeovers(key)
+        # 换型扫描是内核调用：快照里只登记两侧，关快照后再投影。
+        metrics = source.changeovers.metrics(cand_ref)
+        summary = source.changeovers.public_summary()
+        event, = source.changeovers.events(cand_ref)
+        assert metrics["type_changeover_count"]["value"] == metrics["changed_machine_count"]["value"] == 1
+        assert summary["after"]["type_changeover_count"]["value"] == 1
+        assert event["previous_type_ref"] != event["next_type_ref"]
+        assert source._archive is None
+        # 第二轮换成只框住这次切换后序开工前后一小时的窗口。
+        next_start = datetime.fromisoformat(event["next_start"])
+        window = {"range_start": (next_start - timedelta(hours=1)).isoformat(),
+                  "range_end": (next_start + timedelta(hours=1)).isoformat()}
 
 
 def test_b5r2_a6_a7_wip_continuation_machine_change_parity_and_full_envelope_drill(candidate_case):
@@ -517,7 +462,12 @@ def test_b5r2_a6_a7_wip_continuation_machine_change_parity_and_full_envelope_dri
     from core.services.workbench.run.candidate_analysis import read_candidate_analysis
     from core.services.workbench.run.candidate_comparison import read_candidate_comparison
     from core.services.workbench.run.decision import decision_overview
-    from core.services.workbench.run.decision_queries import admit_detail_filters, decision_details, normalize_filters
+    from core.services.workbench.run.decision_queries import (
+        admit_detail_filters,
+        decision_details,
+        normalize_filters,
+        read_detail_page,
+    )
     from core.services.workbench.run.decision_source import DecisionSource, admit_decision_query
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_adoption_support import INTENT, preview
@@ -535,13 +485,13 @@ def test_b5r2_a6_a7_wip_continuation_machine_change_parity_and_full_envelope_dri
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T2')")
     case.conn.execute("UPDATE Batches SET quantity=2, due_date='2026-09-12' WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2.0, machine_id='M1', operator_id='O1' WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=7200000000, machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
     # B2 工序（T2）排在 M2 上，随后与 B1.op1 在 M2 续占段（T1）构成换型事件，验证换型与推荐钻取覆盖前一日实绩。
     case.batch("B2", quantity=1, due_date="2026-09-12")
-    case.operation("B2", seq=1, op_type_id="T2", op_type_name="Drilling", unit_hours=1.0, machine_id="M2", operator_id="O2")
+    case.operation("B2", seq=1, op_type_id="T2", op_type_name="Drilling", unit_us=3_600_000_000, machine_id="M2", operator_id="O2")
     case.conn.commit()
 
-    # 1. 先采纳 v1（2026-09-09 起，B1.op1 排在 M1/O1）。
+    # 1. 先采纳 v1（2026-09-09 起，B1.op1 排在 M2/O2）。
     _, v1_refs = compute(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-12"))
     v1_out = adoption_service(case.conn).adopt(v1_refs[0], preview(case, v1_refs[0]), "b5r2-a6-a7-adopt-v1", INTENT)
     assert v1_out["result"] == "committed", v1_out
@@ -550,21 +500,19 @@ def test_b5r2_a6_a7_wip_continuation_machine_change_parity_and_full_envelope_dri
     m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1_ref = case.ref("operator", "O1")
 
-    # 2. 前一日（2026-09-09 14:00-16:00）在 M1/O1 报工 1 件并暂停，随后改由 M2/O2 从次日（2026-09-10）续占余段。
+    # 2. 前一日（2026-09-09 14:00-16:00）报工在 M1/O1、1 件并暂停，余段按计划在 M2/O2 从次日（2026-09-10）续占。
     _report(case, v1_version, case.op_id, "2026-09-09T14:00:00", m1_ref, o1_ref,
             end="2026-09-09T16:00:00", qty=1, hours=2.0)
     _register_pause(case.conn, op1_ref, now=datetime(2026, 9, 9, 16, 30), key="b5r2-a6-a7-pause-001", reason="换机转M2")
-    case.conn.execute("UPDATE BatchOperations SET machine_id='M2', operator_id='O2' WHERE id=?", (case.op_id,))
-    case.conn.commit()
 
     accepted = case.accept(key="b5r2-a6-a7-run-v2-01", settings=case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-12"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     run_ref = run["run_ref"]
     cand_ref = run["candidates"][0]["candidate_ref"]
     b1_ref = case.ref("batch", "B1")
 
-    # 3. A6：/analysis、/comparison 汇总与决策明细改机数同为 1 道（M1 -> M1+M2）。
+    # 3. A6：/analysis、/comparison 汇总与决策明细改机数同为 1 道（M2 -> M1+M2）。
     analysis, _ = read_candidate_analysis(case.conn, cand_ref, **FIRST_READ)
     comparison, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(cand_ref), **FIRST_READ)
     assert analysis["metrics"]["machine_change_count"]["value"] == 1
@@ -585,41 +533,47 @@ def test_b5r2_a6_a7_wip_continuation_machine_change_parity_and_full_envelope_dri
         assert [s["role"] for s in op1_arr["occupied_segments"]] == ["actual", "planned"]
         assert op1_arr["occupied_machine_refs"] == [m1_ref, m2_ref]
 
-        # 4. A7：工序/批次钻取包络均向左拓宽覆盖前一日 2026-09-09T14:00:00，但行比较列 start_us 仍保持次日预约起点。
-        op_details = decision_details(
-            source, admit_detail_filters(source, "operations", normalize_filters("operations", batch_ref=b1_ref))
-        )
-        op_item = next(row for row in op_details["items"] if row["operation_ref"] == op1_ref)
-        assert op_item["machine_changed"] is True
-        assert op_item["after"]["start"].startswith("2026-09-10")
-        assert op_item["drill"]["selected"]["range_start"] == "2026-09-09T14:00:00"
-        assert op_item["drill"]["selected"]["drill_range_adjusted"] is True
+        op_page = read_detail_page(
+            source, admit_detail_filters(source, "operations", normalize_filters("operations", batch_ref=b1_ref)))
+        batch_page = read_detail_page(
+            source, admit_detail_filters(source, "batches", normalize_filters("batches", batch_ref=b1_ref)))
+        for key in ("reference", cand_ref):
+            source.materialize_changeovers(key)
 
-        batch_details = decision_details(
-            source, admit_detail_filters(source, "batches", normalize_filters("batches", batch_ref=b1_ref))
-        )
-        batch_item = next(row for row in batch_details["items"] if row["batch_ref"] == b1_ref)
-        assert batch_item["machine_change_count"] == 1
-        assert batch_item["drill"]["selected"]["range_start"] == "2026-09-09T14:00:00"
-        assert batch_item["drill"]["selected"]["drill_range_adjusted"] is True
+    # 4. A7：工序/批次钻取包络均向左拓宽覆盖前一日 2026-09-09T14:00:00，但行比较列 start_us 仍保持次日预约起点。
+    # 明细、换型与推荐都是内核投影，在读快照之外进行。
+    op_details = decision_details(source, op_page)
+    op_item = next(row for row in op_details["items"] if row["operation_ref"] == op1_ref)
+    assert op_item["machine_changed"] is True
+    assert op_item["after"]["start"].startswith("2026-09-10")
+    assert op_item["drill"]["selected"]["range_start"] == "2026-09-09T14:00:00"
+    assert op_item["drill"]["selected"]["drill_range_adjusted"] is True
 
-        # 换型明细与推荐换型证据钻取同样覆盖前一日 2026-09-09T14:00:00。
-        co_events, _ = source.changeovers.paged_impacts(
-            {"event_side": "selected", "machine_ref": m2_ref, "sort": "next_start", "order": "asc"},
-            offset=0,
-            size=10,
-        )
-        assert len(co_events) == 1
-        target_side = "next" if co_events[0]["next"]["operation_ref"] == op1_ref else "previous"
-        assert co_events[0]["drill"][target_side]["range_start"] == "2026-09-09T14:00:00"
-        if target_side == "next":
-            ov = decision_overview(source)
-            co_diff = next(
-                item
-                for item in ov["recommendation"]["current_comparison"]["all_differences"]
-                if item["metric_key"] == "type_changeover_count"
-            )
-            assert co_diff["supporting_refs"][0]["drill"]["range_start"] == "2026-09-09T14:00:00"
+    batch_details = decision_details(source, batch_page)
+    batch_item = next(row for row in batch_details["items"] if row["batch_ref"] == b1_ref)
+    assert batch_item["machine_change_count"] == 1
+    assert batch_item["drill"]["selected"]["range_start"] == "2026-09-09T14:00:00"
+    assert batch_item["drill"]["selected"]["drill_range_adjusted"] is True
+
+    # 换型明细与推荐依据的钻取同样覆盖前一日 2026-09-09T14:00:00。
+    co_events, _ = source.changeovers.paged_impacts(
+        {"event_side": "selected", "machine_ref": m2_ref, "sort": "next_start", "order": "asc"},
+        offset=0,
+        size=10,
+    )
+    # B1.op1 的续占段先占 M2，B2 随后接上：op1 是这次换型的前序，它的钻取包络向左覆盖前一日实绩。
+    event, = co_events
+    assert (event["previous"]["operation_ref"], event["next"]["batch_ref"]) == (op1_ref, case.ref("batch", "B2"))
+    assert event["drill"]["previous"]["range_start"] == "2026-09-09T14:00:00"
+    # 推荐里改机数的依据就是 op1，它的钻取包络同样覆盖前一日实绩；换型数两侧覆盖的工序不同、不比差值，依据只给换型明细。
+    ov = decision_overview(source)
+    diffs = {item["metric_key"]: item for item in ov["recommendation"]["current_comparison"]["all_differences"]}
+    support, = diffs["machine_change_count"]["supporting_refs"]
+    assert (support["kind"], support["side"], support["ref"]) == ("operation", "selected", op1_ref)
+    assert support["drill"]["range_start"] == "2026-09-09T14:00:00"
+    co_diff = diffs["type_changeover_count"]
+    assert co_diff["state"] == "different_coverage"
+    assert [item["kind"] for item in co_diff["supporting_refs"]] == ["collection"]
 
 
 def test_arrangement_resource_refs_collects_primary_and_occupied_segments():

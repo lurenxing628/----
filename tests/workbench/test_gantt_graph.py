@@ -10,10 +10,12 @@ from core.services.workbench.facts.gantt_graph import build_gantt_graph
 from core.services.workbench.plan.export import HEADERS, write_plan_export
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.ea_zero_duration_support import adopt as adopt_points
 from tests.workbench.piece_chain_support import adopt_candidate, piece_candidate, piece_layout
 from tests.workbench.piece_chain_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute, public
+from tests.workbench.run_decision_support import read_view
 
 
 def candidate_workspace(case, candidate_ref, **scope):
@@ -28,22 +30,24 @@ def candidate_workspace(case, candidate_ref, **scope):
 
 def plan_workspace(case, plan_ref, **scope):
     service = WorkbenchPlanQueryService(case.conn)
+    read_scope = PlanReadScope(plan_ref, **scope)
     with service.read_snapshot() as context:
-        read_scope = PlanReadScope(plan_ref, **scope)
-        data, state = service.workspace(context, read_scope)
-        summary_graph = data["gantt_graph"]
-        graph_data, graph_scope, graph_state = service.gantt_graph(context, read_scope)
-        assert graph_scope == data["scope"] and graph_state == state
-        full_graph = graph_data["gantt_graph"]
-        if summary_graph["state"] == "available":
-            assert summary_graph["nodes"] == []
-            assert summary_graph["node_count"] == full_graph["node_count"] == len(full_graph["nodes"])
-            assert summary_graph["nodes_complete"] == (summary_graph["node_count"] == 0)
-            assert full_graph["nodes_complete"] is True
-        else:
-            assert summary_graph == full_graph
-        data["gantt_graph"] = full_graph
-        return data
+        workspace = service.workspace(context, read_scope)
+        graph = service.gantt_graph(context, read_scope)
+    data = workspace.project()
+    summary_graph = data["gantt_graph"]
+    graph_data = graph.project()
+    assert graph_data["scope"] == data["scope"]
+    full_graph = graph_data["gantt_graph"]
+    if summary_graph["state"] == "available":
+        assert summary_graph["nodes"] == []
+        assert summary_graph["node_count"] == full_graph["node_count"] == len(full_graph["nodes"])
+        assert summary_graph["nodes_complete"] == (summary_graph["node_count"] == 0)
+        assert full_graph["nodes_complete"] is True
+    else:
+        assert summary_graph == full_graph
+    data["gantt_graph"] = full_graph
+    return data
 
 
 def operation_refs(case):
@@ -121,7 +125,7 @@ def test_candidate_and_adopted_graph_keep_full_frozen_route_across_range_and_bom
         assert 0 < len(narrowed["tasks"]) < len(ids)
         assert narrowed["gantt_graph"] == full_graph
     assert task_dto_spy.call_count == len(ids)
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2,op_type_name='Current renamed operation'")
+    case.conn.execute("UPDATE BatchOperations SET unit_us=7200000000,op_type_name='Current renamed operation'")
     case.conn.execute("UPDATE Batches SET quantity=4 WHERE batch_id='B1'")
     case.conn.commit()
 
@@ -129,14 +133,45 @@ def test_candidate_and_adopted_graph_keep_full_frozen_route_across_range_and_bom
     assert plan_workspace(case, plan_ref)["gantt_graph"] == plan_graph
 
 
+def test_candidate_workspace_takes_its_critical_chain_from_the_kernel_after_the_read_snapshot(trial_case, monkeypatch):
+    """候选工作区读一次调两帧真实内核：交期判定一帧、甘特关键链一帧，各帧调用时这条连接上都没有读事务（读快照已关闭），
+    关键链原样映射进工作区。"""
+    from core.infrastructure.kernel_session import KernelSession
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.infrastructure.wire_codec import BIT_DELIVERY_VERDICT, BIT_GANTT_GRAPH
+
+    case = trial_case
+    _, _, refs = piece_candidate(case)
+    calls = []
+    project = KernelSession.project
+
+    def observed(session, request):
+        state = (case.conn.in_transaction, has_active_transaction_on_current_thread())
+        response = project(session, request)
+        calls.append((request.output_mask, state, response))
+        return response
+
+    monkeypatch.setattr(KernelSession, "project", observed)
+    graph = candidate_workspace(case, refs[0])["gantt_graph"]
+    assert sorted(mask for mask, _state, _response in calls) == sorted([BIT_DELIVERY_VERDICT, BIT_GANTT_GRAPH])
+    assert all(state == (False, False) for _mask, state, _response in calls)
+    (response,) = [response for mask, _state, response in calls if mask == BIT_GANTT_GRAPH]
+    assert graph["state"] == "available" and response.gantt_critical_tasks and response.gantt_critical_edges
+    assert graph["critical_task_refs"] == [graph["nodes"][row.task_idx]["task_ref"] for row in response.gantt_critical_tasks]
+    assert [(edge["from_task_ref"], edge["to_task_ref"]) for edge in graph["critical_edges"]] == [
+        (graph["nodes"][edge.from_task_idx]["task_ref"], graph["nodes"][edge.to_task_idx]["task_ref"])
+        for edge in response.gantt_critical_edges
+    ]
+
+
 def test_zero_duration_split_and_join_are_graph_nodes_after_adoption(trial_case, monkeypatch):
-    from core.services.capacity.plan_calendar_io import CalendarFacts
     from core.services.workbench.execution.actual_gantt import ActualGanttService
     from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
+    from core.services.workbench.facts.calendar_facts import CalendarFacts
 
     case = trial_case
     ids = piece_layout(case)
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0 WHERE seq IN (20,40)")
+    case.conn.execute("UPDATE BatchOperations SET unit_us=0 WHERE seq IN (20,40)")
     case.conn.commit()
     _, refs = compute(case)
     assert refs
@@ -264,7 +299,8 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
 
     service_one = WorkbenchPlanQueryService(case.conn)
     with service_one.read_snapshot() as context:
-        graph_first, _, _ = service_one.gantt_graph(context, PlanReadScope(plan_ref))
+        loaded = service_one.gantt_graph(context, PlanReadScope(plan_ref))
+    graph_first = loaded.project()
     graph_expected = deepcopy(graph_first)
     graph_first["gantt_graph"]["nodes"][0]["process_label"] = "POLLUTED"
     graph_first["gantt_graph"]["nodes"][0]["predecessor_operation_refs"].append("d" * 48)
@@ -274,7 +310,8 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
 
     service_two = WorkbenchPlanQueryService(case.conn)
     with service_two.read_snapshot() as context:
-        graph_second, _, _ = service_two.gantt_graph(context, PlanReadScope(plan_ref))
+        loaded = service_two.gantt_graph(context, PlanReadScope(plan_ref))
+    graph_second = loaded.project()
     assert graph_second == graph_expected
 
     actual_one = ActualGanttService(case.conn)
@@ -294,7 +331,8 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
 
     service_three = WorkbenchPlanQueryService(case.conn)
     with service_three.read_snapshot() as context:
-        graph_third, _, _ = service_three.gantt_graph(context, PlanReadScope(plan_ref))
+        loaded = service_three.gantt_graph(context, PlanReadScope(plan_ref))
+    graph_third = loaded.project()
     assert graph_third == graph_expected
 
     base_first, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
@@ -330,13 +368,13 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
     from contextlib import nullcontext
 
     from core.services.workbench.run.decision_source import admit_decision_query
-    from core.services.workbench.run.decision_workspace import read_reference_workspace
+    from core.services.workbench.run.decision_workspace import load_reference_workspace
     from core.services.workbench.run.worker import WorkbenchRunWorker
 
     case = trial_case
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O3','M1'),('O3','M2')")
-    case.conn.execute("UPDATE BatchOperations SET seq=10,setup_hours=0,unit_hours=1 WHERE id=?", (case.op_id,))
-    op_b1_tail = case.operation(batch="B1", seq=20, op_code="B1-20", machine_id="M3", operator_id="O1", setup_hours=1, unit_hours=0)
+    case.conn.execute("UPDATE BatchOperations SET seq=10,setup_us=0,unit_us=3600000000 WHERE id=?", (case.op_id,))
+    op_b1_tail = case.operation(batch="B1", seq=20, op_code="B1-20", machine_id="M3", operator_id="O1", setup_us=3_600_000_000, unit_us=0)
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M3')")
     case.plan(1, [case.op_id, op_b1_tail], start="2026-09-09T08:00:00", end="2026-09-09T12:00:00")
 
@@ -368,7 +406,7 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
 
     # 1. M1 接续（第 0 段 08:00-10:00 结束后立即在 M1 排入 B_M1，虽然种子工序在 M2 持续到 12:00）
     case.batch("B_M1", quantity=1)
-    op_m1 = case.operation(batch="B_M1", seq=10, op_code="BM1-10", machine_id="M1", operator_id="O3", setup_hours=5, unit_hours=0)
+    op_m1 = case.operation(batch="B_M1", seq=10, op_code="BM1-10", machine_id="M1", operator_id="O3", setup_us=18_000_000_000, unit_us=0)
     case.conn.commit()
 
     _, refs_m1 = compute(case, case.settings("B1", "B_M1", missing_resource_policy="exclude"))
@@ -454,16 +492,17 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O4','Operator 4')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O4','M2')")
     case.batch("B_M2", quantity=1)
-    op_m2 = case.operation(batch="B_M2", seq=10, op_code="BM2-10", machine_id="M2", operator_id="O4", setup_hours=4, unit_hours=0)
+    op_m2 = case.operation(batch="B_M2", seq=10, op_code="BM2-10", machine_id="M2", operator_id="O4", setup_us=14_400_000_000, unit_us=0)
     case.conn.commit()
 
     accepted_m2 = case.accept(
         key="run-request-00000002",
         settings=case.settings("B1", "B_M1", "B_M2", missing_resource_policy="exclude"),
     )
-    res_m2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    res_m2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted_m2["run_ref"], admit_claim=nullcontext(True)
     )
+    assert res_m2 is not None
     run_m2_ref, refs_m2 = res_m2["run_ref"], [row["candidate_ref"] for row in res_m2["candidates"]]
     m2_op_ref = operation_refs(case)[op_m2]
     expected_m2 = (
@@ -474,7 +513,7 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
     cand_m2 = candidate_workspace(case, refs_m2[0])
     assert normalized_chain(cand_m2["gantt_graph"]) == expected_m2
 
-    ref_ws, _ = read_reference_workspace(
+    ref_ws, _ = read_view(load_reference_workspace,
         case.conn,
         run_m2_ref,
         bind_snapshot=lambda scope, state: state,
@@ -493,31 +532,31 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
 
 def test_critical_chain_preserves_multi_segment_operation_reentry():
     """M5：同工序多实占段首尾连续换机接续（X -> A 第 0 段 -> B -> A 第 2 段）按 (tid, seg) 去重，不因重访工序 A 断链。"""
-    from core.services.scheduler.gantt.critical_chain import compute_critical_chain_from_dependencies
-
     t0 = datetime(2026, 9, 10, 8, 0)
     t1 = datetime(2026, 9, 10, 9, 0)
     t2 = datetime(2026, 9, 10, 10, 0)
     t3 = datetime(2026, 9, 10, 11, 0)
     t4 = datetime(2026, 9, 10, 12, 0)
-    tasks = [
-        {"task_ref": "X", "operation_ref": "op-x", "resource_segments": [(t0, t1, "M1", "O4")]},
-        {
-            "task_ref": "A",
-            "operation_ref": "op-a",
-            "resource_segments": [(t1, t2, "M1", "O1"), (t2, t3, "M3", "O2"), (t3, t4, "M2", "O3")],
-        },
-        {"task_ref": "B", "operation_ref": "op-b", "resource_segments": [(t2, t3, "M2", "O1")]},
-    ]
     intervals = {"X": (t0, t1), "A": (t1, t4), "B": (t2, t3)}
-    chain = compute_critical_chain_from_dependencies(
-        tasks, {"X": [], "A": [], "B": []}, task_intervals=intervals
+    segments = {
+        "X": [(t0, t1, "M1", "O4")],
+        "A": [(t1, t2, "M1", "O1"), (t2, t3, "M3", "O2"), (t3, t4, "M2", "O3")],
+        "B": [(t2, t3, "M2", "O1")],
+    }
+    tasks = [
+        {"task_ref": ref, "operation_ref": "op-" + ref.lower(), "batch_id": "B1", "piece_id": "B1#1",
+         "sequence": sequence, "process_label": ref, "start": intervals[ref][0].isoformat(),
+         "end": intervals[ref][1].isoformat(), "resource_segments": segments[ref]}
+        for sequence, ref in enumerate(("X", "A", "B"), start=1)
+    ]
+    graph = build_gantt_graph(
+        tasks, {"op-x": [], "op-a": [], "op-b": []}, scope="full_plan", task_intervals=intervals
     )
-    assert chain["ids"] == ["X", "A", "B"]
-    assert chain["edges"] == [
-        {"from": "X", "to": "A", "edge_type": "machine", "to_segment": 0},
-        {"from": "A", "to": "B", "edge_type": "operator", "from_segment": 0},
-        {"from": "B", "to": "A", "edge_type": "machine", "to_segment": 2},
+    assert graph["critical_task_refs"] == ["X", "A", "B"]
+    assert graph["critical_edges"] == [
+        {"from_task_ref": "X", "to_task_ref": "A", "edge_type": "machine", "to_segment": 0},
+        {"from_task_ref": "A", "to_task_ref": "B", "edge_type": "operator", "from_segment": 0},
+        {"from_task_ref": "B", "to_task_ref": "A", "edge_type": "machine", "to_segment": 2},
     ]
 
 
@@ -526,9 +565,9 @@ def test_external_and_point_execution_seeds_freeze_entry_and_exit_report_refs(tr
     from tests.workbench.trial_adoption_support import external_operation
 
     case = trial_case
-    case.conn.execute("UPDATE BatchOperations SET seq=1,setup_hours=0,unit_hours=0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET seq=1,setup_us=0,unit_us=0 WHERE id=?", (case.op_id,))
     ext_op = external_operation(case)
-    tail_op = case.operation(batch="B1", seq=3, op_code="B1-TAIL", machine_id="M1", operator_id="O1", setup_hours=1, unit_hours=0)
+    tail_op = case.operation(batch="B1", seq=3, op_code="B1-TAIL", machine_id="M1", operator_id="O1", setup_us=3_600_000_000, unit_us=0)
     case.conn.commit()
 
     _, v1_refs = compute(case, case.settings("B1"))
@@ -582,7 +621,7 @@ def test_external_and_point_execution_seeds_freeze_entry_and_exit_report_refs(tr
         key="ext-point-seed-run-v2",
         settings=case.settings("B1", completed_policy="preserve_actuals"),
     )
-    res_v2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    res_v2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted_v2["run_ref"], admit_claim=nullcontext(True)
     )
     assert res_v2 is not None and res_v2["state"] == "complete", res_v2

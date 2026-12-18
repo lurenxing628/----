@@ -15,7 +15,7 @@ def test_route_list_locates_loaded_operation_hidden_by_local_search(ledger_case)
          "start_time": "2026-09-09T" + start, "end_time": "2026-09-09T" + end}
         for op_id, start, end in ((case.op_id, "08:00:00", "10:00:00"), (second, "10:00:00", "12:00:00"),
                                   (third, "12:00:00", "14:00:00"))
-    ], record_source=True)
+    ])
     case.conn.commit()
     case.path = case.conn.execute("PRAGMA database_list").fetchone()[2]
     refs = [case.task(2, op_id) for op_id in (case.op_id, second, third)]
@@ -102,8 +102,8 @@ def test_actual_gantt_csv_writes_external_operations_on_their_frozen_supplier(le
     # OP-EXT-N 是历史已发布版本或排程表结构允许的空供方外协行（``Schedule.supplier_label IS NULL``），
     # CSV 出口按契约写“未指定外协供应商”。
     unsupplied = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,ext_days) "
-        "VALUES ('OP-EXT-N','B1',3,'EXT','Heat treatment','external',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,ext_us) "
+        "VALUES ('OP-EXT-N','B1',3,'EXT','Heat treatment','external',172800000000)"
     ).lastrowid
     publish_official_plan(case.conn, 2, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
@@ -221,7 +221,7 @@ def test_route_locate_preserves_only_selected_and_repeats_scroll_after_pan(ledge
          "start_time": "2026-09-09T" + start, "end_time": "2026-09-09T" + end}
         for op_id, start, end in ((case.op_id, "08:00:00", "10:00:00"), (second, "10:00:00", "12:00:00"),
                                   (third, "12:00:00", "14:00:00"))
-    ], record_source=True)
+    ])
     case.conn.commit()
     case.path = case.conn.execute("PRAGMA database_list").fetchone()[2]
     refs = [case.task(2, op_id) for op_id in (case.op_id, second, third)]

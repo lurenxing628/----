@@ -11,7 +11,7 @@ from core.infrastructure.database import ensure_schema
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.infrastructure.schema_registry import schema_contract_issues
 from core.infrastructure.schema_structure import SchemaStructure
-from core.models.schedule_config_runtime_fields import default_snapshot_values
+from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.run_jobs_support import JobCase
 from web.runtime_host import install_wall_clock
@@ -29,7 +29,6 @@ def history_case(tmp_path):
     conn = open_test_connection(path, timeout=10)
     assert conn.execute("SELECT version FROM SchemaVersion WHERE id=1").fetchone()[0] == CURRENT_SCHEMA_VERSION
     assert schema_contract_issues(SchemaStructure(conn)) == []
-    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
     conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1','Original lathe')")
     conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
@@ -42,7 +41,7 @@ def history_case(tmp_path):
     case.path = path
     case.batch("B1")
     case.op_id = case.operation()
-    case.config(algo_mode="greedy", time_budget_seconds=60, freeze_window_enabled="no")
+    case.config(algo_mode="greedy", search_depth_tier="deep", freeze_window_enabled="no")
     case.app = Flask("bq-history")
     install_wall_clock(case.app, datetime.now)
     with case.app.app_context():

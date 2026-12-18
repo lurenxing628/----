@@ -13,6 +13,7 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.batch.facts import BatchFacts
@@ -20,6 +21,7 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.identity_metadata_support import insert_row
 from tests.workbench.process_commands_support import op_ref as template_op_ref
@@ -50,12 +52,12 @@ def _external_b1(case):
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="P1", start_seq=2, end_seq=2,
-               merge_mode="separate", total_days=None, supplier_id="S1"))
+               merge_mode="separate", total_us=None, supplier_id="S1"))
     insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=2, op_type_id="EXT", op_type_name="Heat treatment",
-               source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
+               source="external", supplier_id="S1", ext_group_id="EG", ext_us=2 * DAY_US, setup_us=None, unit_us=None,
                status="active"))
     case.operation(seq=2, op_type_id="EXT", op_type_name="Heat treatment", source="external", supplier_id="S1",
-                   machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2)
+                   machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US)
     case.batch("B2")
     b2 = case.operation("B2", machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -64,7 +66,7 @@ def _external_b1(case):
 
 def _official_v1(case):
     accepted = case.accept(key="retired-external-run-v1", settings=case.settings("B1", "B2"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     candidate_ref = run["candidates"][0]["candidate_ref"]
     adopter = candidate_adoption_service(case.conn)
@@ -158,24 +160,24 @@ def _merged_group_candidate(case, key="r6-a3"):
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     case.conn.execute(
-        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-        "VALUES ('G','P1',2,4,'merged',1,'S1')"
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('G','P1',2,4,'merged',86400000000,'S1')"
     )
-    for seq, unit_hours in ((1, 1), (5, 1 / 3)):
+    for seq, unit_us in ((1, HOUR_US), (5, HOUR_US // 3)):
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_hours),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_us),
         )
     for seq in (2, 3, 4):
         case.conn.execute(
             "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-            "ext_group_id,setup_hours,unit_hours) VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,),
+            "ext_group_id,setup_us,unit_us) VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,),
         )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     ops = tuple(sync_operations(case, "B1", f"{key}-sync-000001"))
     accepted = case.accept(key=f"{key}-run-000001", settings=case.settings("B1", start_date="2026-09-09"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     return run["candidates"][0]["candidate_ref"], ops
 
@@ -290,26 +292,26 @@ def test_chained_merged_external_groups_validate_cleanly(trial_case):
         batch_id = f"B_CH{group_count}"
         case.conn.execute("INSERT INTO Parts(part_no,part_name,route_parsed) VALUES (?,'Chain','yes')", (part_no,))
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES (?,1,'T1','Turning','internal',0,1)", (part_no,),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES (?,1,'T1','Turning','internal',0,3600000000)", (part_no,),
         )
         seq = 2
         for g in range(1, group_count + 1):
             gid = f"G{group_count}_{g}"
             case.conn.execute(
-                "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-                "VALUES (?,?,?,?,'merged',1,'S1')", (gid, part_no, seq, seq + 1),
+                "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+                "VALUES (?,?,?,?,'merged',86400000000,'S1')", (gid, part_no, seq, seq + 1),
             )
             for s in (seq, seq + 1):
                 case.conn.execute(
                     "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-                    "ext_group_id,setup_hours,unit_hours) VALUES (?,?,'T1','Turning','external','S1',?,0,0)",
+                    "ext_group_id,setup_us,unit_us) VALUES (?,?,'T1','Turning','external','S1',?,0,0)",
                     (part_no, s, gid),
                 )
             seq += 2
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES (?,?,'T1','Turning','internal',0,1)", (part_no, seq),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES (?,?,'T1','Turning','internal',0,3600000000)", (part_no, seq),
         )
         case.batch(batch_id, part_no=part_no, quantity=1)
         case.conn.commit()
@@ -318,7 +320,7 @@ def test_chained_merged_external_groups_validate_cleanly(trial_case):
         accepted = case.accept(
             key=f"r6-chain-run-0000{group_count}", settings=case.settings(batch_id, start_date="2026-09-09")
         )
-        run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         assert run is not None and run["state"] == "complete", run
         draft = create(
             case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key=f"r6-chain-draft-00{group_count}"
@@ -334,17 +336,17 @@ def test_cascade_skips_operation_whose_identity_changed_after_draft_creation(tri
     不误报 422 cascade_blocked，且第 3 道报 predecessor_inactive。"""
     case = trial_case
     case.conn.execute("UPDATE Batches SET quantity=1 WHERE batch_id='B1'")
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     for seq in (1, 2, 3):
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',?,'T1','Turning','internal',0,1)", (seq,),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',?,'T1','Turning','internal',0,3600000000)", (seq,),
         )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
     accepted = case.accept(key="r6a4-casc-run-01", settings=case.settings("B1", start_date="2026-09-09"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     draft = create(case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key="r6a4-casc-draft-01")
 
@@ -423,13 +425,13 @@ def test_unarranged_started_successor_reports_predecessor_inactive_on_create_and
     predecessor_inactive、constraints_status == 'blocked' 并关联第 2 道背景卡。"""
     case = trial_case
     batch_command(case, "B1", quantity=2)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
-    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=0.5)
-    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_hours=0.0, unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (case.op_id,))
+    case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US // 2)
+    op3 = case.operation("B1", seq=3, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US // 2)
     for seq in (1, 2, 3):
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',?,'T1','Turning','internal',0,0.5)", (seq,),
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',?,'T1','Turning','internal',0,1800000000)", (seq,),
         )
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
@@ -457,7 +459,7 @@ def test_unarranged_started_successor_reports_predecessor_inactive_on_create_and
         key="r7-a2-old-run-01",
         settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"),
     )
-    old_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    old_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert old_run is not None and old_run["state"] == "partial", old_run
     old_cand = old_run["candidates"][0]["candidate_ref"]
 
@@ -465,7 +467,7 @@ def test_unarranged_started_successor_reports_predecessor_inactive_on_create_and
     sync_operations(case, "B1", "r7-a2-sync-00001")
     _set_material(2, row_key=material_row_key(b1_ref, mat_id))
     acc2 = case.accept(key="r7-a2-v1-run-001", settings=case.settings("B1", start_date="2026-09-09"))
-    run2 = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(acc2["run_ref"], admit_claim=nullcontext(True))
+    run2 = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(acc2["run_ref"], admit_claim=nullcontext(True))
     assert run2 is not None and run2["state"] == "complete", run2
     adopter = candidate_adoption_service(case.conn)
     cand2 = run2["candidates"][0]["candidate_ref"]

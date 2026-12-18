@@ -3,27 +3,42 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
-from datetime import datetime
+import re
+from contextlib import contextmanager, nullcontext
+from datetime import date, datetime
+from typing import Iterator, List
 
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
+from core.services.workbench.batch.facts import BatchFacts
+from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.production_capture import (
+    SCOPED_ARCHIVE_TABLES,
+    ProductionFactsCapture,
+    resolve_active_scope,
+)
 from core.services.workbench.resource.operator_machine_permissions import WorkbenchOperatorMachinePermissions
 from core.services.workbench.run.decision_changeovers import DecisionChangeovers
 from core.services.workbench.run.decision_source import DecisionSource
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
-from tests.workbench.batch_support import withdraw_batch
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests.workbench.batch_support import batch_route_client, post, withdraw_batch
+from tests.workbench.compute_business_support import pin
 from tests.workbench.resource_entity_support import run_resource
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as adoption_service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_candidate_support import compute
 from tests.workbench.run_jobs_support import service as run_service
+from tests.workbench.trial_support import batch_command
 from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
 
 
@@ -75,7 +90,7 @@ def _accept_and_compute(case, settings, *, now: datetime, key: str):
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
     assert prev["write_context"]["capabilities"]["scheduling.run"] is True, prev["write_context"]
     accepted = svc.accept(input_ref, prev["write_context"]["write_token"], key)
-    result = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(
+    result = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result is not None and result["state"] == "complete" and result["candidates"], result
@@ -114,7 +129,7 @@ def test_wip_continuation_lunch_gap_candidate_segments_changeovers_and_adoption(
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.conn.executescript(
         """
         INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling');
@@ -123,7 +138,7 @@ def test_wip_continuation_lunch_gap_candidate_segments_changeovers_and_adoption(
         """
     )
     case.batch("B2", quantity=1)
-    case.operation("B2", seq=1, op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", seq=1, op_type_id="T2", op_type_name="Milling", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
@@ -170,7 +185,7 @@ def test_paused_open_segment_candidate_segments_22h_adoption(candidate_case):
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.conn.execute("UPDATE Batches SET quantity=100 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
@@ -222,7 +237,7 @@ def test_wip_continuation_temporary_cover_passes_and_downtime_blocks(candidate_c
         INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O1','T1'),('O_TEMP','T1');
         """
     )
-    case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_hours=0.1)
+    case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 10)
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
@@ -261,7 +276,7 @@ def test_candidate_adoption_slow_path_non_work_edits_pass_and_freeze_generation_
     """T5-3 & 第六节第 1 项：受理后改批次/报工备注、改设备/人员/工种/零件名，采用通过且新正式版一律用生成归档名。"""
     case = candidate_case
     case.conn.execute("UPDATE Batches SET part_name='旧零件名' WHERE batch_id='B1'")
-    case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_hours=0.5)
+    case.operation("B1", seq=2, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
@@ -318,10 +333,12 @@ def test_candidate_adoption_slow_path_non_work_edits_pass_and_freeze_generation_
 
 @pytest.mark.parametrize("mutation", ["unit_hours", "quantity", "pinned", "withdrawn", "recreated_machine"])
 def test_candidate_adoption_slow_path_rejects_work_scope_changes_as_snapshot_stale(candidate_case, mutation):
-    """T5 测试第 2 条：受理后改工时、数量、钉死、公开撤出或副机解除引用后公开删建同号设备均返回 snapshot_stale。"""
+    """T5 测试第 2 条：受理后经公开入口改工时、数量、钉死、撤出，或副机解除引用后公开删建同号设备，均返回 snapshot_stale。
+    改工时、改数量两例不先采用 v1：正式计划里的批次结构冻结，公开维护改不了它们。"""
     case = candidate_case
-    _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
-               now=datetime(2026, 9, 9, 8, 0), key=f"stale-{mutation}-v1")
+    if mutation not in ("unit_hours", "quantity"):
+        _adopt_run(case, case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
+                   now=datetime(2026, 9, 9, 8, 0), key=f"stale-{mutation}-v1")
     if mutation == "recreated_machine":
         # 副机 M2 仅服务尚未采用候选自动分配的 B2（无正式计划/工艺/停机/报工引用），经公开解绑→公开删除→公开同号重建验证永久编号变化。
         t2_ref = run_resource(case.conn, "op_type", "create", {"business_code": "T2", "label": "Aux Op", "fields": {}})["data"]["entity_ref"]
@@ -336,7 +353,7 @@ def test_candidate_adoption_slow_path_rejects_work_scope_changes_as_snapshot_sta
         _set_operator_machines(case.conn, o2_ref, [{"machine_ref": old_m2_ref, "skill_level": "normal", "is_primary": "yes"}])
         case.batch("B2", quantity=1)
         b2_op = case.operation(
-            "B2", seq=1, op_type_id="T2", op_type_name="Aux Op", machine_id=None, operator_id=None, unit_hours=1.0
+            "B2", seq=1, op_type_id="T2", op_type_name="Aux Op", machine_id=None, operator_id=None, unit_us=HOUR_US
         )
         case.conn.commit()
         _, cand_ref = _accept_and_compute(
@@ -364,14 +381,14 @@ def test_candidate_adoption_slow_path_rejects_work_scope_changes_as_snapshot_sta
             now=datetime(2026, 9, 9, 10, 0), key=f"stale-run-0000-{mutation}",
         )
         if mutation == "unit_hours":
-            case.conn.execute("UPDATE BatchOperations SET unit_hours = unit_hours + 1.0 WHERE id=?", (case.op_id,))
-            case.conn.commit()
+            response = post(batch_route_client(case.conn), "operation_update",
+                            {"operation_ref": _op_ref(case.conn, case.op_id), "fields": {"unit_hours": 1.25}},
+                            key="stale-unit-hours-0001", ref=case.ref("batch", "B1"))
+            assert response.status_code == 200 and response.get_json()["result"] == "committed", response.get_json()
         elif mutation == "quantity":
-            case.conn.execute("UPDATE Batches SET quantity = quantity + 1 WHERE batch_id='B1'")
-            case.conn.commit()
+            batch_command(case, "B1", quantity=4)
         elif mutation == "pinned":
-            case.conn.execute("UPDATE Batches SET pinned = 1 WHERE batch_id='B1'")
-            case.conn.commit()
+            pin(case, "B1", key="stale-pinned")
         elif mutation == "withdrawn":
             withdraw_batch(case.conn, "B1")
 
@@ -388,7 +405,7 @@ def test_candidate_adoption_slow_path_outside_closed_out_report_overlap_and_rema
         ('[{"start":"08:00","end":"18:00","day_offset":0}]',),
     )
     case.batch("B2", quantity=1)
-    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"),
@@ -414,7 +431,7 @@ def test_candidate_adoption_slow_path_outside_closed_out_report_overlap_and_rema
 
     # 2) 在 T2-1 自动带入底盘下，v3 同底盘的 B3 自动进入候选有效范围；受理后 B3 报完工令处置语义变化 → 慢路拦截。
     case.batch("B3", quantity=1)
-    b3_op = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
+    b3_op = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.conn.commit()
     v3 = _adopt_run(case, case.settings("B2", "B3", start_date="2026-09-09", end_date="2026-09-20"),
                     now=datetime(2026, 9, 9, 8, 0), key="outside-v3")
@@ -454,8 +471,8 @@ def test_outside_actual_before_run_start_blocks_preflight_and_matches_fast_and_s
         """
     )
     case.batch("B2", quantity=10)
-    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_hours=1.0)
-    case.operation("B2", seq=2, machine_id="M1", operator_id="O1", unit_hours=0.1)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
+    case.operation("B2", seq=2, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 10)
     case.conn.commit()
 
     v1 = _adopt_run(case, case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"),
@@ -540,8 +557,8 @@ def test_outside_actual_before_run_start_blocks_preflight_and_matches_fast_and_s
     #    a) 非工作改备注触发慢路，确认慢路以同一 occupancy_since=09-09 13:00 重读起日前外批 B1 并放行；
     #    b) 经公开报工更正将 B3-1 挪到 M2/O2 14-15 与 B2 续占尾段重叠，慢路精准拒绝且不写出新版本。
     case.batch("B3", quantity=3)
-    b3_op1 = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_hours=0.25)
-    case.operation("B3", seq=2, machine_id="M1", operator_id="O1", unit_hours=0.25)
+    b3_op1 = case.operation("B3", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 4)
+    case.operation("B3", seq=2, machine_id="M1", operator_id="O1", unit_us=HOUR_US // 4)
     case.conn.commit()
     v4 = _adopt_run(case, case.settings("B2", "B3", start_date="2026-09-10", end_date="2026-09-20"),
                     now=now, key="lower-v4-b3")
@@ -555,18 +572,18 @@ def test_outside_actual_before_run_start_blocks_preflight_and_matches_fast_and_s
         now=now, key="lower-bound-slow-run-03",
     )
     seen_since = []
-    orig_run_exec = adoption_storage.run_execution_projections
+    orig_reported_since = adoption_storage.reported_since
 
-    def track_run_exec(since, closure, *, facts):
+    def track_reported_since(ledger, since, *, exclude_refs, scene):
         seen_since.append(since)
-        return orig_run_exec(since, closure, facts=facts)
+        return orig_reported_since(ledger, since, exclude_refs=exclude_refs, scene=scene)
 
-    monkeypatch.setattr(adoption_storage, "run_execution_projections", track_run_exec)
+    monkeypatch.setattr(adoption_storage, "reported_since", track_reported_since)
     case.conn.execute("UPDATE Batches SET remark='触发慢路下界验证' WHERE batch_id='B2'")
     case.conn.commit()
     slow_ok = adoption_service(case.conn).preview(cand_slow)
     assert slow_ok["validation"]["can_adopt"] is True, slow_ok
-    assert seen_since == [datetime(2026, 9, 9, 13, 0)]
+    assert seen_since == ["2026-09-09T13:00:00"]
 
     b3_report_ref, b3_rev_ref = _report_ref_and_revision(case.conn, b3_op1)
     assert case.command("correct", b3_report_ref, {
@@ -634,3 +651,165 @@ def test_preflight_token_remark_edit_admitted_and_semantic_or_pin_change_stale(c
     with pytest.raises(WorkbenchCommandRejected) as exc:
         svc.preview(admit_preflight_input_token(input_ref2), now=now)
     assert exc.value.code == "snapshot_stale"
+
+
+#: FROM / JOIN 后的表名（引号可有可无），按名精确比较：``Schedule`` 不会匹配到 ``ScheduleHistory`` 等版本表。
+_SQL_TABLE = re.compile(r'\b(?:FROM|JOIN)\s+"?(\w+)"?', re.IGNORECASE)
+_LEDGER_TABLES = frozenset({
+    "WorkbenchProductionReports", "WorkbenchProductionReportRevisions", "WorkbenchProductionReportVoids",
+    "OperationExecutionPauses", "OperationExecutionStates", "OperationFinishEstimates", "OperationLogs",
+})
+
+
+@contextmanager
+def _sql_trace(conn) -> Iterator[List[str]]:
+    statements: List[str] = []
+    conn.set_trace_callback(statements.append)
+    try:
+        yield statements
+    finally:
+        conn.set_trace_callback(None)
+
+
+def _reading(statements, *tables):
+    """``statements`` 里 FROM / JOIN 了 ``tables`` 中任一张表的语句。"""
+    wanted = set(tables)
+    return [sql for sql in statements if wanted & set(_SQL_TABLE.findall(sql))]
+
+
+#: 捕获按绑定闭包的版本整表读 ``Schedule``（``WorkbenchPreflightFactsRepository.capture_table``）的语句。
+_SCHEDULE_CAPTURE = re.compile(r'\bFROM\s+"Schedule"\s+WHERE\b.*\bORDER BY rowid\s*$', re.DOTALL)
+
+
+def _schedule_capture_statements(conn) -> List[str]:
+    """正对照：现场按最新正式版本闭包整表读一次 ``Schedule`` 的语句，证明 ``_SCHEDULE_CAPTURE`` 认得它。"""
+    with _sql_trace(conn) as statements:
+        conn.execute("BEGIN")
+        try:
+            capture = ProductionFactsCapture(conn)
+            capture.bind_scope(resolve_active_scope(conn))
+            capture.table("Schedule")
+        finally:
+            conn.rollback()
+    return [sql for sql in statements if _SCHEDULE_CAPTURE.search(sql)]
+
+
+def _external_pair_batch(case, batch_id, *, merge_mode="merged"):
+    """``batch_id``：一批两道同组外协（供应商 S1，各一天周期；``merge_mode`` 为 ``merged`` 时两道合并成一个外协周期，
+    ``separate`` 时各走各的），工序按模板复制并冻结外协周期记录。"""
+    conn = case.conn
+    conn.executescript("""
+        INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','External','external');
+        INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
+        INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
+        INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT_M','External Pair Part','yes');
+    """)
+    conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+                 "VALUES ('GM1','P_EXT_M',10,20,?,?,'S1')", (merge_mode, 172800000000 if merge_mode == "merged" else None))
+    conn.executescript("""
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id)
+        VALUES ('P_EXT_M',10,'EXT','External','external','S1',86400000000,'GM1'),
+               ('P_EXT_M',20,'EXT','External','external','S1',86400000000,'GM1');
+    """)
+    with TransactionManager(conn).transaction():
+        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
+                     "VALUES (?,'P_EXT_M',2,'2026-09-25','yes')", (batch_id,))
+        writer = TemplateLineageWriter(conn)
+        facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
+        part_ops = [row for row in facts["PartOperations"] if row["part_no"] == "P_EXT_M" and row["status"] == "active"]
+        groups = {row["group_id"]: row for row in facts["ExternalGroups"] if row["part_no"] == "P_EXT_M"}
+        writer.copy_prepared_templates([TemplateCopyTarget(batch_id, writer.prepare_templates(part_ops, facts=facts,
+                                                                                            groups=groups))])
+    conn.commit()
+    return [row[0] for row in conn.execute("SELECT id FROM BatchOperations WHERE batch_id=? ORDER BY seq", (batch_id,))]
+
+
+def _report_external(case, version, op_id, *, start, end):
+    outcome = case.command("create", case.task(version, op_id), case.external_values(2, actual_start=start, actual_end=end))
+    assert outcome["result"] == "committed", outcome
+
+
+def test_incomplete_candidate_is_refused_before_reading_its_tasks_or_any_live_fact(candidate_case):
+    """候选自身不完整（缺设备且选了“缺资源就不排”，第 2、3 道跳过）：候选自身范围证明先拒绝，不读保存的安排，也不读任何
+    现场生产表与执行台账。"""
+    case = candidate_case
+    case.operation(seq=2, machine_id=None)
+    case.operation(seq=3)
+    case.conn.commit()
+    _run_ref, refs = compute(case, case.settings(missing_resource_policy="exclude"))
+    with _sql_trace(case.conn) as statements:
+        denied = adoption_service(case.conn).preview(refs[0])
+    assert [item["code"] for item in denied["validation"]["issues"]] == ["candidate_incomplete"]
+    assert _reading(statements, "WorkbenchRunCandidates")
+    assert _reading(statements, "WorkbenchRunCandidateTasks", *SCOPED_ARCHIVE_TABLES, *_LEDGER_TABLES) == []
+
+
+def test_candidate_behind_a_newer_official_version_is_stale_without_reading_plan_rows_tasks_or_ledger(candidate_case):
+    """还没有正式计划时生成的纯自制候选，在第 1 版正式计划发布后采用：现场正式版本号已不是受理时的，按过期拒绝。现场只点查
+    正式头、读在用底盘的批次头与工序行判出没有可能分裂的合并外协组，不读本版排程行、保存的安排、预检表与执行台账。"""
+    case = candidate_case
+    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
+    _, behind = _accept_and_compute(case, settings, now=datetime(2026, 9, 9, 8, 0), key="stale-behind-run-0001")
+    assert _adopt_run(case, settings, now=datetime(2026, 9, 9, 8, 0), key="stale-behind-v1") == 1
+    with _sql_trace(case.conn) as statements:
+        with pytest.raises(WorkbenchCommandRejected) as stale:
+            adoption_service(case.conn).preview(behind)
+    assert (stale.value.code, stale.value.conflicts) == ("snapshot_stale", [])
+    assert str(stale.value).startswith("排产时的正式计划已经变了")
+    assert _reading(statements, "ScheduleVersionBatches") and _reading(statements, "BatchOperations")
+    assert _reading(statements, "Schedule", "WorkbenchRunCandidateTasks", "Batches", "BatchExternalContexts",
+                    "WorkbenchSourceRevisions", *_LEDGER_TABLES) == []
+
+
+def test_candidate_behind_a_newer_official_version_with_only_separate_external_pairs_reads_no_ledger(candidate_case):
+    """还没有正式计划时只排 B1 的候选，在含两道同组分开外协（非合并）批 EXT_S 的第 1 版发布后采用：按过期拒绝，没有分裂
+    明细。EXT_S 有两道外协工序，先读批次行与外协冻结记录判有效合并组；它没有合并组，不读任何执行台账，也不碰
+    ``Schedule``。"""
+    case = candidate_case
+    _external_pair_batch(case, "EXT_S", merge_mode="separate")
+    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
+    _, behind = _accept_and_compute(case, settings, now=datetime(2026, 9, 9, 8, 0), key="separate-behind-run-0001")
+    assert _adopt_run(case, case.settings("B1", "EXT_S", start_date="2026-09-09", end_date="2026-09-20"),
+                      now=datetime(2026, 9, 9, 8, 0), key="separate-behind-v1") == 1
+    with _sql_trace(case.conn) as statements:
+        with pytest.raises(WorkbenchCommandRejected) as stale:
+            adoption_service(case.conn).preview(behind)
+    assert (stale.value.code, stale.value.conflicts) == ("snapshot_stale", [])
+    assert str(stale.value).startswith("排产时的正式计划已经变了")
+    # 两道外协工序命中第一级筛选：读了批次行与外协冻结记录才判出没有合并组。
+    assert _reading(statements, "Batches") and _reading(statements, "BatchExternalContexts")
+    assert _reading(statements, "Schedule", "WorkbenchRunCandidateTasks", "WorkbenchSourceRevisions", *_LEDGER_TABLES) == []
+
+
+def test_candidate_behind_a_newer_official_version_reports_its_merged_external_split_without_plan_rows(candidate_case):
+    """还没有正式计划时只排 B1 的候选，在含合并外协批 EXT_M 的第 1 版发布、EXT_M 同组两道报工时间不一致后采用：按过期
+    拒绝并点名 EXT_M 首道的周期分裂。判分裂读报工台账与外协冻结记录，不读保存的安排与来源修订，也不整版物化本版排程行。"""
+    case = candidate_case
+    ext_first, ext_second = _external_pair_batch(case, "EXT_M")
+    settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
+    _, behind = _accept_and_compute(case, settings, now=datetime(2026, 9, 9, 8, 0), key="split-behind-run-0001")
+    v1 = _adopt_run(case, case.settings("B1", "EXT_M", start_date="2026-09-09", end_date="2026-09-20"),
+                    now=datetime(2026, 9, 9, 8, 0), key="split-behind-v1")
+    for op_id in (ext_first, ext_second):
+        _report_external(case, v1, op_id, start="2026-09-09T08:00:00", end="2026-09-10T08:00:00")
+    report_ref, revision_ref = _report_ref_and_revision(case.conn, ext_first)
+    corrected = case.command("correct", report_ref, {
+        "original_revision_ref": revision_ref, "reason": "现场更正外协时间",
+        "actual_start": "2026-09-09T09:00:00", "actual_end": "2026-09-10T09:00:00",
+    })
+    assert corrected["result"] == "committed", corrected
+
+    with _sql_trace(case.conn) as statements:
+        blocked = adoption_service(case.conn).preview(behind)
+    issues = blocked["validation"]["issues"]
+    assert issues[0]["code"] == "snapshot_stale" and issues[0]["message"].startswith("排产时的正式计划已经变了")
+    splits = [item for item in issues if item["code"] == "external_cycle_actuals_differ"]
+    assert [(item["batch_id"], item["operation_ref"], item["severity"]) for item in splits] == [
+        ("EXT_M", _op_ref(case.conn, ext_first), "blocker")
+    ]
+    assert splits[0]["message"].startswith("合并外协组各道工序已登记的实际时间不一致")
+    assert _reading(statements, "WorkbenchProductionReports") and _reading(statements, "BatchExternalContexts")
+    assert _reading(statements, "WorkbenchRunCandidateTasks", "WorkbenchSourceRevisions") == []
+    # 不整版物化本版排程行（正对照先证整版物化语句认得出）。
+    assert _schedule_capture_statements(case.conn)
+    assert [sql for sql in statements if _SCHEDULE_CAPTURE.search(sql)] == []

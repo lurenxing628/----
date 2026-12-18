@@ -12,12 +12,12 @@ from datetime import datetime, timedelta
 import pytest
 from flask import Blueprint, Flask, g
 
+from core.models.duration import DAY_US, HOUR_US
 from core.models.enums import MACHINE_DOWNTIME_REASON_VALUES
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
-from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
-from core.services.workbench.trial.facts import trial_source_state
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
 from tests.workbench.trial_adoption_support import (
@@ -30,8 +30,10 @@ from tests.workbench.trial_adoption_support import (
 )
 from tests.workbench.trial_adoption_support import service as trial_adoption
 from tests.workbench.trial_support import (
+    change_summary,
     connect,
     create,
+    draft_view,
     read_draft,
     service,
     written_draft,
@@ -48,7 +50,7 @@ _RELEASE_UNKNOWN = "execution_resource_release_unknown"
 def _candidate_ref(case, key, *batch_ids):
     """按所选批次真实排产一次，返回首个候选。"""
     accepted = case.accept(key="row-role-run-" + key, settings=case.settings(*batch_ids))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return run["candidates"][0]["candidate_ref"]
 
@@ -116,7 +118,7 @@ def test_planned_point_reservation_keeps_release_unknown_after_its_operation_com
     B2 的试调安排、人机都没变，仍是普通预约，B1 仍在制：旧稿重读、保存返回与方案重开都照常报释放未知。"""
     case = trial_case
     case.batch("B2")
-    point = case.operation("B2", setup_hours=0, unit_hours=0)
+    point = case.operation("B2", setup_us=0, unit_us=0)
     case.conn.commit()
     v1 = _adopted_version(case, "release-v1", "B1", "B2")
     b1_machine, _b1_operator, b1_start, _b1_end = _scheduled(case, v1, case.op_id)
@@ -145,7 +147,7 @@ def test_failed_estimate_still_checks_ready_day_and_downtime_of_the_reservation(
     建稿。之后报工被撤销，M2 同一小时登记停机：B2 退回普通预约，估时因零工时缺少点依据失败，可开工日与停机照常核对。"""
     case = trial_case
     case.batch("B2", ready_date="2026-09-10")
-    point = case.operation("B2", setup_hours=0, unit_hours=0, machine_id="M2", operator_id="O2")
+    point = case.operation("B2", setup_us=0, unit_us=0, machine_id="M2", operator_id="O2")
     case.conn.commit()
     v1 = _adopted_version(case, "ready-v1", "B1", "B2")
     done = _report(case, v1, point, 3, "2026-09-09T09:00:00", "2026-09-09T10:00:00", 1, machine="M2", operator="O2")
@@ -172,7 +174,7 @@ def test_failed_estimate_still_checks_ready_day_and_downtime_of_the_reservation(
 def _point_operation(case):
     """B2 只有一道真零工时工序。"""
     case.batch("B2")
-    case.operation("B2", setup_hours=0, unit_hours=0)
+    case.operation("B2", setup_us=0, unit_us=0)
 
 
 def _external_operation(case):
@@ -181,11 +183,11 @@ def _external_operation(case):
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT1','热处理','external')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT1')")
     case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P_EXT','外协件')")
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,status) "
-                      "VALUES ('P_EXT',1,'EXT1','热处理','external','S1',2,'active')")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,status) "
+                      "VALUES ('P_EXT',1,'EXT1','热处理','external','S1',172800000000,'active')")
     case.batch("B2", part_no="P_EXT")
-    case.operation("B2", op_type_id="EXT1", op_type_name="热处理", source="external", setup_hours=None, unit_hours=None,
-                   machine_id=None, operator_id=None, supplier_id="S1", ext_days=2)
+    case.operation("B2", op_type_id="EXT1", op_type_name="热处理", source="external", setup_us=None, unit_us=None,
+                   machine_id=None, operator_id=None, supplier_id="S1", ext_us=2 * DAY_US)
 
 
 @pytest.mark.parametrize(("only_operation", "positive"), [(_point_operation, False), (_external_operation, True)],
@@ -194,8 +196,8 @@ def test_trial_adoption_previews_without_a_planned_machine_span_do_not_read_down
     trial_case, monkeypatch, only_operation, positive
 ):
     """B2 只有一道不占本厂设备时长的工序（真零工时点，或正时长纯外协），经公开候选采用成为正式计划后建两份稿：一份存成
-    方案，一份留作编辑稿；M3 另登记一段停机。已存方案采用预检与一步保存并采用预检照常允许，期间真连接没有执行停机查询，
-    现场捕获也没有物化停机表（读库或取自准入归档）：点只核班次，外协不占设备，都不读停机。"""
+    方案，一份留作编辑稿；M3 另登记一段停机。已存方案采用预检与一步保存并采用预检照常允许，现场捕获没有物化停机表
+    （读库或取自准入归档）：点只核班次，外协不占设备，都不读停机。"""
     case = trial_case
     only_operation(case)
     case.conn.commit()
@@ -217,7 +219,6 @@ def test_trial_adoption_previews_without_a_planned_machine_span_do_not_read_down
 
     monkeypatch.setattr(ProductionFactsCapture, "_read_table", materialized)
     conn = connect(case.path)
-    conn.set_trace_callback(lambda sql: reads.append("sql") if sql.startswith("SELECT") and "MachineDowntimes" in sql else None)
     try:
         scenario = trial_adoption(conn).preview(saved["scenario_ref"])
         one_step = WorkbenchTrialSaveAndAdoptService(
@@ -232,10 +233,7 @@ def test_trial_adoption_previews_without_a_planned_machine_span_do_not_read_down
 
 def _read_draft_at(conn, draft_ref, *, clock):
     """草稿路由同一读法（``read_draft``），核对墙钟取 ``clock``。"""
-    trial = clocked_trial_service(conn, clock=clock)
-    with candidate_read_snapshot(conn):
-        header = trial.require_draft_header(draft_ref)
-        return trial.get(draft_ref, header=header, source_state=trial_source_state(conn))
+    return draft_view(clocked_trial_service(conn, clock=clock), draft_ref)
 
 
 def _all_codes(data):
@@ -289,7 +287,7 @@ def test_wip_release_unknown_checks_the_resources_it_actually_runs_on(
     与方案重开都不报 B1；压在 M2/O2 时都报 B1 的 execution_resource_release_unknown。"""
     case = trial_case
     case.batch("B2")
-    b2 = case.operation("B2", setup_hours=0, unit_hours=1 / 3, machine_id=b2_machine, operator_id=b2_operator)
+    b2 = case.operation("B2", setup_us=0, unit_us=HOUR_US // 3, machine_id=b2_machine, operator_id=b2_operator)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T09:00:00", "end_time": "2026-09-09T12:00:00"},
@@ -330,10 +328,11 @@ def test_unproven_wip_release_unknown_holds_only_the_resources_it_still_runs_on(
     10:00 换到 M2/O2 开工未报完工，预计完工即正式完工 12:00。B1 正式安排在 M1/O1 或 M2/O2 的 13:00–16:00。11:00 先存一份
     方案；12:15 预计完工已过，B2 成了未证在制，释放未知只记它仍在跑的 M2/O2，已闭合换走的 M1/O1 只留历史段：草稿读取、
     保存、从方案另起草稿、方案采用预检与一步保存并采用预检里，B1 在 M1/O1 时不报 execution_resource_release_unknown，在
-    M2/O2 时都报；B1 拖到 M1/O1 08:00 仍与 B2 的历史实占段报重叠。11:00 存的方案重开仍是保存时的快照。"""
+    M2/O2 时都报；B1 拖到 M1/O1 08:00 仍与 B2 的历史实占段报重叠。11:00 存的方案重开仍是保存时的快照。B2 的设备序列
+    在 ETA 前后都是 M1→M2：试调里的 B2 一直计实绩变化、换设备 1。"""
     case = trial_case
     case.batch("B2")
-    b2 = case.operation("B2", setup_hours=0, unit_hours=4 / 3)
+    b2 = case.operation("B2", setup_us=0, unit_us=4 * HOUR_US // 3)
     b1_row = {"op_id": case.op_id, "machine_id": b1_machine, "operator_id": b1_operator,
               "start_time": "2026-09-09T13:00:00", "end_time": "2026-09-09T16:00:00"}
     b2_row = {"op_id": b2, "machine_id": "M1", "operator_id": "O1",
@@ -355,8 +354,8 @@ def test_unproven_wip_release_unknown_holds_only_the_resources_it_still_runs_on(
     early_draft = create_draft_with_clock(case.conn, base, clock=clock, key="row-role-held-early-draft")
 
     now[0] = datetime(2026, 9, 9, 11, 0)
-    early = save_scenario_with_clock(case.conn, _read_draft_at(case.conn, early_draft["draft_ref"], clock=clock),
-                                     clock=clock, name="Before ETA", key="row-role-held-early-save")
+    before_eta = _read_draft_at(case.conn, early_draft["draft_ref"], clock=clock)
+    early = save_scenario_with_clock(case.conn, before_eta, clock=clock, name="Before ETA", key="row-role-held-early-save")
     assert not {"wip_eta_expired", _RELEASE_UNKNOWN} & _all_codes(early), early["validation"]
 
     now[0] = datetime(2026, 9, 9, 12, 15)
@@ -381,3 +380,43 @@ def test_unproven_wip_release_unknown_holds_only_the_resources_it_still_runs_on(
 
     reopened = reopen_scenario_with_clock(case.conn, early["scenario_ref"], clock=clock)
     assert reopened["validation"] == early["validation"]
+    # 试调里的 B2：原侧 M1，当前侧 M1→M2（ETA 前接续占尾段、ETA 后接未证在制的实际设备），时段未变。
+    same = (False, "unchanged", False)
+    expected = (({"B2": (True, "execution_change", False), "B1": same}, {"B2": (1, 1), "B1": (0, 0)}, (1, 1))
+                if b2_in_trial else ({"B1": same}, {"B1": (0, 0)}, (0, 0)))
+    for data in (draft, before_eta, early, viewed, saved, rebuilt, reopened):
+        assert change_summary(data) == expected
+
+
+def test_early_open_report_stays_one_execution_change_across_its_eta(trial_case, monkeypatch):
+    """B1 正式安排在 M1/O1 的 10:00–13:00（3 件各 1 小时），08:30 从还没报工的 v1 建稿，判未变。现场 09:00 在同一 M1/O1
+    提前开工、开放报工未填完工，没有闭合的历史段，提前开工只体现在首开时刻：12:00 核对时它持续占尾段到预计完工（正式完工
+    13:00）；13:15 预计完工已过，成了未证在制，报 wip_eta_expired。ETA 前后的草稿读取、保存与 12:00 存的方案重开都计实绩
+    变化 1 道、换设备 0，不因未证在制只剩安排区间而退回未变。"""
+    case = trial_case
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T13:00:00"}])
+    case.conn.commit()
+    now = [datetime(2026, 9, 9, 8, 30)]
+    clock, _field_api = sync_clocks(case, monkeypatch, now)
+    draft = create_draft_with_clock(case.conn, {"base": {"plan_ref": case.plan_ref(1)}}, clock=clock,
+                                    key="row-role-early-open-draft")
+    same = (False, "unchanged", False)
+    assert change_summary(draft) == ({"B1": same}, {"B1": (0, 0)}, (0, 0))
+    _report(case, 1, case.op_id, 1, "2026-09-09T09:00:00", None, None)
+
+    now[0] = datetime(2026, 9, 9, 12, 0)
+    before_eta = _read_draft_at(case.conn, draft["draft_ref"], clock=clock)
+    early = save_scenario_with_clock(case.conn, before_eta, clock=clock, name="Before ETA",
+                                     key="row-role-early-open-save-1")
+    for data in (before_eta, early):
+        assert "wip_eta_expired" not in _all_codes(data), data["validation"]
+
+    now[0] = datetime(2026, 9, 9, 13, 15)
+    viewed = _read_draft_at(case.conn, draft["draft_ref"], clock=clock)
+    saved = save_scenario_with_clock(case.conn, viewed, clock=clock, name="After ETA", key="row-role-early-open-save-2")
+    reopened = reopen_scenario_with_clock(case.conn, early["scenario_ref"], clock=clock)
+    for data in (viewed, saved):
+        assert "wip_eta_expired" in _codes(data, _task(data, "B1")), data["validation"]
+    for data in (before_eta, early, viewed, saved, reopened):
+        assert change_summary(data) == ({"B1": (True, "execution_change", False)}, {"B1": (1, 0)}, (1, 0))

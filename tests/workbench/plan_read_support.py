@@ -50,7 +50,7 @@ def add_tasks(conn, count, *, start="2026-09-11T22:00:00", end="2026-09-12T02:00
     first = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
     ids = list(range(first, first + count))
     conn.executemany(
-        "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) "
+        "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
         "VALUES (?,?,'CAT-B',?,'Extra op',0,0)",
         ((op, "EXTRA-" + str(op), op) for op in ids),
     )

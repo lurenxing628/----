@@ -5,7 +5,6 @@ from datetime import datetime
 import pytest
 from flask import Blueprint, Flask, g
 
-from core.models.workbench_template_lineage import typed_value
 from core.services.workbench.calibration.adoption import WorkbenchCalibrationAdoptionService
 from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.execution_ledger_support import NOW
@@ -70,6 +69,7 @@ def connect(case):
 
 
 def snapshot(conn):
+    """整库逐表的行快照；每格带上 Python 类型名，整数 1 与浮点 1.0 这类同值不同存储类型的格也算变化。"""
     tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-    return {table: [tuple(tuple(typed_value(value)) for value in row) for row in
+    return {table: [tuple((type(value).__name__, value) for value in row) for row in
                    conn.execute('SELECT * FROM "' + table + '" ORDER BY rowid')] for table in tables}

@@ -3,6 +3,9 @@
 import json
 import uuid
 
+import pytest
+
+from core.models.duration import DAY_US, HOUR_US
 from tests._support.node_runtime_support import run_node
 from tests.workbench.process_file_api_support import file_api_fixture
 from tests.workbench.process_stage_api_support import BASE, rejected, success
@@ -11,6 +14,9 @@ from tests.workbench.test_process_pending_choices import _create_resource, _rout
 _file_api_fixture = file_api_fixture
 
 _EMPTY_PART = "PROC-002"
+# 104 序已录入的工时（0.5 小时准备、1.25 小时单件）与外协供应商改后的默认周期（9.5 天），按存储整数微秒写入与核对。
+_SETUP_US, _UNIT_US = HOUR_US // 2, HOUR_US * 5 // 4
+_SUPPLIER_CYCLE_US = DAY_US * 19 // 2
 
 
 def _create_part(api, code, label="测试零件"):
@@ -32,7 +38,7 @@ def _seed_compact_with_unbound(api, *, part_no=_EMPTY_PART, create_op_types=True
     if create_op_types:
         _create_resource(api, "op_type", "OP-MILL", "面铣", {"category": "internal"})
     api.confirm("route_confirm", _route("104面铣200钳工"), part_no)
-    api.execute("UPDATE PartOperations SET setup_hours=0.5, unit_hours=1.25 WHERE part_no=? AND seq=104", (part_no,))
+    api.execute("UPDATE PartOperations SET setup_us=?, unit_us=? WHERE part_no=? AND seq=104", (_SETUP_US, _UNIT_US, part_no))
     ops_before = {row["seq"]: row for row in api.rows("PartOperations", "part_no=? AND status='active'", (part_no,))}
     assert ops_before[104]["op_type_id"] == "OP-MILL"
     assert ops_before[200]["op_type_id"] is None and ops_before[200]["source"] is None
@@ -49,7 +55,7 @@ def _assert_bound_and_preserved(api, ops_before, *, part_no=_EMPTY_PART, expecte
     ops_after = {row["seq"]: row for row in api.rows("PartOperations", "part_no=? AND status='active'", (part_no,))}
     assert ops_after[104]["id"] == ops_before[104]["id"]
     assert ops_after[104]["op_type_id"] == "OP-MILL"
-    assert (ops_after[104]["setup_hours"], ops_after[104]["unit_hours"]) == (0.5, 1.25)
+    assert (ops_after[104]["setup_us"], ops_after[104]["unit_us"]) == (_SETUP_US, _UNIT_US)
     assert ops_after[200]["id"] == ops_before[200]["id"]
     assert ops_after[200]["op_type_id"] == "OP-FITTER"
     assert ops_after[200]["source"] == "internal"
@@ -99,7 +105,7 @@ def test_file_reimport_surrounding_unicode_whitespace_stored_route_binds_unbound
     stored_raw = "\u3000104面铣200钳工\u00a0"
     _create_resource(file_api, "op_type", "OP-MILL", "面铣", {"category": "internal"})
     file_api.confirm("route_confirm", _route(stored_raw), _EMPTY_PART)
-    file_api.execute("UPDATE PartOperations SET setup_hours=0.5, unit_hours=1.25 WHERE part_no=? AND seq=104", (_EMPTY_PART,))
+    file_api.execute("UPDATE PartOperations SET setup_us=?, unit_us=? WHERE part_no=? AND seq=104", (_SETUP_US, _UNIT_US, _EMPTY_PART))
     ops_before = {row["seq"]: row for row in file_api.rows("PartOperations", "part_no=? AND status='active'", (_EMPTY_PART,))}
     assert ops_before[104]["op_type_id"] == "OP-MILL"
     assert ops_before[200]["op_type_id"] is None
@@ -238,6 +244,62 @@ def test_bulk_match_op_types_preview_confirm_and_stale_guard(file_api):
     replayed = success(file_api.client.post(BASE + "/process/parts/match-op-types-confirm", json=cmd))
     assert replayed == dict(confirmed, replayed=True)
     _assert_bound_and_preserved(file_api, ops_before)
+
+
+@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+def test_bulk_match_confirm_plans_outside_any_transaction_while_another_writer_commits(file_api, monkeypatch, drifts):
+    """三段式批量匹配确认：读事务外按读到的路线重新规划并核对预检时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认
+    DELETE 回滚日志模式下另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入
+    标记：漂移一轮时锁外重读重算后照常补绑；连续两轮漂移返回 snapshot_stale，工序与命令回执一行都不写。"""
+    import sqlite3
+    from contextlib import closing
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.process.op_type_match import WorkbenchProcessOpTypeMatchService
+
+    ops_before = _seed_compact_with_unbound(file_api)
+    snapshot_ref = success(file_api.client.get(BASE + "/entities/part"))["meta"]["snapshot_ref"]
+    preview = success(file_api.client.post(BASE + "/process/parts/match-op-types-preview",
+                                           json={"refs": [], "scope": {}, "snapshot_ref": snapshot_ref}))["data"]
+    assert preview["summary"]["update"] == 1
+    db_path = file_api.client.application.config["DATABASE_PATH"]
+    windows, check = [], WorkbenchProcessOpTypeMatchService.check_confirm
+
+    def check_outside_transactions(service, *args, **kwargs):
+        window = {"in_transaction": has_active_transaction_on_current_thread() or service.conn.in_transaction, "sql": []}
+        service.conn.set_trace_callback(window["sql"].append)
+        try:
+            if len(windows) < drifts:
+                with closing(sqlite3.connect(db_path, timeout=0.2, isolation_level=None)) as other:
+                    other.execute("PRAGMA busy_timeout = 200")
+                    window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("INSERT INTO Materials(material_id,name) VALUES (?,?)",
+                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute("COMMIT")
+            return check(service, *args, **kwargs)
+        finally:
+            service.conn.set_trace_callback(None)
+            windows.append(window)
+
+    monkeypatch.setattr(WorkbenchProcessOpTypeMatchService, "check_confirm", check_outside_transactions)
+    cmd = {"request_key": "match-lock-free-" + uuid.uuid4().hex, "write_token": preview["write_context"]["write_token"],
+           "input": {"preview_ref": preview["preview_ref"]}}
+    response = file_api.client.post(BASE + "/process/parts/match-op-types-confirm", json=cmd)
+
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
+    assert len(file_api.rows("Materials", "material_id LIKE 'LOCK-FREE-%'")) == drifts
+    receipts = file_api.rows("WorkbenchCommandReceipts", "request_key=?", (cmd["request_key"],))
+    if drifts == 1:
+        assert success(response)["result"] == "committed" and len(receipts) == 1
+        _assert_bound_and_preserved(file_api, ops_before)
+    else:
+        rejected(response, "snapshot_stale", 409)
+        assert receipts == []
+        ops_after = {row["seq"]: row for row in file_api.rows("PartOperations", "part_no=? AND status='active'",
+                                                               (_EMPTY_PART,))}
+        assert ops_after == ops_before
 
 
 def test_prep_ui_contracts_for_navigation_return_to_op_type_match_and_hints():
@@ -424,13 +486,12 @@ def test_prep_ui_contracts_for_navigation_return_to_op_type_match_and_hints():
             'OperatorMachinePermissions.jsx': Object.assign(noop, { Machine: noop }),
             'MachineDowntimePanel.jsx': noop,
             'OperatorCalendarPanel.jsx': noop,
-            'CalendarContract.js': { path: 'calendar', tag: () => ({ tone: 'work', text: '工作' }) },
+            'CalendarContract.js': { path: 'calendar', tag: () => ({ tone: 'work', text: '工作' }), periodsText: () => '', periodHours: () => 0 },
             'CalendarFields.jsx': { Policy: noop },
-            'WorkPeriods.js': { describe: () => '', duration: () => '', hours: () => 0 },
             'CalendarDefaultsDialog.jsx': noop,
             'CalendarDayDialog.jsx': noop,
             'CalendarRangeDialog.jsx': noop,
-            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchFormat.js': { number: String, dateTime: String, hoursMinutes: () => '' },
             'WorkbenchTerms.js': { personal_calendar: '个人日历', data_as_of: String, operation_sources: {} },
             'WorkbenchPageContext.jsx': { useSnapshot(value, enabled) { if (enabled) snapshots.push(value); } },
           },
@@ -554,7 +615,8 @@ def test_prep_ui_contracts_for_navigation_return_to_op_type_match_and_hints():
 
 
 def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_fingerprint(file_api, monkeypatch):
-    """外协补绑（bind_unbound）只写四字段、绝不触发自动建外协段；写票指纹仍签入读取的外协供方目录；空选批量匹配列筛选走轻量身份查询。"""
+    """外协补绑（bind_unbound）只写四字段、绝不触发自动建外协段；写票指纹签入读取的外协供方目录、不签默认合并策略；空选批量
+    匹配列筛选走轻量身份查询。"""
     from core.services.workbench.facts.table_cells import text_cell
     from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
     from web.routes.workbench.navigation_metadata import NAVIGATION_RULES
@@ -563,11 +625,12 @@ def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_finge
     cal_rule = next(r for r in NAVIGATION_RULES["process"]["restore"] if r["when"] == {"is": {"kind": "calendar"}})
     assert "return_to" in cal_rule["fields"]
 
-    # 2) 用两份正常通过路线命令创建的零件分别验证空 refs 批量匹配与详情补绑（避免手工修改受控中间态）
-    form_part = "PROC-002-FORM"
+    # 2) 用三份正常通过路线命令创建的零件分别验证空 refs 批量匹配、显式选择与详情补绑（避免手工修改受控中间态）
+    form_part, pick_part = "PROC-002-FORM", "PROC-002-PICK"
     _create_part(file_api, form_part, "详情补绑验证件")
-    file_api.confirm("route_confirm", _route("10镀铬20镀铬"), _EMPTY_PART)
-    file_api.confirm("route_confirm", _route("10镀铬20镀铬"), form_part)
+    _create_part(file_api, pick_part, "显式补绑验证件")
+    for part_no in (_EMPTY_PART, form_part, pick_part):
+        file_api.confirm("route_confirm", _route("10镀铬20镀铬"), part_no)
     _create_resource(
         file_api, "op_type", "OP-CHROME", "镀铬", {"category": "external", "default_merge_mode": "merged"}
     )
@@ -600,8 +663,8 @@ def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_finge
     assert preview["can_confirm"] is True and preview["summary"]["update"] == 2
     assert all("外协段" not in row["reason"] for row in preview["rows"])
 
-    # 4) 切换默认合并策略（WorkbenchOpTypePolicies）不影响不建段的补绑票（空 refs / 显式 refs / 详情补绑均不误报 409）；
-    #    但修改实际读取的供应商默认周期仍必须检出变化并返回 409 stale_write；空 refs 票过期在锁外先核版本号、零全表扫描。
+    # 4) 修改补绑实际读取的供应商默认周期：详情补绑、显式 refs、空 refs 三类补绑票都检出变化并返回 409 stale_write；
+    #    空 refs 票过期在锁外先核版本号、零全表扫描。
     form_prev = success(
         file_api.post("route-preview", {"mode": "text", "route_raw": "10镀铬20镀铬"}, _EMPTY_PART)
     )["data"]
@@ -613,10 +676,7 @@ def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_finge
             json={"refs": [file_api.ref(code=_EMPTY_PART)], "scope": {}, "snapshot_ref": listed_policy["meta"]["snapshot_ref"]},
         )
     )["data"]
-    # 切换 WorkbenchOpTypePolicies.default_merge_mode（不触碰 OpTypes/Suppliers）：三类补绑票均仍有效
-    file_api.execute("UPDATE WorkbenchOpTypePolicies SET default_merge_mode='separate' WHERE op_type_id='OP-CHROME'")
-    # 修改供应商默认周期：三类补绑票必须检出 stale_write；空 refs 确认先做轻量版本核验，绝不扫描 matching_part_codes
-    file_api.execute("UPDATE Suppliers SET default_days=9.5 WHERE supplier_id='PROC-S'")
+    file_api.execute("UPDATE Suppliers SET default_ext_us=? WHERE supplier_id='PROC-S'", (_SUPPLIER_CYCLE_US,))
     stale_form = file_api.post(
         "route_confirm",
         {
@@ -654,7 +714,35 @@ def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_finge
         )
     rejected(stale_empty, "stale_write", 409)
 
-    # 5) A4：重新预检空 refs 后，不仅切换 WorkbenchOpTypePolicies，且修改无关批次交期/备注（推进 batches 修订），
+    # 5) 只切换默认合并策略（WorkbenchOpTypePolicies，不碰 OpTypes/Suppliers）：显式选择零件的补绑票照常确认，四字段按
+    #    供应商现行周期补齐，不建外协段。
+    listed_pick = success(file_api.client.get(BASE + "/entities/part"))
+    pick_prev = success(
+        file_api.client.post(
+            BASE + "/process/parts/match-op-types-preview",
+            json={"refs": [file_api.ref(code=pick_part)], "scope": {}, "snapshot_ref": listed_pick["meta"]["snapshot_ref"]},
+        )
+    )["data"]
+    assert file_api.rows("WorkbenchOpTypePolicies", "op_type_id='OP-CHROME'")[0]["default_merge_mode"] == "merged"
+    file_api.execute("UPDATE WorkbenchOpTypePolicies SET default_merge_mode='separate' WHERE op_type_id='OP-CHROME'")
+    picked = success(
+        file_api.client.post(
+            BASE + "/process/parts/match-op-types-confirm",
+            json={
+                "request_key": "bind-explicit-policy-ok-" + uuid.uuid4().hex,
+                "write_token": pick_prev["write_context"]["write_token"],
+                "input": {"preview_ref": pick_prev["preview_ref"]},
+            },
+        )
+    )
+    assert picked["result"] == "committed" and picked["data"]["updated_operation_count"] == 2
+    assert [
+        (op["op_type_id"], op["source"], op["supplier_id"], op["ext_us"], op["ext_group_id"])
+        for op in file_api.rows("PartOperations", "part_no=? AND status='active'", (pick_part,))
+    ] == [("OP-CHROME", "external", "PROC-S", _SUPPLIER_CYCLE_US, None)] * 2
+    assert file_api.rows("ExternalGroups", "part_no=?", (pick_part,)) == []
+
+    # 6) A4：重新预检空 refs 后，不仅切换 WorkbenchOpTypePolicies，且修改无关批次交期/备注（推进 batches 修订），
     #    空 refs 批量补绑确认仍直接成功（绝不因无关批次耦合报 409 stale_write），四字段原地补齐，不建 ExternalGroups；
     #    但工艺主列表自身读票仍覆盖批次统计，续读原列表票应正确检出 snapshot_stale。
     listed2 = success(file_api.client.get(BASE + "/entities/part", query_string={"column_filters": json.dumps(col_filters)}))
@@ -687,12 +775,12 @@ def test_outsourced_bind_unbound_skips_default_segments_but_binds_supplier_finge
     assert confirmed["result"] == "committed" and confirmed["data"]["updated_operation_count"] == 2
     ops = {row["seq"]: row for row in file_api.rows("PartOperations", "part_no=? AND status='active'", (_EMPTY_PART,))}
     assert ops[10]["op_type_id"] == "OP-CHROME" and ops[10]["source"] == "external"
-    assert ops[10]["supplier_id"] == "PROC-S" and ops[10]["ext_days"] == 9.5 and ops[10]["ext_group_id"] is None
+    assert ops[10]["supplier_id"] == "PROC-S" and ops[10]["ext_us"] == _SUPPLIER_CYCLE_US and ops[10]["ext_group_id"] is None
     assert ops[20]["op_type_id"] == "OP-CHROME" and ops[20]["source"] == "external"
-    assert ops[20]["supplier_id"] == "PROC-S" and ops[20]["ext_days"] == 9.5 and ops[20]["ext_group_id"] is None
+    assert ops[20]["supplier_id"] == "PROC-S" and ops[20]["ext_us"] == _SUPPLIER_CYCLE_US and ops[20]["ext_group_id"] is None
     assert file_api.rows("ExternalGroups", "part_no=?", (_EMPTY_PART,)) == []
 
-    # 6) 第二份正常零件验证详情补绑票同样不受 WorkbenchOpTypePolicies 切换误伤
+    # 7) 详情补绑票同样不受 WorkbenchOpTypePolicies 切换误伤
     form_prev2 = success(
         file_api.post("route-preview", {"mode": "text", "route_raw": "10镀铬20镀铬"}, form_part)
     )["data"]

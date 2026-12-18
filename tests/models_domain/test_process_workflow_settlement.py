@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 import pytest
 
+from core.models.duration import DAY_US, HOUR_US
 from core.services.process.workflow_settlement import settle_part_workflows
 from core.services.process.workflow_state import confirmation_stamp
 from data.repositories.part_operation_repo import PartOperationRepository
@@ -23,8 +25,8 @@ def conn(schema_conn):
         [("T-TURN", "车削", "internal"), ("T-HEAT", "热处理", "external"), ("T-PAINT", "喷涂", "both")],
     )
     schema_conn.executemany(
-        "INSERT INTO Suppliers(supplier_id, name, default_days, status) VALUES (?, ?, ?, 'active')",
-        [("S-HEAT", "热处理厂", 3), ("S-SPARE", "备用厂", 5)],
+        "INSERT INTO Suppliers(supplier_id, name, default_ext_us, status) VALUES (?, ?, ?, 'active')",
+        [("S-HEAT", "热处理厂", 3 * DAY_US), ("S-SPARE", "备用厂", 5 * DAY_US)],
     )
     schema_conn.executemany(
         "INSERT INTO WorkbenchSupplierOpTypes(supplier_id, op_type_id) VALUES (?, ?)",
@@ -33,25 +35,25 @@ def conn(schema_conn):
     return schema_conn
 
 
-def _internal(seq, setup=0.5, unit=0.25):
+def _internal(seq, setup: Optional[int] = HOUR_US // 2, unit: Optional[int] = HOUR_US // 4):
     return (seq, "T-TURN", "internal", None, None, None, setup, unit)
 
 
-def _external(seq, supplier="S-HEAT", days=3.0, group=None):
-    return (seq, "T-HEAT", "external", supplier, days, group, None, None)
+def _external(seq, supplier: Optional[str] = "S-HEAT", cycle_us: Optional[int] = 3 * DAY_US, group=None):
+    return (seq, "T-HEAT", "external", supplier, cycle_us, group, None, None)
 
 
 def _add_part(conn, part_no, *operations, groups=()):
-    """一件零件、它的合并外协段 ``(段号, 起序, 止序, 总周期, 供应商)`` 与工序；新行不带任何确认章。"""
+    """一件零件、它的合并外协段 ``(段号, 起序, 止序, 总周期微秒, 供应商)`` 与工序；新行不带任何确认章。"""
     conn.execute("INSERT INTO Parts(part_no, part_name) VALUES (?, ?)", (part_no, "零件" + part_no))
     conn.executemany(
-        "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id) "
+        "INSERT INTO ExternalGroups(group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id) "
         "VALUES (?, ?, ?, ?, 'merged', ?, ?)",
-        [(group_id, part_no, start, end, days, supplier) for group_id, start, end, days, supplier in groups],
+        [(group_id, part_no, start, end, total_us, supplier) for group_id, start, end, total_us, supplier in groups],
     )
     conn.executemany(
-        "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_days, ext_group_id, "
-        "setup_hours, unit_hours) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, supplier_id, ext_us, ext_group_id, "
+        "setup_us, unit_us) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         [(part_no, seq, op_type, _OP_TYPE_NAMES[op_type], *rest) for seq, op_type, *rest in operations],
     )
 
@@ -102,7 +104,7 @@ def _revisions(conn):
 
 
 def test_an_internal_part_with_its_hours_filled_settles_every_stamp_at_once_and_zero_unit_hours_count(conn):
-    _add_part(conn, "P1", _internal(10), _internal(20, setup=0.0, unit=0.0))
+    _add_part(conn, "P1", _internal(10), _internal(20, setup=0, unit=0))
 
     settled = settle_part_workflows(conn, {"P1"}, now=T1)
 
@@ -130,9 +132,9 @@ def test_an_operation_waiting_for_a_choice_stops_its_part_at_source(conn, pendin
 
 
 def test_merged_segment_members_take_their_hours_from_the_segment_while_a_lone_outsourced_operation_needs_its_cycle(conn):
-    _add_part(conn, "P1", _external(20, days=None, group="G1"), _external(30, days=None, group="G1"),
-              groups=[("G1", 20, 30, 6.0, "S-HEAT")])
-    _add_part(conn, "P2", _internal(10), _external(20, days=None))
+    _add_part(conn, "P1", _external(20, cycle_us=None, group="G1"), _external(30, cycle_us=None, group="G1"),
+              groups=[("G1", 20, 30, 6 * DAY_US, "S-HEAT")])
+    _add_part(conn, "P2", _internal(10), _external(20, cycle_us=None))
 
     settle_part_workflows(conn, ["P1", "P2"], now=T1)
 
@@ -253,13 +255,13 @@ def _settle_reading(conn, part_nos, now):
 def test_one_settlement_reads_the_templates_and_catalogs_once_however_many_parts_it_settles(conn):
     _add_part(conn, "P1", _internal(10), _external(20))
     _add_part(conn, "P2", _internal(10, unit=None), _external(20, supplier="S-SPARE"))
-    _add_part(conn, "P3", _external(10, days=None, group="G3"), _external(20, days=None, group="G3"),
-              groups=[("G3", 10, 20, 4.0, "S-HEAT")])
+    _add_part(conn, "P3", _external(10, cycle_us=None, group="G3"), _external(20, cycle_us=None, group="G3"),
+              groups=[("G3", 10, 20, 4 * DAY_US, "S-HEAT")])
 
     _settled, one_part_reads = _settle_reading(conn, ["P1"], T1)
     settled, three_part_reads = _settle_reading(conn, ["P1", "P2", "P3"], T2)
 
-    assert len(three_part_reads) == len(one_part_reads)
+    assert one_part_reads and len(three_part_reads) == len(one_part_reads)
     assert not settled["P1"].flipped and settled["P2"].flipped and settled["P3"].flipped
     assert _part_stamps(conn, "P1") == (S1, S1, S1)
     assert _part_stamps(conn, "P2") == (S2, S2, None)

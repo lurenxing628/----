@@ -11,7 +11,7 @@ from core.models.schedule_config_runtime_fields import get_field_spec
 from core.services.scheduler.config.config_field_spec import list_config_fields
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from data.repositories.config_repo import ConfigRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_jobs_support import JobCase
 
 
@@ -51,7 +51,7 @@ def test_fresh_application_first_real_worker_run_needs_no_config_page(db_env):
         conn.commit()
         with app.app_context():
             accepted = case.accept(settings=case.settings(hold_window=None))
-            outcome = WorkbenchRunWorker(conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+            outcome = WorkbenchRunWorker(conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         assert outcome["state"] == "complete"
         assert outcome["candidates"]
         assert conn.execute("SELECT COUNT(*) FROM WorkbenchRunCandidateTasks").fetchone()[0] > 0
@@ -78,22 +78,5 @@ def test_restart_preserves_existing_missing_or_invalid_configuration(db_env, dam
         with pytest.raises(ValidationError) as exc:
             _stored_snapshot(conn)
         assert exc.value.field == "sort_strategy"
-    finally:
-        conn.close()
-
-
-def test_failed_startup_bootstrap_rolls_back_default_configuration(db_env, monkeypatch):
-    original_set_batch = ConfigRepository.set_batch
-
-    def fail_configuration_write(repo, rows):
-        original_set_batch(repo, rows)
-        raise RuntimeError("startup configuration write failed")
-
-    monkeypatch.setattr(ConfigRepository, "set_batch", fail_configuration_write)
-    with pytest.raises(RuntimeError, match="startup configuration write failed"):
-        create_application()
-    conn = get_connection(db_env)
-    try:
-        assert config_rows(conn) == []
     finally:
         conn.close()

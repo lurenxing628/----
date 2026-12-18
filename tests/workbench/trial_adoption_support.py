@@ -7,7 +7,8 @@ from datetime import datetime
 
 from flask import Blueprint, g
 
-from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
+from core.models.duration import DAY_US
+from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService, WorkbenchTrialSaveAndAdoptService
 from core.services.workbench.trial.service import WorkbenchTrialService
 from tests.workbench.field_workspace_support import BASE as FIELD_BASE
 from tests.workbench.field_workspace_support import FieldAPI, success
@@ -27,6 +28,13 @@ BASE = "/api/workbench/v1/trial/scenarios/"
 
 def service(conn, enabled=True, *, clock=datetime.now):
     return WorkbenchTrialAdoptionService(conn, integration_enabled=enabled,
+        context_factory=issue_write_context, context_admitter=admit_write_context,
+        clock=clock)
+
+
+def save_and_adopt_service(conn, *, clock=datetime.now):
+    """The draft's one-step save-and-adopt service, connected, on ``clock``."""
+    return WorkbenchTrialSaveAndAdoptService(conn, integration_enabled=True,
         context_factory=issue_write_context, context_admitter=admit_write_context,
         clock=clock)
 
@@ -174,9 +182,9 @@ def external_operation(case):
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
     insert_row(case.conn, "ExternalGroups", dict(group_id="EG", part_no="P1", start_seq=2, end_seq=2,
-               merge_mode="separate", total_days=None, supplier_id="S1"))
+               merge_mode="separate", total_us=None, supplier_id="S1"))
     insert_row(case.conn, "PartOperations", dict(part_no="P1", seq=2, op_type_id="EXT", op_type_name="Heat treatment",
-               source="external", supplier_id="S1", ext_group_id="EG", ext_days=2, setup_hours=None, unit_hours=None,
+               source="external", supplier_id="S1", ext_group_id="EG", ext_us=2 * DAY_US, setup_us=None, unit_us=None,
                status="active"))
     tpl_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1' AND seq=2").fetchone()[0]
     with TransactionManager(case.conn).transaction():
@@ -189,21 +197,3 @@ def external_operation(case):
     op_id = case.conn.execute("SELECT id FROM BatchOperations WHERE batch_id='B1' AND seq=2").fetchone()[0]
     case.conn.commit()
     return op_id
-
-
-def full_plan(case):
-    from tests.workbench.execution_ledger_support import publish_official_plan
-
-    second = case.operation(seq=2)
-    publish_official_plan(
-        case.conn,
-        1,
-        [
-            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-            {"op_id": second, "machine_id": "M1", "operator_id": "O1",
-             "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-09T11:45:00"},
-        ],
-    )
-    case.conn.commit()
-    return {"base": {"plan_ref": case.plan_ref(1)}}, second

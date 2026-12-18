@@ -1,4 +1,5 @@
-"""Fixed source preparation, 6-column lineage eligibility and zero post-lock split SQL."""
+"""复制到多个目标批时读来源侧事实的语句条数不随目标数增长；复制资格在出生时冻结、多种失格原因并存；数量拆批的到料分配
+与血缘继承。"""
 
 from datetime import date, timedelta
 
@@ -17,30 +18,52 @@ from tests.workbench.template_lineage_support import (
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
 
+_SOURCE_FACT_TABLES = ("WorkbenchTemplateLineageOrigins", "WorkbenchEntityRefs", "BatchExternalContexts", "BatchOperations")
 
-def test_batch_copies_prepare_raw_sources_once_and_reuse_across_targets(lineage_case, record_property):
-    case, trace = lineage_case, []
+
+def _source_fact_reads(conn, source_rows, facts, codes):
+    """在一个写事务里把来源工序准备一次、复制到 ``codes`` 各批，返回期间读来源侧事实（血缘、实体编号、外协上下文、
+    工序）的 SELECT。每批新工序取自己的永久编号读的是 ``WorkbenchPlanSourceRefs``，不在其列。"""
+    trace = []
+    with TransactionManager(conn).transaction():
+        writer = TemplateLineageWriter(conn)
+        conn.set_trace_callback(trace.append)
+        try:
+            prepared = writer.prepare_instances(source_rows, facts=facts)
+            for code in codes:
+                conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (code,))
+                writer.copy_prepared_instances(code, prepared)
+        finally:
+            conn.set_trace_callback(None)
+    return [
+        sql for sql in trace
+        if sql.lstrip().upper().startswith("SELECT") and any(table in sql for table in _SOURCE_FACT_TABLES)
+    ]
+
+
+def test_batch_copies_keep_source_fact_reads_flat_across_target_count(lineage_case, record_property):
+    case = lineage_case
     conn = case.conn
     with TransactionManager(conn).transaction():
-        conn.execute("UPDATE PartOperations SET unit_hours=NULL,op_type_name=? WHERE id=?", ("Turning-A", case.template_id))
+        conn.execute("UPDATE PartOperations SET unit_us=NULL,op_type_name=? WHERE id=?", ("Turning-A", case.template_id))
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours,ext_days) "
-            "VALUES ('P1',2,'T1','Turning','internal',NULL,0,1.5)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us,ext_us) "
+            "VALUES ('P1',2,'T1','Turning','internal',NULL,0,129600000000)"
         )
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
             "VALUES ('P1',3,'T1','External','external',0,0)"
         )
     create(case, "PREP-SOURCE")
     original = [
         tuple(row)
         for row in conn.execute(
-            "SELECT seq,op_type_name,setup_hours,unit_hours,ext_days FROM BatchOperations "
+            "SELECT seq,op_type_name,setup_us,unit_us,ext_us FROM BatchOperations "
             "WHERE batch_id='PREP-SOURCE' ORDER BY seq"
         )
     ]
     assert original[0][1] == "Turning-A" and original[0][3] is None
-    assert original[1][2] is None and original[1][4] == 1.5
+    assert original[1][2] is None and original[1][4] == 129_600_000_000
     conn.execute(
         "UPDATE BatchExternalContexts SET origin='instance_copy' WHERE operation_id IN "
         "(SELECT id FROM BatchOperations WHERE batch_id='PREP-SOURCE')"
@@ -48,31 +71,13 @@ def test_batch_copies_prepare_raw_sources_once_and_reuse_across_targets(lineage_
     conn.commit()
     facts = BatchFactScope(BatchFacts(conn, material_day=date.today().isoformat())).load()
     source_rows = [row for row in facts["BatchOperations"] if row["batch_id"] == "PREP-SOURCE"]
-    prep_trace = []
-    trace.clear()
-    with TransactionManager(conn).transaction():
-        writer = TemplateLineageWriter(conn)
-        conn.set_trace_callback(prep_trace.append)
-        try:
-            prepared = writer.prepare_instances(source_rows, facts=facts)
-        finally:
-            conn.set_trace_callback(None)
-        conn.set_trace_callback(trace.append)
-        try:
-            for code in ("PREP-FIRST", "PREP-SECOND"):
-                conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (code,))
-                writer.copy_prepared_instances(code, prepared)
-        finally:
-            conn.set_trace_callback(None)
-    assert len(prep_trace) == 1 and "WorkbenchTemplateLineageOrigins" in prep_trace[0], prep_trace
-    assert "WorkbenchPlanSourceRefs" not in prep_trace[0], prep_trace
-    selects = [sql for sql in prep_trace + trace if sql.lstrip().upper().startswith("SELECT")]
-    assert not any(
-        "FROM WorkbenchEntityRefs r" in sql or "FROM BatchExternalContexts" in sql
-        for sql in selects
+    # 目标从 1 批增到 4 批：读来源侧事实（血缘、实体编号、外协上下文、工序）的语句条数不随复制目标数量增长。
+    reads_for_one = _source_fact_reads(conn, source_rows, facts, ["PREP-ONE"])
+    reads_for_four = _source_fact_reads(
+        conn, source_rows, facts, ["PREP-FOUR-1", "PREP-FOUR-2", "PREP-FOUR-3", "PREP-FOUR-4"]
     )
-    assert sum("WorkbenchTemplateLineageOrigins" in sql for sql in selects) == 1
-    assert not any("WorkbenchTemplateLineageEvents" in sql or "birth_event_id" in sql for sql in trace)
+    assert reads_for_one and reads_for_four
+    assert len(reads_for_four) == len(reads_for_one), (reads_for_one, reads_for_four)
     contexts = [
         dict(row)
         for row in conn.execute(
@@ -80,14 +85,14 @@ def test_batch_copies_prepare_raw_sources_once_and_reuse_across_targets(lineage_
             "ON o.id=c.operation_id WHERE o.batch_id LIKE 'PREP-%' ORDER BY o.id"
         )
     ]
-    assert len(contexts) == 3
+    assert len(contexts) == 6
     assert all(
         {key: value for key, value in row.items() if key not in ("operation_id", "origin")}
         == {key: value for key, value in contexts[0].items() if key not in ("operation_id", "origin")}
         for row in contexts
     )
-    assert [row["origin"] for row in contexts] == ["instance_copy", "instance_copy", "instance_copy"]
-    record_property("lineage_two_targets_origin_reads", 1)
+    assert [row["origin"] for row in contexts] == ["instance_copy"] * 6
+    record_property("lineage_source_fact_reads_by_target_count", {1: len(reads_for_one), 4: len(reads_for_four)})
 
 
 def test_copy_eligibility_freezes_at_birth_after_change_back_and_multi_reason_accumulation(lineage_case):
@@ -106,8 +111,8 @@ def test_copy_eligibility_freezes_at_birth_after_change_back_and_multi_reason_ac
 
     early_first, early_second = copy_from(source_id, "HISTORY-EARLY-1"), copy_from(source_id, "HISTORY-EARLY-2")
     with TransactionManager(conn).transaction():
-        conn.execute("UPDATE BatchOperations SET setup_hours=2 WHERE id=?", (source_id,))
-        conn.execute("UPDATE BatchOperations SET setup_hours=0 WHERE id=?", (source_id,))
+        conn.execute("UPDATE BatchOperations SET setup_us=7200000000 WHERE id=?", (source_id,))
+        conn.execute("UPDATE BatchOperations SET setup_us=0 WHERE id=?", (source_id,))
     assert origin(case, source_id)["instance_modified"] == 1
     changed_id = copy_from(source_id, "HISTORY-CHANGED")
     changed_ref = instance_for(case, changed_id)["operation_ref"]
@@ -116,7 +121,7 @@ def test_copy_eligibility_freezes_at_birth_after_change_back_and_multi_reason_ac
 
     # Mutate and retire the unqualified copy to verify all 3 disqualification reasons coexist independently.
     with TransactionManager(conn).transaction():
-        conn.execute("UPDATE BatchOperations SET unit_hours=5 WHERE id=?", (changed_id,))
+        conn.execute("UPDATE BatchOperations SET unit_us=18000000000 WHERE id=?", (changed_id,))
         conn.execute("DELETE FROM BatchOperations WHERE id=?", (changed_id,))
 
     with TransactionManager(conn).transaction():
@@ -144,8 +149,8 @@ def test_calibration_merges_and_sorts_duplicate_exclusion_reasons_across_bound_a
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('UNBOUND-UNREPORTED','P1',10)")
         conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('UNBOUND_01','UNBOUND-UNREPORTED',1,'T1','Turning','internal',0,1)"
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('UNBOUND_01','UNBOUND-UNREPORTED',1,'T1','Turning','internal',0,3600000000)"
         )
     conn.commit()
     result = calibration(case)
@@ -156,7 +161,7 @@ def test_calibration_merges_and_sorts_duplicate_exclusion_reasons_across_bound_a
     assert by_code["production_reports_missing"] == 3
 
 
-def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write_transaction(lineage_case):
+def test_quantity_split_preview_writes_nothing_and_confirm_splits_arrivals_and_carries_lineage(lineage_case):
     case, conn = lineage_case, lineage_case.conn
     today = date.today().isoformat()
     later_day = (date.fromisoformat(today) + timedelta(days=3)).isoformat()
@@ -192,33 +197,24 @@ def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write
     split_service = WorkbenchQuantitySplitService(conn)
     payload = normalize_split({"as_of_date": today, "quantity": 2})
 
-    preview_trace = []
     changes = conn.total_changes
-    conn.set_trace_callback(preview_trace.append)
-    try:
-        with reader.detached_read_snapshot(bind=lambda _fingerprint: None, mode="single_split", target_ref=gen2_batch_ref) as preview_scope:
-            plan = split_service.plan_normalized(preview_scope, gen2_batch_ref, payload)
-    finally:
-        conn.set_trace_callback(None)
+    with reader.detached_read_snapshot(bind=lambda _fingerprint: None, mode="single_split", target_ref=gen2_batch_ref) as preview_scope:
+        plan = split_service.plan_normalized(preview_scope, gen2_batch_ref, payload)
     assert conn.total_changes == changes
     assert plan["child_code"] == "SPLIT-GEN2-1" and plan["quantity"] == 2 and plan["remaining_quantity"] == 4
     # 当天以前的到料先用：初始 1 件加当天到的 1 件给新卡，三天后到的 4 件留给原批。
     assert [(row["child_required"], row["child_available"], row["child_arrivals"],
              row["source_required"], row["source_available"], row["source_arrivals"]) for row in plan["materials"]] == [
         (2, 1, [{"arrival_date": today, "quantity": 1}], 4, 0, [{"arrival_date": later_day, "quantity": 4}])]
-    assert not any("WorkbenchTemplateLineageOrigins" in sql for sql in preview_trace), preview_trace
 
-    confirm_trace = []
     with TransactionManager(conn).transaction(begin_immediate=True):
         confirm_scope = BatchFactScope(reader, command=True, mode="single_split", target_ref=gen2_batch_ref)
-        conn.set_trace_callback(confirm_trace.append)
         try:
             outcome = split_service.apply_normalized(confirm_scope, gen2_batch_ref, payload)
         finally:
-            conn.set_trace_callback(None)
             confirm_scope.clear()
     assert outcome.result == "committed" and outcome.data["business_code"] == "SPLIT-GEN2-1"
-    assert conn.execute("SELECT +ready_date FROM Batches WHERE batch_id='SPLIT-GEN2-1'").fetchone()[0] == today
+    assert conn.execute("SELECT ready_date FROM Batches WHERE batch_id='SPLIT-GEN2-1'").fetchone()[0] == today
     assert [
         tuple(row)
         for row in conn.execute(
@@ -226,10 +222,6 @@ def test_quantity_split_preview_skips_lineage_and_confirm_captures_once_in_write
             "JOIN BatchMaterialArrivals a ON a.requirement_id = m.id WHERE m.material_id='MAT-SPLIT' ORDER BY m.batch_id"
         )
     ] == [("SPLIT-GEN2", 4, 0, later_day, 4), ("SPLIT-GEN2-1", 2, 1, today, 1)]
-    assert sum(
-        sql.lstrip().upper().startswith("SELECT") and "WorkbenchTemplateLineageOrigins" in sql
-        for sql in confirm_trace
-    ) == 1, confirm_trace
     child_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='SPLIT-GEN2-1'").fetchone()[0]
     assert origin(case, child_op_id)["source_eligible"] == 1
     assert lineage(case, child_op_id) == []

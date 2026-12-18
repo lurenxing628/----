@@ -27,22 +27,20 @@ from core.services.workbench.history_entries.conditions import (
     prepare_history_condition_source,
 )
 from core.services.workbench.history_entries.writer import (
+    encode_run_finished_entry,
     insert_admitted_run_entry,
     prepare_run_admitted_entry,
     prepare_run_entry_digests,
-    record_candidate_adoption_entry,
     record_run_finished,
 )
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
-from data.repositories.schedule_version_archive_repo import DEFERRED_OPERATION_COLUMNS, VERSION_BATCH_COLUMNS
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 from data.repositories.workbench_run_repo import (
     WorkbenchRunRepository,
     encode_admission_read_model,
     encode_decision_read_models,
 )
-from tests.workbench.plan_catalog_support import sync_history_from_schedule
 from tests.workbench.run_candidate_adoption_support import INTENT as CANDIDATE_INTENT
 from tests.workbench.run_candidate_adoption_support import preview as candidate_preview
 from tests.workbench.run_candidate_adoption_support import service as candidate_service
@@ -113,18 +111,14 @@ def exported_history_references(headers, rows):
 
 @contextmanager
 def four_source_case(directory):
-    """Compute the existing small fixture once; every later history point reuses its archive."""
+    """Real history on the existing small fixture: a run whose selected candidate is adopted, a trial adopted under a
+    shortened default calendar, then a second run on that trial baseline whose selected candidate is adopted too.
+    Every later history point reuses these archives."""
     generator = trial_case.__wrapped__(directory)
     case = next(generator)
     try:
         run_ref, candidates = compute(case)
-        selected = json.loads(
-            case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0]
-        )
-        candidate_ref = selected["selection"]["selected_candidate_ref"]
-        adopted = candidate_service(case.conn).adopt(
-            candidate_ref, candidate_preview(case, candidate_ref), "history-candidate-adopt-0001", CANDIDATE_INTENT
-        )
+        candidate_ref, adopted = _adopt_selected(case, run_ref, "history-candidate-adopt-0001")
         official = adopted["data"]["official_plan"]
         original_periods = case.conn.execute(
             "SELECT periods_json FROM WorkbenchCalendarDefaults WHERE singleton=1"
@@ -140,6 +134,8 @@ def four_source_case(directory):
         )
         case.conn.execute("UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1", (original_periods,))
         case.conn.commit()
+        second_run_ref, _ = compute(case, key="history-second-run-00000001")
+        second_ref, second = _adopt_selected(case, second_run_ref, "history-candidate-adopt-0002")
         case.history_refs = {
             "run_ref": run_ref,
             "candidate_ref": candidate_ref,
@@ -152,8 +148,12 @@ def four_source_case(directory):
             "trial_receipt_ref": trial["receipt_ref"],
             "trial_plan_ref": trial["data"]["official_plan"]["plan_ref"],
             "trial_version": trial["data"]["official_plan"]["version"],
+            "second_run_ref": second_run_ref,
+            "second_candidate_ref": second_ref,
+            "second_candidate_receipt_ref": second["receipt_ref"],
+            "second_candidate_plan_ref": second["data"]["official_plan"]["plan_ref"],
+            "second_candidate_version": second["data"]["official_plan"]["version"],
         }
-        append_candidate_adoption(case)
         yield case
     finally:
         try:
@@ -162,164 +162,16 @@ def four_source_case(directory):
             pass
 
 
-def append_candidate_adoption(case):
-    """Historical second event for one run, without replaying adoption against a changed baseline."""
-    refs, conn = case.history_refs, case.conn
-    original = conn.execute(
-        "SELECT * FROM WorkbenchCommandReceipts WHERE receipt_ref=?",
-        (refs["candidate_receipt_ref"],),
-    ).fetchone()
-    version = refs["trial_version"] + 1
-    plan_ref = new_ref()
-    request_key, receipt_ref = "history-candidate-adopt-0002", new_ref()[:32]
-    adopted_at = "2026-09-11T10:00:00"
-    # 采用事务先从 ScheduleVersionSeq 分配版本号，再写正式计划头、安排与回执。
-    conn.execute("INSERT INTO ScheduleVersionSeq(version) VALUES (?)", (version,))
-    conn.execute(
-        """INSERT INTO ScheduleHistory (
-            version, plan_ref, schedule_time, adopted_at, batch_count, op_count,
-            request_key, declared_operator, application_operator, reason,
-            source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
-            algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
-            baseline_captured_task_count, material_policy_json,
-            operation_effort_json, plan_start_time, plan_end_time, end_includes_point,
-            gantt_node_count, gantt_graph_json
-        )
-        SELECT
-            ?, ?, ?, ?, batch_count, op_count,
-            ?, declared_operator, application_operator, reason,
-            source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
-            algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
-            baseline_captured_task_count, material_policy_json,
-            operation_effort_json, plan_start_time, plan_end_time, end_includes_point,
-            gantt_node_count, gantt_graph_json
-        FROM ScheduleHistory WHERE version = ?""",
-        (version, plan_ref, adopted_at, adopted_at, request_key, refs["candidate_version"]),
+def _adopt_selected(case, run_ref, request_key):
+    """Formally adopt the candidate selected in ``run_ref``'s saved receipt; returns that candidate and the adoption."""
+    receipt = json.loads(
+        case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?", (run_ref,)).fetchone()[0]
     )
-    # 夹具假定候选版之后批次没改：新版本的批次头与待料工序照抄候选版那一份（排程行按版本批次头引用它，先写）。
-    for table, columns in (("ScheduleVersionBatches", VERSION_BATCH_COLUMNS),
-                           ("ScheduleDeferredOperations", DEFERRED_OPERATION_COLUMNS)):
-        copied = ", ".join(columns[1:])
-        conn.execute(
-            f"INSERT INTO {table}({', '.join(columns)}) SELECT ?, {copied} FROM {table} WHERE version = ?",
-            (version, refs["candidate_version"]),
-        )
-    src_rows = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM Schedule WHERE version = ? ORDER BY id ASC",
-            (refs["candidate_version"],),
-        ).fetchall()
-    ]
-    for row in src_rows:
-        conn.execute(
-            """INSERT INTO Schedule (
-                version, task_ref, op_id, op_code, operation_ref,
-                start_time, end_time, start_us, end_us, is_point_event,
-                batch_id, batch_priority, piece_id, seq,
-                op_type_name, op_type_ref, op_type_label,
-                source, setup_hours, unit_hours,
-                quantity, remaining_quantity, batch_quantity, quantity_basis, quantity_reason,
-                machine_id, machine_ref, machine_label,
-                operator_id, operator_ref, operator_label,
-                supplier_id, supplier_ref, supplier_label,
-                retention_reason, basis_kind
-            ) VALUES (
-                ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?,
-                ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?, ?,
-                ?, ?
-            )""",
-            (
-                version,
-                new_ref(),
-                row["op_id"],
-                row["op_code"],
-                row["operation_ref"],
-                row["start_time"],
-                row["end_time"],
-                row["start_us"],
-                row["end_us"],
-                row["is_point_event"],
-                row["batch_id"],
-                row["batch_priority"],
-                row["piece_id"],
-                row["seq"],
-                row["op_type_name"],
-                row["op_type_ref"],
-                row["op_type_label"],
-                row["source"],
-                row["setup_hours"],
-                row["unit_hours"],
-                row["quantity"],
-                row["remaining_quantity"],
-                row["batch_quantity"],
-                row["quantity_basis"],
-                row["quantity_reason"],
-                row["machine_id"],
-                row["machine_ref"],
-                row["machine_label"],
-                row["operator_id"],
-                row["operator_ref"],
-                row["operator_label"],
-                row["supplier_id"],
-                row["supplier_ref"],
-                row["supplier_label"],
-                row["retention_reason"],
-                row["basis_kind"],
-            ),
-        )
-    sync_history_from_schedule(conn, version)
-    hist_row = dict(conn.execute("SELECT * FROM ScheduleHistory WHERE version = ?", (version,)).fetchone())
-    provenance = {
-        "source_kind": hist_row["source_kind"],
-        "source_ref": hist_row["source_ref"],
-        "run_ref": hist_row["run_ref"],
-        "draft_ref": hist_row["draft_ref"],
-        "baseline_ref": hist_row["baseline_ref"],
-        "baseline_version": hist_row["baseline_version"],
-    }
-    # 生产的采用由核对交出它读过的排产存档；这里不重放采用，按同一份存档从库里读出。
-    store = CandidateStore(conn)
-    capture = store.capture(provenance["run_ref"])
-    outcome = json.loads(original["outcome_json"])
-    outcome["data"]["official_plan"].update(version=version, plan_ref=plan_ref)
-    _, committed_at_utc = WorkbenchCommandRepository(conn).insert(
-        request_key=request_key,
-        receipt_ref=receipt_ref,
-        action=original["action"],
-        context_ref=original["context_ref"],
-        input_json=original["input_json"],
-        outcome=WorkbenchCommandOutcome(**outcome),
+    candidate_ref = receipt["selection"]["selected_candidate_ref"]
+    adopted = candidate_service(case.conn).adopt(
+        candidate_ref, candidate_preview(case, candidate_ref), request_key, CANDIDATE_INTENT
     )
-    record_candidate_adoption_entry(
-        conn,
-        request_key=request_key,
-        receipt_ref=receipt_ref,
-        committed_at_utc=committed_at_utc,
-        provenance=provenance,
-        capture=capture,
-        facts=store.generation_facts(capture),
-        receipt=store.receipt(store.run(provenance["run_ref"])),
-        candidate=store.candidate(provenance["source_ref"]),
-        tasks=store.tasks(provenance["source_ref"]),
-        plan_ref=plan_ref,
-        plan_version=version,
-        adopted_at=datetime(2026, 9, 11, 10, 0, 0),
-        schedule_time=hist_row["schedule_time"],
-    )
-    conn.commit()
-    refs.update(
-        second_candidate_receipt_ref=receipt_ref,
-        second_candidate_plan_ref=plan_ref,
-        second_candidate_version=version,
-    )
+    return candidate_ref, adopted
 
 
 def copy_case(source, directory):
@@ -429,7 +281,7 @@ def clone_run(case, accepted, *, change_input=None, change_artifact=None, change
             (original_ref,),
         )
     }
-    _save_cloned_read_models(conn, ref, original_ref, run_receipt_ref, receipt["state"], accepted,
+    _save_cloned_read_models(conn, ref, original_ref, run_receipt_ref, accepted,
                              remap(json.loads(saved_process)), source_unplanned_by_candidate)
     conn.commit()
     return ref, mapping[case.history_refs["candidate_ref"]]
@@ -440,7 +292,7 @@ def _active_official(facts, dates):
     on the archived baseline version's active chassis (``active_chassis`` over the archive's own live refs), from the
     archived execution of every operation of its batches."""
     projections = restore_execution_projections(facts.execution_archive).by_ref
-    chassis = active_chassis(facts, facts.baseline_archive, batch_ids_by_ref=facts.batch_ids_by_ref,
+    chassis = active_chassis(facts.baseline_archive, batch_ids=facts.baseline_chassis_batch_ids,
                              operation_ids_by_ref=facts.operations, operations=facts.tables["BatchOperations"])
     operations = facts.tables["BatchOperations"].values()
     return official_scope(
@@ -460,7 +312,6 @@ def _save_cloned_read_models(
     run_ref,
     source_run_ref,
     run_receipt_ref,
-    receipt_state,
     finished_at,
     process,
     unplanned_by_candidate,
@@ -490,17 +341,14 @@ def _save_cloned_read_models(
     entry_digests = prepare_run_entry_digests(
         run_ref, capture, facts, receipt, selected_cand, prepared[selected]["raw_tasks"]
     )
-    record_run_finished(
-        conn,
+    record_run_finished(conn, encode_run_finished_entry(
         run_ref=run_ref,
-        state=receipt_state,
         accepted_at=run["accepted_at"],
         started_at=run["started_at"],
         finished_at=finished_at,
-        receipt_ref=run_receipt_ref,
         result=receipt,
         entry_digests=entry_digests,
-    )
+    ), run_receipt_ref)
     source_scope = decode_model(repo.decision_read_model(source_run_ref, ("scope",)), ("scope",))["scope"]
     capture["run_options"] = source_scope["run_options"]
     raw_dispositions = store.dispositions(run_ref)
@@ -544,19 +392,17 @@ def api(case):
     bp = Blueprint("p7_decision_history", __name__)
     register_decision_history_routes(bp)
     case.app.register_blueprint(bp)
-    statements = []
 
     @case.app.before_request
     def bind():
         g.db = connect(case.path)
         g.db.execute("PRAGMA query_only=ON")
-        g.db.set_trace_callback(statements.append)
 
     @case.app.teardown_request
     def close(error):
         g.db.close()
 
-    return case.app.test_client(), statements
+    return case.app.test_client()
 
 
 def read(client, **query):

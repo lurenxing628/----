@@ -80,28 +80,51 @@ const RecommendationMod = getBaseMod('RunDecisionRecommendation.jsx').default, T
 // Candidates come only from the unified search by business objective, carrying its generation metadata.
 const objectives = ['min_overdue', 'min_tardiness', 'min_changeover'];
 const scoringScope = { scheduled_operation_count: 0, complete_batch_count: 1, objective_scope: 'all_batches', components_known: true, is_complete: true };
-const score = (objective, index) => fieldOrders[objective].map((_, field) => field ? index + 1 : 0);
-const generation = (objective, index) => ({ representative_objectives: [objective],
-  evaluations: { [objective]: { field_order: fieldOrders[objective], score: score(objective, index), scoring_scope: clone(scoringScope) } },
-  origin: { search_objective: objective, phase: 'construct', origin: 'seed', dispatch_mode: null, dispatch_rule: null, strategy: 'greedy', repair_decision: null },
-  first_found_elapsed_ms: 10 * (index + 1), search_evidence_ref: { run_ref: runRef, source_event_id: null } });
+// 候选评价的生产口径（run/solve_candidates.card_candidate）：每个候选在本次全部目标方向上都有评价，评分是未安排工序数加该方向
+// 指标序上的同一份目标指标；分量未知时只有未安排工序数，其余位补 null。下面三个候选在同一评价范围内各赢下一个方向（取本方向
+// 评分字典序最小者），名称是赢下方向的候选名，选择角色是推荐标记加赢下的方向（facts/decision_candidate.project_candidate_summary）。
+const scoreValues = {
+  [first]: { overdue_count: 2, total_tardiness_hours: 1.5, weighted_tardiness_hours: 3, makespan_hours: 20, changeover_count: 5 },
+  [recommended]: { overdue_count: 1, total_tardiness_hours: 2.5, weighted_tardiness_hours: 4, makespan_hours: 21, changeover_count: 4 },
+  [third]: { overdue_count: 3, total_tardiness_hours: 4, weighted_tardiness_hours: 6, makespan_hours: 22, changeover_count: 2 },
+};
+const score = (objective, values) => fieldOrders[objective].map(key => key === 'failed_ops' ? 0 : values[key]);
+const unknownScore = objective => fieldOrders[objective].map(key => key === 'failed_ops' ? 0 : null);
+const evaluationsOf = (scoreOf, scope) => Object.fromEntries(objectives.map(name => [name, { field_order: fieldOrders[name], score: scoreOf(name), scoring_scope: clone(scope) }]));
+// 推荐理由的生产口径（facts/decision_selection_explanation）：主目标评分按指标序逐项一行，未知分量那一行的状态是 unavailable。
+const scoreFieldTerms = { failed_ops: ['未安排工序', '道'], overdue_count: ['算法超期批次', '批次'], total_tardiness_hours: ['算法总拖期', '小时'],
+  weighted_tardiness_hours: ['算法加权拖期', '小时'], makespan_hours: ['已排跨度', '小时'], changeover_count: ['算法工种切换', '次'] };
+const scoreEntries = (fields, values, entryText) => fields.map((field, index) => ({ key: 'score_' + field, label: scoreFieldTerms[field][0], text: entryText,
+  state: values[index] === null ? 'unavailable' : 'complete', unit: scoreFieldTerms[field][1], selected_value: values[index], source: 'saved_selection', scope: 'saved_scoring_scope' }));
 const candidateObjectives = ['min_tardiness', 'min_overdue', 'min_changeover'];
-const candidates = [first, recommended, third].map((candidate_ref, index) => ({ candidate_ref, label: ['拖期更轻方案', '交期优先方案', '切换更少方案'][index], status: 'partial', completeness: 'partial', task_count: 3,
+const candidates = [first, recommended, third].map((candidate_ref, index) => ({ candidate_ref, label: ['拖期更轻', '交期优先', '切换更少'][index], status: 'partial', completeness: 'partial', task_count: 3,
   unplanned_reason_summary: { has_window_truncation: false, items: [] },
-  ...generation(candidateObjectives[index], index), selection_role: index === 1 ? ['recommended', 'min_overdue'] : [candidateObjectives[index]],
+  representative_objectives: [candidateObjectives[index]], evaluations: evaluationsOf(name => score(name, scoreValues[candidate_ref]), scoringScope),
+  origin: { search_objective: candidateObjectives[index], phase: 'construct', strategy: 'priority_first', dispatch_mode: 'batch_order', dispatch_rule: null },
+  first_found_seq: index + 1, selection_role: index === 1 ? ['recommended', 'min_overdue'] : [candidateObjectives[index]],
   coverage: { schedulable: { state: 'complete', scheduled_count: 3, expected_count: 3, missing_count: 0, deferred_count: 1 }, delivery: { complete_batch_count: 1, closed_out_batch_count: 0, batch_count: 2, deferred_batch_count: 1 } },
   metrics: Object.fromEntries(definitions.map(row => [row.key, { ...metric, member_unit: memberUnitFor(row.key) }])), deltas: Object.fromEntries(definitions.map(row => [row.key, { ...delta }])) }));
 // Recommendation follows the business objectives: the saved primary objective, per-objective winners and the selected score.
+// 无在用正式计划的业务代表运行（strategy_cards 为 null）：完整排齐且评分已知，各方向都有赢家（就是各候选代表的方向），没有无赢家原因；
+// 无赢家只在评分分量不可用或部分范围不可比时整次运行一起出现，由下面的缺项运行与过程图的两类真实无赢家运行覆盖。
 const basis = { primary_objective: 'min_overdue', target_objectives: objectives,
-  selected_candidate_ref: recommended, objective_winners: { min_overdue: recommended, min_tardiness: first, min_changeover: null }, objective_winner_reasons: { min_overdue: null, min_tardiness: null, min_changeover: '本轮未保存该方向的代表方案。' },
-  objective_field_order: Object.fromEntries(objectives.map(name => [name, fieldOrders[name]])), selected_score: score('min_overdue', 1), reason_code: 'primary_objective_best_found',
-  scoring_scope: clone(scoringScope), evidence_state: 'partial',
+  selected_candidate_ref: recommended, objective_winners: { min_overdue: recommended, min_tardiness: first, min_changeover: third }, objective_winner_reasons: { min_overdue: null, min_tardiness: null, min_changeover: null },
+  objective_field_order: Object.fromEntries(objectives.map(name => [name, fieldOrders[name]])), selected_score: score('min_overdue', scoreValues[recommended]), reason_code: 'primary_objective_best_found',
+  scoring_scope: clone(scoringScope), evidence_state: 'complete', strategy_cards: null,
   explanation: { headline: '按“最少超期”推荐本次找到的最佳完整方案。', entries: [
     { key: 'shared_objectives', label: '共同优化', text: '多个业务方向共用一次求解和一份安排档案。', state: 'complete', unit: null, selected_value: null, source: 'saved_selection', scope: 'shared_search' },
-    { key: 'score_failed_ops', label: '未安排工序', text: '按计算时保存的完整指标顺序选择。', state: 'complete', unit: '道', selected_value: 0, source: 'saved_selection', scope: 'saved_scoring_scope' },
-    { key: 'score_total_tardiness_hours', label: '算法总拖期', text: '按计算时保存的完整指标顺序选择。', state: 'complete', unit: '小时', selected_value: 2, source: 'saved_selection', scope: 'saved_scoring_scope' }
-  ], issues: [{ code: 'score_components_unavailable', message: '所选范围缺少完整评分分量。' }] } };
-const runOptions = { primary_objective: 'min_overdue', target_objectives: objectives, time_budget_seconds: 10, algo_mode: 'improve', graph_analysis_mode: 'off' };
+    ...scoreEntries(fieldOrders.min_overdue, score('min_overdue', scoreValues[recommended]), '按计算时保存的完整指标顺序选择。')
+  ], issues: [] } };
+// 没有候选就没有保存的选择：后端 decision_selection._unselected_basis 的原样形状。
+const unsavedEntry = (key, label, entryText) => ({ key, label, text: entryText, state: 'unavailable', unit: null, selected_value: null, source: 'saved_selection', scope: 'fixed_algorithm_selection' });
+const unsavedBasis = () => ({ primary_objective: null, target_objectives: [], selected_candidate_ref: null, objective_winners: {},
+  objective_winner_reasons: {}, objective_field_order: {}, selected_score: [], reason_code: null, scoring_scope: null,
+  evidence_state: 'unavailable', strategy_cards: null, explanation: { headline: '本次排产尚未保存推荐方案。', entries: [
+    unsavedEntry('selection_policy', '选择方式', '这条记录尚未保存选择依据。'),
+    unsavedEntry('objective', '实际目标', '这条记录尚未保存主目标。'),
+    unsavedEntry('selected_identity', '计算时推荐', '这条记录尚未保存推荐候选。'),
+  ], issues: [] } });
+const runOptions = { primary_objective: 'min_overdue', target_objectives: objectives, search_depth_tier: 'standard', algo_mode: 'improve', graph_analysis_mode: 'off' };
 const prepKeys = ['pending_setup_hours', 'scheduled_setup_hours', 'unplanned_setup_hours', 'deferred_setup_hours', 'pending_processing_hours', 'scheduled_processing_hours', 'unplanned_processing_hours', 'deferred_processing_hours'];
 const completionScope = { scope: 'full_admission', state: 'partial', source_available: true, complete_batch_count: 1, closed_out_batch_count: 0, incomplete_batch_count: 1, ordinary_incomplete_batch_count: 0, deferred_batch_count: 1, unknown_batch_count: 0,
   unplanned_operation_count: 0, deferred_operation_count: 1,
@@ -118,7 +141,7 @@ const allDifferences = definitions.map((definition, index) => {
     supporting_refs: [{ kind: { batches: 'batch', resources: 'resource', operations: 'operation', preparation: 'preparation', changeovers: 'changeover' }[tab], ref: 'e'.repeat(48), candidate_ref: recommended,
       drill: { run_ref: runRef, candidate_ref: recommended, reference_candidate_ref: first, comparison_mode: 'candidates', resource_view: 'selected_batches', range_start, range_end, comparison_tab: tab, detail_query: {} } }] };
 });
-const data = { run: { run_ref: runRef, accepted_at: range_start, finished_at: range_end }, scope: { run_ref: runRef, comparison_mode: 'candidates', resource_view: 'selected_batches', resource_refs: { machine: [], operator: [] }, selected_candidate_ref: third, reference: { kind: 'candidate', candidate_ref: first }, reference_state: 'available', range_start, range_end, batch_count: 1, operation_count: 1, run_options: runOptions }, replan_input: { batch_refs: ['e'.repeat(48)], start_date: '2026-10-01', end_date: '2026-10-04', ready_check: true, material_strategy: 'stage', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals', hold_window: null, time_budget_seconds: 10 }, candidates, metric_definitions: definitions, catalog_complete: true,
+const data = { run: { run_ref: runRef, accepted_at: range_start, finished_at: range_end }, scope: { run_ref: runRef, comparison_mode: 'candidates', resource_view: 'selected_batches', resource_refs: { machine: [], operator: [] }, selected_candidate_ref: third, reference: { kind: 'candidate', candidate_ref: first }, reference_state: 'available', range_start, range_end, batch_count: 1, operation_count: 1, run_options: runOptions }, replan_input: { batch_refs: ['e'.repeat(48)], start_date: '2026-10-01', end_date: '2026-10-04', ready_check: true, material_strategy: 'stage', missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals', hold_window: null, search_depth_tier: 'standard' }, candidates, metric_definitions: definitions, catalog_complete: true,
   reference_attributions: { admission_official: 'plan_difference', [first]: 'plan_difference', [recommended]: 'plan_difference', [third]: null },
   baseline: { kind: 'candidate', candidate_ref: first, baseline_ref: null, version: null, label: candidates[0].label, state: 'available', source_candidate_ref: null },
   recommendation: { recommendation_version: 'decision-recommendation-v1', candidate_ref: recommended, viewed_candidate_ref: third, state: 'available', recommendation_type: 'schedulable_scope', headline: '本次应排工序已安排，待料工序继续暂缓。',
@@ -211,6 +234,8 @@ assert(!visibleText(unknownCard).includes('已知超期') && !visibleText(unknow
 assert.deepEqual(nodes(actualZeroCard).filter(node => node.props['data-card-metric']).map(node => text(nodes(node).find(field => field.type === 'strong')).trim()), ['0 批', '0 小时'], '真实完整零值保留零与单位');
 assert(partialVisible.includes(Terms.missing_arrangements(0, 1)), '缺料未安排仍由共同工序摘要展示');
 const partialFacts = expand(h(D.CandidateFacts, { data: partialData, candidate: partialData.candidates[2] }));
+assert.deepEqual(data.candidates.map(candidate => text(nodes(expand(h(D.CandidateFacts, { data, candidate }))).find(node => node.type === 'p'))),
+  ['拖期更轻代表方案', '计算时推荐 · 交期优先代表方案', '切换更少代表方案'], '保存依据按选择角色写推荐标记与赢下方向的代表方案');
 assert(!partialVisible.includes(longReason) && text(partialFacts).includes(longReason), '完整缺项理由在当前候选全宽原生依据中保留');
 assert.equal(nodes(partialTable).filter(node => node.type === 'details').length, 0, '方案卡片只承载候选身份与共同核心事实');
 const fullMetrics = expand(h(D.Details, { data: partialData, selectedRef: third })); assert(text(fullMetrics).includes(longReason) && !visibleText(fullMetrics).includes(longReason), '原全部指标矩阵保留可展开完整依据，默认省略长原因');
@@ -371,9 +396,7 @@ async function recommendationContracts() {
   unselectedSummary.data.scope.reference_state = 'selection_required';
   unselectedSummary.data.scope.reference = { kind: 'candidate', candidate_ref: null };
   unselectedSummary.data.baseline = { kind: 'candidate', candidate_ref: null, label: null, state: 'selection_required', metrics: {}, coverage: { schedulable: { state: 'unavailable' } } };
-  unselectedSummary.data.selection_basis = { primary_objective: null, target_objectives: [],
-    selected_candidate_ref: null, objective_winners: {}, objective_winner_reasons: {}, objective_field_order: {}, selected_score: [], reason_code: null,
-    scoring_scope: null, evidence_state: 'unavailable', explanation: { headline: '本次排产尚未保存推荐方案。', entries: [], issues: [] } };
+  unselectedSummary.data.selection_basis = unsavedBasis();
   unselectedSummary.data.recommendation = { ...unselectedSummary.data.recommendation, state: 'unavailable', candidate_ref: null, viewed_candidate_ref: null,
     recommendation_type: null, completion_scope: null, axes: { ...unselectedSummary.data.recommendation.axes, algorithm: { state: 'unavailable', reason_code: null, evidence_state: 'unavailable' } },
     current_comparison: { state: 'selection_required', candidate_ref: null, viewed_candidate_ref: null, reference: { kind: 'candidate', candidate_ref: null }, benefits: [], costs: [], all_differences: [], common_completed_delivery: null } };
@@ -425,7 +448,32 @@ async function recommendationContracts() {
   }
   assert.equal(nodes(tree).filter(row => row.props['data-recommendation-metric']).length, 6, '首屏采用后端最多3+3主要条目');
   assert.equal(nodes(tree).filter(row => row.props['data-recommendation-difference']).length, definitions.length, '原生展开保留全部差值');
-  assert(full.includes('共同优化') && full.includes('未安排工序') && full.includes('所选范围缺少完整评分分量。'), '推荐详情保留保存的选择依据与缺项说明');
+  assert(full.includes('共同优化') && full.includes('未安排工序') && !full.includes('推荐理由缺少资料'), '推荐详情保留保存的选择依据；评分已知时没有缺项说明');
+  {
+    // 评分分量不可用的运行（如缺料）：唯一业务代表是算法选中的部分结果，各方向评分只有未安排工序数、其余位补 null，各方向都没有
+    // 赢家且原因码相同；缺项说明只在原生展开里。
+    const unknownData = clone(data), none = Object.fromEntries(objectives.map(name => [name, null]));
+    const unknownScope = { ...clone(scoringScope), objective_scope: 'unknown', components_known: false, is_complete: false };
+    unknownData.candidates = unknownData.candidates.filter(row => row.candidate_ref === recommended)
+      .map(row => ({ ...row, label: '算法选中的部分结果', representative_objectives: [], selection_role: ['recommended'], evaluations: evaluationsOf(unknownScore, unknownScope) }));
+    unknownData.scope.reference = { kind: 'candidate', candidate_ref: recommended };
+    unknownData.recommendation.current_comparison.reference = clone(unknownData.scope.reference);
+    unknownData.recommendation.axes.algorithm = { state: 'selected', reason_code: 'partial_scope_score_unavailable', evidence_state: 'partial' };
+    unknownData.selection_basis = { ...unknownData.selection_basis, objective_winners: none,
+      objective_winner_reasons: Object.fromEntries(objectives.map(name => [name, 'score_components_unavailable'])),
+      selected_score: unknownScore('min_overdue'), reason_code: 'partial_scope_score_unavailable', evidence_state: 'partial', scoring_scope: clone(unknownScope),
+      explanation: { headline: '已保存算法选中的部分安排；所选范围缺少完整评分依据。',
+        entries: [basis.explanation.entries[0], ...scoreEntries(fieldOrders.min_overdue, unknownScore('min_overdue'), '按计算时保存的完整指标顺序选择。')],
+        issues: [{ code: 'score_components_unavailable', message: '所选范围缺少完整评分分量。' }] } };
+    const unknownTree = expand(h(Recommendation, { data: unknownData, onSelect: () => {}, onSupport: () => {} }));
+    assert(text(unknownTree).includes('推荐理由缺少资料') && text(unknownTree).includes('所选范围缺少完整评分分量。'), '评分分量不可用时推荐详情保留缺项说明');
+    assert(!visibleText(unknownTree).includes('所选范围缺少完整评分分量。'), '长选择缺项位于原生展开中');
+    assert.deepEqual(nodes(unknownTree).filter(node => node.props['data-selection-objective']).map(node => text(nodes(node).find(child => child.type === 'dd')).trim()),
+      objectives.map(() => '本轮未保存该方向代表'), '各方向一起没有赢家时逐方向写未保存代表');
+    const unknownScoreRows = nodes(unknownTree).filter(node => String(node.props['data-selection-evidence']).startsWith('score_'));
+    assert.deepEqual(unknownScoreRows.map(node => [node.props['data-selection-evidence'], text(node).includes('本项值')]),
+      fieldOrders.min_overdue.map(field => ['score_' + field, field === 'failed_ops']), '未知分量补 null 的评分行照列但不写本项值，只有未安排工序数带值');
+  }
   const floatingBasis = clone(basis), floatingEntry = floatingBasis.explanation.entries.find(row => row.key === 'score_total_tardiness_hours');
   floatingEntry.selected_value = 17.24000000000001;
   const floatingSaved = clone(floatingBasis), floatingTree = expand(h(RecommendationMod.SelectionEvidence, { basis: floatingBasis, data }));
@@ -433,7 +481,6 @@ async function recommendationContracts() {
   assert(text(floatingField).replace(/\s+/g, ' ').includes('本项值 17.24 小时') && !text(floatingField).includes('17.24000000000001'), '真实浮点尾差按共同格式显示');
   assert(nodes(floatingField).some(row => row.props.title === '17.24000000000001'), '原保存数值仍可悬停核对');
   assert.deepEqual(clone(floatingBasis), floatingSaved, '显示格式保留DTO原值');
-  assert(!shown.includes('所选范围缺少完整评分分量。'), '长选择缺项位于原生展开中');
   assert(shown.includes(basis.explanation.headline) && full.includes(basis.explanation.headline), '默认推荐区保留唯一真实选择主因，展开继续完整保存依据');
   const recommendationCause = tree.children.find(row => row && row.props && row.props.className === 'rd-recommend-cause');
   assert.equal(text(recommendationCause), basis.explanation.headline, '原推荐主因逐字保留在全宽独立正文，未截断或页面重算');
@@ -1598,7 +1645,7 @@ async function completionContracts() {
 async function processPaneContracts() {
   const closed = expand(h(comparisonWorkspace({ decisionSummary: () => payload }), { ...workspaceDefaults, initialContext: original }));
   assert(!nodes(closed).some(node => node.props['data-process-anchor']), '默认交期页不读取过程reader');
-  const leaf = { open: true, process_candidate_ref: first, record_kind: 'progress', sort: 'event_index', order: 'desc', page: 2, size: 20, snapshot_ref: snapshot };
+  const leaf = { open: true, process_candidate_ref: first, sort: 'primary_value', order: 'desc', page: 2, size: 20, snapshot_ref: snapshot };
   const context = { ...original, comparison_tab: 'process', detail_queries: { process: leaf, 'difference-chain': { page: 3, snapshot_ref: 't'.repeat(32) } } }, targets = [];
   const mainState = hooks(), mainQueries = [], mainReads = { ...API };
   const mainCtx = createSandbox({
@@ -1623,7 +1670,7 @@ async function processPaneContracts() {
   const renderMain = () => { mainRaw = mainState.render(() => mainComp.Workspace(mainProps)); main = expand(mainRaw); mainState.flush(); };
   renderMain();
   // Changing the viewed candidate keeps the process source anchor and record filters, and releases the old page snapshot.
-  const normalizedLeaf = { open: true, process_candidate_ref: first, record_kind: 'progress', sort: 'event_index', order: 'desc', page: 1, size: 20 };
+  const normalizedLeaf = { open: true, process_candidate_ref: first, sort: 'primary_value', order: 'desc', page: 1, size: 20 };
   nodes(nodes(main).find(node => node.props['data-decision-candidate'] === first)).find(node => node.props.className === 'rd-candidate-choice').props.onClick(); renderMain();
   assert.equal(mainQueries.at(-1).selected_candidate_ref, first); assert.equal(mainQueries.at(-1).reference_candidate_ref, first);
   assert.equal(nodes(main).find(node => node.type === 'adoption').props.candidateRef, first, '在过程页切换查看方案进入共同工作区，采用对象随之更新');
@@ -1665,10 +1712,10 @@ async function processTransportContracts() {
     responses.push(file(format === 'xlsx' ? Uint8Array.from([0x50, 0x4b, 0x03, 0x04, 0x00]) : '﻿saved process',
       format === 'csv' ? 'text/csv' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent('排产方案对比.' + format), 'X-Workbench-Run-Ref': nativeRun, 'X-Workbench-Snapshot-Ref': snapshot, 'X-Workbench-Row-Count': '69' }));
-    const exported = await API.decisionExport(nativeRun, { ...q, record_kind: 'progress', sort: 'event_index', order: 'desc', page: 2, size: 50 }, snapshot, format, undefined, 'process');
+    const exported = await API.decisionExport(nativeRun, { ...q, sort: 'primary_value', order: 'desc', page: 2, size: 50 }, snapshot, format, undefined, 'process');
     assert.equal(exported.filename, '排产方案对比.' + format); assert.equal(exported.row_count, 69);
     const sent = calls.at(-1).url.searchParams;
-    assert.equal(sent.get('filter_section'), 'process'); assert.equal(sent.get('process_candidate_ref'), nativeCandidate); assert.equal(sent.get('record_kind'), 'progress'); assert.equal(sent.get('sort'), 'event_index');
+    assert.equal(sent.get('filter_section'), 'process'); assert.equal(sent.get('process_candidate_ref'), nativeCandidate); assert.equal(sent.get('sort'), 'primary_value');
     assert.equal(sent.get('objective'), 'min_tardiness'); assert.equal(sent.get('selected_candidate_ref'), nativeCandidate); assert.equal(sent.get('snapshot_ref'), snapshot);
     assert.equal(sent.has('page'), false); assert.equal(sent.has('size'), false, '过程导出覆盖所选方向全部保存页');
   }
@@ -1753,7 +1800,8 @@ async function unifiedGenerationContracts() {
   const { evaluations: _evaluations, ...algorithmSummary } = algorithm;
   assert.deepEqual(algorithmSummary, raw.adopted_plan_workspace.provenance.algorithm, '真实候选和正式采用计划沿同一份共同算法元数据摘要');
   const metadataTree = expand(h(ugCandidateControls.GenerationMetadata, { value: algorithm, runRef: savedRun }));
-  assert.equal(nodes(metadataTree).find(node => node.props['data-first-found-elapsed-ms'] !== undefined).props['data-first-found-elapsed-ms'], algorithm.first_found_elapsed_ms);
+  assert.equal(nodes(metadataTree).find(node => node.props['data-first-found-seq'] !== undefined).props['data-first-found-seq'], algorithm.first_found_seq);
+  assert(text(metadataTree).replace(/\s+/g, '').includes('第' + algorithm.first_found_seq + '次排法计算'), '候选首次发现按排法计算序号表达');
   assert(text(metadataTree).includes('共同优化') && text(metadataTree).includes('代表方向'));
   const identity = envelope({ candidate_ref: savedCandidate, run_ref: savedRun, label: raw.candidate_workspace.candidate.label, status: 'completed' });
   // The lightweight identity read goes through the real RunCandidateAPI.identity and APSWorkbenchTransport.
@@ -1785,8 +1833,8 @@ async function unifiedGenerationContracts() {
   assert.deepEqual(await readDecisionSummary(envelope(native), nativeRun, { selected_candidate_ref: nativeCandidate }), clone(native));
   for (const [objective, process] of Object.entries(processRaw.process_by_objective)) {
     assert.deepEqual(await readProcess(envelope(process), nativeRun, { selected_candidate_ref: nativeCandidate, objective }), clone(process));
-    assert.deepEqual(Object.keys(process.summary).sort(), ['elapsed_ms', 'first_complete_elapsed_ms', 'first_improvement_elapsed_ms', 'last_improvement_elapsed_ms'].sort());
-    assert.equal(process.summary.last_improvement_elapsed_ms, null, '真实快速生成未改善，按保存事实显示');
+    assert.deepEqual(Object.keys(process.summary).sort(), ['elapsed_ms', 'first_complete_seq', 'first_improvement_seq', 'last_improvement_seq'].sort());
+    assert.equal(process.summary.last_improvement_seq, null, '真实快速生成未改善，按保存事实显示');
   }
   assert.deepEqual(await readProcess(envelope(processRaw.process_by_objective.min_tardiness), nativeRun, {}), clone(processRaw.process_by_objective.min_tardiness));
   assert.throws(() => API.processScope(nativeRun, { objective: 'unknown_objective' }), /优化方向/);
@@ -1797,14 +1845,22 @@ async function unifiedGenerationContracts() {
     selected_candidate_ref: improved.scope.selected_candidate_ref, reference_candidate_ref: improved.scope.reference.candidate_ref };
   delete improvementQuery.section;
   const acceptedImprovement = await readProcess(envelope(improved), improved.run_ref, improvementQuery);
-  assert.deepEqual(acceptedImprovement, clone(improved), '真实metrics→SharedSearch→build_shared_process→projection经传输层原样读取');
-  assert.deepEqual(improved.progress.points.map(point => [point.elapsed_ms, point.flags]), [[10, ['first_valid', 'first_expected_complete']], [15, ['strict_improvement']], [100, ['final']]]);
+  assert.deepEqual(acceptedImprovement, clone(improved), '受控 v2 保存过程经真实投影后经传输层原样读取');
+  assert.deepEqual(improved.progress.points.map(point => [point.seq, point.flags]),
+    [[1, ['first_valid']], [7, ['strict_improvement']], [146, ['first_complete']], [318, ['final']]]);
   const curveState = hooks(), curveCtx = createSandbox({ react: curveState.React });
   const curveMod = runFiles(curveCtx, ['RunDecisionProcessChart.jsx']);
-  const curveProps = { progress: acceptedImprovement.progress, objective: acceptedImprovement.selected_objective, scopes: acceptedImprovement.scopes,
-    elapsedMs: acceptedImprovement.summary.elapsed_ms, lastImprovementElapsedMs: acceptedImprovement.summary.last_improvement_elapsed_ms };
+  const chartProps = value => ({ progress: value.progress, objective: value.selected_objective, scopes: value.scopes,
+    consumedDecodes: value.budget.consumed_decodes, anchorSeq: value.candidate.first_found_seq, lastImprovementSeq: value.summary.last_improvement_seq });
+  const curveProps = chartProps(acceptedImprovement);
+  const circles = (tree, flags) => nodes(tree).filter(node => node.type === 'circle' && (flags === undefined || node.props['data-progress-flags'] === flags));
   let curveTree; const renderCurve = () => { curveTree = curveState.render(() => expand(curveMod('RunDecisionProcessChart.jsx').Chart(curveProps))); };
-  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 15);
+  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-seq'] !== undefined).props['data-process-last-improvement-seq'], 7);
+  assert.equal(circles(curveTree).find(node => node.props['data-selected']).props['data-progress-seq'], 146, '默认选中来源候选首次发现序号的保存点');
+  assert.equal(circles(curveTree).length, 4, '整次运行评分已知：部分排齐与完整范围的保存点都上曲线');
+  assert.deepEqual(nodes(curveTree).filter(node => node.props.className === 'rd-process-line').length, 2, '评价范围变化处断开另起一段');
+  assert.deepEqual(nodes(curveTree).filter(node => node.props.className === 'rd-process-phase-marker').map(node => node.props['data-process-changes']), ['phase', 'phase scope'],
+    '相邻保存点的阶段与评价范围变化各标一次');
   {
     const finalSlot = nodes(curveTree).find(node => node.props.className === 'rd-process-chart-summary').children[1];
     assert.equal(finalSlot.props['data-process-winner-reason'], undefined);
@@ -1813,94 +1869,185 @@ async function unifiedGenerationContracts() {
   assert.deepEqual(nodes(curveTree).filter(node => node.type === 'option').map(node => text(node).replace(/\s+/g, '')),
     ['算法超期批次（批次）', '算法加权拖期（小时）', '算法总拖期（小时）', '已排跨度（小时）', '算法工种切换（次）'], '观察指标的名称与单位直接取保存的评分字段');
   const improvementButton = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
-  assert.equal(improvementButton.props.disabled, false); assert(text(improvementButton).includes('15 毫秒'));
-  assert(nodes(curveTree).some(node => node.type === 'circle' && node.props['data-progress-flags'] === 'strict_improvement'), '真实15ms改善点标签显示');
+  assert.equal(improvementButton.props.disabled, false); assert(text(improvementButton).includes('第 7 次'));
+  assert.equal(circles(curveTree, 'strict_improvement').length, 1, '第 7 次排法计算的改善点显示');
   improvementButton.props.onClick(); renderCurve(); assert.equal(curveTree.props['data-process-window'], 'improvements');
-  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'final').length, 0, '改善阶段采用15ms真实截止，100ms final留在全过程');
+  assert.equal(circles(curveTree, 'final').length, 0, '改善阶段截到第 7 次评分改善，第 318 次的 final 留在全过程');
   const noGain = processRaw.process_by_objective.min_overdue;
-  Object.assign(curveProps, { progress: noGain.progress, objective: noGain.selected_objective, scopes: noGain.scopes, elapsedMs: noGain.summary.elapsed_ms,
-    lastImprovementElapsedMs: noGain.summary.last_improvement_elapsed_ms });
-  renderCurve(); assert.equal(curveTree.props['data-process-window'], 'full'); assert(!nodes(curveTree).some(node => node.props['data-process-last-improvement-ms'] !== undefined));
-  assert.equal(nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段')).props.disabled, true, '真实native无改善采用null事实');
-  const sampled = controlledRaw.sampled_improvement, sampledQuery = { ...sampled.filters,
-    selected_candidate_ref: sampled.scope.selected_candidate_ref, reference_candidate_ref: sampled.scope.reference.candidate_ref };
-  delete sampledQuery.section;
-  const acceptedSampled = await readProcess(envelope(sampled), sampled.run_ref, sampledQuery);
-  assert.deepEqual(acceptedSampled, clone(sampled)); assert.equal(controlledRaw.sampled_provenance.actual_http, false);
-  assert.equal(controlledRaw.sampled_provenance.decoder_calls, 0);
-  assert.deepEqual(sampled.progress.points.map(point => [point.elapsed_ms, point.flags]),
-    [[10, ['first_valid', 'first_expected_complete']], [999, ['strict_improvement']], [1000, ['final']]], '预算内 3 点全部保留：[10, 999(strict_improvement), 1000(final)]');
-  assert.equal(sampled.summary.first_improvement_elapsed_ms, 999); assert.equal(sampled.summary.last_improvement_elapsed_ms, 999);
-  Object.assign(curveProps, { progress: acceptedSampled.progress, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
-    elapsedMs: acceptedSampled.summary.elapsed_ms, lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms });
-  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 999);
-  assert(nodes(curveTree).some(node => node.type === 'circle' && node.props['data-progress-flags'] === 'strict_improvement'), '预算内 999ms 改善点完整上屏');
+  Object.assign(curveProps, chartProps(noGain));
+  renderCurve(); assert.equal(curveTree.props['data-process-window'], 'full'); assert(!nodes(curveTree).some(node => node.props['data-process-last-improvement-seq'] !== undefined));
+  assert.equal(nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段')).props.disabled, true, '真实快速生成无改善采用 null 事实');
+  // Above its point limit the kernel keeps a sample; the page then says how many progress events the direction had.
+  const sampled = { ...acceptedImprovement, progress: { ...acceptedImprovement.progress, event_total_count: 260 } };
+  Object.assign(curveProps, chartProps(sampled));
+  renderCurve();
+  assert(nodes(curveTree).some(node => node.type === 'path' && node.props['data-sampled']), '采样后的趋势线带采样标记');
+  assert(text(curveTree).replace(/\s+/g, '').includes('已保存4/260个进展事件'), '采样时说明保存点数与原进展事件数');
   const sampledWindow = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
-  assert.equal(sampledWindow.props.disabled, false); assert(text(sampledWindow).includes('999 毫秒'));
+  assert.equal(sampledWindow.props.disabled, false); assert(text(sampledWindow).includes('第 7 次'));
   sampledWindow.props.onClick(); renderCurve(); assert.equal(curveTree.props['data-process-window'], 'improvements');
-  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'final').length, 0);
-  const withoutImprovementPoint = { ...acceptedSampled.progress,
-    points: acceptedSampled.progress.points.filter(point => !point.flags.includes('strict_improvement')),
-    sampling: { ...acceptedSampled.progress.sampling, retained_point_count: 2 } };
-  Object.assign(curveProps, { progress: withoutImprovementPoint, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
-    elapsedMs: acceptedSampled.summary.elapsed_ms, lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms });
-  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-ms'] !== undefined).props['data-process-last-improvement-ms'], 999);
-  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'strict_improvement').length, 0);
+  assert.equal(circles(curveTree, 'final').length, 0);
+  // 采样只保留首个有效、首次排齐与最终记录这几类里程碑，评分改善点可能被省掉。
+  const withoutImprovementPoint = { ...sampled.progress, points: sampled.progress.points.filter(point => !point.flags.includes('strict_improvement')) };
+  Object.assign(curveProps, { progress: withoutImprovementPoint });
+  renderCurve(); assert.equal(nodes(curveTree).find(node => node.props['data-process-last-improvement-seq'] !== undefined).props['data-process-last-improvement-seq'], 7);
+  assert.equal(circles(curveTree, 'strict_improvement').length, 0);
   const omittedWindow = nodes(curveTree).find(node => node.type === 'button' && text(node).includes('改善阶段'));
-  assert.equal(omittedWindow.props.disabled, false); assert(text(omittedWindow).includes('999 毫秒'), '超预算抽样省略末改善点时图表仍显示真实保存时刻 999 毫秒');
+  assert.equal(omittedWindow.props.disabled, false); assert(text(omittedWindow).includes('第 7 次'), '采样省略末改善点时图表仍显示保存的最后改善序号');
   assert.equal(curveTree.props['data-process-window'], 'improvements');
-  assert.equal(nodes(curveTree).filter(node => node.type === 'circle' && node.props['data-progress-flags'] === 'final').length, 0);
-  const withoutInitial = { ...acceptedSampled.progress, points: acceptedSampled.progress.points.map(point => ({ ...point, flags: point.flags.filter(flag => flag !== 'first_valid') })) };
-  Object.assign(curveProps, { progress: withoutInitial, objective: acceptedSampled.selected_objective, scopes: acceptedSampled.scopes,
-    elapsedMs: acceptedSampled.summary.elapsed_ms, lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms });
-  renderCurve();
-  nodes(curveTree).find(node => node.type === 'select' && node.props['aria-label'] === '计算过程观察指标').props.onChange({ target: { value: 'makespan_hours' } });
-  renderCurve();
-  assert.equal(curveTree.props['data-process-metric'], 'makespan_hours', '缺少first_valid锚点时切换次要指标不抛错');
+  assert.equal(circles(curveTree, 'final').length, 0);
+  // 两类真实无赢家运行（缺料整次运行评分分量都不可用；两张策略卡排齐的工序集合不同、部分范围不可比）：最终结果槽位写后端的
+  // 唯一中文原因，不留空数值与孤立单位；评分已知的保存点照常上曲线。
+  const unavailableViews = {};
+  for (const [code, { view }] of Object.entries(controlledRaw.unavailable)) {
+    const viewQuery = { ...view.filters, selected_candidate_ref: view.scope.selected_candidate_ref, reference_candidate_ref: view.scope.reference.candidate_ref };
+    delete viewQuery.section;
+    const accepted = unavailableViews[code] = await readProcess(envelope(view), view.run_ref, viewQuery);
+    assert.deepEqual(accepted, clone(view), '无赢家运行的保存过程经真实投影后经传输层原样读取：' + code);
+    assert(accepted.progress.points.length > 0 && !accepted.progress.points.some(point => point.flags.includes('final')), '无赢家方向没有最终点：' + code);
+    const unavailableState = hooks(), unavailableMod = runFiles(createSandbox({ react: unavailableState.React }), ['RunDecisionProcessChart.jsx']);
+    const unavailableTree = unavailableState.render(() => expand(unavailableMod('RunDecisionProcessChart.jsx').Chart(chartProps(accepted))));
+    const finalSlot = nodes(unavailableTree).find(node => node.props['data-process-winner-reason'] === code);
+    assert(finalSlot, '无赢家时最终结果槽位输出 data-process-winner-reason：' + code);
+    const slotText = text(finalSlot);
+    assert(slotText.includes('最终结果') && slotText.includes(accepted.progress.winner_reason_text), '无赢家时展示后端唯一中文原因：' + code);
+    assert(!slotText.includes('—') && !slotText.includes(' ' + accepted.selected_objective.unit), '无赢家时省去空数值占位与孤立单位：' + code);
+    assert.equal(circles(unavailableTree).length, accepted.progress.points.filter(point => point.primary_value !== null).length, '评分已知的观察点全部保留：' + code);
+  }
+  assert.equal(unavailableViews.score_components_unavailable.progress.points.filter(point => point.primary_value !== null).length, 0);
+  assert.equal(unavailableViews.partial_scopes_incomparable.progress.points.filter(point => point.primary_value !== null).length, 2);
+  // P / W / D 连续交互契约：P 是当前方向全部保存事件，W 是 P 中不超过当前显示范围上限的事件（光标、滑杆、方向键、前后按钮、
+  // 选中详情与读屏都只在 W 里走），D 是 W 中当前观察指标有已知值的绘图点（圆点、选中高亮环、引导线、悬停命中）。
   {
-    const observedWithoutFinal = acceptedSampled.progress.points.filter(point => !point.flags.includes('final'));
-    assert.equal(observedWithoutFinal.length, 2);
-    for (const [code, reasonText] of [
-      ['partial_scopes_incomparable', '该方向候选方案完成的工序或批次集合不同，无法直接比较，未单独指定最优方案。'],
-      ['score_components_unavailable', '该方向所选范围缺少完整评分依据，未单独指定最优方案。'],
+    const changeover = await readProcess(envelope(controlledRaw.improvement_changeover), controlledRaw.improvement_changeover.run_ref,
+      { ...improvementQuery, objective: 'min_changeover', process_candidate_ref: controlledRaw.improvement_changeover.candidate.candidate_ref });
+    assert.deepEqual(changeover, clone(controlledRaw.improvement_changeover));
+    assert.deepEqual(changeover.progress.points.map(point => [point.seq, point.flags]),
+      [[1, ['first_valid']], [7, ['strict_improvement']], [146, ['first_complete']], [205, ['strict_improvement']], [318, ['final']]]);
+    const box = { focused: 0, focus() { this.focused += 1; }, getBoundingClientRect: () => ({ left: 0, width: 800 }) };
+    const mount = value => {
+      const state = hooks(), chart = runFiles(createSandbox({ react: state.React }), ['RunDecisionProcessChart.jsx'])('RunDecisionProcessChart.jsx');
+      const view = { props: value, tree: null };
+      view.render = () => { view.tree = state.render(() => expand(chart.Chart(view.props))); nodes(view.tree).find(node => node.type === 'svg').props.ref.current = box; return view; };
+      return view.render();
+    };
+    const selectedSeq = view => { const found = circles(view.tree).filter(node => node.props['data-selected']); assert(found.length <= 1); return found.length ? found[0].props['data-progress-seq'] : null; };
+    const cardTitle = view => { const card = nodes(view.tree).find(node => node.props.className === 'rd-process-point-card'); return card ? text(nodes(card).find(node => node.type === 'strong')).replace(/\s+/g, '') : null; };
+    const unselectedOf = view => { const note = nodes(view.tree).find(node => node.props['data-process-unselected'] !== undefined); return note ? note.props['data-process-unselected'] : null; };
+    const sliderOf = view => nodes(view.tree).find(node => node.type === 'input' && node.props['aria-label'] === '查看过程保存点');
+    const svgOf = view => nodes(view.tree).find(node => node.type === 'svg');
+    const guideOf = view => nodes(view.tree).find(node => node.props.className === 'rd-process-guide');
+    const announced = view => text(nodes(view.tree).find(node => node.props.id === 'process-chart-selected'));
+    const press = (view, key) => { let prevented = false; svgOf(view).props.onKeyDown({ key, preventDefault() { prevented = true; } }); view.render(); return prevented; };
+    const showWindow = (view, label) => { nodes(view.tree).find(node => node.type === 'button' && text(node).includes(label)).props.onClick(); return view.render(); };
+    const button = (view, label) => nodes(view.tree).find(node => node.type === 'button' && node.props['aria-label'] === label);
+    const circleAt = (view, seq, flags) => circles(view.tree, flags).find(node => node.props['data-progress-seq'] === seq);
+    const xOf = (seq, limit) => 8 + seq / limit * 784;
+
+    // 1. 全过程选最终点 → 切改善阶段：窗外手选被清掉，按来源候选的首次发现序号重新定位，显示范围不被选点改回全过程。
+    const co = mount(chartProps(changeover));
+    assert.equal(co.tree.props['data-process-window'], 'full'); assert.equal(selectedSeq(co), 205); assert.equal(cardTitle(co), '评分改善·第205次排法计算');
+    assert(guideOf(co), '选中点有已知值时显示引导线');
+    assert.equal(press(co, 'End'), true); assert.equal(selectedSeq(co), 318); assert.equal(cardTitle(co), '最终结果·第318次排法计算');
+    showWindow(co, '改善阶段'); assert.equal(co.tree.props['data-process-window'], 'improvements');
+    assert.equal(circleAt(co, 318), undefined, '改善阶段截到第 205 次评分改善'); assert.equal(selectedSeq(co), 205, '窗外手选清除后回到锚点');
+    assert.deepEqual([sliderOf(co).props.min, sliderOf(co).props.max, sliderOf(co).props.value], [1, 4, 4], '选中后滑杆 1..N 对应窗口里第 1..N 个事件');
+    press(co, 'End'); assert.equal(selectedSeq(co), 205, 'End 只到当前窗口的末点'); assert.equal(co.tree.props['data-process-window'], 'improvements');
+    press(co, 'ArrowRight'); assert.equal(selectedSeq(co), 205, '窗口末点右移不越界');
+    press(co, 'Home'); assert.equal(selectedSeq(co), 1); press(co, 'ArrowDown'); assert.equal(selectedSeq(co), 7);
+    sliderOf(co).props.onChange({ target: { value: '3' } }); co.render(); assert.equal(selectedSeq(co), 146, '滑杆位置 k 选窗口里第 k 个事件');
+    svgOf(co).props.onPointerMove({ clientX: xOf(7, 205) + 3 }); co.render(); assert.equal(selectedSeq(co), 7, '悬停命中最近的绘图点');
+    svgOf(co).props.onPointerMove({ clientX: 4 }); co.render(); assert.equal(selectedSeq(co), 7, '绘图区左右留白之外的悬停不改选点');
+    const focusedBefore = box.focused; circleAt(co, 146).props.onClick(); co.render();
+    assert.equal(selectedSeq(co), 146); assert.equal(box.focused, focusedBefore + 1, '点击圆点后焦点回到图表');
+    showWindow(co, '全过程'); assert.equal(co.tree.props['data-process-window'], 'full'); assert.equal(selectedSeq(co), 146, '窗口内的手选跨窗口保留');
+    showWindow(co, '改善阶段'); showWindow(co, '全过程'); assert.equal(selectedSeq(co), 146);
+    press(co, 'End'); showWindow(co, '改善阶段'); showWindow(co, '全过程');
+    assert.equal(selectedSeq(co), 205, '切改善阶段时清掉的窗外手选不会在切回全过程后复活');
+    assert(announced(co).includes('第 4 / 5 个保存点') && announced(co).includes('第 205 次排法计算'), '读屏按当前窗口位置播报');
+
+    // 2. 锚点在改善阶段之后：未选状态——无选中高亮环与引导线，详情区说明原因；滑杆、首尾键、方向键、前后按钮与点击圆点都能进入选点。
+    const overdue = mount(chartProps(acceptedImprovement));
+    assert.equal(selectedSeq(overdue), 146);
+    const toUnselected = () => { showWindow(overdue, '全过程'); press(overdue, 'End'); showWindow(overdue, '改善阶段'); };
+    toUnselected();
+    assert.equal(overdue.tree.props['data-process-window'], 'improvements'); assert.equal(selectedSeq(overdue), null, '锚点在窗口外时不回退到首点');
+    assert.equal(circles(overdue.tree).length, 2); assert(circles(overdue.tree).every(node => node.props.r === 4));
+    assert.equal(guideOf(overdue), undefined); assert.equal(cardTitle(overdue), null); assert.equal(unselectedOf(overdue), 'anchor_after_window');
+    assert(text(nodes(overdue.tree).find(node => node.props['data-process-unselected'])).includes('该候选对应过程点位于改善阶段之后，切换到全过程可定位'));
+    assert(announced(overdue).includes('位于改善阶段之后'));
+    assert.equal(sliderOf(overdue).props['aria-valuetext'], '未选择保存点');
+    const pickerText = view => text(nodes(view.tree).find(node => node.props.className === 'rd-process-point-picker')).replace(/\s+/g, '');
+    assert(pickerText(overdue).includes('未选择/2'));
+    assert.equal(button(overdue, '上一个过程保存点').props.disabled, false); assert.equal(button(overdue, '下一个过程保存点').props.disabled, false);
+    // 未选状态下滑杆停在 0 表示未选择，拖到 1 即选中窗口里第 1 个事件；选中后滑杆从 1 起。
+    assert.deepEqual([sliderOf(overdue).props.min, sliderOf(overdue).props.max, sliderOf(overdue).props.value], [0, 2, 0]);
+    sliderOf(overdue).props.onChange({ target: { value: '1' } }); overdue.render();
+    assert.equal(selectedSeq(overdue), 1, '未选状态下滑杆拖到 1 选中第 1 个窗口事件'); assert(pickerText(overdue).includes('1/2'));
+    assert.deepEqual([sliderOf(overdue).props.min, sliderOf(overdue).props.value], [1, 1]);
+    for (const [enter, seq] of [
+      [() => sliderOf(overdue).props.onChange({ target: { value: '1' } }), 1],
+      [() => sliderOf(overdue).props.onChange({ target: { value: '2' } }), 7],
+      [() => press(overdue, 'Home'), 1],
+      [() => press(overdue, 'End'), 7],
+      [() => press(overdue, 'ArrowRight'), 1],
+      [() => press(overdue, 'ArrowLeft'), 7],
+      [() => button(overdue, '下一个过程保存点').props.onClick(), 1],
+      [() => button(overdue, '上一个过程保存点').props.onClick(), 7],
+      [() => circleAt(overdue, 1).props.onClick(), 1],
     ]) {
-      const unavailableState = hooks(), unavailableCtx = createSandbox({ react: unavailableState.React });
-      const unavailableMod = runFiles(unavailableCtx, ['RunDecisionProcessChart.jsx']);
-      const unavailableProgress = {
-        ...acceptedSampled.progress,
-        points: observedWithoutFinal,
-        sampling: { ...acceptedSampled.progress.sampling, event_total_count: observedWithoutFinal.length, retained_point_count: observedWithoutFinal.length },
-        winner_reason_code: code,
-        winner_reason_text: reasonText,
-      };
-      const unavailableTree = unavailableState.render(() => expand(unavailableMod('RunDecisionProcessChart.jsx').Chart({
-        progress: unavailableProgress,
-        objective: acceptedSampled.selected_objective,
-        scopes: acceptedSampled.scopes,
-        elapsedMs: acceptedSampled.summary.elapsed_ms,
-        sourceEventId: null,
-        lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms,
-      })));
-      const finalSlot = nodes(unavailableTree).find(node => node.props['data-process-winner-reason'] === code);
-      assert(finalSlot, '三卡无赢家时最终结果槽位输出 data-process-winner-reason');
-      const slotText = text(finalSlot);
-      assert(slotText.includes('最终结果') && slotText.includes(reasonText), '三卡无赢家时展示后端唯一中文原因');
-      assert(!slotText.includes('—') && !slotText.includes(' ' + acceptedSampled.selected_objective.unit), '三卡无赢家时省去空数值占位与孤立单位');
-      assert.equal(nodes(unavailableTree).filter(node => node.type === 'circle' && node.props.className === 'rd-process-point').length, observedWithoutFinal.length, '三卡无赢家仍保留全部观察点');
+      toUnselected(); assert.equal(selectedSeq(overdue), null);
+      enter(); overdue.render();
+      assert.equal(selectedSeq(overdue), seq); assert.equal(unselectedOf(overdue), null); assert(guideOf(overdue));
+      assert.equal(overdue.tree.props['data-process-window'], 'improvements', '进入选点不改显示范围');
     }
-    const bareState = hooks(), bareCtx = createSandbox({ react: bareState.React });
-    const bareMod = runFiles(bareCtx, ['RunDecisionProcessChart.jsx']);
-    const bareTree = bareState.render(() => expand(bareMod('RunDecisionProcessChart.jsx').Chart({
-      progress: { ...acceptedSampled.progress, points: observedWithoutFinal, winner_reason_code: null, winner_reason_text: null },
-      objective: acceptedSampled.selected_objective,
-      scopes: acceptedSampled.scopes,
-      elapsedMs: acceptedSampled.summary.elapsed_ms,
-      sourceEventId: null,
-      lastImprovementElapsedMs: acceptedSampled.summary.last_improvement_elapsed_ms,
-    })));
-    const bareSlot = nodes(bareTree).find(node => node.props.className === 'rd-process-chart-summary').children[1];
-    assert.equal(bareSlot.props['data-process-winner-reason'], undefined);
-    assert(text(bareSlot).includes('—') && text(bareSlot).includes(' ' + acceptedSampled.selected_objective.unit), '无 final 且无原因时保留 — 与单位');
+    showWindow(overdue, '全过程'); assert.equal(selectedSeq(overdue), 1, '窗口内手选跨窗口保留');
+
+    // 3. 当前方向没保存来源候选首次发现序号的点（真实的不可比运行：推荐 B 卡首次发现于一次没改变在任最优的排法计算）。
+    const incomparable = mount(chartProps(unavailableViews.partial_scopes_incomparable));
+    assert.equal(incomparable.tree.props['data-process-window'], 'full'); assert.equal(selectedSeq(incomparable), null);
+    assert.equal(unselectedOf(incomparable), 'anchor_not_saved');
+    assert(text(nodes(incomparable.tree).find(node => node.props['data-process-unselected'])).includes('当前方向未保存该候选对应序号的过程点'));
+    sliderOf(incomparable).props.onChange({ target: { value: '2' } }); incomparable.render();
+    assert.equal(selectedSeq(incomparable), 5); assert.equal(cardTitle(incomparable), '评分改善·第5次排法计算');
+
+    // 4. 切到缺项指标（缺料运行全部分量未知）：D 为空，没有圆点与引导线，W 里的保存点仍可用键盘与滑杆查看详情，切指标不丢选点。
+    const missing = mount(chartProps(unavailableViews.score_components_unavailable));
+    assert.equal(circles(missing.tree).length, 0); assert.equal(guideOf(missing), undefined);
+    assert.equal(cardTitle(missing), '保存点2·第4次排法计算', '锚点在 W 里但没有已知值时仍选中并显示详情');
+    assert(text(missing.tree).includes('所选指标缺项，当前没有可定位的点'));
+    press(missing, 'Home'); assert.equal(cardTitle(missing), '保存点1·第1次排法计算');
+    nodes(missing.tree).find(node => node.type === 'select' && node.props['aria-label'] === '计算过程观察指标').props.onChange({ target: { value: 'makespan_hours' } });
+    missing.render(); assert.equal(missing.tree.props['data-process-metric'], 'makespan_hours'); assert.equal(cardTitle(missing), '保存点1·第1次排法计算');
+    svgOf(missing).props.onPointerMove({ clientX: 400 }); missing.render(); assert.equal(cardTitle(missing), '保存点1·第1次排法计算', '没有绘图点时悬停不改选点');
+
+    // 5. 同序双事件：真实快速生成的第 1 次排法计算同时是首个有效结果与最终记录，两点按保存顺序各自可选。
+    const greedy = processRaw.process_by_objective.min_overdue;
+    assert.deepEqual(greedy.progress.points.map(point => [point.seq, point.flags]), [[1, ['first_valid', 'first_complete']], [1, ['final']]]);
+    const twin = mount(chartProps(greedy));
+    assert.equal(circles(twin.tree).length, 2); assert.equal(new Set(circles(twin.tree).map(node => node.props['data-progress-seq'])).size, 1);
+    assert.equal(cardTitle(twin), '首个有效方案·第1次排法计算', '锚点取 W 里第一个同序号事件');
+    assert.equal(circleAt(twin, 1, 'first_valid first_complete').props['data-selected'], true);
+    press(twin, 'ArrowRight'); assert.equal(cardTitle(twin), '最终结果·第1次排法计算'); assert.equal(circleAt(twin, 1, 'final').props['data-selected'], true);
+    assert.equal(circleAt(twin, 1, 'first_valid first_complete').props['data-selected'], undefined);
+    // 同序双事件与悬停位置等距：悬停留在当前选中的事件上，不跳回保存顺序靠前的那个。
+    const hoverTwin = () => { svgOf(twin).props.onPointerMove({ clientX: xOf(1, 1) - 3 }); twin.render(); };
+    hoverTwin(); assert.equal(cardTitle(twin), '最终结果·第1次排法计算', '同序双事件选中第 2 条后悬停不跳回第 1 条');
+    // 选中的第 2 条画成大圆，完全盖住同坐标的第 1 条小圆，回选第 1 条用方向键。
+    press(twin, 'ArrowLeft'); assert.equal(cardTitle(twin), '首个有效方案·第1次排法计算');
+    hoverTwin(); assert.equal(cardTitle(twin), '首个有效方案·第1次排法计算', '同序双事件选中第 1 条后悬停仍留在第 1 条');
+    circleAt(twin, 1, 'final').props.onClick(); twin.render(); assert.equal(cardTitle(twin), '最终结果·第1次排法计算');
+    assert(announced(twin).includes('第 2 / 2 个保存点'));
+
+    // 6. 唯一整数横轴：刻度是 0 到窗口上限之间至多 5 个互不相同的整数，刻度位置与刻度文字用同一个整数。
+    const xTicksOf = view => nodes(view.tree).find(node => node.props.className === 'rd-process-x-axis').children;
+    for (const [view, limit, expected] of [[co, 318, [0, 80, 159, 239, 318]], [twin, 1, [0, 1]]]) {
+      const spans = xTicksOf(view);
+      assert.deepEqual(spans.map(span => Number(text(span).replace(/,/g, ''))), expected, '刻度文字就是刻度整数：' + limit);
+      assert.deepEqual(spans.map(span => span.props.style.left), expected.map(tick => (8 + tick / limit * 784) / 800 * 100 + '%'), '刻度位置与文字用同一个整数：' + limit);
+    }
+    showWindow(co, '改善阶段');
+    assert.deepEqual(xTicksOf(co).map(span => Number(text(span).replace(/,/g, ''))), [0, 51, 103, 154, 205], '改善阶段的刻度按窗口上限重算');
   }
   // These card-count variants exercise presentation only; they reuse the captured business facts.
   for (const count of [1, 2, 3]) {
@@ -1987,13 +2134,19 @@ async function unifiedGenerationContracts() {
   let paneTree; const renderProcess = () => { paneTree = processState.render(() => expand(paneMod('RunDecisionProcess.jsx').Pane(paneProps))); processState.flush(); };
   renderProcess(); nodes(paneTree).find(node => node.props['aria-label'] === '优化方向').props.onChange({ target: { value: 'min_changeover' } }); renderProcess();
   assert.equal(processCalls.at(-1).objective, 'min_changeover'); assert.equal(processCalls.at(-1).selected_candidate_ref, nativeCandidate); assert.equal(processCalls.at(-1).process_candidate_ref, nativeCandidate);
-  assert.equal(nodes(paneTree).filter(node => node.props['data-unified-count']).length, 6, '共同真实计数只显示一次');
-  for (const [key, label] of [['skipped_requests', '跳过执行次数'], ['request_count', '不同计算请求']]) {
-    const countRow = nodes(paneTree).find(node => node.props['data-unified-count'] === key);
+  assert.equal(nodes(paneTree).filter(node => node.props['data-process-budget']).length, 3, '共同排法计算次数只显示一次');
+  for (const [key, label] of [['budget_decodes', '排法计算预算'], ['consumed_decodes', '已用排法计算']]) {
+    const countRow = nodes(paneTree).find(node => node.props['data-process-budget'] === key);
     assert.equal(text(nodes(countRow).find(node => node.type === 'dt')), label);
-    assert.equal(text(nodes(countRow).find(node => node.type === 'dd')), String(processRaw.process_by_objective.min_changeover.counts[key]), '统计名称同步保留保存值');
+    assert.equal(text(nodes(countRow).find(node => node.type === 'dd')).replace(/\s+/g, ''), String(processRaw.process_by_objective.min_changeover.budget[key]) + '次', '统计名称同步保留保存值');
   }
-  assert(text(paneTree).includes('本次预算内未探索此方向') && nodes(paneTree).filter(node => node.type === 'circle' && node.props['data-progress-event-index'] !== undefined).length > 0, '真实未探索方向仍有共同初始评价点');
+  assert(text(paneTree).includes('该方向当前不适用') && nodes(paneTree).filter(node => node.type === 'circle' && node.props['data-progress-seq'] !== undefined).length > 0, '快速计算的辅方向仍有共同初始评价点');
+  {
+    // 过程图按运行、方向与来源候选挂身份：换其中任何一项都重置手选并重新定位锚点；同一身份下翻页、排序与刷新保留手选。
+    const chartElement = nodes(processState.render(() => paneMod('RunDecisionProcess.jsx').Pane(paneProps))).find(node => node.props.anchorSeq !== undefined);
+    processState.flush();
+    assert.equal(chartElement.props.key, nativeRun + ':min_changeover:' + nativeCandidate);
+  }
   {
     const asyncState = hooks(), pendingReads = [];
     asyncState.React.createElement = (type, props, ...children) => ({
@@ -2081,18 +2234,38 @@ async function unifiedGenerationContracts() {
     const makeProcessPage = async q => {
       const objectiveName = q.objective || 'min_overdue';
       const base = clone(processRaw.process_by_objective[objectiveName]);
-      const pageNumber = q.page || 1, size = q.size || 20, total = 45;
+      const pageNumber = q.page || 1, size = q.size || 20, total = 45, lastImprovementSeq = total - 1;
       const firstCandidate = base.candidates[0];
-      base.candidates = [firstCandidate, { ...firstCandidate, candidate_ref: first, label: '切换更少方案' }];
+      // 两张候选与 45 点进展自洽：在任最优在第 44 次改善时首次发现、赢下超期与拖期两个方向；另一张在第 1 次起始排法时
+      // 首次发现、赢下切换方向。
+      base.candidates = [
+        { ...firstCandidate, representative_objectives: ['min_overdue', 'min_tardiness'], first_found_seq: lastImprovementSeq,
+          origin: { ...firstCandidate.origin, phase: 'repair', search_objective: 'min_overdue' } },
+        { ...firstCandidate, candidate_ref: first, label: '切换更少方案', representative_objectives: ['min_changeover'], first_found_seq: 1,
+          origin: { ...firstCandidate.origin, phase: 'construct', search_objective: 'min_changeover' } },
+      ];
       const anchorRef = q.process_candidate_ref || nativeCandidate;
       base.candidate = base.candidates.find(row => row.candidate_ref === anchorRef);
-      base.source_event = base.candidate.search_evidence_ref.source_event_id ? base.source_event : null;
-      base.budget.objectives[objectiveName].action_count = total;
-      base.bridges = [{ search_objective: 'min_tardiness', phase: 'bridge', before_entry_id: 1, after_entry_id: 2, elapsed_ms: 5, started_elapsed_ms: 10, finished_elapsed_ms: 15, same_arrangement: false, decoder_executed: true, reference_kind: 'parent_order', source_event_id: 1 }];
-      const itemCount = Math.min(size, Math.max(0, total - (pageNumber - 1) * size));
-      const templateAction = base.items[0];
-      base.items = Array.from({ length: itemCount }, (_, idx) => ({ ...templateAction, action_id: (pageNumber - 1) * size + idx + 1 }));
-      base.filters = { section: 'process', process_candidate_ref: anchorRef, objective: objectiveName, record_kind: q.record_kind || 'attempts', sort: q.sort || 'rank', order: q.order || 'asc' };
+      // 本方向保存的 45 个进展点（每次排法计算一个序号）：第 1 次是首个有效且排齐的起始排法，第 2～44 次逐次评分改善
+      // （主目标超期批次不变，已排跨度递减），第 45 次是最终记录、评分即在任最优。页面记录是同一份保存点按页切片
+      // （run/decision_process.process_details）；主目标值全相同，按主目标值排序也保持排法计算顺序。
+      const [startPoint] = base.progress.points, makespanIndex = base.selected_objective.score_fields.findIndex(field => field.key === 'makespan_hours');
+      const scoreAt = seq => startPoint.score.map((value, index) => index === makespanIndex ? value + (lastImprovementSeq - Math.min(seq, lastImprovementSeq)) * 0.25 : value);
+      const allPoints = Array.from({ length: total }, (_, idx) => {
+        const seq = idx + 1;
+        return { ...startPoint, seq, phase: seq === 1 ? 'construct' : 'repair', score: scoreAt(seq),
+          flags: seq === 1 ? ['first_valid', 'first_complete'] : seq === total ? ['final'] : ['strict_improvement'] };
+      });
+      base.progress.points = allPoints;
+      base.progress.event_total_count = total;
+      base.stages = [{ phase: 'construct', first_seq: 1, last_seq: 1, decodes: 1, improvements: 0 }, { phase: 'repair', first_seq: 2, last_seq: total, decodes: total - 1, improvements: lastImprovementSeq - 1 }];
+      base.summary = { ...base.summary, first_improvement_seq: 2, last_improvement_seq: lastImprovementSeq };
+      base.stop_reason = 'budget_exhausted';
+      base.budget.budget_decodes = Math.max(base.budget.budget_decodes, total);
+      base.budget.consumed_decodes = Math.max(base.budget.consumed_decodes, total);
+      Object.assign(base.budget.objectives[objectiveName], { allotted_decodes: total, consumed_decodes: total });
+      base.items = allPoints.slice((pageNumber - 1) * size, pageNumber * size);
+      base.filters = { section: 'process', process_candidate_ref: anchorRef, objective: objectiveName, sort: q.sort || 'seq', order: q.order || 'asc' };
       base.page = { number: pageNumber, size, total, pages: Math.max(1, Math.ceil(total / size)), has_more: pageNumber * size < total };
       const res = envelope(base); await readProcess(res, nativeRun, q); return res;
     };
@@ -2114,16 +2287,17 @@ async function unifiedGenerationContracts() {
     const sourceShell = findSourceShell();
     const findCoverageShell = () => walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process-facts' && text(node.querySelector(':scope > summary')) === '进展记录说明');
     const findOriginShell = () => walkDom(sourceShell).find(node => node !== sourceShell && node.props && node.props.className === 'rd-process-facts' && text(node.querySelector(':scope > summary')) === '实际生成与派工');
-    const findBridgesShell = () => walkDom(sourceShell).find(node => node !== sourceShell && node.props && node.props.className === 'rd-process-facts' && text(node.querySelector(':scope > summary')).startsWith('参考排法接续'));
-    const coverageShell = findCoverageShell(), originShell = findOriginShell(), bridgesShell = findBridgesShell();
+    const coverageShell = findCoverageShell(), originShell = findOriginShell();
     const nextBtn = walkDom(rootDom).find(node => node.props && node.props['aria-label'] === '优化过程记录下一页');
     const prevBtn = walkDom(rootDom).find(node => node.props && node.props['aria-label'] === '优化过程记录上一页');
-    assert(recordsShell && toolsShell && objectiveSelect && pagerShell && catalogShell && stagesShell && sourceShell && coverageShell && originShell && bridgesShell && nextBtn && prevBtn);
+    assert(recordsShell && toolsShell && objectiveSelect && pagerShell && catalogShell && stagesShell && sourceShell && coverageShell && originShell && nextBtn && prevBtn);
     assert.equal(recordsShell.open, false); assert.equal(catalogShell.open, false); assert.equal(stagesShell.open, false); assert.equal(sourceShell.open, false);
-    assert.equal(coverageShell.open, false); assert.equal(originShell.open, false); assert.equal(bridgesShell.open, false);
+    assert.equal(coverageShell.open, false); assert.equal(originShell.open, false);
     recordsShell.open = true; catalogShell.open = true; stagesShell.open = true; sourceShell.open = true;
-    coverageShell.open = true; originShell.open = true; bridgesShell.open = true;
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 1), true);
+    coverageShell.open = true; originShell.open = true;
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 1), true);
+    const coverageLine = walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process-coverage');
+    assert.equal(text(coverageLine.children[0]).replace(/\s+/g, ''), '当前方向保留45个点·原进展45个事件', '分页记录与保存点同源：保留点数与原进展事件数都是分页总数 45');
     nextBtn.focus(); assert.strictEqual(doc.activeElement, nextBtn);
     nextBtn.props.onClick();
     renderOnce();
@@ -2136,17 +2310,16 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(findSourceShell(), sourceShell, '翻页加载期间当前候选来源与方向记录外壳保持挂载');
     assert.strictEqual(findCoverageShell(), coverageShell, '翻页加载期间进展记录说明外壳保持挂载');
     assert.strictEqual(findOriginShell(), originShell, '翻页加载期间实际生成与派工外壳保持挂载');
-    assert.strictEqual(findBridgesShell(), bridgesShell, '翻页加载期间参考排法接续外壳保持挂载');
     assert.equal(recordsShell.open, true); assert.equal(catalogShell.open, true); assert.equal(stagesShell.open, true); assert.equal(sourceShell.open, true);
-    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
+    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true);
     // 同一记录类别翻页的读取进行中继续显示上一页（read.shown，面板标 aria-busy）；导出、翻页、换方向与定位来源只认当前读取结果，一律锁住。
     const processSection = () => walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process');
     const exportButton = () => walkDom(rootDom).find(node => node.type === 'button' && text(node).trim() === '导出优化过程');
     const anchorButtons = () => walkDom(catalogShell).filter(node => node.type === 'button');
     const readLocks = () => [exportButton(), objectiveSelect, nextBtn, prevBtn, ...anchorButtons()];
-    assert(![stagesShell, sourceShell, coverageShell, originShell, bridgesShell].some(node => text(node).includes('正在等待')), '翻页读取期间各外壳继续显示上一页内容');
+    assert(![stagesShell, sourceShell, coverageShell, originShell].some(node => text(node).includes('正在等待')), '翻页读取期间各外壳继续显示上一页内容');
     assert.equal(processSection().props['aria-busy'], true, '翻页读取期间面板标 aria-busy');
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 1), true, '翻页读取期间保留上一页记录行');
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 1), true, '翻页读取期间保留上一页记录行');
     assert(readLocks().length >= 6 && readLocks().every(node => node.disabled), '翻页读取期间导出、翻页、换方向与定位来源全部锁住');
     assert.notEqual(text(objectiveSelect).trim(), '正在读取保存的优化过程。', '读取期间方向选择保留上一结果的方向');
     assert(!text(objectiveSelect).includes('切换更少'), '优化方向不混用候选卡片简称');
@@ -2162,14 +2335,9 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(findSourceShell(), sourceShell);
     assert.strictEqual(findCoverageShell(), coverageShell);
     assert.strictEqual(findOriginShell(), originShell);
-    assert.strictEqual(findBridgesShell(), bridgesShell);
     assert.equal(recordsShell.open, true); assert.equal(catalogShell.open, true); assert.equal(stagesShell.open, true); assert.equal(sourceShell.open, true);
-    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
-    assert.equal(text(bridgesShell.querySelector(':scope > summary')).replace(/\s+/g, ' '), '参考排法接续 · 1 项');
-    assert.equal(walkDom(bridgesShell).some(node => node.props && node.props.className === 'wb-table rd-process-bridge-table'), true);
-    const bridgeReference = walkDom(bridgesShell).find(node => node.props && node.props.entries && '参考方式' in node.props.entries);
-    assert.equal(bridgeReference.props.entries['参考方式'], '沿用已有排法顺序', '参考方式取词表的中文叫法，不外显原码');
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 21), true);
+    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true);
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 21), true);
     assert.equal(nextBtn.disabled, false);
     assert.strictEqual(doc.activeElement, nextBtn, '中间页加载完成后焦点自动恢复到下一页按钮');
     nextBtn.props.onClick();
@@ -2178,7 +2346,7 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(doc.activeElement, doc.body);
     pendingReads[2].resolve(await makeProcessPage(pendingReads[2].q));
     await settleAsync();
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 41), true);
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 41), true);
     assert.equal(nextBtn.disabled, true); assert.equal(prevBtn.disabled, false);
     assert.strictEqual(doc.activeElement, prevBtn, '末页下一页禁用时焦点自动回退到上一页按钮');
     prevBtn.props.onClick();
@@ -2186,14 +2354,14 @@ async function unifiedGenerationContracts() {
     assert.equal(pendingReads.length, 4);
     pendingReads[3].resolve(await makeProcessPage(pendingReads[3].q));
     await settleAsync();
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 21), true);
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 21), true);
     assert.strictEqual(doc.activeElement, prevBtn, '从末页退回第2页后焦点保持在上一页按钮');
     prevBtn.props.onClick();
     await settleAsync();
     assert.equal(pendingReads.length, 5);
     pendingReads[4].resolve(await makeProcessPage(pendingReads[4].q));
     await settleAsync();
-    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] === 1), true);
+    assert.equal(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] === 1), true);
     assert.equal(prevBtn.disabled, true); assert.equal(nextBtn.disabled, false);
     assert.strictEqual(doc.activeElement, nextBtn, '首页上一页禁用时焦点自动回退到下一页按钮');
     nextBtn.props.onClick();
@@ -2229,22 +2397,22 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(newAnchorBtn, oldAnchorBtn, '保留展示期间定位来源按钮不重挂');
     assert.equal(rootDom.contains(newAnchorBtn), true);
     assert.strictEqual(doc.activeElement, newAnchorBtn, '读回后按 data-process-candidate 把焦点还给定位来源按钮');
-    // 方案对比父读取进行中（stale）：本面板停读并继续显示已读结果，换方向、换记录类别、排序、刷新与定位来源一律锁住；父读取落定后原样恢复、不重读。
+    // 方案对比父读取进行中（stale）：本面板停读并继续显示已读结果，换方向、排序、刷新与定位来源一律锁住；父读取落定后原样恢复、不重读。
     const processControl = label => walkDom(rootDom).find(node => node.props && node.props['aria-label'] === label);
     const groupButtons = node => walkDom(node).filter(child => child.type === 'button');
-    const processLocks = () => [...['刷新优化过程', '优化方向', '优化过程排序', '优化过程顺序'].map(processControl), ...groupButtons(processControl('优化过程记录视图')),
+    const processLocks = () => [...['刷新优化过程', '优化方向', '优化过程排序', '优化过程顺序'].map(processControl),
       ...groupButtons(walkDom(rootDom).find(node => node.props && node.props.className === 'rd-process-catalog'))];
-    assert(processLocks().length >= 8 && processLocks().every(node => !node.disabled), '本面板落定后换方向、记录类别、排序、刷新与定位来源可用');
+    assert(processLocks().length >= 6 && processLocks().every(node => !node.disabled), '本面板落定后换方向、排序、刷新与定位来源可用');
     asyncProps.stale = true; await settleAsync();
     assert.equal(pendingReads.length, 8, '父读取进行中本面板不发起新读取');
-    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] !== undefined), '父读取进行中继续显示已读记录');
-    assert(processLocks().every(node => node.disabled), '父读取进行中换方向、记录类别、排序、刷新与定位来源锁住');
+    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] !== undefined), '父读取进行中继续显示已读记录');
+    assert(processLocks().every(node => node.disabled), '父读取进行中换方向、排序、刷新与定位来源锁住');
     asyncProps.stale = false; await settleAsync();
     assert.equal(pendingReads.length, 8, '父读取落定且本面板身份未变时不重读');
     assert(processLocks().every(node => !node.disabled), '父读取落定后依赖动作恢复');
     const sortSelect = walkDom(rootDom).find(node => node.props && node.props['aria-label'] === '优化过程排序');
     sortSelect.focus(); assert.strictEqual(doc.activeElement, sortSelect);
-    sortSelect.props.onChange({ target: { value: 'elapsed_ms' } });
+    sortSelect.props.onChange({ target: { value: 'primary_value' } });
     await settleAsync();
     assert.equal(pendingReads.length, 9);
     assert.strictEqual(doc.activeElement, doc.body);
@@ -2274,7 +2442,7 @@ async function unifiedGenerationContracts() {
     assert.equal(orderSelect.disabled, false);
     assert.strictEqual(doc.activeElement, doc.body, '用户主动点击取消读取会清除pendingFocus，取消后焦点不抢回顺序下拉框');
     assert.equal(recordsShell.open, true); assert.equal(catalogShell.open, true); assert.equal(stagesShell.open, true); assert.equal(sourceShell.open, true);
-    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
+    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true);
     orderSelect.focus();
     orderSelect.props.onChange({ target: { value: 'asc' } });
     await settleAsync();
@@ -2284,16 +2452,13 @@ async function unifiedGenerationContracts() {
     assert.strictEqual(doc.activeElement, orderSelect, '从暂停态重新触发筛选加载完成后焦点恢复到顺序下拉框');
     assert.strictEqual(findCoverageShell(), coverageShell);
     assert.strictEqual(findOriginShell(), originShell);
-    assert.strictEqual(findBridgesShell(), bridgesShell);
-    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true); assert.equal(bridgesShell.open, true);
-    assert.equal(text(bridgesShell.querySelector(':scope > summary')).replace(/\s+/g, ' '), '参考排法接续 · 1 项');
-    assert.equal(walkDom(bridgesShell).some(node => node.props && node.props.className === 'wb-table rd-process-bridge-table'), true);
+    assert.equal(coverageShell.open, true); assert.equal(originShell.open, true);
     // 方案对比父读取换了首屏票（同候选原地刷新）：本面板按新票重读一次；读取进行中继续显示上一次过程并标 aria-busy，
     // 导出、翻页、换方向与定位来源全部锁住；新票读回后恢复。
     asyncProps.result = { ...asyncProps.result, meta: { ...asyncProps.result.meta, snapshot_ref: 'p'.repeat(32) } }; await settleAsync();
     assert.equal(pendingReads.length, 12, '换首屏票按新票重读一次');
-    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-action'] !== undefined), '换首屏票的读取期间继续显示上一次过程记录');
-    assert(![stagesShell, sourceShell, coverageShell, originShell, bridgesShell].some(node => text(node).includes('正在等待')), '换首屏票的读取期间各外壳不闪空');
+    assert(walkDom(rootDom).some(node => node.props && node.props['data-process-point'] !== undefined), '换首屏票的读取期间继续显示上一次过程记录');
+    assert(![stagesShell, sourceShell, coverageShell, originShell].some(node => text(node).includes('正在等待')), '换首屏票的读取期间各外壳不闪空');
     assert.equal(processSection().props['aria-busy'], true, '换首屏票的读取期间面板标 aria-busy');
     assert(readLocks().every(node => node.disabled), '换首屏票的读取期间导出、翻页、换方向与定位来源全部锁住');
     pendingReads[11].resolve(await makeProcessPage(pendingReads[11].q)); await settleAsync();
@@ -2311,7 +2476,7 @@ async function unifiedGenerationContracts() {
   assert(text(exportTree).includes('本轮全部优化目标') && !text(exportTree).includes('当前方向曲线'), '整份导出的说明准确包含全部目标，单张过程说明对应当前方向');
   console.log(JSON.stringify({ u4_actual_public_generation: { candidate_catalog: true, candidate_workspace: true, adopted_plan_workspace: true,
     target_objectives: algorithm.target_objectives, algorithm_metadata_equal: true, identity_reads: calls.length, decision_summary: true, process_directions: 3,
-    real_improvement_ms: improved.summary.last_improvement_elapsed_ms, sampled_improvement_ms: sampled.summary.last_improvement_elapsed_ms } }));
+    last_improvement_seq: improved.summary.last_improvement_seq, sampled_event_total_count: sampled.progress.event_total_count } }));
 }
 async function adoptionContextContracts() {
   const state = hooks();
@@ -3234,13 +3399,7 @@ async function main() {
         benefits: [], costs: [], all_differences: [], common_completed_delivery: null,
       },
     };
-    zeroPayload.data.selection_basis = {
-      ...zeroPayload.data.selection_basis,
-      selected_candidate_ref: null,
-      selected_score: null,
-      objective_winners: Object.fromEntries(objectives.map(name => [name, null])),
-      objective_winner_reasons: Object.fromEntries(objectives.map(name => [name, '本次排产未保存任何候选方案。'])),
-    };
+    zeroPayload.data.selection_basis = unsavedBasis();
     zeroPayload.data.difference_summary = { scope: 'full_admission', items: [] };
 
     const zeroSummaryQueries = [];
@@ -3321,6 +3480,10 @@ async function main() {
     abcData.candidates[1].label = 'B 急单按期·最小顺延（推荐）';
     abcData.candidates[2].strategy_role = 'global_reoptimize';
     abcData.candidates[2].label = 'C 全厂重新统筹';
+    // C 卡独立出卡（不沿用 B），按自己的排法评分：最少超期方向与 B 同为 1 批超期，加权拖期更轻（3 < 4 小时），严格优于 B；
+    // 拖期方向仍是 A 最轻（1.5 < 2 < 2.5 小时），工种切换方向仍是 B 最少（4 < 5 < 6 次）。
+    const independentC = { overdue_count: 1, total_tardiness_hours: 2, weighted_tardiness_hours: 3, makespan_hours: 22, changeover_count: 6 };
+    abcData.candidates[2].evaluations = evaluationsOf(name => score(name, independentC), scoringScope);
     abcData.scope.selected_candidate_ref = recommended;
     abcData.scope.comparison_mode = 'candidates';
     abcData.scope.reference = { kind: 'candidate', candidate_ref: first };
@@ -3329,22 +3492,59 @@ async function main() {
     abcData.selection_basis.strategy_cards = {
       insert_only: { available: true, reason: null, conflicts: [] },
       rush_minimal_shift: { available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-RUSH'], unknown_rush_batch_ids: [], machine_change_count: 2, reused_from_role: null, failure_reason: null },
-      global_reoptimize: { available: true, reused_from_role: 'rush_minimal_shift', reused_label: '沿用急单按期方案', failure_reason: null },
-      objective_winner_candidate_ref: third,
+      global_reoptimize: { reused_from_role: null, reused_label: null },
+      // 三张卡同在完整评分范围，主方向赢家 C 的主目标评分严格小于推荐卡 B（run/solve_selection._primary_winner_relation）。
+      primary_winner_relation: 'strictly_better',
       default_comparison: { comparison_mode: 'candidates', reference_candidate_ref: first },
     };
+    // 各方向赢家在三张卡最高覆盖层里取本方向评分字典序最小者，平手取卡序在前。
+    // 候选的代表方向与选择角色都随赢家走（run/result_preparation 与 facts/decision_candidate.project_candidate_summary 的口径）；主目标方向代表就是主目标的方向赢家。
+    const assignWinners = (value, winners) => {
+      value.selection_basis.objective_winners = winners;
+      for (const candidate of value.candidates) {
+        const won = objectives.filter(name => winners[name] === candidate.candidate_ref);
+        candidate.representative_objectives = won;
+        candidate.selection_role = [...(candidate.candidate_ref === value.selection_basis.selected_candidate_ref ? ['recommended'] : []), ...won];
+      }
+    };
+    // 有在用正式计划时保存的选择依据（run/solve_selection.build_selection 与 facts/decision_selection_explanation 的策略卡说明）：
+    // 推荐原因是策略卡推荐，主目标评分取推荐候选的主目标评价，说明逐项列默认推荐、主目标方向代表与主目标评分；
+    // 主目标方向代表的说明按策略卡记下的赢家关系取后端原文（decision_selection_explanation._WINNER_RELATION_TEXT）。
+    const winnerRelationText = { same_candidate: '与默认推荐方案一致。', strictly_better: '另有候选方案在主目标评分上更优，可按需切换查看。' };
+    const strategySelection = value => {
+      const selection = value.selection_basis, selected = value.candidates.find(row => row.candidate_ref === selection.selected_candidate_ref);
+      const winnerText = winnerRelationText[selection.strategy_cards.primary_winner_relation];
+      const count = ['一套', '两套', '三套'][value.candidates.length - 1], primaryScore = selected.evaluations[selection.primary_objective].score;
+      const headline = selected.strategy_role === 'rush_minimal_shift' ? '按' + count + '方案默认推荐“' + selected.label + '”，优先保障急单按期并尽量减少老计划顺延。'
+        : '急单最小顺延方案未通过，已回退推荐“' + selected.label + '”。';
+      Object.assign(selection, { reason_code: 'strategy_card_recommended', selected_score: primaryScore, explanation: { headline, issues: [], entries: [
+        { key: 'strategy_card_selection', label: '默认方案推荐', text: '存在在用正式计划，本轮生成' + count + '候选方案并默认推荐“' + selected.label + '”。', state: 'complete', unit: null, selected_value: null, source: 'saved_selection', scope: 'fixed_algorithm_selection' },
+        { key: 'primary_objective_winner', label: '主目标（最少超期）方向代表', text: winnerText, state: 'complete', unit: null, selected_value: null, source: 'saved_selection', scope: 'shared_search' },
+        ...scoreEntries(fieldOrders[selection.primary_objective], primaryScore, '按计算时保存的完整指标顺序记录。'),
+      ] } });
+    };
+    assignWinners(abcData, { min_overdue: third, min_tardiness: first, min_changeover: recommended });
+    strategySelection(abcData);
     const abcCards = expand(h(D.CandidateTable, { data: abcData, selectedRef: recommended, referenceRef: first, onSelect: () => {}, busy: false }));
     const abcText = text(abcCards);
     assert(abcText.includes('B 急单按期·最小顺延（推荐）'), 'Batch 5: ABC 夹具 B 卡展示策略标签');
     assert.equal(nodes(abcCards).filter(node => node.props && node.props.className === 'rd-badge rd-recommended').length, 0, 'Batch 5: 标签已含（推荐）时不重复显示推荐徽标');
-    assert(abcText.includes('沿用急单按期方案'), 'Batch 5: C 卡展示沿用 B 徽标');
+    assert(!abcText.includes('沿用急单按期方案'), 'Batch 5: C 卡独立出卡时不展示沿用 B 徽标');
     assert(abcText.includes('仍有急单超期：B-RUSH'), 'Batch 5: B 卡展示未满足急单');
     assert(!nodes(abcCards).some(node => node.props && node.props['data-strategy-insert-only-unavailable']), 'Batch 5: ABC 全可用时不展示 A 不可行卡');
+    // 默认推荐 B 与主方向赢家 C 分开展示：主目标方向代表取主目标的方向赢家，不取本轮推荐，也不取其他方向（拖期方向赢家是 A）。
+    const abcRec = nodes(expand(h(Recommendation, { data: abcData, onSelect: () => {}, onSupport: () => {} })));
+    const abcSelectedRow = abcRec.find(node => node.type === 'div' && node.children[0] && node.children[0].type === 'dt' && text(node.children[0]) === '本轮推荐');
+    assert.equal(text(abcSelectedRow).replace(/\s+/g, ''), '本轮推荐B急单按期·最小顺延（推荐）', 'Batch 5: 主方向赢家不是推荐卡时本轮推荐仍是默认推荐 B');
+    assert.equal(text(abcRec.find(node => node.props['data-strategy-objective-winner'])).replace(/\s+/g, ''), '主目标方向代表C全厂重新统筹', 'Batch 5: 主目标方向代表写主目标的方向赢家 C，不写本轮推荐 B');
 
     // 夹具 2：仅 BC 两卡可用且 A 不可行，默认对照正式版。
     const bcData = clone(abcData);
     bcData.candidates = bcData.candidates.slice(1);
-    bcData.selection_basis.objective_winners.min_tardiness = recommended;
+    // C 卡沿用 B 卡已验证的安排：同一次解码的评价、来源与首次发现序号都随 B（tests/workbench/test_strategy_cards_r3.py 的复用链）。
+    const [bcRush, bcGlobal] = bcData.candidates;
+    Object.assign(bcGlobal, { evaluations: clone(bcRush.evaluations), origin: clone(bcRush.origin), first_found_seq: bcRush.first_found_seq });
+    assignWinners(bcData, { min_overdue: recommended, min_tardiness: recommended, min_changeover: recommended });
     bcData.scope.comparison_mode = 'admission_official';
     bcData.scope.selected_candidate_ref = recommended;
     bcData.scope.reference = { kind: 'admission_official', baseline_ref: 'e'.repeat(48), version: 2, candidate_ref: null };
@@ -3354,13 +3554,16 @@ async function main() {
     bcData.selection_basis.strategy_cards = {
       insert_only: { available: false, reason: '急单交期无法在不改动原计划下满足。', conflicts: [{ operation_ref: operationRef, operation_code: 'B-RUSH#10', batch_ref: batchRef, batch_id: 'B-RUSH', code: 'conflict', message: '设备占满' }] },
       rush_minimal_shift: { available: true, cut_status: 'all_released_unmet', unmet_rush_batch_ids: ['B-RUSH'], unknown_rush_batch_ids: [], machine_change_count: 2, reused_from_role: null, failure_reason: null },
-      global_reoptimize: { available: true, reused_from_role: 'rush_minimal_shift', reused_label: '沿用急单按期方案', failure_reason: null },
-      objective_winner_candidate_ref: third,
+      global_reoptimize: { reused_from_role: 'rush_minimal_shift', reused_label: '沿用急单按期方案' },
+      // C 沿用 B、主目标评分与 B 相同，内核按卡序把主方向赢家记给 B，也就是默认推荐本身。
+      primary_winner_relation: 'same_candidate',
       default_comparison: { comparison_mode: 'admission_official', reference_candidate_ref: null },
     };
+    strategySelection(bcData);
     const bcCards = expand(h(D.CandidateTable, { data: bcData, selectedRef: recommended, referenceRef: null, onSelect: () => {}, busy: false }));
     const bcText = text(bcCards);
     assert.equal(nodes(bcCards).filter(node => node.props['data-decision-candidate']).length, 2, '仅渲染 2 张可用候选卡');
+    assert(text(nodes(bcCards).find(node => node.props['data-decision-candidate'] === third)).includes('沿用急单按期方案'), 'Batch 5: C 卡沿用 B 时展示沿用 B 徽标');
     assert.equal(bcCards.props['data-strategy-slots'], 3, 'A 不可行 + BC 两卡时 data-strategy-slots 为 3 以同屏三列排布');
     assert.equal(abcCards.props['data-strategy-slots'], 3, 'ABC 三卡全可用时 data-strategy-slots 为 3');
     const unavailCard = nodes(bcCards).find(node => node.props && node.props['data-strategy-insert-only-unavailable']);
@@ -3381,7 +3584,9 @@ async function main() {
     assert(runResultCss.includes('[data-strategy-slots="3"]') && runResultCss.includes('@container decision-results (max-width: 888px)') && runResultCss.includes('.rd-candidate-grid[data-strategy-slots="3"]'), '34-run-result.css 按 data-strategy-slots 控制列数且保留窄屏降列');
     const bcRec = expand(h(Recommendation, { data: bcData, onSelect: () => {}, onSupport: () => {} }));
     const bcRecText = text(bcRec);
-    assert(bcRecText.includes('推荐方案与选择依据') && bcRecText.includes('主目标评分最优') && bcRecText.includes('遍历可释放切点后仍有急单超期'), 'Batch 5: 推荐详情展示策略依据与主目标最优');
+    assert(bcRecText.includes('推荐方案与选择依据') && bcRecText.includes('遍历可释放切点后仍有急单超期'), 'Batch 5: 推荐详情展示策略依据');
+    assert.equal(text(nodes(bcRec).find(node => node.props['data-strategy-objective-winner'])).replace(/\s+/g, ''), '主目标方向代表B急单按期·最小顺延（推荐）', 'Batch 5: 主目标方向代表写内核记下的赢家（C 沿用 B 时是 B）');
+    assert(text(nodes(bcRec).find(node => node.props['data-strategy-cut-status'])).includes('较排产时正式计划换设备 2 道'), 'Batch 5: B 卡换设备工序数注明比较基准是排产时的正式计划');
     assert(bcRecText.includes('未满足急单（超期）') && bcRecText.includes('B-RUSH'), 'Batch 5 R2: 有明确超期急单时显示未满足急单（超期）');
 
     // A10：relaxed_feasible 结论与无交期急单“交付待确认”分离（绝不把无交期急单标为超期）。
@@ -3435,52 +3640,37 @@ async function main() {
     const latestRecText = text(expand(h(Recommendation, { data: latestFeasibleData, onSelect: () => {}, onSupport: () => {} })));
     assert(latestRecText.includes('B 方案求解结论') && latestRecText.includes('按最小顺延找到可行解'), 'R2-A8: 原有 latest_feasible 仍保留按最小顺延找到可行解文案');
 
-    // R3-A1：B 方案未产出（available: false，含新 unavailable、budget_exhausted 与历史归档 all_released_unmet）时使用真实“仅 C 产出”候选目录，如实展示失败原因，绝不误报急单结论或取当前最好方案。
-    const makeCOnlyUnavailableData = rushMeta => {
-      const cOnlyData = clone(bcData);
-      const cCandidate = clone(cOnlyData.candidates.find(c => c.candidate_ref === third));
-      cCandidate.label = 'C 全厂重新统筹（推荐）';
-      cCandidate.selection_role = ['recommended', 'min_overdue', 'min_tardiness', 'min_changeover'];
-      cOnlyData.candidates = [cCandidate];
-      cOnlyData.scope.selected_candidate_ref = third;
-      cOnlyData.reference_attributions = { admission_official: 'plan_difference', [third]: null };
-      cOnlyData.recommendation.candidate_ref = third;
-      cOnlyData.recommendation.viewed_candidate_ref = third;
-      cOnlyData.recommendation.current_comparison.candidate_ref = third;
-      cOnlyData.recommendation.current_comparison.viewed_candidate_ref = third;
-      cOnlyData.recommendation.current_comparison.reference = clone(cOnlyData.scope.reference);
-      cOnlyData.selection_basis.selected_candidate_ref = third;
-      cOnlyData.selection_basis.objective_winners = { min_overdue: third, min_tardiness: third, min_changeover: third };
-      cOnlyData.selection_basis.objective_winner_reasons = { min_overdue: null, min_tardiness: null, min_changeover: null };
-      cOnlyData.selection_basis.strategy_cards = {
-        insert_only: clone(bcData.selection_basis.strategy_cards.insert_only),
-        rush_minimal_shift: rushMeta,
-        global_reoptimize: { available: true, reused_from_role: null, reused_label: null, failure_reason: null },
-        objective_winner_candidate_ref: third,
-        default_comparison: { comparison_mode: 'admission_official', reference_candidate_ref: null },
-      };
-      return cOnlyData;
+    // R3-A1：B 方案未产出（available: false，内核此时的切点结论恒为 unavailable）时使用真实“仅 C 产出”候选目录，只如实展示失败原因，绝不误报急单结论。
+    // C 卡独立出卡（不沿用 B）并成为推荐卡：名称仍是策略卡名，推荐身份由选择角色给出。
+    const bUnavailableData = clone(bcData);
+    const cCandidate = clone(bUnavailableData.candidates.find(c => c.candidate_ref === third));
+    Object.assign(cCandidate, { evaluations: clone(candidates[2].evaluations), origin: clone(candidates[2].origin), first_found_seq: candidates[2].first_found_seq });
+    bUnavailableData.candidates = [cCandidate];
+    bUnavailableData.scope.selected_candidate_ref = third;
+    bUnavailableData.reference_attributions = { admission_official: 'plan_difference', [third]: null };
+    bUnavailableData.recommendation.candidate_ref = third;
+    bUnavailableData.recommendation.viewed_candidate_ref = third;
+    bUnavailableData.recommendation.current_comparison.candidate_ref = third;
+    bUnavailableData.recommendation.current_comparison.viewed_candidate_ref = third;
+    bUnavailableData.recommendation.current_comparison.reference = clone(bUnavailableData.scope.reference);
+    bUnavailableData.selection_basis.selected_candidate_ref = third;
+    assignWinners(bUnavailableData, { min_overdue: third, min_tardiness: third, min_changeover: third });
+    bUnavailableData.selection_basis.strategy_cards = {
+      insert_only: clone(bcData.selection_basis.strategy_cards.insert_only),
+      rush_minimal_shift: { available: false, cut_status: 'unavailable', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: '批次 B1 第 1 道无法赶在固定后道前排入。' },
+      global_reoptimize: { reused_from_role: null, reused_label: null },
+      primary_winner_relation: 'same_candidate',
+      default_comparison: { comparison_mode: 'admission_official', reference_candidate_ref: null },
     };
-
-    const bUnavailableData = makeCOnlyUnavailableData({
-      available: false, cut_status: 'unavailable', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: '批次 B1 第 1 道无法赶在固定后道前排入。',
-    });
-    const bUnavailRecText = text(expand(h(Recommendation, { data: bUnavailableData, onSelect: () => {}, onSupport: () => {} })));
+    strategySelection(bUnavailableData);
+    const bUnavailRec = expand(h(Recommendation, { data: bUnavailableData, onSelect: () => {}, onSupport: () => {} })), bUnavailRecText = text(bUnavailRec);
     assert(bUnavailRecText.includes('B 方案求解结论') && bUnavailRecText.includes('未产出可用方案：批次 B1 第 1 道无法赶在固定后道前排入。'), 'R3-A1: unavailable + failure_reason 展示真实失败原因');
-    assert(bUnavailRecText.includes('C 全厂重新统筹（推荐）') && !bUnavailRecText.includes('沿用急单按期方案'), 'R3-A1: 仅 C 产出时推荐 C 且无 C 沿用 B');
-    assert(!bUnavailRecText.includes('遍历可释放切点后') && !bUnavailRecText.includes('取当前最好方案'), 'R3-A1: B 未产出时绝不误报急单结论或取当前最好方案');
-
-    const bLegacyArchiveData = makeCOnlyUnavailableData({
-      available: false, cut_status: 'all_released_unmet', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: 'B 方案未通过发布复核。',
-    });
-    const bLegacyRecText = text(expand(h(Recommendation, { data: bLegacyArchiveData, onSelect: () => {}, onSupport: () => {} })));
-    assert(bLegacyRecText.includes('未产出可用方案：B 方案未通过发布复核。') && !bLegacyRecText.includes('遍历可释放切点后'), 'R3-A1: 历史归档 available=false + all_released_unmet 兼容展示真实失败原因');
-
-    const bBudgetUnavailData = makeCOnlyUnavailableData({
-      available: false, cut_status: 'budget_exhausted', unmet_rush_batch_ids: [], unknown_rush_batch_ids: [], machine_change_count: 0, reused_from_role: null, failure_reason: '急单按期方案在预算内未能完成计算。',
-    });
-    const bBudgetUnavailText = text(expand(h(Recommendation, { data: bBudgetUnavailData, onSelect: () => {}, onSupport: () => {} })));
-    assert(bBudgetUnavailText.includes('未产出可用方案：急单按期方案在预算内未能完成计算。') && !bBudgetUnavailText.includes('取当前最好方案'), 'R3-A1: available=false + budget_exhausted 展示真实预算耗尽原因且不误报取当前最好方案');
+    assert.equal(text(nodes(bUnavailRec).find(node => node.type === 'h3')), '本次建议：C 全厂重新统筹', 'R3-A1: 仅 C 产出时推荐 C，名称是策略卡名');
+    assert.equal(text(nodes(bUnavailRec).find(node => node.props['data-strategy-objective-winner'])).replace(/\s+/g, ''), '主目标方向代表C全厂重新统筹', 'R3-A1: 主目标方向代表是 C');
+    assert(!bUnavailRecText.includes('沿用急单按期方案'), 'R3-A1: 仅 C 产出时没有 C 沿用 B');
+    const bUnavailCard = nodes(expand(h(D.CandidateTable, { data: bUnavailableData, selectedRef: third, referenceRef: null, onSelect: () => {}, busy: false }))).find(node => node.props['data-decision-candidate'] === third);
+    assert.equal(nodes(bUnavailCard).filter(node => node.props.className === 'rd-badge rd-recommended').length, 1, 'R3-A1: C 卡名称不含（推荐），推荐身份由推荐徽标显示');
+    assert(!bUnavailRecText.includes('遍历可释放切点后'), 'R3-A1: B 未产出时绝不误报急单结论');
 
     // A7: OperationChain / ChainTimeline 按 SegmentLaneModel.pieces(side) 全段求时间轴包络与读屏说明，消除前段历史实绩负 left 越界。
     {
@@ -3662,7 +3852,7 @@ async function main() {
       candidate_count: 3, task_count: 10, counts_final: true, error: null,
       scope_summary: { start_date: '2026-10-01', end_date: '2026-10-07', batch_count: count, ready_check: true, material_strategy: 'stage',
         missing_resource_policy: 'auto_assign', completed_policy: 'preserve_actuals', hold_window: null,
-        run_options: { primary_objective: 'min_overdue', target_objectives: ['min_overdue'], time_budget_seconds: 15, algo_mode: 'improve', graph_analysis_mode: 'off' } },
+        run_options: { primary_objective: 'min_overdue', target_objectives: ['min_overdue'], search_depth_tier: 'fast', algo_mode: 'improve', graph_analysis_mode: 'off' } },
     });
     const histText = text(expand(h(HistControls.Table, { runs: [mkRun('complete', 5), mkRun('partial', 3)], busy: false, onOpen: () => {} }))).replace(/\s+/g, ' ');
     assert(histText.includes('候选已通过发布复核，采用前还需核对现场') && !histText.includes('计算结束，约束未核验'), 'complete 副文案对齐真实发布复核事实');
@@ -3829,7 +4019,7 @@ async function main() {
     let adoptExternalLocked = false;
     const renderAdopt = () => {
       const t = adoptState.render(() => expand(h(adoptActionMod.RunAdoptionAction, {
-        candidateRef: third, candidateDisplay: { candidate_ref: third, label: '切换更少方案' }, candidateCatalog: candidates,
+        candidateRef: third, candidateDisplay: { candidate_ref: third, label: candidates[2].label }, candidateCatalog: candidates,
         externalLocked: adoptExternalLocked, onLockChange: v => adoptLockEvents.push(v), onAdopted() {}, onNavigate() {},
       })));
       adoptState.flush();
@@ -3922,7 +4112,7 @@ async function main() {
         const btn = pinButtons(r)[0];
         assert(btn && !btn.props.disabled && !btn.props['aria-disabled'] && btn.props['data-wb-disabled-reason'] === undefined, '#12: 采用确收读通后列表行与页外选中详情头同步恢复可钉死资格');
       }
-      assert(dialog().props.result && page.text(all().find(n => n.props && n.props.className === 'rd-selected-name')).includes('切换更少方案'), '#12: 资格恢复后采用回执与候选选择保持不丢失');
+      assert(dialog().props.result && page.text(all().find(n => n.props && n.props.className === 'rd-selected-name')).includes(candidates[2].label), '#12: 资格恢复后采用回执与候选选择保持不丢失');
       // A12: 正式批次存在开放暂停时，列表行与页外选中详情头的钉死与钉死并重排均同步禁用并展示后端原因；取消暂停/复工后恢复可钉。
       livePaused = true;
       click(all().find(n => n.props && n.props['aria-label'] === '刷新影响明细')); await mounted.settle();
@@ -4316,16 +4506,21 @@ async function main() {
       const tardinessObj = controlled.objectives.find(o => o.primary_metric_key === 'total_tardiness_hours');
       const tardinessFieldOrder = tardinessObj.score_fields.map(f => f.key);
       assert.deepEqual(tardinessFieldOrder, ['failed_ops', 'total_tardiness_hours', 'overdue_count', 'weighted_tardiness_hours', 'makespan_hours', 'changeover_count']);
-      const precProgress = clone(controlled.progress);
+      // 取首个有效、末次改善与最终三个分量已知的保存点。
+      const precProgress = { ...clone(controlled.progress), points: clone(controlled.progress.points).filter(pt => [1, 7, 318].includes(pt.seq)) };
+      assert.deepEqual(precProgress.points.map(pt => pt.flags), [['first_valid'], ['strict_improvement'], ['final']]);
       // 按 min_tardiness.score_fields 索引与 3 批规模构造自洽向量：[failed_ops, total_tardiness_hours, overdue_count, weighted_tardiness_hours, makespan_hours, changeover_count]
       const tardinessScores = [
         [0, 12.3456789, 2, 18.5, 16.0, 2],
         [0, 9.8765432, 1, 14.2, 15.0, 1],
         [0, 9.8765432, 1, 14.2, 15.0, 1],
       ];
+      // 未安排工序为 0 的评分只属于完整评价范围：三个点都落在最终记录的 3 批全排齐范围。
+      const completeScopeRef = controlled.progress.points.at(-1).scope_ref;
+      assert.deepEqual([controlled.scopes[completeScopeRef].is_complete, controlled.scopes[completeScopeRef].complete_batch_count], [true, 3]);
       precProgress.points.forEach((pt, idx) => {
+        pt.scope_ref = completeScopeRef;
         pt.search_objective = tardinessObj.name;
-        pt.field_order = [...tardinessFieldOrder];
         pt.score = tardinessScores[idx];
         pt.primary_value = tardinessScores[idx][1];
       });
@@ -4335,8 +4530,9 @@ async function main() {
         progress: precProgress,
         objective: tardinessObj,
         scopes: controlled.scopes,
-        elapsedMs: controlled.summary.elapsed_ms,
-        lastImprovementElapsedMs: controlled.summary.last_improvement_elapsed_ms,
+        consumedDecodes: controlled.budget.consumed_decodes,
+        anchorSeq: controlled.candidate.first_found_seq,
+        lastImprovementSeq: controlled.summary.last_improvement_seq,
       })));
       const summarySlot = nodes(precTree).find(n => n.props && n.props.className === 'rd-process-chart-summary');
       const strongs = nodes(summarySlot).filter(n => n.type === 'strong');
@@ -4346,6 +4542,23 @@ async function main() {
       assert(summaryText.includes('12.346 小时') && summaryText.includes('9.877 小时'), 'Wave 2: 过程图连续小时指标摘要带小时单位');
       const pointTitles = nodes(precTree).filter(n => n.type === 'circle').map(n => text(n).replace(/\s+/g, ''));
       assert(pointTitles[0].includes('观察值原数：12.3456789。') && pointTitles[1].includes('观察值原数：9.8765432。') && pointTitles[2].includes('观察值原数：9.8765432。'), 'Wave 2: 过程图悬停点与终点复用保留精确原值');
+      // 纵轴窄域精度：真实改善只差百分之一小时（19.04 → 19.02）时，5 个纵轴刻度按需加小数位、文字互不相同；相差一微秒
+      // （1 / 3600000000 小时）时值域余量下界兜住，刻度文字不超过 6 位小数。网格线与刻度文字共用同一组刻度值。
+      const yAxisOf = values => {
+        const progress = clone(precProgress);
+        progress.points.forEach((pt, idx) => { pt.score[1] = values[idx]; pt.primary_value = values[idx]; });
+        const tree = precState.render(() => expand(precChart.Chart({ progress, objective: tardinessObj, scopes: controlled.scopes, consumedDecodes: controlled.budget.consumed_decodes,
+          anchorSeq: controlled.candidate.first_found_seq, lastImprovementSeq: controlled.summary.last_improvement_seq })));
+        const spans = nodes(tree).find(n => n.props && n.props.className === 'rd-process-y-axis').children;
+        const gridlines = nodes(tree).filter(n => n.props && n.props.className === 'rd-process-gridline');
+        assert.equal(spans.length, gridlines.length);
+        assert(spans.every((span, index) => Math.abs(parseFloat(span.props.style.top) - gridlines[index].props.y1 / 240 * 100) < 1e-9), '纵轴刻度文字与网格线落在同一组刻度值上');
+        return spans.map(span => text(span));
+      };
+      assert.deepEqual(yAxisOf([19.04, 19.02, 19.02]), ['19.018', '19.024', '19.03', '19.036', '19.042'], '窄域刻度取 3 位小数后 5 个刻度互不相同');
+      const microLabels = yAxisOf([19.04 + 1 / 3600000000, 19.04, 19.04]);
+      assert.equal(new Set(microLabels).size, 5, '相差一微秒时 5 个纵轴刻度文字仍互不相同：' + microLabels.join(' / '));
+      assert(microLabels.every(label => /^\d+(\.\d{1,6})?$/.test(label)), '相差一微秒时纵轴刻度不超过 6 位小数：' + microLabels.join(' / '));
 
       for (const fileName of ['RunDecisionDetails.jsx', 'RunDecisionPreparation.jsx', 'RunDecisionProcess.jsx', 'RunDecisionCompletion.jsx']) {
         const src = fs.readFileSync(path.join(app, fileName), 'utf8');
@@ -5002,7 +5215,7 @@ async function main() {
           missing_resource_policy: 'auto_assign',
           completed_policy: 'preserve_actuals',
           hold_window: null,
-          time_budget_seconds: 30,
+          search_depth_tier: 'deep',
         };
         partialPayload.data.replan_input = replanInput;
         const target = partialPayload.data.candidates.find(c => c.candidate_ref === third);
@@ -5077,6 +5290,6 @@ async function main() {
       }
     }
   }
-  console.log('decision comparison contract: unified candidates/formal scope, business-objective recommendation/completion, unified process read/export, single-leaf paging/export, verified curve segments, cancellation and original-viewer gantt return passed');
+  console.log('decision comparison contract: unified candidates/formal scope, business-objective recommendation/completion, unified process read/export, single-leaf paging/export, decode-sequence curve segments, cancellation and original-viewer gantt return passed');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

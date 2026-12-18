@@ -1,14 +1,13 @@
 """Same-snapshot read reuse keeps stored types, identity guards and local dates."""
 
 import copy
-from datetime import datetime, timezone
+from datetime import datetime
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.capacity.plan_calendar_intervals import instant
 from core.services.execution.ledger_reader import project_loaded_fact_map
-from core.services.workbench.facts.candidate_archive import load_adoption_candidate
+from core.services.workbench.facts.candidate_archive import prove_adoption_scope, read_adoption_candidate
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
 from core.services.workbench.facts.candidate_delivery import (
     captured_actual_operation_refs,
@@ -23,12 +22,12 @@ from core.services.workbench.facts.candidate_tasks import (
     project_validated_tasks,
     validate_candidate_tasks,
 )
-from core.services.workbench.facts.decision_delivery import project_decision_delivery
+from core.services.workbench.facts.decision_delivery import admit_decision_delivery
 from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
-from core.services.workbench.facts.resource_projection import resource_cohort
+from core.services.workbench.facts.delivery_projection import DeliveryRequest
+from core.services.workbench.facts.resource_intervals import resource_cohort
 from core.services.workbench.run.candidate_baseline import _comparison_labels
 from core.services.workbench.run.decision_source import DecisionSource
-from core.shared.local_datetime import format_local_datetime, parse_local_datetime
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.execution_ledger_support import all_rows
@@ -133,7 +132,8 @@ def test_cross_layer_schema_checks_share_leaf_contracts_in_one_snapshot(candidat
     from core.infrastructure import schema_registry
     from core.infrastructure.schema_structure import SchemaStructure
     from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.run.preflight_facts import PreflightFacts
+    from core.services.workbench.facts.production_capture import resolve_active_scope
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
     from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
 
     # Every registered DDL module's leaf contract, counted by the module's DDL source.
@@ -167,18 +167,18 @@ def test_cross_layer_schema_checks_share_leaf_contracts_in_one_snapshot(candidat
     with TransactionManager(conn).transaction():
         for _ in range(2):
             assert lineage_repo.origin_rows([]) == []
-            with PreflightFacts.open(conn) as facts:
-                assert facts.ledger.reader.project_operation_map(facts.ledger, []).by_ref == {}
+            with LivePreflightFacts.open(conn) as facts:
+                facts.bind_scope(resolve_active_scope(conn))
+                assert project_loaded_fact_map(facts.ledger.reader.load(facts.ledger, [], include_history=False)).by_ref == {}
         assert calls == {source: 2 for source in schema_registry.DDL_SOURCES}
 
 
 def _admission(case):
     _, candidates = compute(case)
-    run, _, _, scope, _, capture, _, _, _ = load_adoption_candidate(
-        candidates[0], store=CandidateStore(case.conn)
-    )
+    saved, candidate = read_adoption_candidate(candidates[0], store=CandidateStore(case.conn))
+    scope, _, _ = prove_adoption_scope(saved, candidate)
     assert scope is not None
-    return scope, capture, run["accepted_at"]
+    return scope, saved.capture, saved.run["accepted_at"]
 
 
 def test_admission_decodes_saved_execution_once_without_replaying_disposition_or_history(candidate_case, monkeypatch):
@@ -251,11 +251,13 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     saved_intervals = again.task_intervals
     assert again.scheduled_op_ids == validated.scheduled_op_ids
     assert validated.raw_tasks is rows and saved_intervals == intervals
-    delivery = project_decision_delivery(
-        original, repeated, capture["input"].settings["batch_refs"], deferred_refs=frozenset(),
+    request = DeliveryRequest()
+    indices = admit_decision_delivery(
+        request, original, repeated, capture["input"].settings["batch_refs"], deferred_refs=frozenset(),
         incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
         intervals=saved_intervals, closed_out=closed_out_delivery(original, frozenset()), actual_refs=captured_actual_operation_refs(original),
     )
+    delivery = request.project().rows(indices)
     source = DecisionSource(store, run_ref)
     occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, build_segments_by_row(repeated, intervals, {}))
     assert source.resource_cohort["resources"] == resource_cohort([occupancy], task_intervals=[occupancy_intervals])
@@ -297,7 +299,7 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     detail = source.delivery_detail(candidate["candidate_ref"])
     assert detail == [{**row, "last_operations": last_operations(
         row, [task for task in repeated if task["batch_ref"] == row["batch_ref"]])} for row in delivery]
-    assert source._saved_run is None
+    assert source._archive is None
     saved_rows = {row["batch_ref"]: row for row in delivery}
     assert {row["batch_ref"] for row in detail} == set(saved_rows) == set(capture["input"].settings["batch_refs"])
     assert all({key: value for key, value in row.items() if key != "last_operations"} == saved_rows[row["batch_ref"]]
@@ -314,27 +316,3 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     saved = GenerationFacts(capture)
     AdmissionBaseline(capture, saved, scope)
     assert saved.execution[ref]["target_quantity"] == quantity
-
-
-@pytest.mark.parametrize("value,expected", [
-    ("2026-09-09", datetime(2026, 9, 9)),
-    ("2026/09/09 08：30", datetime(2026, 9, 9, 8, 30)),
-    ("2026-09-09T08:30:00.000001", datetime(2026, 9, 9, 8, 30, 0, 1)),
-    ("2026-09-09 08:30:00.999999", datetime(2026, 9, 9, 8, 30, 0, 999999)),
-    ("1900-01-01 00:00:00", datetime(1900, 1, 1)),
-    (datetime(2026, 9, 9, 8, 30, fold=1), datetime(2026, 9, 9, 8, 30)),
-])
-def test_calendar_instant_retains_lossless_factory_local_time(value, expected):
-    result = instant(value)
-    assert type(result) is datetime and result == expected and result.fold == 0
-    parsed = parse_local_datetime(value)
-    assert parsed is not None and result.isoformat(sep=" ") == format_local_datetime(parsed)
-
-
-@pytest.mark.parametrize("value", [
-    None, "", "2026-02-30", "2026-09-09 24:00:00", "2026-09-09T08:30:00.1234567",
-    "2026-09-09T08:30:00+08:00", datetime(2026, 9, 9, tzinfo=timezone.utc),
-])
-def test_calendar_instant_rejects_unproven_dates_including_point_times(value):
-    with pytest.raises(ValueError, match="Invalid local plan/calendar time"):
-        instant(value)

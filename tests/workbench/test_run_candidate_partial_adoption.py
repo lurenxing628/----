@@ -14,6 +14,7 @@ from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import us_to_iso
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import BASE, INTENT, api, service, snapshot
 from tests.workbench.trial_adoption_support import service as trial_adoption_service
 from tests.workbench.trial_support import connect, create, written_draft
@@ -30,7 +31,7 @@ def persisted_partial_run(case, *batch_ids, **settings):
     """Real worker run whose second operation of B1 waits for material under stage release."""
     require_steel(case, {"B1": [(case.operation(seq=2), [])]})
     accepted = case.accept(settings=case.settings(*batch_ids, material_strategy="stage", **settings))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert result["state"] == "partial"
     assert result["candidates"] and all(row["task_count"] == 1 for row in result["candidates"])
     return result
@@ -104,7 +105,7 @@ def test_partial_run_does_not_bypass_post_preview_drift_from_another_connection(
     assert preview["validation"]["can_adopt"] is True
     other = connect(case.path)
     try:
-        other.execute("UPDATE BatchOperations SET unit_hours=2 WHERE id=?", (case.op_id,))
+        other.execute("UPDATE BatchOperations SET unit_us=7200000000 WHERE id=?", (case.op_id,))
         other.commit()
     finally:
         other.close()
@@ -136,7 +137,7 @@ def require_steel(case, needs):
 
 def adopt_unchecked_official(case, key, *batch_ids):
     """不查齐套排产并正式采用：所选批次的全部工序都排进第一版正式计划。"""
-    official = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    official = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key=key + "-run", settings=case.settings(*batch_ids, ready_check=False))["run_ref"],
         admit_claim=nullcontext(True))
     assert official["state"] == "complete", official
@@ -158,7 +159,7 @@ def official_deferral_warnings(case, settings):
 
 def adoption_refusals(case, settings, key):
     """按 ``settings`` 真实重排出待料的部分结果，候选采用与从这个候选建的试调采用各自拒绝的问题清单；两次预览都不写库。"""
-    rerun = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    rerun = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key=key + "-run", settings=settings)["run_ref"], admit_claim=nullcontext(True))
     assert rerun["state"] == "partial", rerun
     candidate_ref = rerun["candidates"][0]["candidate_ref"]

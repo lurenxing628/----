@@ -21,6 +21,8 @@ async function contract(h, assert) {
   const WorkbenchTerms = getMod('WorkbenchTerms.js');
   const APSWorkbenchTransport = getMod('shared/network/transport.js');
   const { RunWorkspace } = getMod('SchedulingWorkspace.jsx');
+  const WorkbenchNavigation = getMod('WorkbenchNavigation.js');
+  const Kit = getMod('shared/contract/kit.js');
   const batch = h.reference(1), other = h.reference(2), inputRef = 'i'.repeat(32), writeToken = 'w'.repeat(32);
   const input = C.initialState({ batch_refs: [batch, other], start_date: '2026-10-11', end_date: '2026-10-17',
     ready_check: true, material_strategy: 'stage', missing_resource_policy: 'exclude', completed_policy: 'preserve_actuals', hold_window: null }).value;
@@ -34,7 +36,7 @@ async function contract(h, assert) {
     objective_label:'减少超期批次',selection:'explicit_batches',basis:'captured_at_run_admission',
     // Every admitted run records its unified run options (core/services/workbench/run/jobs.py).
     run_options:{primary_objective:'min_overdue',target_objectives:['min_overdue','min_tardiness','min_changeover'],
-      time_budget_seconds:17,algo_mode:'improve',graph_analysis_mode:'off'} };
+      search_depth_tier:'standard',algo_mode:'improve',graph_analysis_mode:'off'} };
   const timed = { accepted_at:'2026-10-11T08:00:00.000000',started_at:'2026-10-11T08:00:00.100000',finished_at:'2026-10-11T08:00:00.189123' };
   assert.equal(RunPresentation.elapsed(timed),'0.09 秒','Elapsed display caps fractional precision at 2 decimal places');
   assert.equal(RunPresentation.elapsed({...timed,started_at:'2026-10-11T08:00:00.100000',finished_at:'2026-10-11T08:00:00.104000'}),'< 0.01 秒','Positive elapsed rounding below 0.01s displays < 0.01 秒');
@@ -59,7 +61,9 @@ async function contract(h, assert) {
   const requests = [];
   let route;
   w.location.origin = 'http://localhost';
-  w.crypto = { getRandomValues: bytes => { bytes.fill(7); return bytes; } };
+  // 每次取随机数给出确定的不同字节：独立意图各得新请求键，同键重放才看得出是复用。
+  let randomDraws = 0;
+  w.crypto = { getRandomValues: bytes => { randomDraws++; bytes.forEach((_, index) => { bytes[index] = index < 4 ? (randomDraws >>> (24 - 8 * index)) & 255 : 7; }); return bytes; } };
   w.fetch = async (url, options) => {
     const request = { path: new URL(url, w.location.href).pathname, method: options.method || 'GET',
       body: options.body ? JSON.parse(options.body) : null, signal: options.signal };
@@ -69,7 +73,7 @@ async function contract(h, assert) {
   };
 
   // An earlier read must not become the write credential; each save reads the current context.
-  const freshPrefKey = () => ({ isUnconfirmed: () => false, peek: () => null, acquire: (wt, payload) => ({ requestKey: w.__wbRuntime.getModule('shared/network/transport.js').requestKey('preferences'), writeToken: wt, payload }) });
+  const freshPrefKey = () => ({ acquire: (wt, payload, meta) => ({ requestKey: w.__wbRuntime.getModule('shared/network/transport.js').requestKey('preferences'), writeToken: wt, payload, meta }) });
   let reads = 0;
   route = request => request.method === 'GET' ? preferences(null, (++reads === 1 ? 'o' : 'n').repeat(32)) : receipt(request.body.input);
   await PreflightAPI.preferences(); await PreflightAPI.savePreferences(input, undefined, freshPrefKey());
@@ -96,28 +100,63 @@ async function contract(h, assert) {
   route = request => request.method === 'GET' ? preferences(null) : { ok: true, data: { input } };
   await assert.rejects(PreflightAPI.savePreferences(input, undefined, freshPrefKey()), error => /保存结果不完整/.test(error.message));
 
-  const options = seconds => ({ primary_objective: 'min_overdue',
-    target_objectives: ['min_overdue', 'min_tardiness', 'min_changeover'], time_budget_seconds: seconds, algo_mode: 'improve', graph_analysis_mode: 'off' });
-  function checked(value, seconds = value.time_budget_seconds === undefined ? 17 : value.time_budget_seconds, chassis = []) {
+  const options = tier => ({ primary_objective: 'min_overdue',
+    target_objectives: ['min_overdue', 'min_tardiness', 'min_changeover'], search_depth_tier: tier, algo_mode: 'improve', graph_analysis_mode: 'off' });
+  // 批次主数据：永久编号 -> 业务批次号；排产检查应答的 batch_id 与批次列表的 business_code 同源。用例新建的批次在用到它的地方登记。
+  const batchIds = new Map([[batch, 'B1'], [other, 'B2']]);
+  const batchIdOf = ref => { assert(batchIds.has(ref), '夹具批次没有登记业务批次号：' + ref); return batchIds.get(ref); };
+  const globalReason = (code, message) => ({ code, message, summary_title: message, subject_kind: 'global' });
+  // 排产检查应答与后端同形（core/services/workbench/run/preflight_result.py summarize；检查票与写入上下文由 web/routes/workbench/preflight.py 补上）。
+  // 应答里随任务行与阻断原因变的部分，按 summarize 同一口径派生：行状态 blocked 或被原因点名的工序算已阻断、不算资料有效；批次里有可排工序才纳入，
+  // 否则整批排除；没有可排工序又没有别的阻断时报 no_eligible_tasks；运行阻断是「尚未生成排产结果」加全部阻断，检查票的写入上下文原样带上。
+  function summary(normalized, tasks, reasons) {
+    const batches = normalized.batch_refs.map(batch_ref => ({ batch_ref, batch_id: batchIdOf(batch_ref) }));
+    const blockedRefs = new Set(tasks.filter(row => row.status === 'blocked').concat(reasons.filter(item => item.operation_ref)).map(item => item.operation_ref));
+    const ready = tasks.filter(row => row.status === 'eligible' && !blockedRefs.has(row.operation_ref)).length;
+    const skippedRows = tasks.filter(row => row.status === 'skipped');
+    const includedRefs = new Set(tasks.filter(row => row.status === 'eligible').map(row => row.batch_ref));
+    const skippedRefs = new Set(skippedRows.map(row => row.batch_ref));
+    const resourceGaps = ['machine_missing', 'operator_missing', 'operator_skill_missing', 'machine_authorization_missing'];
+    const blockers = ready || reasons.length ? reasons : [globalReason('no_eligible_tasks', '当前选择范围里没有能排产的工序。请重新勾选批次，或先补齐缺的资料。')];
+    const runBlockedReasons = [globalReason('schedule_not_computed', '尚未生成排产结果。')].concat(blockers);
+    return {
+      included_batches: batches.filter(row => includedRefs.has(row.batch_ref)),
+      excluded_batches: batches.filter(row => !includedRefs.has(row.batch_ref)).map(row => ({ ...row, reason: '这批没有可排的工序。具体原因见工序明细，或者这批还没生成工艺。' })),
+      tasks,
+      counts: { ready_tasks: ready, auto_assign_required: 0, skipped_tasks: skippedRows.length, blocked_tasks: blockedRefs.size, protected_tasks: 0,
+        selected_batches: batches.length, selected_tasks: tasks.length, no_route_batches: 0, unready_batches: 0,
+        missing_resource_tasks: tasks.filter(row => row.issues.some(item => resourceGaps.includes(item.code))).length,
+        eligible_tasks: ready, actual_fact_tasks: 0, held_tasks: 0, hold_window_tasks: 0 },
+      eligible_tasks: ready, auto_assign_required: 0, skipped_tasks: skippedRows.length, blockers,
+      warnings: [globalReason('calendar_not_evaluated', '基础资料检查通过后，排产计算将继续核对资源和班表。'),
+        ...(normalized.ready_check ? [] : [globalReason('ready_check_disabled', '这次没有检查齐套状态；原来的齐套记录不变。')]),
+        ...batches.filter(row => skippedRefs.has(row.batch_ref)).map(row => ({ code: 'skipped_not_adoptable',
+          message: '这批有工序本次跳过，且不符合按工序齐套暂缓条件，排出的结果只能查看、不能采用。请先处理跳过原因后再正式排产。', ...row,
+          summary_title: '存在不符合暂缓条件的跳过工序，结果仅可查看、不能采用', subject_kind: 'batch' }))],
+      ready_to_schedule: !blockers.length, run_blocked_reasons: runBlockedReasons,
+      write_context: { write_token: null, expires_at: null, capabilities: { 'scheduling.preflight': true, 'scheduling.run': false }, blocked_reasons: runBlockedReasons } };
+  }
+  // 每批一道未报工的车削工序，默认资料有效而纳入；skipped 里的批次那道工序缺设备，按本次规则（缺资源工序不排入）跳过，整批排除，并提醒结果不能采用。
+  function checked(value, tier = value.search_depth_tier === undefined ? 'standard' : value.search_depth_tier, chassis = [], skipped = []) {
     const selectedRefs = value.batch_refs.filter(ref => !chassis.includes(ref)).sort();
     const effectiveRefs = Array.from(new Set(selectedRefs.concat(chassis))).sort();
-    const normalized = C.initialState({ ...value, batch_refs: effectiveRefs, time_budget_seconds: seconds }).value;
-    const counts = Object.fromEntries(['ready_tasks', 'auto_assign_required', 'skipped_tasks', 'blocked_tasks', 'protected_tasks',
-      'eligible_tasks', 'selected_batches', 'selected_tasks', 'no_route_batches', 'unready_batches', 'missing_resource_tasks',
-      'actual_fact_tasks', 'held_tasks', 'hold_window_tasks'].map(key => [key, 0]));
-    counts.selected_batches = effectiveRefs.length;
+    const normalized = C.initialState({ ...value, batch_refs: effectiveRefs, search_depth_tier: tier }).value;
+    const tasks = effectiveRefs.map(batch_ref => ({ operation_ref: 'e' + batch_ref.slice(1), operation_code: batchIdOf(batch_ref) + '-10', batch_ref, batch_id: batchIdOf(batch_ref),
+      sequence: 10, piece_id: null, label: '车削', source: 'internal', status: skipped.includes(batch_ref) ? 'skipped' : 'eligible',
+      issues: skipped.includes(batch_ref) ? [{ code: 'machine_missing', message: '设备没填、已停用，或者工种对不上。请改派设备，或到资料总览核对。' }] : [],
+      predecessor_refs: [], has_execution_facts: false, material_ready_date: null, held: null, blocked: false,
+      execution: { execution_state: 'unreported', completion_basis: null, first_actual_start: null, confirmed_finish: null, remaining_quantity: 10,
+        data_quality: 'incomplete', known_completed_quantity: 0, unknown_record_count: 0 } }));
     return envelope({ input_ref: inputRef, input_expires_at: '2026-10-11T09:00:00', normalized_input: normalized,
+      scope: { source: 'production', batch_refs: effectiveRefs },
       selected_batch_refs: selectedRefs, chassis_batch_refs: chassis.slice().sort(), effective_batch_refs: effectiveRefs,
-      run_options: options(seconds), counts, tasks: [],
-      blockers: [], warnings: [], run_blocked_reasons: [{ code: 'preview_required', message: '请核对本次排产条件。', summary_title: '请核对本次排产条件。', subject_kind: 'global' }],
-      calendar_check: 'not_evaluated', config_scope: 'single_run', run_blocked: true,
-      write_context: { write_token: null, capabilities: { 'scheduling.run': false } }, no_route_batches: [], unready_batches: [],
-      included_batches: [], excluded_batches: effectiveRefs.map(batch_ref => ({ batch_ref, batch_id: 'B1' })),
-      scope: { source: 'production', batch_refs: effectiveRefs }, effective_config: { ready_check: normalized.ready_check,
-        material_strategy: normalized.material_strategy, missing_resource_policy: normalized.missing_resource_policy,
-        completed_policy: normalized.completed_policy, hold_window: value.hold_window === undefined ? null : value.hold_window,
-        hold_window_source: value.hold_window === undefined ? 'default' : 'explicit' },
-      effective_start: value.start_date + 'T00:00:00', eligible_tasks: 0, auto_assign_required: 0, skipped_tasks: 0 });
+      ...summary(normalized, tasks, []), no_route_batches: [], unready_batches: [],
+      effective_config: { ready_check: normalized.ready_check, material_strategy: normalized.material_strategy,
+        missing_resource_policy: normalized.missing_resource_policy, completed_policy: normalized.completed_policy,
+        hold_window: value.hold_window === undefined ? null : value.hold_window, hold_window_source: value.hold_window === undefined ? 'default' : 'explicit' },
+      config_scope: 'single_run', effective_start: normalized.start_date + 'T00:00:00',
+      effective_end_exclusive: Kit.moveDay(normalized.end_date, 1) + 'T00:00:00', effective_start_basis: 'window_lower_bound_not_calendar_slot',
+      calendar_check: 'not_evaluated', run_blocked: true, run_options: options(tier) });
   }
   // A persistent root-only hook fixture executes the real component's effects and event callbacks.
   function hooks() {
@@ -178,7 +217,7 @@ async function contract(h, assert) {
 
   // A fresh form restores saved rules, while a batch-only navigation replaces only the saved selection.
   for (const hold of [undefined, null, { start: '2026-10-11T08:00:00', end: '2026-10-11T12:00:00.123456' }]) {
-    const saved = C.initialState({ ...input, time_budget_seconds: 17, hold_window: hold }).value;
+    const saved = C.initialState({ ...input, hold_window: hold }).value;
     const savedBefore = h.clone(saved);
     for (const [context, refs] of [[{}, saved.batch_refs], [{ scope: { source: 'production', batch_refs: [other] } }, [other]],
       [{ entity_ref: other }, [other]], [{ scope: { source: 'production', batch_refs: [] } }, []]]) {
@@ -219,6 +258,36 @@ async function contract(h, assert) {
     assert.strictEqual(published.at(-1), true, '偏好读回后发布侧栏，没有批次也照常发布：' + JSON.stringify(context));
     state.unmount();
   }
+  // 应答体已整份收到后才中止，浏览器不再让这次读取失败：不理会中止，到 deliver 才交回成功应答；deliver 返回这次实际交回的在途请求数。
+  const lateDelivery = () => {
+    const waiting = [];
+    return { wait: () => new Promise(resolve => waiting.push(resolve)), deliver: value => waiting.splice(0).map(resolve => resolve(value)).length };
+  };
+  // 外壳在同一页面带入新上下文（effect 重跑）时上一轮偏好首读还在途：清理只能中止它的信号，晚到的旧应答仍交回等待处。
+  // 旧应答不发布：草稿、日期范围与在用计划批次都按新上下文的首读落定，也不按旧范围再发检查。
+  {
+    const oldRead = lateDelivery();
+    let preferenceReads = 0;
+    route = request => request.path.endsWith('/preferences') ? (++preferenceReads === 1 ? oldRead.wait() : preferences(input)) : checked(request.body);
+    requests.length = 0;
+    const state = hooks(), first = { initialContext: {}, renderRunPanel: noRunPanel };
+    const next = { initialContext: { scope: { source: 'production', batch_refs: [other] } }, renderRunPanel: noRunPanel };
+    state.render(PreflightWorkspace, first); state.flush(); await turns();
+    const staleRead = requests[0];
+    state.render(PreflightWorkspace, next); state.flush(); await turns();
+    let tree = state.render(PreflightWorkspace, next); state.flush(); await turns(); tree = state.render(PreflightWorkspace, next);
+    const settled = () => [nodes(tree).find(node => node.type === PreflightControls.Rules).props.value,
+      text(nodes(tree).find(node => node.props && node.props['data-pf-scope-summary'])), requests.map(row => [row.method, row.path.split('/').at(-1)])];
+    const expected = C.initialState({ ...input, batch_refs: [other] }).value, landed = settled();
+    assert(staleRead.path.endsWith('/preferences') && staleRead.signal.aborted, 'The context change aborts the first preference read');
+    h.equal(landed, [expected, '在用计划自动带入 0 批 · 新增手选 1 批 · 本次排产共 1 批', [['GET', 'preferences'], ['GET', 'preferences'], ['POST', 'preflight']]]);
+    h.equal(requests[2].body, expected);
+    const staleAnswer = preferences({ ...input, end_date: '2026-10-15' }, writeToken, [batch], { start_date: '2026-09-01', end_date: '2026-09-07' });
+    assert.equal(oldRead.deliver(staleAnswer), 1, 'The aborted first read is still waiting and now receives its successful answer');
+    await turns(); tree = state.render(PreflightWorkspace, next); state.flush(); await turns(); tree = state.render(PreflightWorkspace, next);
+    h.equal(settled(), landed);
+    state.unmount();
+  }
   // 键集由受控导航声明在 WorkbenchNavigation.admit 准入（runtime_reuse_contract 覆盖）；页面只核取值。
   for (const context of [{ scope: { source: 'sample', batch_refs: [other] } }]) {
     const state = hooks(), props = { initialContext: context, renderRunPanel: noRunPanel };
@@ -228,7 +297,8 @@ async function contract(h, assert) {
       'An invalid explicit navigation remains invalid instead of restoring a wider saved scope');
     assert.equal(requests.length, 1); state.unmount();
   }
-  // 默认时段转显式编辑按 T00:00:00 边界裁剪；手填空格/短微秒草稿在校验、页面记忆、保存偏好、预检与 matchesCurrentScope 全链同源规范化，保留工序时间展示到微秒。
+  // 默认时段转显式编辑按 T00:00:00 边界裁剪；手填空格/短微秒草稿经单次准入规范化，校验、页面记忆、保存偏好与检查共用这份产物；
+  // 保存后按准入后的草稿与服务端回传的偏好比对，一致就不改写草稿，检查结果照常发布；工序保留时段展示到微秒。
   {
     const defaultHold = { start: '2026-10-10T00:00:00', end: '2026-10-20T00:00:00' };
     const heldTask = {
@@ -286,7 +356,9 @@ async function contract(h, assert) {
     h.equal(requests[1].body.input.hold_window, expectedHold);
     h.equal(requests[2].body.hold_window, expectedHold);
     const holdSummaryEl = nodes(tree).find(node => node.type === PreflightControls.HoldSummary);
-    assert(holdSummaryEl, 'Preflight result is retained via normalized matchesCurrentScope instead of being dropped');
+    assert(holdSummaryEl, 'The check result for the admitted draft is published');
+    // 服务端回传的偏好与准入后的草稿一致：草稿保留手填写法。
+    h.equal(nodes(tree).find(node => node.type === PreflightControls.Rules).props.value.hold_window, { start: '2026-10-11T00:00:00', end: '2026-10-11 08:30:00.5' });
     const summaryTree = expandAll(holdSummaryEl);
     assert(text(summaryTree).includes('2026-10-11 08:00:00.100000 至 2026-10-11 08:00:00.900000'), 'HoldSummary retains microsecond precision');
     const detailSection = nodes(tree).find(node => typeof node.type === 'function' && node.type.name === 'Details');
@@ -297,7 +369,6 @@ async function contract(h, assert) {
   // R3-OD-1 & R4-OD-1 & R5-OD-1a：恢复偏好首读直接复用 C.initialState 规范产物与 bounds（含内部 holdBounds 调用计数锁死恢复窗口仅算 1 次）；编辑草稿由 C.admitDraft 一次性完成 factoryTime 解析、holdBounds 计算与结构化 holdProblem 产出，子组件直接消费 bounds 零重算。
   {
     const DatePickerModel = getMod('WorkbenchDatePickerModel.js');
-    const Kit = getMod('shared/contract/kit.js');
     const origInitialState = C.initialState, origAdmitDraft = C.admitDraft, origFactoryTime = DatePickerModel.factoryTime, origLocalTime = Kit.localTime, origIsDate = Kit.isDate, origMoveDay = Kit.moveDay;
     const counts = { initialSaved: 0, admitDraft: 0, savedRangeIsDate: 0, savedRangeMoveDay: 0, factoryTime: 0, localTime: 0 };
     const resetCounts = () => {
@@ -416,36 +487,36 @@ async function contract(h, assert) {
   // 不混入 execution_resource_interval_unknown 或设备/人员缺口。
   {
     const opUnproven = h.reference(51), opGap = h.reference(52);
-    const makeTask = (operation_ref, batch_ref, batch_id, code, message, operation_code = batch_id + '-OP10', sequence = 10, label = '车削') => ({
-      operation_ref, operation_code, batch_ref, batch_id, sequence, label, piece_id: null, status: 'blocked',
-      issues: [{ code, message }], material_ready_date: null, held: null,
+    // 缺工时与工序阻断用后端原文（preflight_checks.fields 的 hours_missing、preflight_result.result_blockers 的 operation_blocked）。
+    const hoursMissing = '单件工时未填写；填 0 和不填不是一回事。请到基础资料补填。', blockedMessage = '这道工序有资料没填或超出范围。请按下面的明细核对补齐后重新检查。';
+    const makeTask = (operation_ref, batch_ref, code, message, sequence = 10, label = '车削') => ({
+      operation_ref, operation_code: batchIdOf(batch_ref) + '-' + sequence, batch_ref, batch_id: batchIdOf(batch_ref), sequence, label, piece_id: null, status: 'blocked',
+      issues: [{ code, message }], material_ready_date: null, held: null, blocked: true,
       execution: { first_actual_start: null, confirmed_finish: null, remaining_quantity: null },
     });
     const navCalls = [];
-    const checkPreflightGaps = async (tasks, blockers, runBlocked = blockers) => {
+    // 检查这些工序所在的批次：应答的计数、纳入/排除批次、阻断与运行阻断都由这些工序行与阻断原因派生（summary）。
+    const checkPreflightGaps = async (tasks, blockers) => {
       const state = hooks();
       const props = { initialContext: {}, renderRunPanel: noRunPanel, onNavigate: (view, ctx) => navCalls.push({ view, ctx }) };
+      const saved = { ...input, batch_refs: Array.from(new Set(tasks.map(row => row.batch_ref))).sort() };
       route = request => {
-        if (request.path.endsWith('/preferences')) return preferences(input);
+        if (request.path.endsWith('/preferences')) return preferences(saved);
         const res = checked(request.body);
-        res.data.counts.blocked_tasks = tasks.length;
-        res.data.counts.selected_tasks = tasks.length;
-        res.data.tasks = tasks;
-        res.data.blockers = blockers;
-        res.data.run_blocked_reasons = runBlocked;
+        Object.assign(res.data, summary(res.data.normalized_input, tasks, blockers));
         return res;
       };
       state.render(PreflightWorkspace, props); state.flush(); await turns();
       const rendered = state.render(PreflightWorkspace, props);
       const gapCard = nodes(rendered).find(node => node.props && node.props.className === 'pf-check' && text(node).includes('工时 / 工艺 / 外协'));
       const gapButton = nodes(gapCard).find(node => node.type === PreflightControls.Button);
-      const metricsTree = PreflightControls.Metrics({ counts: checked(input).data.counts });
-      assert(text(metricsTree).includes('已阻断工序') && !text(metricsTree).includes('缺资料工序'));
+      const metricsText = text(PreflightControls.Metrics(nodes(rendered).find(node => node.type === PreflightControls.Metrics).props));
+      assert(metricsText.includes('已阻断工序' + tasks.length) && !metricsText.includes('缺资料工序'), metricsText);
       return { rendered, gapCard, gapButton, unmount: () => state.unmount() };
     };
     const unprovenOnly = await checkPreflightGaps(
-      [makeTask(opUnproven, batch, 'B-UNPROVEN', 'execution_resource_interval_unknown', '已开工工序资源占用时间未知', 'B-UNPROVEN-10')],
-      [{ code: 'execution_resource_interval_unknown', operation_ref: opUnproven, operation_code: 'B-UNPROVEN-10', batch_ref: batch, message: '已开工工序资源占用时间未知' }]
+      [makeTask(opUnproven, batch, 'execution_resource_interval_unknown', '已开工工序资源占用时间未知')],
+      [{ code: 'execution_resource_interval_unknown', operation_ref: opUnproven, operation_code: 'B1-10', batch_ref: batch, message: '已开工工序资源占用时间未知' }]
     );
     assert(text(unprovenOnly.gapCard).includes('0 道缺资料，0 批未生成工艺。'), text(unprovenOnly.gapCard));
     assert.strictEqual(unprovenOnly.gapButton.props.disabled, true, 'Non-data-gap blocker must not enable 处理缺项');
@@ -453,12 +524,12 @@ async function contract(h, assert) {
 
     const mixed = await checkPreflightGaps(
       [
-        makeTask(opUnproven, batch, 'B-UNPROVEN', 'execution_resource_interval_unknown', '已开工工序资源占用时间未知', 'B-UNPROVEN-10'),
-        makeTask(opGap, other, 'B-GAP', 'standard_hours_missing', '缺少标准工时', 'B-GAP-10'),
+        makeTask(opUnproven, batch, 'execution_resource_interval_unknown', '已开工工序资源占用时间未知'),
+        makeTask(opGap, other, 'hours_missing', hoursMissing),
       ],
       [
-        { code: 'execution_resource_interval_unknown', operation_ref: opUnproven, operation_code: 'B-UNPROVEN-10', batch_ref: batch, message: '已开工工序资源占用时间未知' },
-        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B-GAP-10', batch_ref: other, message: '这道工序有必填资料没填。' },
+        { code: 'execution_resource_interval_unknown', operation_ref: opUnproven, operation_code: 'B1-10', batch_ref: batch, message: '已开工工序资源占用时间未知' },
+        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B2-10', batch_ref: other, message: blockedMessage },
       ]
     );
     assert(text(mixed.gapCard).includes('1 道缺资料，0 批未生成工艺。'), text(mixed.gapCard));
@@ -468,7 +539,7 @@ async function contract(h, assert) {
     assert.strictEqual(navCalls[0].view, 'batches');
     assert.strictEqual(navCalls[0].ctx.focus, undefined, '处理缺项按精确 batchIds 定位，不叠加 focus: gaps 二次过滤');
     assert.strictEqual(navCalls[0].ctx.entity_ref, other, '单批缺项直达该批次详情定位');
-    h.equal(navCalls[0].ctx.batchIds, ['B-GAP']);
+    h.equal(navCalls[0].ctx.batchIds, ['B2']);
     mixed.unmount();
 
     const outOfScopeExecReason = {
@@ -478,10 +549,10 @@ async function contract(h, assert) {
     };
     const reasonsHost = hooks();
     const reasonsProps = { data: {
-      tasks: [makeTask(opGap, other, 'B-GAP', 'standard_hours_missing', '缺少标准工时', 'B-GAP-20', 20, '精车')],
-      included_batches: [], excluded_batches: [{ batch_ref: other, batch_id: 'B-GAP' }],
+      tasks: [makeTask(opGap, other, 'hours_missing', hoursMissing, 20, '精车')],
+      included_batches: [], excluded_batches: [{ batch_ref: other, batch_id: batchIdOf(other) }],
       run_blocked_reasons: [
-        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B-GAP-20', batch_ref: other, message: '精车缺少工时。', summary_title: '缺少必填资料', subject_kind: 'operation' },
+        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B2-20', batch_ref: other, message: blockedMessage, summary_title: '缺少必填资料', subject_kind: 'operation' },
         outOfScopeExecReason,
       ], warnings: [],
     } };
@@ -491,7 +562,7 @@ async function contract(h, assert) {
     nodes(reasonsTree).find(node => node.props && node.props.className === 'pf-reasons').props.onToggle({ currentTarget: { open: true } });
     reasonsTree = reasonsHost.render(PreflightControls.Reasons, reasonsProps);
     const reasonItems = nodes(reasonsTree).filter(node => node.props && node.props['data-reason-code']);
-    assert(text(reasonItems.find(n => n.props['data-reason-code'] === 'operation_blocked')).startsWith('B-GAP · 20 精车：'),
+    assert(text(reasonItems.find(n => n.props['data-reason-code'] === 'operation_blocked')).startsWith('B2 · 20 精车：'),
       'Operation-level reason resolves task label');
     assert(text(reasonItems.find(n => n.props['data-reason-code'] === 'execution_resource_unknown')).startsWith('B-OUT · B-OUT-OP90：'),
       'Out-of-scope execution_resource_unknown falls back to batch_id · operation_code');
@@ -501,19 +572,19 @@ async function contract(h, assert) {
     const opGap2 = h.reference(54);
     const multiGap = await checkPreflightGaps(
       [
-        makeTask(opGap2, h.reference(55), 'B-MISS-1', 'standard_hours_missing', '缺少标准工时', 'B-MISS-1-10', 10, '车削'),
-        makeTask(opGap, other, 'B-MISS-2', 'standard_hours_missing', '缺少标准工时', 'B-MISS-2-10'),
+        makeTask(opGap2, batch, 'hours_missing', hoursMissing),
+        makeTask(opGap, other, 'hours_missing', hoursMissing),
       ],
       [
-        { code: 'operation_blocked', operation_ref: opGap2, operation_code: 'B-MISS-1-10', batch_ref: h.reference(55), message: '缺少工时' },
-        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B-MISS-2-10', batch_ref: other, message: '缺少工时' },
+        { code: 'operation_blocked', operation_ref: opGap2, operation_code: 'B1-10', batch_ref: batch, message: blockedMessage },
+        { code: 'operation_blocked', operation_ref: opGap, operation_code: 'B2-10', batch_ref: other, message: blockedMessage },
       ]
     );
     assert(text(multiGap.gapCard).includes('2 道缺资料，0 批未生成工艺。'), text(multiGap.gapCard));
     multiGap.gapButton.props.onClick();
     assert.strictEqual(navCalls.length, 2);
     assert.strictEqual(navCalls[1].ctx.entity_ref, undefined, 'Multi-batch gaps do not set single entity_ref');
-    h.equal(navCalls[1].ctx.batchIds, ['B-MISS-1', 'B-MISS-2']);
+    h.equal(navCalls[1].ctx.batchIds, ['B1', 'B2']);
     multiGap.unmount();
 
     // MINOR-2：齐套状态「查看批次」按精确 batchIds 与单批 entity_ref 定位，不再附带 focus: 'unready'。
@@ -524,7 +595,7 @@ async function contract(h, assert) {
         if (request.path.endsWith('/preferences')) return preferences(input);
         const res = checked(request.body);
         res.data.counts.unready_batches = 1;
-        res.data.unready_batches = [{ batch_ref: batch, batch_id: 'B-UNREADY' }];
+        res.data.unready_batches = [{ batch_ref: batch, batch_id: batchIdOf(batch) }];
         return res;
       };
       unreadyState.render(PreflightWorkspace, unreadyProps); unreadyState.flush(); await turns();
@@ -536,7 +607,7 @@ async function contract(h, assert) {
       assert.strictEqual(navCalls.at(-1).view, 'batches');
       assert.strictEqual(navCalls.at(-1).ctx.focus, undefined, '查看未齐套批次不叠加 focus: unready');
       assert.strictEqual(navCalls.at(-1).ctx.entity_ref, batch, '单批未齐套直达该批次详情定位');
-      h.equal(navCalls.at(-1).ctx.batchIds, ['B-UNREADY']);
+      h.equal(navCalls.at(-1).ctx.batchIds, ['B1']);
       h.equal(navCalls.at(-1).ctx.return_to, { view: 'run', context: input });
       unreadyState.unmount();
     }
@@ -824,15 +895,17 @@ async function contract(h, assert) {
     started_at: null, finished_at: null, receipt_ref: null, error: null, scope_summary: jobScope };
   // Every preflight and run preview carries run_options with the effective time budget (core/services/workbench/run/preflight.py).
   let checkNumber = 0;
-  function budgetChecked(value, seconds, chassis = []) {
-    const result = checked(value, seconds, chassis);
+  function budgetChecked(value, tier, chassis = [], skipped = []) {
+    const result = checked(value, tier, chassis, skipped);
     result.data.input_ref = String(++checkNumber).padStart(32, '0');
     return result;
   }
   const previewFor = result => envelope({ input_ref: result.data.input_ref, normalized_input: result.data.normalized_input,
     run_options: result.data.run_options, calendar_check: 'not_evaluated', warnings: [],
     write_context: { write_token: result.data.input_ref.replace(/^0/, 'p'), expires_at: '2026-10-11T09:00:00', capabilities: { 'scheduling.run': true }, blocked_reasons: [] } });
-  const runnable = budgetChecked(input), runnablePreview = previewFor(runnable);
+  // 可提交的检查结果：B1 有资料有效的工序而纳入，B2 那道工序本次跳过而排除（没有阻断，仍可开始排产）。
+  const runnable = budgetChecked(input, undefined, [], [other]), runnablePreview = previewFor(runnable);
+  h.equal([runnable.data.included_batches.map(row => row.batch_id), runnable.data.excluded_batches.map(row => row.batch_id), runnable.data.blockers], [['B1'], ['B2'], []]);
   const startRunButton = treeNode => nodes(treeNode).find(node => node.type === RunJobControls.Button && text(node) === '核对并开始排产');
   route = request => request.path.endsWith('/runs/preview') ? runnablePreview :
     { ok: true, result: 'accepted', run_ref: runRef, receipt_ref: 'a'.repeat(32), replayed: false };
@@ -848,8 +921,10 @@ async function contract(h, assert) {
   const confirmation = nodes(tree).find(node => node.type === RunJobControls.Confirmation);
   assert(confirmation, 'Clicking 核对并开始排产 requests /runs/preview and opens Confirmation');
   assert.deepStrictEqual(requests.map(row => row.path), ['/api/workbench/v1/scheduling/runs/preview']);
-  assert.equal(confirmation.props.batches.length, input.batch_refs.length);
-  assert(confirmation.props.batches.every(row=>row.batch_id==='B1'),'Confirmation receives this preflight business batch names');
+  // 确认窗的「本次排产批次」按这份检查的有效范围逐批列出业务批次号：纳入的 B1 与排除的 B2 都在。
+  const confirmationTree = hooks().render(RunJobControls.Confirmation, confirmation.props);
+  h.equal(nodes(nodes(confirmationTree).find(node => node.type === 'ol' && node.props.className === 'rj-confirm-batches')).filter(node => node.type === 'li').map(text),
+    ['B1', 'B2']);
   // New inputRef clears old confirmation session without auto-requesting /runs/preview.
   const nextRunnable = budgetChecked(input);
   panel.render(RunJobPanel, { ...props, preflight: nextRunnable.data }); panel.flush(); await turns();
@@ -975,30 +1050,19 @@ async function contract(h, assert) {
   }
 
   const abortError = () => Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
-  const deferred = () => {
-    const pending = new Set();
-    return {
-      wait(signal) {
-        if (signal && signal.aborted) return Promise.reject(abortError());
-        return new Promise((resolve, reject) => {
-          const onAbort = () => { pending.delete(entry); reject(abortError()); };
-          const entry = { resolve(value) { if (signal) signal.removeEventListener('abort', onAbort); resolve(value); } };
-          pending.add(entry);
-          if (signal) signal.addEventListener('abort', onAbort, { once: true });
-        });
-      },
-      resolve(value) {
-        for (const entry of Array.from(pending)) { pending.delete(entry); entry.resolve(value); }
-      },
-    };
-  };
+  // 一直等着、直到请求被中止才像浏览器 fetch 一样以 AbortError 结束的慢请求。
+  const hanging = () => ({ wait: signal => new Promise((_, reject) => {
+    if (signal.aborted) reject(abortError()); else signal.addEventListener('abort', () => reject(abortError()), { once: true });
+  }) });
   const modern = budgetChecked(input);
   modern.data.normalized_input = sortedKeys(modern.data.normalized_input);
-  h.equal(C.initialState({ ...input, time_budget_seconds: 1000000 }).value.time_budget_seconds, 1000000);
-  h.equal(C.admitDraft({ ...input, time_budget_seconds: 1000000 }).input.time_budget_seconds, 1000000);
-  for (const invalid of [true, 0, -1, 1.5, '10']) {
-    assert.throws(() => C.initialState({ ...input, time_budget_seconds: invalid }), /请核对/);
-    assert.match(C.admitDraft({ ...input, time_budget_seconds: invalid }).error.message, /请核对/);
+  for (const tier of ['fast', 'standard', 'deep']) {
+    h.equal(C.initialState({ ...input, search_depth_tier: tier }).value.search_depth_tier, tier);
+    h.equal(C.admitDraft({ ...input, search_depth_tier: tier }).input.search_depth_tier, tier);
+  }
+  for (const invalid of [true, 10, null, 'quick', 'Deep', 'toString']) {
+    assert.throws(() => C.initialState({ ...input, search_depth_tier: invalid }), /请核对/);
+    assert.match(C.admitDraft({ ...input, search_depth_tier: invalid }).error.message, /请核对/);
   }
   const configBlocked = h.clone(modern); configBlocked.data.run_options = null;
   configBlocked.data.blockers = [{ code: 'config_error', message: '配置读取失败。' }];
@@ -1025,10 +1089,13 @@ async function contract(h, assert) {
   assert(rejectedAlerts.some(line => line.includes('这次提交结果尚未确认，请勿刷新页面')), 'A 500 storage_failure on a request_key command shows idempotent replay guidance instead of generic refresh copy');
   rejectedPanel.unmount();
   w.fetch = routedFetch;
-  assert.equal(RunPresentation.stage({ ...admitted, state: 'running', scope_summary: { ...jobScope, run_options: options(17) } }), '正在共同优化方案');
+  assert.equal(RunPresentation.stage({ ...admitted, state: 'running', scope_summary: { ...jobScope, run_options: options('standard') } }), '正在共同优化方案');
+  // 运行中收到求解进度：标题带当前阶段中文名与已完成 / 本次上限的排法计算次数。
+  assert.equal(RunPresentation.stage({ ...admitted, state: 'running', scope_summary: { ...jobScope, run_options: options('standard') },
+    progress: { completed_decodes: 42, total_budget_decodes: 420, stage: 'profiles' } }), '正在共同优化方案 · 按规则生成排法（42 / 420）');
 
   // The actual SchedulingWorkspace callback connects the persistent parent and panel hook frames.
-  async function confirmationFlow({ preflightWait, previewWait, savedInput = input, chassis = [], openConfirmation = true } = {}) {
+  async function confirmationFlow({ preflightWait, previewWait, savedInput = input, chassis = [], openConfirmation = true, context = {} } = {}) {
     requests.length = 0;
     const checks = new Map(), rootFrame = hooks(), parentFrame = hooks(), childFrame = hooks(), flowNavigations = [];
     let parentTree, childTree;
@@ -1036,18 +1103,18 @@ async function contract(h, assert) {
       if (request.path.endsWith('/preferences')) return preferences(savedInput, writeToken, chassis);
       if (request.path.endsWith('/preflight')) {
         const result = budgetChecked(request.body, undefined, chassis); checks.set(result.data.input_ref, result);
-        if (preflightWait && request.body.time_budget_seconds === preflightWait.seconds) { preflightWait.result = result; return preflightWait.wait(request.signal); }
+        if (preflightWait && request.body.search_depth_tier === preflightWait.tier) { preflightWait.result = result; return preflightWait.wait(request.signal); }
         return result;
       }
       if (request.path.endsWith('/runs/preview')) {
         const result = checks.get(request.body.input_ref), value = previewFor(result);
-        if (previewWait && result.data.run_options.time_budget_seconds === previewWait.seconds) { previewWait.result = value; return previewWait.wait(request.signal); }
+        if (previewWait && result.data.run_options.search_depth_tier === previewWait.tier) return previewWait.wait(request.signal);
         return value;
       }
       assert.equal(request.path, '/api/workbench/v1/scheduling/runs');
       return { ok: true, result: 'accepted', run_ref: runRef, receipt_ref: 'a'.repeat(32), replayed: false };
     };
-    const pageContext = {};
+    const pageContext = context;
     function render() {
       const rootTree = rootFrame.render(RunWorkspace, { onNavigate: (...args) => flowNavigations.push(args), initialContext: pageContext }); rootFrame.flush();
       const parent = nodes(rootTree).find(node => node.type === PreflightWorkspace);
@@ -1066,26 +1133,26 @@ async function contract(h, assert) {
     return { settle, render, navigations: flowNavigations, confirmation: () => nodes(childTree).find(node => node.type === RunJobControls.Confirmation),
       parent: () => parentTree, child: () => childTree, stop() { childFrame.unmount(); parentFrame.unmount(); rootFrame.unmount(); } };
   }
-  const firstBudget = { seconds: 30, ...deferred() }, flow = await confirmationFlow({ preflightWait: firstBudget });
+  const firstBudget = { tier: 'deep', ...hanging() }, flow = await confirmationFlow({ preflightWait: firstBudget });
   let dialog = flow.confirmation();
-  assert(dialog); assert.equal(dialog.props.timeBudget, 17, 'The saved effective budget supplies the custom initial value');
+  assert(dialog); assert.equal(dialog.props.preflight.run_options.search_depth_tier, 'standard', 'The saved effective search depth supplies the initial choice');
   assert.deepEqual(requests.map(row => row.path), ['/api/workbench/v1/scheduling/preferences', '/api/workbench/v1/scheduling/preflight', '/api/workbench/v1/scheduling/runs/preview']);
   const staleConfirm = dialog.props.onConfirm;
-  const obsoleteBudget = dialog.props.onBudgetChange(30); await flow.settle();
+  const obsoleteBudget = dialog.props.onTierChange('deep'); await flow.settle();
   dialog = flow.confirmation();
-  assert(dialog && dialog.props.preview && dialog.props.preview.run_options.time_budget_seconds === 17 && dialog.props.busy, 'In-flight budget recheck preserves the published 17s preview while busy blocks submission');
+  assert(dialog && dialog.props.preview && dialog.props.preview.run_options.search_depth_tier === 'standard' && dialog.props.busy, 'In-flight search depth recheck preserves the published standard preview while busy blocks submission');
   await staleConfirm(); assert(!requests.some(row => row.path.endsWith('/runs')), 'A saved old confirm callback cannot submit its retired credential');
-  const budgetRead = requests.at(-1); assert.equal(budgetRead.body.time_budget_seconds, 30);
-  await dialog.props.onBudgetChange(10); await flow.settle();
+  const budgetRead = requests.at(-1); assert.equal(budgetRead.body.search_depth_tier, 'deep');
+  await dialog.props.onTierChange('fast'); await flow.settle();
   dialog = flow.confirmation();
-  assert(dialog && dialog.props.preview); assert.equal(dialog.props.preview.run_options.time_budget_seconds, 10);
-  assert(budgetRead.signal.aborted, 'The newer budget cancels the parent request belonging to the old choice');
+  assert(dialog && dialog.props.preview); assert.equal(dialog.props.preview.run_options.search_depth_tier, 'fast');
+  assert(budgetRead.signal.aborted, 'The newer search depth cancels the parent request belonging to the old choice');
   const newest = dialog.props.preview;
-  firstBudget.resolve(firstBudget.result); await obsoleteBudget; await flow.settle();
-  assert.equal(flow.confirmation().props.preview.input_ref, newest.input_ref, 'A late preflight cannot replace the current confirmation');
+  await obsoleteBudget; await flow.settle();
+  assert.equal(flow.confirmation().props.preview.input_ref, newest.input_ref, 'The aborted deep check settles without replacing the current confirmation');
   assert.equal(requests.filter(row => row.path.endsWith('/runs/preview')).length, 2, 'Only the initial and latest valid check obtain a preview');
-  assert.equal(requests.filter(row => row.path.endsWith('/preferences')).length, 1, 'Budget changes neither save nor reread preferences');
-  h.equal(requests.filter(row => row.path.endsWith('/preflight')).at(-1).body, { ...input, time_budget_seconds: 10 });
+  assert.equal(requests.filter(row => row.path.endsWith('/preferences')).length, 1, 'Search depth changes neither save nor reread preferences');
+  h.equal(requests.filter(row => row.path.endsWith('/preflight')).at(-1).body, { ...input, search_depth_tier: 'fast' });
   await flow.confirmation().props.onConfirm();
   const latestAccept = requests.at(-1);
   assert.equal(latestAccept.path, '/api/workbench/v1/scheduling/runs');
@@ -1094,142 +1161,186 @@ async function contract(h, assert) {
   h.equal(flow.navigations, [['run', { run_ref: runRef }]]);
   flow.stop();
 
-  const closingBudget = { seconds: 30, ...deferred() }, closing = await confirmationFlow({ preflightWait: closingBudget });
-  const closedRead = closing.confirmation().props.onBudgetChange(30); await closing.settle();
+  const closingBudget = { tier: 'deep', ...hanging() }, closing = await confirmationFlow({ preflightWait: closingBudget });
+  const closedRead = closing.confirmation().props.onTierChange('deep'); await closing.settle();
   closing.confirmation().props.onClose(); await closing.settle();
   assert(!closing.confirmation()); assert(requests.at(-1).signal.aborted);
   assert(!text(closing.parent()).includes('正在读取批次'), 'Closing immediately releases the parent reading state');
-  closingBudget.resolve(closingBudget.result); await closedRead; await closing.settle();
-  assert(!closing.confirmation()); assert.equal(requests.filter(row => row.path.endsWith('/runs/preview')).length, 1);
+  await closedRead; await closing.settle();
+  assert(!closing.confirmation(), 'The aborted check settles without reopening the closed confirmation');
+  assert.equal(requests.filter(row => row.path.endsWith('/runs/preview')).length, 1, 'The aborted check obtains no preview');
   closing.stop();
 
-  const latePreview = { seconds: 30, ...deferred() }, closedPreview = await confirmationFlow({ previewWait: latePreview });
-  const previewRead = closedPreview.confirmation().props.onBudgetChange(30); await closedPreview.settle();
-  assert(closedPreview.confirmation().props.preview.run_options.time_budget_seconds === 17 && closedPreview.confirmation().props.busy);
+  const slowPreview = { tier: 'deep', ...hanging() }, closedPreview = await confirmationFlow({ previewWait: slowPreview });
+  const previewRead = closedPreview.confirmation().props.onTierChange('deep'); await closedPreview.settle();
+  assert(closedPreview.confirmation().props.preview.run_options.search_depth_tier === 'standard' && closedPreview.confirmation().props.busy);
   closedPreview.confirmation().props.onClose(); await closedPreview.settle();
-  latePreview.resolve(latePreview.result); await previewRead; await closedPreview.settle();
-  assert(!closedPreview.confirmation(), 'A finished parent check and late preview cannot reopen the closed session');
+  assert(requests.at(-1).path.endsWith('/runs/preview') && requests.at(-1).signal.aborted, 'Closing aborts the in-flight deep preview');
+  await previewRead; await closedPreview.settle();
+  assert(!closedPreview.confirmation(), 'The finished parent check and the aborted preview cannot reopen the closed session');
   closedPreview.stop();
 
-  const unmountBudget = { seconds: 30, ...deferred() }, unmounted = await confirmationFlow({ preflightWait: unmountBudget });
-  const unmountedRead = unmounted.confirmation().props.onBudgetChange(30); await unmounted.settle(); unmounted.stop();
-  unmountBudget.resolve(unmountBudget.result); await unmountedRead; await turns();
-  assert.equal(requests.filter(row => row.path.endsWith('/runs/preview')).length, 1, 'Unmount prevents continuation from starting a preview');
+  const unmountBudget = { tier: 'deep', ...hanging() }, unmounted = await confirmationFlow({ preflightWait: unmountBudget });
+  const unmountedRead = unmounted.confirmation().props.onTierChange('deep'); await unmounted.settle(); unmounted.stop();
+  assert(requests.at(-1).path.endsWith('/preflight') && requests.at(-1).signal.aborted, 'Unmount aborts the in-flight deep check');
+  await unmountedRead; await turns();
+  assert.equal(requests.filter(row => row.path.endsWith('/runs/preview')).length, 1, 'The aborted check starts no preview after unmount');
 
-  // Custom input commits only on blur/Enter, and the real modal permits closing during reads.
-  // 确认窗的批次名与生产调用方（RunJobPanel）同一来源：这份检查结果的纳入与排除批次。
-  const controlFrame = hooks(), controlProps = { preflight: modern.data, preview: previewFor(modern).data, batches: modern.data.included_batches.concat(modern.data.excluded_batches), timeBudget: 17,
-    effective: modern.data.effective_config, busy: true, submitting: false, unconfirmed: false, onBudgetChange() {}, onEditingBudget() {}, onConfirm() {}, onReplay() {}, onClose() {}, onRetry() {} };
+  // 搜索深度只有三档下拉，没有自定义秒数；选新档位即按它重新检查，被拒时选择框退回原档位；选回已核对的档位只撤下在途的重新检查。
+  // 确认窗的批次名与生产调用方（RunJobPanel）同一来源：这份检查结果的纳入与排除批次；读取期间仍可关闭。
+  const controlFrame = hooks(), controlProps = { preflight: modern.data, preview: previewFor(modern).data, batches: modern.data.included_batches.concat(modern.data.excluded_batches),
+    effective: modern.data.effective_config, busy: true, submitting: false, unconfirmed: false, onTierChange() {}, onCancelRecheck() {}, onConfirm() {}, onReplay() {}, onClose() {}, onRetry() {} };
   let controlTree = controlFrame.render(RunJobControls.Confirmation, controlProps); controlFrame.flush();
   assert.equal(controlTree.props.locked, false);
+  // 两种出卡方式分开说明：没有在用正式计划时各方向代表方案相同就合并；有在用正式计划时按 A/B/C 策略分别列出，沿用同一排法也不合并。
+  const cardModes = text(nodes(controlTree).find(node => node.type === 'p' && text(node).startsWith('搜索深度用于一次共同优化')));
+  for (const part of ['没有在用正式计划时按各优化方向给出代表方案', '实际相同就合并成一份', '有在用正式计划时按 A、B、C 三种策略分别列出可用方案', '沿用同一排法的也分别列出'])
+    assert(cardModes.includes(part), part);
   const footer = nodes(controlTree.props.footer);
   assert.equal(footer.find(node => text(node) === '取消').props.disabled, false);
-  const budgetNode = nodes(controlTree).find(node => typeof node.type === 'function' && node.type.name === 'Budget');
-  const budgetFrame = hooks(), customCalls = [], budgetProps = { ...budgetNode.props, onChange: value => customCalls.push(value) };
-  let budgetTree = budgetFrame.render(budgetNode.type, budgetProps); budgetFrame.flush();
-  assert.equal(nodes(budgetTree).find(node => node.type === 'select').props.value, 'custom');
-  for (const value of ['2', '27']) {
-    nodes(budgetTree).find(node => node.type === 'input').props.onChange({ target: { value } });
-    budgetTree = budgetFrame.render(budgetNode.type, budgetProps); budgetFrame.flush();
-  }
-  assert.deepEqual(customCalls, []);
-  nodes(budgetTree).find(node => node.type === 'input').props.onBlur(); assert.deepEqual(customCalls, [27]);
-  nodes(budgetTree).find(node => node.type === 'input').props.onChange({ target: { value: '0' } });
-  budgetTree = budgetFrame.render(budgetNode.type, budgetProps);
-  nodes(budgetTree).find(node => node.type === 'input').props.onBlur(); assert.deepEqual(customCalls, [27]);
-  budgetTree = budgetFrame.render(budgetNode.type, budgetProps); assert(text(budgetTree).includes('至少 1 秒的整数'));
-  nodes(budgetTree).find(node => node.type === 'input').props.onChange({ target: { value: '1000000' } });
-  budgetTree = budgetFrame.render(budgetNode.type, budgetProps);
-  nodes(budgetTree).find(node => node.type === 'input').props.onKeyDown({ key: 'Enter', preventDefault() {} });
-  assert.deepEqual(customCalls, [27, 1000000]); budgetFrame.unmount(); controlFrame.unmount();
+  const tierNode = nodes(controlTree).find(node => typeof node.type === 'function' && node.type.name === 'DepthTier');
+  let tierAnswer = true;
+  const tierFrame = hooks(), tierCalls = [], tierCancels = [], tierProps = { ...tierNode.props,
+    onChange: async value => { tierCalls.push(value); return tierAnswer; }, onCancelRecheck: () => tierCancels.push('cancel') };
+  let tierTree = tierFrame.render(tierNode.type, tierProps); tierFrame.flush();
+  const tierSelect = () => nodes(tierTree).find(node => node.type === 'select');
+  assert.equal(tierSelect().props.value, 'standard');
+  h.equal(nodes(tierSelect()).filter(node => node.type === 'option').map(node => [node.props.value, text(node)]), [['fast', '快速'], ['standard', '常规'], ['deep', '深入']]);
+  assert(!nodes(tierTree).some(node => node.type === 'input'), 'No free-form seconds input remains');
+  await tierSelect().props.onChange({ target: { value: 'deep' } });
+  tierTree = tierFrame.render(tierNode.type, tierProps); tierFrame.flush();
+  assert.equal(tierSelect().props.value, 'deep'); h.equal(tierCalls, ['deep']);
+  await tierSelect().props.onChange({ target: { value: 'standard' } });
+  tierTree = tierFrame.render(tierNode.type, tierProps); tierFrame.flush();
+  assert.equal(tierSelect().props.value, 'standard'); h.equal(tierCalls, ['deep']); h.equal(tierCancels, ['cancel'], 'Choosing the checked tier only cancels the pending recheck');
+  tierAnswer = false; await tierSelect().props.onChange({ target: { value: 'fast' } });
+  tierTree = tierFrame.render(tierNode.type, tierProps); tierFrame.flush();
+  assert.equal(tierSelect().props.value, 'standard', 'A rejected recheck returns the choice to the checked tier'); h.equal(tierCalls, ['deep', 'fast']);
+  tierFrame.unmount(); controlFrame.unmount();
 
-  // 排产预算串行核对竞态：30s 核对在途时切到自定义并输入 27s，立即中止旧 30s 回调，绝不改回 30s 或清掉编辑态；回车后按 27s 正常完成核对。
+  // 搜索深度串行核对竞态：深入核对在途时改选快速，立即中止旧的深入核对；被中止的深入核对不改回选择框，快速核对正常完成并可提交。
   {
-    const slow30 = { seconds: 30, ...deferred() }, raceFlow = await confirmationFlow({ preflightWait: slow30 });
-    const modalFrame = hooks(), budgetFrame = hooks();
+    const slowDeep = { tier: 'deep', ...hanging() }, raceFlow = await confirmationFlow({ preflightWait: slowDeep });
+    const modalFrame = hooks(), raceTierFrame = hooks();
     const renderConfirmation = () => {
       const conf = raceFlow.confirmation();
       const confTree = modalFrame.render(RunJobControls.Confirmation, conf.props); modalFrame.flush();
-      const budgetEl = nodes(confTree).find(node => typeof node.type === 'function' && node.type.name === 'Budget');
-      const budgetTree = budgetFrame.render(budgetEl.type, budgetEl.props); budgetFrame.flush();
-      return { conf, confTree, budgetTree };
+      const tierEl = nodes(confTree).find(node => typeof node.type === 'function' && node.type.name === 'DepthTier');
+      const raceTierTree = raceTierFrame.render(tierEl.type, tierEl.props); raceTierFrame.flush();
+      return { conf, confTree, tierTree: raceTierTree };
     };
+    const select = view => nodes(view.tierTree).find(node => node.type === 'select');
     let view = renderConfirmation();
-    assert.equal(nodes(view.budgetTree).find(node => node.type === 'select').props.value, 'custom');
-    const pending30 = nodes(view.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: '30' } });
+    assert.equal(select(view).props.value, 'standard');
+    const pendingDeep = select(view).props.onChange({ target: { value: 'deep' } });
     await raceFlow.settle(); view = renderConfirmation();
-    const req30 = requests.filter(row => row.path.endsWith('/preflight')).at(-1);
-    assert.equal(req30.body.time_budget_seconds, 30);
-    // 30s 在途时切换到自定义并输入 27
-    nodes(view.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: 'custom' } });
+    const reqDeep = requests.filter(row => row.path.endsWith('/preflight')).at(-1);
+    assert.equal(reqDeep.body.search_depth_tier, 'deep');
+    const pendingFast = select(view).props.onChange({ target: { value: 'fast' } });
     await raceFlow.settle(); view = renderConfirmation();
-    assert.equal(req30.signal.aborted, true, 'Switching to custom aborts in-flight 30s recheck');
-    nodes(view.budgetTree).find(node => node.type === 'input').props.onChange({ target: { value: '27' } });
-    await raceFlow.settle(); view = renderConfirmation();
-    // 迟到的 30s 响应此刻 settle，绝不覆写 custom 模式、27 输入框或编辑锁定态
-    slow30.resolve(slow30.result); await pending30; await raceFlow.settle(); view = renderConfirmation();
-    assert.equal(nodes(view.budgetTree).find(node => node.type === 'select').props.value, 'custom', 'Late 30s response must not revert mode to 30');
-    assert.equal(nodes(view.budgetTree).find(node => node.type === 'input').props.value, '27', 'Late 30s response must keep custom draft 27');
-    assert.equal(nodes(view.confTree.props.footer).find(node => text(node) === '确认开始排产').props.disabled, true, 'editingBudget stays true until user commits 27');
-    // 回车提交 27s，正常核对并拿到 27s 预览
-    await nodes(view.budgetTree).find(node => node.type === 'input').props.onKeyDown({ key: 'Enter', preventDefault() {} });
-    await raceFlow.settle(); view = renderConfirmation();
-    assert.equal(view.conf.props.preview.run_options.time_budget_seconds, 27);
+    assert.equal(reqDeep.signal.aborted, true, 'Choosing fast aborts the in-flight deep recheck');
+    await pendingDeep; await pendingFast; await raceFlow.settle(); view = renderConfirmation();
+    assert.equal(select(view).props.value, 'fast', 'The aborted deep check must not revert the choice');
+    assert.equal(view.conf.props.preview.run_options.search_depth_tier, 'fast');
     assert.equal(nodes(view.confTree.props.footer).find(node => text(node) === '确认开始排产').props.disabled, false);
-    budgetFrame.unmount(); modalFrame.unmount(); raceFlow.stop();
+    raceTierFrame.unmount(); modalFrame.unmount(); raceFlow.stop();
   }
 
-  // 预算第 2 步 /runs/preview 500 保留原 17s 有效预览可直提；10s -> 30s（在途）-> 选回 10s 立即取消在途重检并保留 10s 预览可直提。
+  // 晚到的成功应答（见 lateDelivery）：深入重检在途时改选快速，或直接关窗，之后那份深入检查结果才交到等待处。它都要被丢弃：
+  // 不替换快速档的检查与核对结果、不写进草稿、不再发核对请求、不改回选择框，也不重开已关的确认窗；快速档结果照常可提交。
+  {
+    const previewCount = () => requests.filter(row => row.path.endsWith('/runs/preview')).length;
+    const panelCheck = flow => nodes(flow.parent()).find(node => node.type === RunJobPanel).props.preflight;
+    const lateDeep = { tier: 'deep', ...lateDelivery() }, lateFlow = await confirmationFlow({ preflightWait: lateDeep });
+    const modalFrame = hooks(), lateTierFrame = hooks();
+    const renderLate = () => {
+      const conf = lateFlow.confirmation();
+      const confTree = modalFrame.render(RunJobControls.Confirmation, conf.props); modalFrame.flush();
+      const tierEl = nodes(confTree).find(node => typeof node.type === 'function' && node.type.name === 'DepthTier');
+      const tierTree = lateTierFrame.render(tierEl.type, tierEl.props); lateTierFrame.flush();
+      return { conf, select: nodes(tierTree).find(node => node.type === 'select') };
+    };
+    let view = renderLate();
+    const pendingDeep = view.select.props.onChange({ target: { value: 'deep' } }); await lateFlow.settle(); view = renderLate();
+    const reqDeep = requests.at(-1);
+    assert(reqDeep.path.endsWith('/preflight') && reqDeep.body.search_depth_tier === 'deep');
+    await view.select.props.onChange({ target: { value: 'fast' } }); await lateFlow.settle(); view = renderLate();
+    assert.equal(reqDeep.signal.aborted, true, 'Choosing fast aborts the deep recheck');
+    const fastCheck = view.conf.props.preflight, fastPreview = view.conf.props.preview, previewsBefore = previewCount();
+    h.equal([fastCheck.run_options.search_depth_tier, fastPreview.input_ref, remembered.search_depth_tier], ['fast', fastCheck.input_ref, 'fast']);
+    assert.equal(lateDeep.deliver(lateDeep.result), 1, 'The aborted deep check is still waiting and now receives its successful answer');
+    await pendingDeep; await lateFlow.settle(); view = renderLate();
+    h.equal([view.conf.props.preflight.input_ref, view.conf.props.preview.input_ref, panelCheck(lateFlow).input_ref, remembered.search_depth_tier, view.select.props.value, previewCount()],
+      [fastCheck.input_ref, fastPreview.input_ref, fastCheck.input_ref, 'fast', 'fast', previewsBefore]);
+    await view.conf.props.onConfirm();
+    assert.equal(requests.at(-1).path, '/api/workbench/v1/scheduling/runs');
+    assert.equal(requests.at(-1).body.input_ref, fastPreview.input_ref, 'The fast preview stays submittable after the late deep answer');
+    lateTierFrame.unmount(); modalFrame.unmount(); lateFlow.stop();
+
+    const lateClose = { tier: 'deep', ...lateDelivery() }, closeFlow = await confirmationFlow({ preflightWait: lateClose });
+    const standardCheck = panelCheck(closeFlow), closedRead = closeFlow.confirmation().props.onTierChange('deep'); await closeFlow.settle();
+    const reqClosed = requests.at(-1);
+    assert(reqClosed.path.endsWith('/preflight') && reqClosed.body.search_depth_tier === 'deep');
+    closeFlow.confirmation().props.onClose(); await closeFlow.settle();
+    assert(!closeFlow.confirmation() && reqClosed.signal.aborted, 'Closing aborts the deep recheck');
+    assert.equal(lateClose.deliver(lateClose.result), 1, 'The aborted deep check is still waiting and now receives its successful answer');
+    await closedRead; await closeFlow.settle();
+    assert(!closeFlow.confirmation(), 'The late deep answer cannot reopen the closed confirmation');
+    h.equal([panelCheck(closeFlow).input_ref, 'search_depth_tier' in remembered, previewCount()], [standardCheck.input_ref, false, 1]);
+    closeFlow.stop();
+  }
+
+  // 改搜索深度第 2 步 /runs/preview 500 保留原常规档有效预览可直提；快速 -> 深入（在途）-> 选回快速立即取消在途重检并保留快速档预览可直提。
   {
     const failPreviewFlow = await confirmationFlow({});
     const orig17 = failPreviewFlow.confirmation().props.preview;
-    assert.equal(orig17.run_options.time_budget_seconds, 17);
+    assert.equal(orig17.run_options.search_depth_tier, 'standard');
     const prevRoute = route;
     route = request => {
       if (request.path.endsWith('/runs/preview')) return failed('预览生成失败');
       return prevRoute(request);
     };
-    const res30Fail = await failPreviewFlow.confirmation().props.onBudgetChange(30);
+    const res30Fail = await failPreviewFlow.confirmation().props.onTierChange('deep');
     await failPreviewFlow.settle();
     assert.equal(res30Fail, false, 'Failed step-2 /runs/preview returns false');
     assert.equal(failPreviewFlow.confirmation().props.busy, false, 'Failed recheck releases busy');
-    assert.equal(failPreviewFlow.confirmation().props.preview.input_ref, orig17.input_ref, 'Failed 30s preview preserves published 17s preview');
+    assert.equal(failPreviewFlow.confirmation().props.preview.input_ref, orig17.input_ref, 'Failed deep preview preserves the published standard preview');
     route = prevRoute;
     await failPreviewFlow.confirmation().props.onConfirm();
     assert.equal(requests.at(-1).path, '/api/workbench/v1/scheduling/runs');
-    assert.equal(requests.at(-1).body.input_ref, orig17.input_ref, 'Preserved 17s preview remains immediately submittable');
+    assert.equal(requests.at(-1).body.input_ref, orig17.input_ref, 'Preserved standard preview remains immediately submittable');
     failPreviewFlow.stop();
 
-    const slow30Revert = { seconds: 30, ...deferred() }, revertFlow = await confirmationFlow({ preflightWait: slow30Revert });
-    await revertFlow.confirmation().props.onBudgetChange(10);
+    const slow30Revert = { tier: 'deep', ...hanging() }, revertFlow = await confirmationFlow({ preflightWait: slow30Revert });
+    await revertFlow.confirmation().props.onTierChange('fast');
     await revertFlow.settle();
     const preview10 = revertFlow.confirmation().props.preview;
-    assert.equal(preview10.run_options.time_budget_seconds, 10);
+    assert.equal(preview10.run_options.search_depth_tier, 'fast');
     const modalFrame = hooks(), budgetFrame = hooks();
     const renderView = () => {
       const conf = revertFlow.confirmation();
       const confTree = modalFrame.render(RunJobControls.Confirmation, conf.props); modalFrame.flush();
-      const budgetEl = nodes(confTree).find(node => typeof node.type === 'function' && node.type.name === 'Budget');
+      const budgetEl = nodes(confTree).find(node => typeof node.type === 'function' && node.type.name === 'DepthTier');
       const budgetTree = budgetFrame.render(budgetEl.type, budgetEl.props); budgetFrame.flush();
       return { conf, confTree, budgetTree };
     };
     let v = renderView();
-    const pending30 = nodes(v.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: '30' } });
+    const pending30 = nodes(v.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: 'deep' } });
     await revertFlow.settle(); v = renderView();
     const req30 = requests.filter(row => row.path.endsWith('/preflight')).at(-1);
-    assert.equal(req30.body.time_budget_seconds, 30);
+    assert.equal(req30.body.search_depth_tier, 'deep');
     assert.equal(v.conf.props.busy, true);
     const preflightCountBeforeRevert = requests.filter(row => row.path.endsWith('/preflight')).length;
-    nodes(v.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: '10' } });
+    nodes(v.budgetTree).find(node => node.type === 'select').props.onChange({ target: { value: 'fast' } });
     await revertFlow.settle(); v = renderView();
-    assert.equal(req30.signal.aborted, true, 'Reverting dropdown to published 10s aborts in-flight 30s request');
-    assert.equal(v.conf.props.busy, false, 'Reverting to published 10s immediately releases busy');
-    assert.equal(requests.filter(row => row.path.endsWith('/preflight')).length, preflightCountBeforeRevert, 'Reverting to already-published 10s fires zero extra preflight');
-    slow30Revert.resolve(slow30Revert.result); await pending30; await revertFlow.settle(); v = renderView();
-    assert.equal(v.conf.props.preview.input_ref, preview10.input_ref, 'Late 30s cannot overwrite 10s');
+    assert.equal(req30.signal.aborted, true, 'Reverting the dropdown to the published fast tier aborts the in-flight deep request');
+    assert.equal(v.conf.props.busy, false, 'Reverting to the published fast tier immediately releases busy');
+    assert.equal(requests.filter(row => row.path.endsWith('/preflight')).length, preflightCountBeforeRevert, 'Reverting to the already-published fast tier fires zero extra preflight');
+    await pending30; await revertFlow.settle(); v = renderView();
+    assert.equal(v.conf.props.preview.input_ref, preview10.input_ref, 'The aborted deep check leaves the fast preview in place');
     await v.conf.props.onConfirm();
     assert.equal(requests.at(-1).path, '/api/workbench/v1/scheduling/runs');
-    assert.equal(requests.at(-1).body.input_ref, preview10.input_ref, '10s preview stays immediately submittable after 10->30->10 revert');
+    assert.equal(requests.at(-1).body.input_ref, preview10.input_ref, 'The fast preview stays immediately submittable after fast -> deep -> fast');
     budgetFrame.unmount(); modalFrame.unmount(); revertFlow.stop();
   }
 
@@ -1266,6 +1377,7 @@ async function contract(h, assert) {
   // Batch 5 + 分片 3：空底盘禁用「仅重算在用计划」、有底盘空手选自动只读检查不弹窗、统一三数摘要、去重底盘提示、行级阻断标签、深链扣除底盘、规则文案对齐与预算重检只传纯手选增补。
   {
     const chassisRef = h.reference(88), opRef = h.reference(89);
+    batchIds.set(chassisRef, 'B-CHASSIS');
     // 1) 无在用底盘时禁用「仅重算在用计划」并给出清晰原因；规则区如实说明偏好记忆与当次计算时间边界。
     {
       const noChassisState = hooks();
@@ -1283,24 +1395,19 @@ async function contract(h, assert) {
       assert(text(tree0).includes('在用计划自动带入 0 批 · 新增手选 0 批 · 本次排产共 0 批'));
       const rulesEl = nodes(tree0).find(node => node.type === PreflightControls.Rules);
       const rulesTree = hooks().render(() => PreflightControls.Rules(rulesEl.props));
-      assert(text(rulesTree).includes('排产检查会记住本次选批与规则；确认窗的计算时间仅用于当次运行。'));
+      assert(text(rulesTree).includes('排产检查会记住本次选批与规则；确认窗的搜索深度仅用于当次运行。'));
       assert(!text(rulesTree).includes('规则仅用于本次排产。'));
       noChassisState.unmount();
     }
 
-    // 2) 有在用底盘且空手选：进页自动只读预检（不弹窗）、三数摘要明确、展开选批器仅 1 条底盘提示、行级阻断显示「已开工保护 · 已阻断」、预算重检仅接受纯手选增补。
+    // 2) 有在用底盘且空手选：进页自动只读预检（不弹窗）、三数摘要明确、展开选批器仅 1 条底盘提示、行级阻断显示「已开工保护 · 已阻断」。
     const navCalls = [];
     const pfState = hooks();
-    let lastRecheckFn = null;
-    const pfProps = {
-      initialContext: {},
-      onNavigate: (view, ctx) => navCalls.push({ view, ctx }),
-      renderRunPanel: (_data, api) => { lastRecheckFn = api && api.onRecheck; return null; },
-    };
+    const pfProps = { initialContext: {}, onNavigate: (view, ctx) => navCalls.push({ view, ctx }), renderRunPanel: noRunPanel };
     const b5Response = body => {
       const selectedRefs = body.batch_refs.filter(ref => ref !== chassisRef).sort();
       const effectiveRefs = Array.from(new Set(selectedRefs.concat([chassisRef]))).sort();
-      const normalized = { ...C.initialState({ ...body, batch_refs: effectiveRefs, time_budget_seconds: body.time_budget_seconds === undefined ? 17 : body.time_budget_seconds }).value };
+      const normalized = { ...C.initialState({ ...body, batch_refs: effectiveRefs, search_depth_tier: body.search_depth_tier === undefined ? 'standard' : body.search_depth_tier }).value };
       return envelope({
         input_ref: inputRef,
         input_expires_at: '2026-10-16T10:00:00',
@@ -1308,7 +1415,7 @@ async function contract(h, assert) {
         selected_batch_refs: selectedRefs,
         chassis_batch_refs: [chassisRef],
         effective_batch_refs: effectiveRefs,
-        run_options: options(normalized.time_budget_seconds),
+        run_options: options(normalized.search_depth_tier),
         effective_config: { hold_window: { start: '2026-10-15T08:00:00', end: '2026-10-15T12:00:00' }, hold_window_source: 'default' },
         counts: { selected_batches: effectiveRefs.length, selected_tasks: 5, ready_tasks: 3, eligible_tasks: 3, protected_tasks: 2, auto_assign_required: 0, skipped_tasks: 0, blocked_tasks: 1, no_route_batches: 0, actual_fact_tasks: 3, missing_resource_tasks: 0, unready_batches: 0, held_tasks: 2, hold_window_tasks: 1 },
         included_batches: [{ batch_ref: chassisRef, batch_id: 'B-CHASSIS' }],
@@ -1412,13 +1519,6 @@ async function contract(h, assert) {
     jumpBtn.props.onClick();
     reasonsHook.unmount();
     h.equal(navCalls.at(-1), { view: 'field', ctx: { operation_ref: opRef, return_to: { view: 'run', context: { ...input, batch_refs: [] } } } });
-    // Budget recheck must pass pure manual selected_batch_refs ([]), rejecting effective union ([chassisRef]).
-    assert.equal(typeof lastRecheckFn, 'function');
-    const controller = new AbortController();
-    assert.equal(await lastRecheckFn({ ...input, batch_refs: [chassisRef], time_budget_seconds: 120 }, controller.signal, 'budget-owner'), null,
-      'Recheck rejects effective union masquerading as manual batch_refs');
-    const rechecked = await lastRecheckFn({ ...input, batch_refs: [], time_budget_seconds: 120 }, controller.signal, 'budget-owner');
-    assert(rechecked && rechecked.commit(), 'Recheck accepts frozen pure manual selected_batch_refs ([])');
     pfState.unmount();
 
     // 3) 深链带入已在用底盘批次：从手选草稿扣除该底盘批，同时照常自动触发有效预检。
@@ -1448,17 +1548,18 @@ async function contract(h, assert) {
       const scopeText = text(scopeEl.type(scopeEl.props));
       assert(scopeText.includes('在用计划自动带入 1 批 · 新增手选 1 批'), 'Confirmation Scope displays active chassis and manual counts');
       assert(text(confTree).includes('本次排产批次'));
-      await conf.props.onBudgetChange(30);
+      await conf.props.onTierChange('deep');
       await tripletFlow.settle();
       const budgetPreflight = requests.filter(r => r.path.endsWith('/preflight')).at(-1);
-      h.equal(budgetPreflight.body.batch_refs, [other], 'recheckBudget sends frozen selected_batch_refs ([other]), never effective union ([chassisRef, other])');
-      assert.equal(budgetPreflight.body.time_budget_seconds, 30);
+      h.equal(budgetPreflight.body.batch_refs, [other], 'recheckTier sends frozen selected_batch_refs ([other]), never effective union ([chassisRef, other])');
+      assert.equal(budgetPreflight.body.search_depth_tier, 'deep');
       tripletFlow.stop();
     }
 
     // 5) 撤出批次后 SPA 历史/侧栏恢复（resumed=true）不复活已撤出批次且保留 return_to；显式 return_to.context（resumed=false）保留当次草稿。
     {
       const withdrawnRef = h.reference(92), keptRef = h.reference(93);
+      batchIds.set(withdrawnRef, 'B-WITHDRAWN').set(keptRef, 'B-KEPT');
       const returnEnv = { view: 'batches', context: { entity_ref: keptRef } };
       const staleHistoryDraft = { ...input, batch_refs: [withdrawnRef, keptRef], return_to: returnEnv };
       const prunedServerInput = { ...input, batch_refs: [keptRef] };
@@ -1486,6 +1587,7 @@ async function contract(h, assert) {
     // 6) 底盘换代（另一标签页将手选批 manualB2/manualB3 纳入正式计划）：确认窗内首次改预算同步剥离父页手选并更新三数摘要，连续第二次、第三次改预算均畅通无阻。
     {
       const manualB2 = h.reference(94), manualB3 = h.reference(95);
+      batchIds.set(manualB2, 'B-MANUAL-2').set(manualB3, 'B-MANUAL-3');
       const startManual = { ...input, batch_refs: [manualB2, manualB3] };
       let liveChassis = [chassisRef];
       const flowHost = hooks(), childHost = hooks(), stableCtx = {}, checks = new Map();
@@ -1510,7 +1612,7 @@ async function contract(h, assert) {
         if (request.path.endsWith('/preflight')) {
           const chassisSet = new Set(liveChassis);
           const remainingManual = request.body.batch_refs.filter(r => !chassisSet.has(r));
-          const res = budgetChecked({ ...request.body, batch_refs: remainingManual }, request.body.time_budget_seconds, liveChassis);
+          const res = budgetChecked({ ...request.body, batch_refs: remainingManual }, request.body.search_depth_tier, liveChassis);
           checks.set(res.data.input_ref, res);
           return res;
         }
@@ -1520,27 +1622,27 @@ async function contract(h, assert) {
       requests.length = 0;
       syncFlow(); await turns(); syncFlow();
       await startRunButton(latestPanelTree).props.onClick(); await turns(); syncFlow();
-      // 另一标签页采纳 manualB2 进底盘 -> 第 1 次改预算到 30s
+      // 另一标签页采纳 manualB2 进底盘 -> 第 1 次改搜索深度到深入
       liveChassis = [chassisRef, manualB2];
       let confNode = nodes(latestPanelTree).find(n => n.type === RunJobControls.Confirmation);
-      assert.equal(await confNode.props.onBudgetChange(30), true, '1st budget change succeeds during chassis changeover');
+      assert.equal(await confNode.props.onTierChange('deep'), true, '1st budget change succeeds during chassis changeover');
       await turns();
       let parentTree = syncFlow();
       assert(text(parentTree).includes('在用计划自动带入 2 批 · 新增手选 1 批 · 本次排产共 3 批'), 'Triplet summary updates to new chassis and remaining manual count');
-      // 另一标签页再采纳 manualB3 进底盘 -> 第 2 次改预算到 60s
+      // 另一标签页再采纳 manualB3 进底盘 -> 第 2 次改搜索深度到快速
       liveChassis = [chassisRef, manualB2, manualB3];
       confNode = nodes(latestPanelTree).find(n => n.type === RunJobControls.Confirmation);
-      assert.equal(await confNode.props.onBudgetChange(60), true, '2nd consecutive budget change succeeds after parent manual refs synced');
+      assert.equal(await confNode.props.onTierChange('fast'), true, '2nd consecutive budget change succeeds after parent manual refs synced');
       await turns();
       parentTree = syncFlow();
       assert(text(parentTree).includes('在用计划自动带入 3 批 · 新增手选 0 批 · 本次排产共 3 批'), 'Triplet summary updates to 3 chassis and 0 manual');
-      // 第 3 次改预算到 120s
+      // 第 3 次改搜索深度回到常规
       confNode = nodes(latestPanelTree).find(n => n.type === RunJobControls.Confirmation);
-      assert.equal(await confNode.props.onBudgetChange(120), true, '3rd consecutive budget change succeeds with empty manual refs');
+      assert.equal(await confNode.props.onTierChange('standard'), true, '3rd consecutive budget change succeeds with empty manual refs');
       await turns(); syncFlow();
       const thirdPreflight = requests.filter(r => r.path.endsWith('/preflight')).at(-1);
       h.equal(thirdPreflight.body.batch_refs, [], '3rd budget change sends pure empty manual batch_refs');
-      assert.equal(thirdPreflight.body.time_budget_seconds, 120);
+      assert.equal(thirdPreflight.body.search_depth_tier, 'standard');
       childHost.unmount(); flowHost.unmount();
     }
 
@@ -1573,7 +1675,7 @@ async function contract(h, assert) {
         if (request.path.endsWith('/preferences')) return preferences({ ...input, batch_refs: [other] }, writeToken, [chassisRef]);
         const res = b5Response(request.body);
         res.data.counts.unready_batches = 1;
-        res.data.unready_batches = [{ batch_ref: other, batch_id: 'B-OTHER' }];
+        res.data.unready_batches = [{ batch_ref: other, batch_id: batchIdOf(other) }];
         return res;
       };
       a3Host.render(PreflightWorkspace, a3Props); a3Host.flush(); await turns();
@@ -1590,7 +1692,7 @@ async function contract(h, assert) {
       // 去批次页查看未齐套批次：共用同一 runReturnTo
       const a3UnreadyBtn = nodes(a3Tree).find(node => node.type === PreflightControls.Button && text(node) === '查看批次');
       a3UnreadyBtn.props.onClick();
-      h.equal(a3NavCalls.at(-1), { view: 'batches', ctx: { entity_ref: other, batchIds: ['B-OTHER'], return_to: { view: 'run', context: expectedRunContext } } },
+      h.equal(a3NavCalls.at(-1), { view: 'batches', ctx: { entity_ref: other, batchIds: ['B2'], return_to: { view: 'run', context: expectedRunContext } } },
         'A3: navigate to batches shares identical runReturnTo preserving upstream return_to');
       // 模拟回到排产页时仅带 return_to（例如草稿非法时降级跳出再返回）：resolveContext 同样回落服务端已存偏好并保住 return_to
       a3Host.unmount();
@@ -1612,6 +1714,7 @@ async function contract(h, assert) {
       const WorkbenchGuards = getMod('WorkbenchGuards.js');
       const origConfirmLeave = WorkbenchGuards.confirmLeave;
       const withdrawnChassisRef = h.reference(96), extraManualRef = h.reference(97);
+      batchIds.set(withdrawnChassisRef, 'B-CHASSIS-OLD').set(extraManualRef, 'B-EXTRA');
       const staleInPlanRow = {
         ...completedRow, ref: withdrawnChassisRef, business_code: 'B-CHASSIS-OLD', status: 'processing',
         plan_membership: { state: 'in_plan' },
@@ -1626,7 +1729,7 @@ async function contract(h, assert) {
           return request.method === 'GET' ? preferences({ ...input, batch_refs: [] }, writeToken, serverChassis) : receipt(request.body.input);
         }
         if (request.path.endsWith('/preflight')) {
-          return budgetChecked(request.body, 17, serverChassis);
+          return budgetChecked(request.body, 'standard', serverChassis);
         }
         if (request.path === batchPath + 'query') {
           return envelope({ entities: [staleInPlanRow, extraRow], page: { number: 1, size: request.body.size, total: 2, pages: 1 } });
@@ -1711,6 +1814,13 @@ async function contract(h, assert) {
         const refs = rules().props.materialPanel.props.refs;
         assert(refs.includes(childRef) && !refs.includes(batch) && refs.includes(other), '确收后所选里的母批换成子批');
         assert.equal(unlocks - before, 1, '确收后的重渲染与结算不再解锁');
+        h.equal([remembered.material_strategy, remembered.ready_check], [input.material_strategy, input.ready_check], '拆批只改选批次，保留用户选定的齐套规则与齐套检查');
+        // 拆批命令在途：日期、规则与检查都锁住，不能卸下在途的拆批面板。
+        rules().props.materialPanel.props.onActivityChange(true);
+        splitTree = splitHost.render(PreflightWorkspace, splitProps);
+        const locked = [...nodes(splitTree).filter(node => node.type === 'input' && node.props.type === 'date'), rules(),
+          nodes(splitTree).find(node => node.type === PreflightControls.Button && ['重新检查', '开始排产检查'].includes(text(node)))];
+        assert(locked.length === 4 && locked.every(node => node !== undefined && node.props.disabled === true), '拆批在途锁住日期、规则与检查');
       } finally {
         WorkbenchPageContext.usePageLocate = realLocate;
         splitHost.unmount();
@@ -1719,34 +1829,35 @@ async function contract(h, assert) {
 
     // 10) 分片 B2：预检归责与现场可处置目标分离、全局说明不拼伪主语/诊断码、停机文案纠偏与关闭齐套警告横幅、选批表严格 7 轨。
     {
-      const b1Ref = h.reference(101), b2Ref = h.reference(102), b3Ref = h.reference(103), b4Ref = h.reference(104);
+      // 本组的 B1、B2 就是批次主数据里的那两批（batch、other），B3 只在本组出现。
+      const b3Ref = h.reference(103);
       const opB1Ref = h.reference(105), opB2Ref = h.reference(106), opB3Ref = h.reference(107);
       const openCalls = [];
       const b2Data = {
-        included_batches: [{ batch_ref: b1Ref, batch_id: 'B1' }, { batch_ref: b2Ref, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
+        included_batches: [{ batch_ref: batch, batch_id: 'B1' }, { batch_ref: other, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
         excluded_batches: [],
         tasks: [
-          { operation_code: 'B1#10', operation_ref: opB1Ref, batch_ref: b1Ref, batch_id: 'B1', sequence: 10, label: '车削', piece_id: null },
-          { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: b2Ref, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
+          { operation_code: 'B1#10', operation_ref: opB1Ref, batch_ref: batch, batch_id: 'B1', sequence: 10, label: '车削', piece_id: null },
+          { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: other, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
           { operation_code: 'B3#10', operation_ref: opB3Ref, batch_ref: b3Ref, batch_id: 'B3', sequence: 10, label: '钻孔', piece_id: null },
         ],
         run_blocked_reasons: [
           { code: 'schedule_not_computed', message: '尚未生成排产结果。', summary_title: '尚未生成排产结果。', subject_kind: 'global' },
           {
             code: 'locked_execution_resource_overlap',
-            operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: b2Ref, batch_id: 'B2',
+            operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: other, batch_id: 'B2',
             message: '批次钉死保留原安排，但设备 M1 在 08:00 至 16:00 已有在制续占占用。',
             summary_title: '保留安排或在制续占与实际生产占用重叠',
             subject_kind: 'operation',
-            disposition_target: { operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: b1Ref, batch_id: 'B1' },
+            disposition_target: { operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: batch, batch_id: 'B1' },
           },
           {
             code: 'locked_downtime_conflict',
-            operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: b1Ref, batch_id: 'B1',
+            operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: batch, batch_id: 'B1',
             message: '这道工序正在连续占机，但设备 M1 有停机。',
             summary_title: '保留安排或在制续占与设备停机冲突',
             subject_kind: 'operation',
-            disposition_target: { operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: b1Ref, batch_id: 'B1' },
+            disposition_target: { operation_ref: opB1Ref, operation_code: 'B1#10', batch_ref: batch, batch_id: 'B1' },
           },
         ],
         warnings: [
@@ -1835,18 +1946,13 @@ async function contract(h, assert) {
       {
         const ticketHost = hooks();
         let ticketSeq = 0;
-        const ticketInput = { ...input, batch_refs: [b1Ref] };
+        // 两批里 B2 那道工序本次跳过：应答带一条按批次的「结果不能采用」提醒进原因明细；每次检查换一张新检查票。
         route = request => {
           if (request.path.endsWith('/preferences')) {
-            return request.method === 'GET' ? preferences(ticketInput, writeToken, []) : receipt(request.body.input);
+            return request.method === 'GET' ? preferences(input) : receipt(request.body.input);
           }
-          const resp = checked(request.body);
+          const resp = checked(request.body, undefined, [], [other]);
           resp.data.input_ref = 'ticket-' + (++ticketSeq);
-          resp.data.run_blocked_reasons = b2Data.run_blocked_reasons;
-          resp.data.warnings = b2Data.warnings;
-          resp.data.tasks = b2Data.tasks;
-          resp.data.included_batches = b2Data.included_batches;
-          resp.data.excluded_batches = b2Data.excluded_batches;
           return resp;
         };
         ticketHost.render(PreflightWorkspace, { initialContext: {}, renderRunPanel: noRunPanel }); ticketHost.flush(); await turns();
@@ -1886,14 +1992,14 @@ async function contract(h, assert) {
       const historyHost = hooks();
       const historyProps = {
         data: {
-          included_batches: [{ batch_ref: b2Ref, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
+          included_batches: [{ batch_ref: other, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
           excluded_batches: [],
           tasks: [
-            { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: b2Ref, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
+            { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: other, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
             { operation_code: 'B3#10', operation_ref: opB3Ref, batch_ref: b3Ref, batch_id: 'B3', sequence: 10, label: '钻孔', piece_id: null },
           ],
           run_blocked_reasons: [
-            { code: 'locked_execution_resource_overlap', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: b2Ref, batch_id: 'B2', message: '已有实际生产占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
+            { code: 'locked_execution_resource_overlap', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: other, batch_id: 'B2', message: '已有实际生产占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
             { code: 'locked_downtime_conflict', operation_ref: opB3Ref, operation_code: 'B3#10', batch_ref: b3Ref, batch_id: 'B3', message: '保留安排撞停机。', summary_title: '保留安排或在制续占与设备停机冲突', subject_kind: 'operation' },
           ],
           warnings: [],
@@ -1911,19 +2017,19 @@ async function contract(h, assert) {
       // 两个不同原因码各自渲染清晰分类标题，彻底消除相同泛称废话；PreflightControls 与 RunJobControls 同一口径。
       const multiHost = hooks();
       const multiRows = [
-        { code: 'locked_execution_resource_overlap', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: b2Ref, batch_id: 'B2', message: '设备 M1 在 08:00 至 16:00 已有占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
+        { code: 'locked_execution_resource_overlap', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: other, batch_id: 'B2', message: '设备 M1 在 08:00 至 16:00 已有占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
         { code: 'locked_execution_resource_overlap', operation_ref: opB3Ref, operation_code: 'B3#10', batch_ref: b3Ref, batch_id: 'B3', message: '设备 M2 在 09:00 至 17:00 已有占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
         { code: 'locked_execution_resource_overlap', operation_ref: opB3Ref, operation_code: 'B3#10', batch_ref: b3Ref, batch_id: 'B3', message: '人员 O2 在 09:00 至 17:00 已有占用。', summary_title: '保留安排或在制续占与实际生产占用重叠', subject_kind: 'operation' },
-        { code: 'locked_downtime_conflict', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: b2Ref, batch_id: 'B2', message: '设备 M1 10:00-12:00 停机。', summary_title: '保留安排或在制续占与设备停机冲突', subject_kind: 'operation' },
+        { code: 'locked_downtime_conflict', operation_ref: opB2Ref, operation_code: 'B2#10', batch_ref: other, batch_id: 'B2', message: '设备 M1 10:00-12:00 停机。', summary_title: '保留安排或在制续占与设备停机冲突', subject_kind: 'operation' },
         { code: 'locked_downtime_conflict', operation_ref: opB3Ref, operation_code: 'B3#10', batch_ref: b3Ref, batch_id: 'B3', message: '设备 M2 13:00-15:00 停机。', summary_title: '保留安排或在制续占与设备停机冲突', subject_kind: 'operation' },
-        { code: 'route_not_generated', batch_ref: b1Ref, batch_id: 'B1', message: '这批还没有生成工艺。', summary_title: '尚未生成工艺', subject_kind: 'batch' },
+        { code: 'route_not_generated', batch_ref: batch, batch_id: 'B1', message: '这批还没有生成工艺。', summary_title: '尚未生成工艺', subject_kind: 'batch' },
       ];
       const multiProps = {
         data: {
-          included_batches: [{ batch_ref: b2Ref, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
-          excluded_batches: [{ batch_ref: b1Ref, batch_id: 'B1' }],
+          included_batches: [{ batch_ref: other, batch_id: 'B2' }, { batch_ref: b3Ref, batch_id: 'B3' }],
+          excluded_batches: [{ batch_ref: batch, batch_id: 'B1' }],
           tasks: [
-            { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: b2Ref, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
+            { operation_code: 'B2#10', operation_ref: opB2Ref, batch_ref: other, batch_id: 'B2', sequence: 10, label: '铣削', piece_id: null },
             { operation_code: 'B3#10', operation_ref: opB3Ref, batch_ref: b3Ref, batch_id: 'B3', sequence: 10, label: '钻孔', piece_id: null },
           ],
           run_blocked_reasons: multiRows,
@@ -1961,7 +2067,7 @@ async function contract(h, assert) {
       // P4/A7：确认弹窗与排产检查共用 PreflightControls.Reasons，不硬截断 20 组且可按需展开完整原始明细。
       const manyWarnings = multiRows.concat(Array.from({ length: 20 }, (_, idx) => ({
         code: 'extra_warning_' + idx,
-        batch_ref: b1Ref,
+        batch_ref: batch,
         batch_id: 'B1',
         message: '扩展提醒明细 #' + idx,
         summary_title: '扩展提醒分组 #' + idx,
@@ -1974,9 +2080,8 @@ async function contract(h, assert) {
         effective: runnable.data.effective_config,
         batches: runnable.data.included_batches.concat(runnable.data.excluded_batches),
         operationCount: runnable.data.counts.selected_tasks,
-        timeBudget: 17,
-        onBudgetChange: async () => true,
-        onEditingBudget() {},
+        onTierChange: async () => true,
+        onCancelRecheck() {},
         guardOwner: 'confirm-p4-guard',
         busy: false,
         submitting: false,
@@ -2044,17 +2149,18 @@ async function contract(h, assert) {
 
       // Bug 4：PreflightBatchPicker 无论是否有 自动带入 / 已钉死 徽章，.pf-picker-row 恒定严格 7 个直接子元素。
       const pickerHost = hooks();
+      const plainRef = h.reference(111), autoRef = h.reference(112), pinnedRef = h.reference(113), bothRef = h.reference(114);
       const fourRows = [
-        { ...completedRow, ref: b1Ref, business_code: 'B-PLAIN', status: 'pending', pinned: false },
-        { ...completedRow, ref: b2Ref, business_code: 'B-CHASSIS', status: 'processing', pinned: false },
-        { ...completedRow, ref: b3Ref, business_code: 'B-PINNED', status: 'pending', pinned: true },
-        { ...completedRow, ref: b4Ref, business_code: 'B-BOTH', status: 'processing', pinned: true },
+        { ...completedRow, ref: plainRef, business_code: 'B-PLAIN', status: 'pending', pinned: false },
+        { ...completedRow, ref: autoRef, business_code: 'B-AUTO', status: 'processing', pinned: false },
+        { ...completedRow, ref: pinnedRef, business_code: 'B-PINNED', status: 'pending', pinned: true },
+        { ...completedRow, ref: bothRef, business_code: 'B-BOTH', status: 'processing', pinned: true },
       ];
       route = request => {
         if (request.path === batchPath + 'query') return envelope({ entities: fourRows, page: { number: 1, size: request.body.size, total: 4, pages: 1 } });
         throw new Error('unexpected route ' + request.path);
       };
-      const pickerProps = { selected: [], onChange() {}, disabled: false, startDate: input.start_date, knownCodes: new Map(), onRememberCodes() {}, chassisRefs: [b2Ref, b4Ref] };
+      const pickerProps = { selected: [], onChange() {}, disabled: false, startDate: input.start_date, knownCodes: new Map(), onRememberCodes() {}, chassisRefs: [autoRef, bothRef] };
       pickerHost.render(PreflightBatchPicker, pickerProps); pickerHost.flush(); await turns();
       const pickerTree = pickerHost.render(PreflightBatchPicker, pickerProps);
       const pickerFrame = nodes(pickerTree).find(n => n.props && typeof n.props.className === 'string' && n.props.className.split(/\s+/).includes('pf-picker-list'));
@@ -2094,6 +2200,220 @@ async function contract(h, assert) {
     }
   }
 
+  // 偏好重排链：运行配置默认快速档。从一次深入档运行「改期重排」进来（草稿是那次的归档输入加返回链，含在用计划批次与
+  // 不重排时段 null），改结束日期再检查：排产偏好只记范围与规则（不带当次档位、扣掉在用计划批次、null 原样保留），这次检查
+  // 仍按深入；偏好未变走快路；保存超时后同键重放仍按冻结时的深入，重放期间页面的新草稿不串进来；全新打开与侧栏回来按偏好和
+  // 默认快速档；明确的返回链带回草稿档位。
+  {
+    const own = (value, key) => Object.prototype.hasOwnProperty.call(value, key);
+    const sameInput = (left, right, message) => assert.equal(JSON.stringify(sortedKeys(left)), JSON.stringify(sortedKeys(right)), message);
+    const back = { view: 'analysis', context: { source: 'run_history', history_topic: 'decision_history', decision_history_context: { query: {} } } };
+    const chassis = [batch], replanInput = { ...input, search_depth_tier: 'deep' };
+    const strip = value => ({ ...value, batch_refs: value.batch_refs.filter(ref => !chassis.includes(ref)) });
+    let stored = { ...input, end_date: '2026-10-15', batch_refs: [other] }, savePref = null;
+    const keep = request => { stored = strip(request.body.input); return receipt(stored); };
+    const posted = [];
+    route = request => {
+      if (!request.path.endsWith('/preferences'))
+        return checked(request.body, request.body.search_depth_tier === undefined ? 'fast' : request.body.search_depth_tier, chassis);
+      if (request.method === 'GET') return preferences(stored, writeToken, chassis);
+      posted.push(request.body);
+      return savePref(request);
+    };
+    savePref = keep;
+    const preflights = () => requests.filter(row => row.path.endsWith('/preflight')).map(row => row.body);
+    const paths = () => requests.map(row => [row.method, row.path.split('/').at(-1)]);
+    const open = async props => {
+      const frame = hooks(); frame.render(PreflightWorkspace, props); frame.flush(); await turns(); frame.render(PreflightWorkspace, props);
+      return { frame, tree: () => frame.render(PreflightWorkspace, props) };
+    };
+    const checkButton = tree => nodes(tree).find(node => node.type === PreflightControls.Button && ['重新检查', '开始排产检查'].includes(text(node)));
+    const endInput = tree => nodes(tree).find(node => node.type === 'input' && node.props['aria-label'] === '计划结束日期');
+    const replanNav = [], replanProps = { initialContext: { ...replanInput, return_to: back }, renderRunPanel: noRunPanel, onNavigate: (...args) => replanNav.push(args) };
+
+    requests.length = 0;
+    const page = await open(replanProps);
+    assert.equal(preflights().length, 1);
+    sameInput(preflights()[0], { ...replanInput, batch_refs: [other] }, '改期重排打开即按那次的深入档检查，草稿扣掉在用计划批次');
+
+    endInput(page.tree()).props.onChange({ target: { value: '2026-10-20' } });
+    requests.length = 0;
+    await checkButton(page.tree()).props.onClick();
+    h.equal(paths(), [['GET', 'preferences'], ['POST', 'preferences'], ['POST', 'preflight']]);
+    const savedPreference = posted.at(-1).input, firstSaveKey = posted.at(-1).request_key;
+    assert(!own(savedPreference, 'search_depth_tier'), '偏好保存载荷不带当次搜索深度');
+    assert(own(savedPreference, 'hold_window') && savedPreference.hold_window === null, '不重排时段 null 原样记住');
+    sameInput(savedPreference, { ...input, batch_refs: [other], end_date: '2026-10-20' }, '偏好只记范围与规则，在用计划批次已扣掉');
+    sameInput(preflights().at(-1), { ...stored, search_depth_tier: 'deep' }, '服务端确认的偏好接上草稿档位，这次检查仍按深入');
+    const replanRemembered = remembered;
+    assert.equal(replanRemembered.search_depth_tier, 'deep'); assert.strictEqual(replanRemembered.return_to, back);
+
+    requests.length = 0; posted.length = 0;
+    await checkButton(page.tree()).props.onClick();
+    h.equal(paths(), [['GET', 'preferences'], ['POST', 'preflight']], '偏好未变不写');
+    assert.equal(preflights().at(-1).search_depth_tier, 'deep', '未变快路同样接上草稿档位');
+
+    // 保存结果未知：同键重放按冻结的偏好与档位，重放期间页面输入仍锁着。
+    endInput(page.tree()).props.onChange({ target: { value: '2026-10-21' } });
+    savePref = () => failed('保存结果没有确认。');
+    requests.length = 0;
+    await checkButton(page.tree()).props.onClick();
+    h.equal(paths(), [['GET', 'preferences'], ['POST', 'preferences']], '保存结果未知时不检查');
+    const timedOut = posted.at(-1);
+    assert.notEqual(timedOut.request_key, firstSaveKey, '第二次独立保存换新的意图键');
+    let release;
+    savePref = request => new Promise(resolve => { release = () => resolve(keep(request)); });
+    requests.length = 0;
+    const replaying = nodes(page.tree()).find(node => node.type === PreflightControls.Button && text(node) === '重试核对上次结果').props.onClick();
+    await turns();
+    h.equal(posted.at(-1), timedOut, '未决重放严格复用原请求键、原写入令牌与原载荷');
+    assert.equal(endInput(page.tree()).props.disabled, true, '重放期间页面草稿不能改');
+    release(); await replaying; await turns();
+    h.equal(paths(), [['POST', 'preferences'], ['POST', 'preflight']]);
+    sameInput(preflights().at(-1), { ...input, batch_refs: [other], end_date: '2026-10-21', search_depth_tier: 'deep' }, '重放后检查仍按冻结时的原档位（深入）');
+
+    // 明确的返回链带回这次草稿与它的档位。
+    nodes(page.tree()).find(node => node.type === PreflightControls.Reasons).props.onOpenField({ operation_ref: h.reference(77) });
+    const returnContext = replanNav.at(-1)[1].return_to.context;
+    assert.equal(returnContext.search_depth_tier, 'deep'); assert.strictEqual(returnContext.return_to, back);
+    page.frame.unmount();
+    requests.length = 0;
+    const returned = await open({ initialContext: returnContext, renderRunPanel: noRunPanel });
+    assert.equal(preflights().at(-1).search_depth_tier, 'deep', '明确返回链保留草稿档位');
+    returned.frame.unmount();
+
+    // 全新打开：读回的偏好不带档位，检查按运行配置的默认档。
+    requests.length = 0;
+    const fresh = await open({ initialContext: {}, renderRunPanel: noRunPanel });
+    h.equal(paths(), [['GET', 'preferences'], ['POST', 'preflight']]);
+    assert(!own(preflights().at(-1), 'search_depth_tier'), '全新打开不带当次档位');
+    sameInput(preflights().at(-1), stored);
+    fresh.frame.unmount();
+
+    // 侧栏记忆按受控导航声明投影（真实 WorkbenchNavigation.sidebarProjection）：留下范围与规则，当次档位与返回链都不进侧栏，侧栏回来不带档位。
+    const sidebarContext = WorkbenchNavigation.sidebarProjection({ navigation_rules: JSON.parse(process.env.WORKBENCH_NAVIGATION_RULES) }, 'run', replanRemembered).kept;
+    sameInput(sidebarContext, { ...input, batch_refs: [other], end_date: '2026-10-20' }, '侧栏记忆保留这次的排产范围与规则');
+    assert(!own(sidebarContext, 'search_depth_tier') && !own(sidebarContext, 'return_to'), '当次档位与返回链不进侧栏记忆');
+    requests.length = 0;
+    const resumed = await open({ initialContext: sidebarContext, resumed: true, renderRunPanel: noRunPanel });
+    assert(!own(preflights().at(-1), 'search_depth_tier'), '侧栏回来按偏好与默认档位');
+    resumed.frame.unmount();
+  }
+
+  // 首读偏好失败：首读落定前（还没读到服务端默认日期范围）范围、规则、快捷周期、检查与范围重置一律不可操作，不发保存也不检查；
+  // 「刷新排产偏好」按同一套初始化流程重读，读回后按原导航范围初始化并照常保存、检查。
+  {
+    const control = (tree, label) => nodes(tree).find(node => node.type === PreflightControls.Button && text(node) === label);
+    const field = (tree, label) => nodes(tree).find(node => node.type === 'input' && node.props['aria-label'] === label);
+    const steps = () => requests.map(row => [row.method, row.path.split('/').at(-1)]);
+    const narrowed = C.initialState({ ...input, batch_refs: [other] }).value;
+    for (const context of [{ scope: { source: 'production', batch_refs: [other] } }, { ...narrowed },
+      { start_date: input.start_date, end_date: input.end_date, entity_ref: 'x' }]) {
+      const label = JSON.stringify(context), invalid = context.entity_ref !== undefined;
+      let preferenceReads = 0;
+      route = request => {
+        if (!request.path.endsWith('/preferences')) return checked(request.body);
+        if (request.method === 'POST') return receipt(request.body.input);
+        return ++preferenceReads === 1 ? failed('排产偏好暂时没读出来。') : preferences(input);
+      };
+      requests.length = 0;
+      const state = hooks(), props = { initialContext: context, renderRunPanel: noRunPanel };
+      state.render(PreflightWorkspace, props); state.flush(); await turns();
+      let tree = state.render(PreflightWorkspace, props);
+      h.equal(steps(), [['GET', 'preferences']]);
+      assert(nodes(tree).some(node => node.type === PreflightControls.ErrorBox && node.props.error), '首读失败显示原因：' + label);
+      const locked = [control(tree, '开始排产检查'), control(tree, '选择批次'), field(tree, '计划开始日期'), field(tree, '计划结束日期'),
+        nodes(tree).find(node => node.type === PreflightControls.Rules), ...nodes(tree).filter(node => node.props && node.props['data-pf-window-preset']),
+        ...(invalid ? [control(tree, '重新选择范围')] : [])];
+      assert.equal(locked.length, 5 + C.QUICK_WINDOW_PRESETS.length + (invalid ? 1 : 0));
+      assert(locked.every(node => node !== undefined && node.props.disabled === true), '首读落定前范围、规则、快捷周期、检查与范围重置都不可操作：' + label);
+      const reread = control(tree, '刷新排产偏好');
+      assert(reread, '首读失败给出「刷新排产偏好」：' + label);
+      reread.props.onClick();
+      state.render(PreflightWorkspace, props); state.flush(); await turns();
+      tree = state.render(PreflightWorkspace, props);
+      assert.equal(control(tree, '刷新排产偏好'), undefined, '首读落定后不再给重读入口：' + label);
+      if (invalid) {
+        h.equal(steps(), [['GET', 'preferences'], ['GET', 'preferences']]);
+        control(tree, '重新选择范围').props.onClick();
+        const rules = nodes(state.render(PreflightWorkspace, props)).find(node => node.type === PreflightControls.Rules);
+        h.equal([rules.props.value.start_date, rules.props.value.end_date], [serverDefaultWindow.start_date, serverDefaultWindow.end_date]);
+      } else {
+        h.equal(steps(), [['GET', 'preferences'], ['GET', 'preferences'], ['POST', 'preflight']]);
+        h.equal(sortedKeys(requests[2].body), sortedKeys(narrowed));
+        const recheck = control(tree, '重新检查');
+        assert(recheck.props.disabled === false && field(tree, '计划结束日期').props.disabled === false, '首读落定后可编辑、可检查：' + label);
+        requests.length = 0; await recheck.props.onClick();
+        h.equal(steps(), [['GET', 'preferences'], ['POST', 'preferences'], ['POST', 'preflight']]);
+        h.equal(sortedKeys(requests[2].body), sortedKeys(narrowed));
+      }
+      state.unmount();
+    }
+  }
+
+  // 确认窗主动改档：改期重排带深入档进来，确认窗改成快速并核对成功（手选批次不变，只有档位变）就随同一次发布写进草稿，
+  // 关窗改结束日期重新检查与经返回链回来都按快速；没指定档位的草稿点「重新核对」只按这份检查的档位重做，不把默认档写进草稿。
+  {
+    const back = { view: 'analysis', context: { source: 'run_history', history_topic: 'decision_history', decision_history_context: { query: {} } } };
+    const preflightBodies = () => requests.filter(row => row.path.endsWith('/preflight')).map(row => row.body);
+    const field = (tree, label) => nodes(tree).find(node => node.type === 'input' && node.props['aria-label'] === label);
+    async function editAndCheck(flow, endDate) {
+      field(flow.parent(), '计划结束日期').props.onChange({ target: { value: endDate } }); await flow.settle();
+      const flowRoute = route;
+      route = request => request.method === 'POST' && request.path.endsWith('/preferences') ? receipt(request.body.input) : flowRoute(request);
+      requests.length = 0;
+      await nodes(flow.parent()).find(node => node.type === PreflightControls.Button && text(node) === '开始排产检查').props.onClick(); await flow.settle();
+      route = flowRoute;
+      const saved = requests.find(row => row.method === 'POST' && row.path.endsWith('/preferences'));
+      assert(saved && !('search_depth_tier' in saved.body.input), '长期偏好保存不带当次档位');
+      return preflightBodies().at(-1);
+    }
+    function returnContextOf(flow) {
+      nodes(flow.parent()).find(node => node.type === PreflightControls.Reasons).props.onOpenField({ operation_ref: h.reference(78) });
+      return flow.navigations.at(-1)[1].return_to.context;
+    }
+
+    const replan = await confirmationFlow({ context: { ...input, search_depth_tier: 'deep', return_to: back } });
+    assert.equal(replan.confirmation().props.preflight.run_options.search_depth_tier, 'deep', '改期重排按那次的深入档检查');
+    const draftRefs = remembered.batch_refs;
+    assert.equal(await replan.confirmation().props.onTierChange('fast'), true); await replan.settle();
+    assert.equal(replan.confirmation().props.preview.run_options.search_depth_tier, 'fast');
+    h.equal(preflightBodies().at(-1).batch_refs, draftRefs, '改档重检的手选批次就是草稿的手选批次');
+    h.equal(remembered.batch_refs, draftRefs, '手选批次没变');
+    assert.equal(remembered.search_depth_tier, 'fast', '主动改档随核对结果写进草稿');
+    assert.strictEqual(remembered.return_to, back);
+    await replan.confirmation().props.onClose(); await replan.settle();
+    assert(!replan.confirmation());
+    const replanCheck = await editAndCheck(replan, '2026-10-20');
+    h.equal([replanCheck.end_date, replanCheck.search_depth_tier], ['2026-10-20', 'fast'], '关窗改结束日期重新检查按主动改的快速档');
+    const replanReturn = returnContextOf(replan);
+    assert.equal(replanReturn.search_depth_tier, 'fast'); assert.strictEqual(replanReturn.return_to, back);
+    replan.stop();
+    const returned = await confirmationFlow({ context: replanReturn, openConfirmation: false });
+    assert.equal(preflightBodies().at(-1).search_depth_tier, 'fast', '经返回链回来仍按快速档检查');
+    returned.stop();
+
+    const plain = await confirmationFlow({});
+    assert(!('search_depth_tier' in remembered), '全新进入的草稿不带档位');
+    const plainRoute = route;
+    route = request => request.path.endsWith('/runs/preview') ? new Answer({ ok: false, committed: false, error: { code: 'snapshot_stale',
+      message: '排产检查之后数据有变化，请重新核对。', fields: [], retryable: false, request_ref: '1'.repeat(32) } }, 409) : plainRoute(request);
+    assert.equal(await plain.confirmation().props.onTierChange('deep'), false); await plain.settle();
+    route = plainRoute;
+    const withdrawn = plain.confirmation();
+    assert(withdrawn && withdrawn.props.preview === null, '核对被明确拒绝撤下旧预览，确认窗留着');
+    const modal = hooks(), modalTree = modal.render(RunJobControls.Confirmation, withdrawn.props); modal.flush();
+    const retry = nodes(modalTree.props.footer).find(node => node.type === RunJobControls.Button && text(node) === '重新核对');
+    assert(retry, '撤下预览后给出「重新核对」');
+    await retry.props.onClick(); await plain.settle(); modal.unmount();
+    assert.equal(plain.confirmation().props.preview.run_options.search_depth_tier, 'standard', '「重新核对」按这份检查的档位重做');
+    assert(!('search_depth_tier' in remembered), '「重新核对」不把默认档写进草稿');
+    await plain.confirmation().props.onClose(); await plain.settle();
+    assert(!('search_depth_tier' in await editAndCheck(plain, '2026-10-20')), '之后改日期重新检查仍按默认档');
+    assert(!('search_depth_tier' in returnContextOf(plain)), '返回链也不带档位');
+    plain.stop();
+  }
+
   // 排产记录页轮询读取是只读查询：失败原样交给显示层，显示后端或传输层的说明。
   {
     w.setTimeout = () => 0; w.clearTimeout = () => {}; w.document.hidden = false;
@@ -2113,6 +2433,140 @@ async function contract(h, assert) {
       reader.unmount();
     }
     w.fetch = routedFetch;
+  }
+
+  // ReadRun 虚拟时钟：挂真实 RunWorkspace/ReadRun，受控虚拟时钟与可控异步 GET 替身逐条核对真实 GET 的发起时刻。
+  {
+    const before = { Date: w.Date, setTimeout: w.setTimeout, clearTimeout: w.clearTimeout,
+      addEventListener: w.document.addEventListener, removeEventListener: w.document.removeEventListener };
+    let now = 0, timerSeq = 0;
+    const timers = new Map(), listeners = new Set();
+    w.Date = class VirtualDate extends before.Date { static now() { return now; } };
+    w.setTimeout = (fn, ms) => { timers.set(++timerSeq, { at: now + Math.max(0, ms || 0), fn }); return timerSeq; };
+    w.clearTimeout = id => { timers.delete(id); };
+    w.document.addEventListener = (type, fn) => { if (type === 'visibilitychange') listeners.add(fn); };
+    w.document.removeEventListener = (type, fn) => { if (type === 'visibilitychange') listeners.delete(fn); };
+    const setHidden = hidden => { w.document.hidden = hidden; for (const fn of Array.from(listeners)) fn(); };
+    async function advanceTo(target) {
+      for (;;) {
+        let due = null;
+        for (const entry of timers) if (entry[1].at <= target && (due === null || entry[1].at < due[1].at)) due = entry;
+        if (due === null) break;
+        timers.delete(due[0]); now = due[1].at; due[1].fn(); await turns();
+      }
+      now = target; await turns();
+    }
+    const pollRef = h.reference(71), runPath = '/api/workbench/v1/scheduling/runs/' + pollRef;
+    const runs = {
+      queued: () => ({ ...admitted, run_ref: pollRef, job_ref: pollRef }),
+      running: () => ({ ...admitted, run_ref: pollRef, job_ref: pollRef, state: 'running', started_at: '2026-10-11T08:00:01' }),
+      progress: () => ({ ...admitted, run_ref: pollRef, job_ref: pollRef, state: 'running', started_at: '2026-10-11T08:00:01',
+        progress: { completed_decodes: 42, total_budget_decodes: 420, stage: 'profiles' } }),
+      interrupted: () => ({ ...admitted, run_ref: pollRef, job_ref: pollRef, state: 'interrupted', started_at: '2026-10-11T08:00:01',
+        finished_at: '2026-10-11T08:00:09', error: { code: 'run_interrupted', message: '本次排产已中断，未生成候选方案。请重新排产。' } }),
+    };
+    // 每次 GET 按脚本作答：hold 一直挂着等取消，fail 是 500 读取失败，其余是对应状态的运行；latency 是作答前的虚拟耗时。
+    let script = [], latency = 0, inFlight = 0;
+    const getsAt = [], counts = { overlapping: 0, other: 0 };
+    w.fetch = async (url, options) => {
+      if ((options.method || 'GET') !== 'GET' || new URL(url, w.location.href).pathname !== runPath) { counts.other++; throw new TypeError('unexpected request'); }
+      if (inFlight) counts.overlapping++;
+      inFlight++; getsAt.push(now);
+      const kind = script.shift();
+      try {
+        return await new Promise((resolve, reject) => {
+          options.signal.addEventListener('abort', () => reject(abortError()), { once: true });
+          const settle = () => resolve(kind === 'fail' ? failed('排产记录暂时没读出来。').response : response(envelope(runs[kind](), null)));
+          if (kind !== 'hold') { if (latency) w.setTimeout(settle, latency); else settle(); }
+        });
+      } finally { inFlight--; }
+    };
+    async function mountReader(steps, delay = 0) {
+      now = 0; timers.clear(); listeners.clear(); getsAt.length = 0; script = steps.slice(); latency = delay; w.document.hidden = false;
+      const frame = hooks(), element = RunWorkspace({ variant: 'candidate', initialContext: { run_ref: pollRef }, onNavigate() {} });
+      const record = () => nodes(frame.render(element.type, element.props)).find(node => node.type === RunJobControls.Record);
+      record(); frame.flush(); await turns();
+      return { record, refresh: async () => { record().props.actions.props.onClick(); record(); frame.flush(); await turns(); }, unmount: () => frame.unmount() };
+    }
+    const gaps = () => getsAt.slice(1).map((at, index) => at - getsAt[index]);
+
+    // 1) 连续慢成功（排队、运行中还没有进度，状态只向前走）：2→4→8→16→30→30 秒。
+    let reader = await mountReader(['queued', 'queued', 'running', 'running', 'running', 'running', 'running']);
+    await advanceTo(90000);
+    h.equal(gaps(), [2000, 4000, 8000, 16000, 30000, 30000], '连续慢成功按 2→4→8→16→30 秒退避');
+    reader.unmount();
+
+    // 1b) 读到终态（中断）立即停止：这次读取收尾时不再排下一次，之后也不再自动读取。
+    reader = await mountReader(['queued', 'running', 'interrupted', 'running']);
+    await advanceTo(5999);
+    h.equal(getsAt, [0, 2000]);
+    assert.equal(timers.size, 1, '还没到终态时排着下一次读取');
+    const [[terminalTimer, terminalRead]] = Array.from(timers);
+    timers.delete(terminalTimer); now = terminalRead.at; terminalRead.fn(); await turns();
+    h.equal(getsAt, [0, 2000, 6000]);
+    assert.equal(reader.record().props.run.state, 'interrupted');
+    assert.equal(timers.size, 0, '读到终态的这次读取收尾时不再排下一次');
+    await advanceTo(180000);
+    h.equal(getsAt, [0, 2000, 6000], '终态之后不再自动读取');
+    reader.unmount();
+
+    // 2) 连续有进度后首次失败：每秒一读，首次失败从 2 秒起跳。
+    reader = await mountReader(['progress', 'progress', 'progress', 'fail', 'fail']);
+    await advanceTo(5000);
+    h.equal(gaps(), [1000, 1000, 1000, 2000], '有进度每秒一读，之后的首次失败等 2 秒');
+    reader.unmount();
+
+    // 3) 慢成功与失败来回切换：每换一类都从 2 秒起跳。
+    reader = await mountReader(['queued', 'queued', 'fail', 'fail', 'queued', 'queued', 'queued']);
+    await advanceTo(18000);
+    h.equal(gaps(), [2000, 4000, 2000, 4000, 2000, 4000], '换类别从头退避');
+    reader.unmount();
+
+    // 4) 连续失败（每次 1 秒才失败）：最后一次等待截到首个失败请求发出后 60 秒，到点暂停，之后不再自动读取。
+    reader = await mountReader(Array(8).fill('fail'), 1000);
+    await advanceTo(59999);
+    h.equal(getsAt, [0, 3000, 8000, 17000, 34000]);
+    assert.equal(reader.record().props.retryPaused, false);
+    await advanceTo(60000);
+    assert.equal(reader.record().props.retryPaused, true, '35 秒失败后只等 25 秒，60 秒整暂停');
+    await advanceTo(180000);
+    assert.equal(getsAt.length, 5, '暂停后不再自动读取');
+    reader.unmount();
+
+    // 5a) 首次失败后切走超过 60 秒再切回：直接暂停，不发读取。
+    reader = await mountReader(['fail', 'queued']);
+    await advanceTo(1000); setHidden(true); assert.equal(reader.record().props.paused, true);
+    await advanceTo(70000); setHidden(false); await turns();
+    h.equal(getsAt, [0]); assert.equal(reader.record().props.retryPaused, true, '切回时已过 60 秒直接暂停');
+    reader.unmount();
+
+    // 5b) 未满 60 秒切回立即读取，失败链起点不变，到首个失败后 60 秒暂停；手动刷新立即读取并重新开始。
+    reader = await mountReader(['fail', 'fail', 'fail', 'fail', 'fail', 'queued', 'queued']);
+    await advanceTo(1000); setHidden(true);
+    await advanceTo(30000); setHidden(false); await turns();
+    await advanceTo(59999);
+    h.equal(getsAt, [0, 30000, 32000, 36000, 44000], '切回立即读取，档位从 2 秒重来');
+    assert.equal(reader.record().props.retryPaused, false);
+    await advanceTo(60000);
+    assert.equal(reader.record().props.retryPaused, true, '失败链起点不因切走而重算');
+    await reader.refresh();
+    assert.equal(reader.record().props.retryPaused, false);
+    await advanceTo(62000);
+    h.equal(getsAt.slice(5), [60000, 62000], '手动刷新立即读取，再按慢成功退避');
+    reader.unmount();
+
+    // 5c) 在途读取被切走取消、切回时它还没收尾：由收尾补发一次，不并发重复读取。
+    reader = await mountReader(['hold', 'queued', 'queued']);
+    setHidden(true); setHidden(false); await turns();
+    h.equal(getsAt, [0, 0], '取消的读取收尾后补发一次');
+    await advanceTo(2000);
+    h.equal(getsAt, [0, 0, 2000]);
+    reader.unmount();
+
+    assert.equal(counts.overlapping, 0, '全程没有并发重复的在途读取');
+    assert.equal(counts.other, 0, '全程只有本次排产的 GET，没有 POST');
+    Object.assign(w, { Date: before.Date, setTimeout: before.setTimeout, clearTimeout: before.clearTimeout, fetch: routedFetch });
+    Object.assign(w.document, { addEventListener: before.addEventListener, removeEventListener: before.removeEventListener, hidden: false });
   }
 
   // B1-Sched UX Perfection：快捷周期预设（后端单源默认 7 天窗口）、缺设备/人员一键维护跳转。
@@ -2153,7 +2607,7 @@ async function contract(h, assert) {
     rHost.unmount();
   }
   return { preferences: 'read/write contracts', workspace: 'restore and save-before-check', run: 'preview-before-confirmed-accept-and-navigate',
-    budget: 'effective initial value, preflight→preview, latest owner, close/unmount isolation and completed custom input', runtime: h.mode };
+    budget: 'effective initial tier, preflight→preview, latest owner, close/unmount isolation and three-tier choice', runtime: h.mode };
 }
 const root = path.join(__dirname, '../..');
 // 排产日期是工厂日历日：判日、不重排时段上界和快捷日期加法在任何浏览器时区下都一样，每个时区在子进程里各跑一遍。
@@ -2197,7 +2651,7 @@ function currentSource() {
   const files = ['WorkbenchTerms.js', 'WorkbenchFormat.js', 'WorkbenchDatePickerModel.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js', 'shared/network/transport.js',
     'WorkbenchReferences.jsx', 'ResourceControls.jsx', 'WorkbenchPageContext.jsx', 'WorkbenchCaption.jsx', 'BatchContract.js', 'BatchAPI.js',
     'RunGenerationContract.js', 'RunPresentation.js', 'PreflightContract.js', 'PreflightAPI.js', 'PreflightControls.jsx',
-    'PreflightBatchPicker.jsx', 'PreflightWorkspace.jsx', 'RunJobAPI.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'SchedulingWorkspace.jsx'];
+    'PreflightBatchPicker.jsx', 'PreflightWorkspace.jsx', 'RunJobAPI.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'WorkbenchNavigation.js', 'SchedulingWorkspace.jsx'];
   for (const output of compile({
     sources: files.map(name => ({ path: name, code: fs.readFileSync(path.join(root, 'frontend/workbench/app', name), 'utf8') })) }).outputs) vm.runInContext(output.code, runtime, { filename: output.path });
   return { runtime, mode: 'current-source', reference: number => number.toString(16).padStart(48, '0'), clone: value => JSON.parse(JSON.stringify(value)),

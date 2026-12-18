@@ -2,11 +2,16 @@
 
 import json
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
 from datetime import date, timedelta
 
 import pytest
 
+from tests._support.paths import REPO_ROOT
+from tests._support.wufenchang_business import SKIP_WITHOUT_WUFENCHANG_DEMO
 from web.bootstrap.factory import create_app_core
 from web.bootstrap.runtime_server import create_runtime_server
 from web.bootstrap.sample_data import sample_blueprint
@@ -116,6 +121,7 @@ def test_default_dates_include_synthetic_history_and_future():
     assert len(blueprint["calendar_days"]) == 81
 
 
+@SKIP_WITHOUT_WUFENCHANG_DEMO
 def test_wufenchang_demo_blueprint_inputs_pass_production_admission():
     from core.models.workbench_calendar import normalize_calendar_input
     from core.models.workbench_downtime import normalize_downtime
@@ -132,3 +138,54 @@ def test_wufenchang_demo_blueprint_inputs_pass_production_admission():
         normalize_calendar_input("upsert", day)
     for leave in blueprint["operator_calendar_days"]:
         normalize_operator_calendar_input("upsert", {"date": leave["date"], "fields": leave["fields"]})
+
+
+# 五分厂样板库建库宿主：日志文件与环境变量的收尾（宿主状态是进程级的，在子进程里核）
+_SERVE_PROBE = textwrap.dedent("""
+    import json, logging, os, sys
+    from pathlib import Path
+    from tools.wufenchang_demo.builder import serve_database
+
+    keys = ("APS_ENV", "APS_DB_PATH", "APS_LOG_DIR", "APS_BACKUP_DIR", "APS_EXCEL_TEMPLATE_DIR")
+    os.environ["APS_ENV"] = "before"
+    for key in keys[1:]:
+        os.environ.pop(key, None)
+    environment = {key: os.environ.get(key) for key in keys}
+    aps, werkzeug = logging.getLogger("APS"), logging.getLogger("werkzeug")
+    aps_handlers, aps_level, werkzeug_level = list(aps.handlers), aps.level, werkzeug.level
+    report = {}
+    for case in ("normal", "error", "drain"):
+        workspace = (Path(sys.argv[1]) / case).resolve()
+        try:
+            with serve_database(workspace / "db" / "aps.db", workspace) as (_url, app):
+                app_logger = app.logger
+                opened = {id(handler): handler for logger in (aps, app_logger) for handler in logger.handlers
+                          if isinstance(handler, logging.FileHandler)
+                          and handler.baseFilename.startswith(str(workspace))}
+                assert all(handler.stream is not None for handler in opened.values())
+                if case == "error":
+                    raise ValueError("probe")
+                if case == "drain":
+                    app.extensions["workbench_request_lifecycle"].shutdown = lambda timeout: False
+        except ValueError as exc:
+            assert case == "error" and str(exc) == "probe"
+        except RuntimeError as exc:
+            assert case == "drain" and "业务请求尚未结束" in str(exc)
+        else:
+            assert case == "normal"
+        assert all(handler.stream is None for handler in opened.values())
+        assert not any(handler in logger.handlers for logger in (aps, app_logger) for handler in opened.values())
+        assert aps.handlers == aps_handlers and aps.level == aps_level and werkzeug.level == werkzeug_level
+        assert {key: os.environ.get(key) for key in keys} == environment
+        assert workspace.is_dir()
+        report[case] = len(opened)
+    print(json.dumps(report))
+""")
+
+
+@SKIP_WITHOUT_WUFENCHANG_DEMO
+def test_wufenchang_builder_host_releases_its_log_files_and_environment_on_every_exit(tmp_path):
+    completed = subprocess.run([sys.executable, "-c", _SERVE_PROBE, str(tmp_path)], cwd=str(REPO_ROOT),
+                               capture_output=True, text=True)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout.splitlines()[-1]) == {"normal": 2, "error": 2, "drain": 2}

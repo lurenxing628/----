@@ -20,6 +20,7 @@ from core.models.workbench_field_report_file import FIELDS
 from core.services.scheduler.execution.execution_ledger_guard import ensure_ledger_execution_schedulable
 from core.services.workbench.execution.field_report_files_codec import decode_reports
 from core.services.workbench.execution.field_report_files_codec import encode_reports as _encode_reports
+from core.shared.local_datetime import datetime_to_us
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
 from tests.workbench.field_workspace_support import BASE, _ledger_fixture, report_export_row, success  # noqa: F401
 from tests.workbench.field_workspace_support import field_api as _field_api  # noqa: F401
@@ -34,10 +35,10 @@ def _publish_timed(case, version, slots):
     """按真实工时发布正式计划 ``version``：``slots`` 是依次排在同一台设备、同一个人身上、互不重叠的
     (工序, 开始, 结束)；每道工序的单件工时取时段长度除以批次数量，计划时长就是它的标准工时。"""
     for op_id, start, end in slots:
-        hours = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds() / 3600
-        case.conn.execute("""UPDATE BatchOperations SET setup_hours=0,
-            unit_hours=? / (SELECT quantity FROM Batches WHERE Batches.batch_id=BatchOperations.batch_id) WHERE id=?""",
-                          (hours, op_id))
+        span_us = datetime_to_us(datetime.fromisoformat(end)) - datetime_to_us(datetime.fromisoformat(start))
+        case.conn.execute("""UPDATE BatchOperations SET setup_us=0,
+            unit_us=? / (SELECT quantity FROM Batches WHERE Batches.batch_id=BatchOperations.batch_id) WHERE id=?""",
+                          (span_us, op_id))
     publish_official_plan(case.conn, version, [
         {'op_id': op_id, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': start, 'end_time': end}
         for op_id, start, end in slots
@@ -355,9 +356,9 @@ def _prepare_schedulable_v2(api, case):
             effective_processing_hours=1.5,
         )
     )
-    ensure_ledger_execution_schedulable(read_facts(case.conn, 1))
+    ensure_ledger_execution_schedulable(read_facts(case.conn, 1), merged_external_op_ids=frozenset())
     _plan_two_ops(case, downstream, second_start='2026-09-09T11:00:00', second_end='2026-09-09T12:00:00')
-    ensure_ledger_execution_schedulable(read_facts(case.conn, 2))
+    ensure_ledger_execution_schedulable(read_facts(case.conn, 2), merged_external_op_ids=frozenset())
     return downstream
 
 
@@ -968,14 +969,14 @@ def _setup_merged_external_ops(case, count, *, batch_id='B_EXT', quantity=10, ve
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',1,{count},'merged',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',1,{count},'merged',172800000000,'S1');
         """
     )
     for seq in range(1, count + 1):
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-            "VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1')",
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+            "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,'G1')",
             (seq,),
         )
     conn.execute(
@@ -2498,7 +2499,7 @@ def test_file_preview_takes_only_the_file_narrows_cohort_and_skips_task_headers(
     assert [row['result'] for row in envelope['data']['rows']] == ['blank', 'unchanged', 'create']
     assert envelope['data']['can_confirm'] is True
     # OD-22: 3 道工序的计划中首趟只读文件涉及的 1 道目标工序，且有效报工直接从单次 reports 历史读取中派生（0 次 active_reports）；
-    # 随后 prepare_batch_in_scope 复用快照缓存里的目标工序，仅补读同批其余 2 道关联工序用于批量校验。
+    # 随后读齐这批报工核对要读的事实（read_file_batch）时复用快照缓存里的目标工序，仅补读同批其余 2 道关联工序用于批量校验。
     assert active_reads == []
     assert len(report_reads) == 2
     assert report_reads[0] == [target_op_ref]

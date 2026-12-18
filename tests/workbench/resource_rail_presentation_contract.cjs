@@ -71,6 +71,7 @@ function buildCalendarSummary({ allowUrgent = true, saturdayProhibited = false }
         urgent_effective_hours: isWorking && allowUrgent ? hours : 0,
         window_start: hours > 0 ? date + 'T08:00:00' : date + 'T00:00:00',
         window_end: hours > 0 ? date + 'T15:18:00' : date + 'T00:00:00',
+        windows: hours > 0 ? [{ start: date + 'T08:00:00', end: date + 'T15:18:00' }] : [],
         allow_normal: isWorking,
         allow_urgent: isWorking && allowUrgent,
         crosses_midnight: false,
@@ -89,7 +90,6 @@ function buildCalendarSummary({ allowUrgent = true, saturdayProhibited = false }
       effective_hours: sum('effective_hours'),
       normal_effective_hours: sum('normal_effective_hours'),
       urgent_effective_hours: sum('urgent_effective_hours'),
-      issues: [],
       unavailable_days: 0,
     },
   };
@@ -163,6 +163,27 @@ tree = remount(fixture({ allowUrgent: false })); calendar = find(tree, node => h
 assert(text(calendar).includes('普通件折算 36.5 小时 · 急件折算 0.0 小时'));
 assert(text(calendar).includes('单独设置 5 天 · 按默认 2 天'));
 
+// 周格提示逐段写当天的工作窗口：午休把一天分成两段就写两段，不并成首尾包络；起点已在次日、终点跨过零点的段写“次日”。
+// 效率按万分比录入，百分数照原值显示到两位小数：80.25% 不舍成 80.3%，0.01% 不显示成 0%。
+{
+  const split = fixture(), summary = split.counts.summary.result.data.calendar, days = summary.days;
+  Object.assign(days[0].effective, { hours: 8, efficiency: 0.8025, effective_hours: 6.42, normal_effective_hours: 6.42, urgent_effective_hours: 6.42,
+    window_start: '2026-10-05T08:00:00', window_end: '2026-10-05T17:00:00',
+    windows: [{ start: '2026-10-05T08:00:00', end: '2026-10-05T12:00:00' }, { start: '2026-10-05T13:00:00', end: '2026-10-05T17:00:00' }] });
+  Object.assign(days[1].effective, { efficiency: 0.0001, effective_hours: 0.00073, normal_effective_hours: 0.00073, urgent_effective_hours: 0.00073 });
+  Object.assign(days[2].effective, { hours: 4, effective_hours: 4, normal_effective_hours: 4, urgent_effective_hours: 4, crosses_midnight: true,
+    window_start: '2026-10-07T22:00:00', window_end: '2026-10-08T03:00:00',
+    windows: [{ start: '2026-10-07T22:00:00', end: '2026-10-08T00:00:00' }, { start: '2026-10-08T01:00:00', end: '2026-10-08T03:00:00' }] });
+  summary.holiday_default_efficiency.value = 0.8025;
+  const view = runtime()(split), cell = date => find(view, node => node.props['data-calendar-date'] === date).props.title.split('\n');
+  assert.deepEqual(cell('2026-10-05').slice(1, 3), ['08:00–12:00、13:00–17:00', '班次 8.0 小时 × 效率 80.25%；折算标准工时 6.4 小时']);
+  assert.equal(cell('2026-10-06')[2], '班次 7.3 小时 × 效率 0.01%；折算标准工时 0.0 小时');
+  assert.equal(cell('2026-10-07')[1], '22:00–次日 00:00、次日 01:00–03:00（跨夜，归班次起始日）');
+  assert.equal(cell('2026-10-08')[1], '08:00–15:18', '单段工作日照旧写一段');
+  assert.equal(cell('2026-10-10')[1], '无工作时段');
+  assert(text(view).includes('假期录入默认效率：80.25%。'));
+}
+
 const zeroParts = fixture();
 zeroParts.counts.process = { total: 0 };
 zeroParts.counts.summary.result.data.readiness.items.process = {
@@ -181,22 +202,22 @@ failed.counts.summary.result.data.readiness.items.process = {
     route_confirmed: null, source_confirmed: null, hours_confirmed: null },
   issues: [{ code: 'process_workflow_unavailable', message: '工艺确认记录读取失败，请联系维护人员核对。' }],
 };
-failed.counts.summary.result.data.calendar.days[0].effective = null;
-failed.counts.summary.result.data.calendar.days[0].status = 'unavailable';
-failed.counts.summary.result.data.calendar.days[0].issues.push({ message: '班次时长无效。' });
-Object.assign(failed.counts.summary.result.data.calendar.stats, { work_days: null, rest_days: null, effective_hours: null, normal_effective_hours: null,
-  urgent_effective_hours: null, unavailable_days: 1 });
 tree = remount(failed);
 assert(text(find(tree, node => node.props['data-rail-node'] === 'process')).includes('工艺阶段暂无数据'));
-assert.equal(text(find(tree, node => node.props['data-calendar-date'] === '2026-10-05')).includes('未知'), true);
-assert.equal(text(find(tree, node => node.props['data-calendar-week-hours'])), '本周折算标准工时 暂无数据');
 find(tree, node => hasClass(node, 'rail-toggle')).props.onClick(); tree = remount(failed);
 const notices = find(tree, node => hasClass(node, 'rail-notices'));
 assert(text(notices).includes('工艺确认记录读取失败'));
-assert(text(notices).includes('2026-10-05：班次时长无效。'));
 // The summary read error goes through the shared display rule: kit copy is shown as is, anything else shows the rail's fallback.
 failed.counts.summary = { loading: false, error: remount.failure('本机数据库无法读取。'), result: null };
-assert(text(find(remount(failed), node => hasClass(node, 'rail-notices'))).includes('本机数据库无法读取。'));
+tree = remount(failed);
+assert(text(find(tree, node => hasClass(node, 'rail-notices'))).includes('本机数据库无法读取。'));
+// 汇总读取失败时整份周格是占位态：七天逐格写“未知”，周合计写“暂无数据”（展开查看后收回，后续沿用收起态）。
+find(tree, node => hasClass(node, 'rail-toggle')).props.onClick(); tree = remount(failed);
+const placeholderDays = all(find(tree, node => hasClass(node, 'hb-cal-block'))).filter(node => node.props['data-calendar-date']);
+assert.equal(placeholderDays.length, 7);
+assert(placeholderDays.every(day => text(find(day, node => hasClass(node, 'rail-day-value'))) === '未知' && day.props['data-calendar-status'] === 'unavailable'));
+assert.equal(text(find(tree, node => node.props['data-calendar-week-hours'])), '本周折算标准工时 暂无数据');
+find(tree, node => hasClass(node, 'rail-toggle')).props.onClick();
 failed.counts.summary = { loading: false, error: new TypeError("Cannot read properties of undefined (reading 'counts')"), result: null };
 tree = remount(failed);
 assert(text(find(tree, node => hasClass(node, 'rail-notices'))).includes('产能链读取失败，请刷新后重试。'));

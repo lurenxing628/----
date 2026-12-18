@@ -195,6 +195,11 @@ if (process.argv[2] === '--timezone') {
   assert.equal(F.percent(1, 0), '100%');
   assert.equal(F.percent(1.2), '120.0%');
   assert.equal(F.percent(-0.125, 2), '-12.50%');
+  // 日历效率按万分比录入：整个万分比域照原值显示，最小的 0.01% 不变成 0%，整百分不带多余的零。
+  assert.deepEqual([0.0001, 0.8025, 0.8, 1, 2].map(F.efficiency), ['0.01%', '80.25%', '80%', '100%', '200%']);
+  for (let bp = 1; bp <= 20000; bp += 1) {
+    assert.equal(F.efficiency(bp / 10000), String(bp / 100) + '%', 'efficiency ' + bp + 'bp');
+  }
   // 资源展示统一为“编码 · 名称”，仅完整编码前缀加分隔符去重，严防 M1 误吞 M10。
   assert.equal(F.resourceLabel('3140073', '三坐标立式加工中心 CFV1050i'), '3140073 · 三坐标立式加工中心 CFV1050i');
   assert.equal(F.resourceLabel('M1', 'M10 加工中心'), 'M1 · M10 加工中心');

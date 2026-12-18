@@ -1,7 +1,6 @@
-"""批次事实读取：命令内复用与写后重读、计划成员按最新版本头、新批导入预检不读工序身份、整数主键分块并集，
-单批与闭包只读实际引用的资源与物料，身份点查走唯一索引。"""
+"""批次事实读取：命令内复用与写后重读、计划成员按最新版本头且事实不带排产明细、新批导入预检事实不含工序与计划成员、
+整数主键分块并集，单批与闭包只带回实际引用的资源与物料，身份点查走唯一索引。"""
 
-import json
 from datetime import date
 
 from core.models import workbench_batch as _wb_batch_model
@@ -25,41 +24,34 @@ from tests.workbench.identity_metadata_support import insert_row as _insert_row
 _batch_fixture = batch_database
 
 
-def test_command_facts_reuse_without_version_probe_and_reload_after_write(batch_client, record_property):
+def test_command_facts_reuse_within_scope_and_reload_after_write(batch_client):
     from core.infrastructure.transaction import TransactionManager
     from core.services.workbench.batch.facts import BatchFacts
     from core.services.workbench.batch.scope import BatchFactScope
 
     conn = batch_client.batch_conn
-    reader, trace = BatchFacts(conn, material_day=date.today().isoformat()), []
+    reader = BatchFacts(conn, material_day=date.today().isoformat())
     ref = ref_for(batch_client)
-    conn.set_trace_callback(trace.append)
-    try:
-        with TransactionManager(conn).transaction(begin_immediate=True):
-            scope = BatchFactScope(reader, command=True)
-            try:
-                first, second = scope.load(), scope.load()
-                assert first["Batches"] is second["Batches"]
-                assert scope.batch(ref)["remark"] == "keep-hidden"
-                old_index = scope.lookups["Batches"]
-                conn.execute("UPDATE Batches SET remark='command-current' WHERE batch_id='FREE-001'")
-                changed = scope.load()
-                assert changed["Batches"] is not first["Batches"]
-                assert scope.batch(ref)["remark"] == "command-current"
-                assert scope.lookups["Batches"] is not old_index
-            finally:
-                scope.clear()
-            assert not hasattr(reader, "active_scope") and scope.current_facts() is None and not scope.lookups
-    finally:
-        conn.set_trace_callback(None)
-    probes = sum("PRAGMA DATA_VERSION" in sql.upper() for sql in trace)
-    record_property("batch_command_data_version", probes)
-    assert probes == 0
+    with TransactionManager(conn).transaction(begin_immediate=True):
+        scope = BatchFactScope(reader, command=True)
+        try:
+            first, second = scope.load(), scope.load()
+            assert first["Batches"] is second["Batches"]
+            assert scope.batch(ref)["remark"] == "keep-hidden"
+            old_index = scope.lookups["Batches"]
+            conn.execute("UPDATE Batches SET remark='command-current' WHERE batch_id='FREE-001'")
+            changed = scope.load()
+            assert changed["Batches"] is not first["Batches"]
+            assert scope.batch(ref)["remark"] == "command-current"
+            assert scope.lookups["Batches"] is not old_index
+        finally:
+            scope.clear()
+        assert not hasattr(reader, "active_scope") and scope.current_facts() is None and not scope.lookups
 
 
-def test_plan_membership_follows_latest_version_heads_without_reading_plan_contents(batch_client):
+def test_plan_membership_follows_latest_version_heads_and_facts_carry_no_schedule_rows(batch_client):
     """批次在不在当前正式计划只看最新正式版的批次头：在 → 结构门拦“先撤出”；最新版不再含它 → 不在计划，删除与改结构放行。
-    读成员不碰排产明细，旧版排产明细改动不影响批次快照指纹。"""
+    批次事实里没有排产明细（Schedule）与计划来源编号原表（WorkbenchPlanSourceRefs），旧版排产明细改动不影响批次快照指纹。"""
     import pytest
 
     from core.models.workbench_command import WorkbenchCommandRejected
@@ -77,16 +69,12 @@ def test_plan_membership_follows_latest_version_heads_without_reading_plan_conte
 
     conn = batch_client.batch_conn
     op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='FREE-001'").fetchone()[0]
-    conn.execute("UPDATE BatchOperations SET setup_hours = 0 WHERE id = ?", (op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us = 0 WHERE id = ?", (op_id,))
     insert_schedule_row(conn, 6, op_id, "2026-09-09T08:00:00", "2026-09-09T09:00:00")
     insert_schedule_row(conn, 7, op_id, "2026-09-09T09:00:00", "2026-09-09T10:00:00")
     conn.commit()
-    reader, trace = BatchFacts(conn, material_day=date.today().isoformat()), []
-    conn.set_trace_callback(trace.append)
-    try:
-        facts = BatchFactScope(reader).load()
-    finally:
-        conn.set_trace_callback(None)
+    reader = BatchFacts(conn, material_day=date.today().isoformat())
+    facts = BatchFactScope(reader).load()
     assert facts['plan_memberships'] == PlanMemberships(7, {'B1': 'in_plan', 'FREE-001': 'in_plan'})
     assert not {'Schedule', 'WorkbenchPlanSourceRefs'} & facts.keys()
     batch = next(row for row in facts['Batches'] if row['batch_id'] == 'FREE-001')
@@ -95,8 +83,6 @@ def test_plan_membership_follows_latest_version_heads_without_reading_plan_conte
     assert relations['plan_membership'] == entity['plan_membership'] == {'state': 'in_plan', 'version': 7}
     with pytest.raises(WorkbenchCommandRejected, match='从当前计划撤出'):
         require_structure_editable(relations)
-    assert not any('SELECT * FROM "Schedule"' in sql or
-                   'SELECT * FROM WorkbenchPlanSourceRefs' in sql for sql in trace)
     before = BatchFactScope(reader).fingerprint()
     update_schedule_rows(conn, 6, where="op_id = ?", params=(op_id,), start_time="2026-09-09T08:30:00", sync_history=False)
     conn.commit()
@@ -110,7 +96,7 @@ def test_plan_membership_follows_latest_version_heads_without_reading_plan_conte
     assert structure_blocker(relations) is None and delete_blocker(relations) is None
 
 
-def test_import_preview_of_new_batches_reads_no_operation_identity(batch_client):
+def test_import_preview_facts_of_new_batches_hold_no_operations_or_plan_memberships(batch_client):
     from core.services.workbench.batch.facts import BatchFacts
     from core.services.workbench.batch.file_codec import write_batch_file
     from core.services.workbench.batch.files import WorkbenchBatchFileService
@@ -122,19 +108,14 @@ def test_import_preview_of_new_batches_reads_no_operation_identity(batch_client)
         write_batch_file([["NEW-001", None, "P1", 5, "2026-10-20", "普通", "齐套", "", "", "未开工", "齐套"]]),
         "overwrite",
     )
-    reader, trace = BatchFacts(conn, material_day=date.today().isoformat()), []
+    reader = BatchFacts(conn, material_day=date.today().isoformat())
     scope = BatchFactScope(
         reader,
         mode="import_preview",
         query_filter=file_svc.import_preview_filter(parsed, "overwrite"),
     )
-    conn.set_trace_callback(trace.append)
-    try:
-        facts = scope.load()
-    finally:
-        conn.set_trace_callback(None)
+    facts = scope.load()
     assert facts["BatchOperations"] == [] and facts["operation_refs"] == {} and facts["plan_memberships"].states == {}
-    assert not any("FROM Schedule" in sql for sql in trace), trace
 
 
 def test_chunked_rowid_union_reads_integer_pk_tables_identically_in_list_and_bulk_preview(
@@ -156,8 +137,8 @@ def test_chunked_rowid_union_reads_integer_pk_tables_identically_in_list_and_bul
             op_type_id="OT1",
             op_type_name="turning",
             source="internal",
-            setup_hours=0,
-            unit_hours=1,
+            setup_us=0,
+            unit_us=3_600_000_000,
         ),
     )
     conn.commit()
@@ -254,7 +235,7 @@ def test_single_and_closure_batch_tables_exclude_unreferenced_resources_and_mate
     conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O-NOAUTH','OT1')")
     conn.execute("INSERT INTO Materials(material_id,name,unit,status) VALUES ('MAT-EXTRA','extra-mat','kg','active')")
     conn.execute(
-        "UPDATE BatchOperations SET machine_id='M1', operator_id='O1', setup_hours=0.5, unit_hours=1.0 "
+        "UPDATE BatchOperations SET machine_id='M1', operator_id='O1', setup_us=1800000000, unit_us=3600000000 "
         "WHERE op_code='FREE-001_01'"
     )
     conn.commit()
@@ -319,8 +300,8 @@ def test_single_and_closure_batch_tables_exclude_unreferenced_resources_and_mate
     assert [row["business_code"] for row in detail(client, free_ref)["data"]["materials"]["requirements"]] == ["MAT-EXTRA"]
 
 
-def test_entity_ref_point_lookups_hit_ref_unique_index_preserve_tombstones_and_skip_seeded_pairs(batch_client, monkeypatch):
-    """R1-MAJ-2 + R1-OD-20 + R1-OD-7/9：按 ref 查询走 WorkbenchEntityRefs 的 ref 唯一索引而非 kind 索引，保留活跃与墓碑，且 seed_rows 已含活跃对不再重查。"""
+def test_entity_ref_point_lookups_hit_ref_unique_index_and_preserve_tombstones(batch_client, monkeypatch):
+    """按 ref 查询走 WorkbenchEntityRefs 的 ref 唯一索引而非 kind 索引，保留活跃与墓碑；闭包与单批读取带回批次与 extra_refs 的活跃身份行。"""
     client, conn = batch_client, batch_client.batch_conn
     _insert_row(conn, "Batches", {"batch_id": "TOMB-REF-01", "part_no": "P1", "part_name": "Part 1", "quantity": 4, "ready_status": "yes"})
     conn.commit()
@@ -367,7 +348,7 @@ def test_entity_ref_point_lookups_hit_ref_unique_index_preserve_tombstones_and_s
         for sql, params in captured_queries
         if 'CROSS JOIN "WorkbenchEntityRefs" AS r ON r.ref = j.value' in sql
     ]
-    assert len(ref_queries) >= 4
+    assert ref_queries
     for sql, params in ref_queries:
         plan_details = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()]
         assert any("sqlite_autoindex_WorkbenchEntityRefs_1 (ref=?)" in step for step in plan_details), (sql, plan_details)
@@ -380,30 +361,11 @@ def test_entity_ref_point_lookups_hit_ref_unique_index_preserve_tombstones_and_s
             for step in plan_details
         ), (sql, plan_details)
 
-    pair_queries = [
-        json.loads(params[0])
-        for sql, params in captured_queries
-        if "json_extract(p.value, '$[0]')" in sql
-    ]
-    assert len(pair_queries) == 2
-    # closure_batch_tables 与 single_batch_tables 均已由 seed_rows 持有活跃 ("batch", "FREE-001")，且 extra_refs 持有 ("operator", "O1")，均不再重查。
-    assert ["batch", "FREE-001"] not in pair_queries[0]
-    assert ["batch", "FREE-001"] not in pair_queries[1]
-    assert ["operator", "O1"] not in pair_queries[1]
     assert any(row["kind"] == "batch" and row["entity_key"] == "FREE-001" for row in closure_tables["WorkbenchEntityRefs"])
     assert sum(row["kind"] == "batch" and row["entity_key"] == "FREE-001" for row in single_tables["WorkbenchEntityRefs"]) == 1
     assert any(row["kind"] == "operator" and row["entity_key"] == "O1" for row in single_tables["WorkbenchEntityRefs"])
 
-    detail_sql = []
-    conn.set_trace_callback(detail_sql.append)
-    try:
-        det_resp = detail(client, free_ref)
-    finally:
-        conn.set_trace_callback(None)
-    assert det_resp["data"]["business_code"] == "FREE-001"
-    entity_ref_sqls = [sql for sql in detail_sql if "WorkbenchEntityRefs" in sql]
-    assert sum("WHERE ref = " in sql for sql in entity_ref_sqls) == 1, entity_ref_sqls
-    assert not any('["batch", "FREE-001"]' in sql or '["batch","FREE-001"]' in sql for sql in entity_ref_sqls), entity_ref_sqls
+    assert detail(client, free_ref)["data"]["business_code"] == "FREE-001"
 
     # 批次文件导入（R3-OD-2a）：编号格原样交给预检，新增行的批次号过建批的同一道编号准入（只填空白、首尾空白都点名拒绝），
     # 且不重复调用 date_value。

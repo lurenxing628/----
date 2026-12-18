@@ -21,7 +21,7 @@ from tests.workbench.plan_catalog_support import update_schedule_rows
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, app_for, read_body
 
 
-def _three_tasks(case, *, record_source=False):
+def _three_tasks(case):
     second, third = case.op('OP2', seq=2), case.op('OP3', seq=3)
     rows = [
         {
@@ -37,7 +37,7 @@ def _three_tasks(case, *, record_source=False):
             (third, '12:00:00', '14:00:00'),
         )
     ]
-    publish_official_plan(case.conn, 2, rows, record_source=record_source)
+    publish_official_plan(case.conn, 2, rows)
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
     return case.plan_ref(2), [case.task(2, op_id) for op_id in (case.op_id, second, third)]
@@ -148,7 +148,6 @@ def test_scoped_actual_graph_keeps_full_plan_chain_and_hover_skips_report_reads(
             {'op_id': third, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': '2026-09-09T12:00:00', 'end_time': '2026-09-09T14:00:00'},
             {'op_id': side_op, 'machine_id': 'M2', 'operator_id': 'O2', 'start_time': '2026-09-09T08:00:00', 'end_time': '2026-09-09T09:00:00'},
         ],
-        record_source=True,
     )
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
@@ -410,11 +409,12 @@ def test_field_files_reuse_one_ledger_for_cohort_and_import_preparation(ledger_c
     calls.update(ledgers=0, active_reports=0, reports=0, current_plans=0)
     preview = success(api.upload(exported.data))
     assert preview["data"]["can_confirm"] and preview["data"]["summary"]["unchanged"] == 1
-    assert calls == {"ledgers": 1, "active_reports": 0, "reports": 1, "current_plans": 1}
+    # 报工核对在读快照外进行：读快照里一次读齐这批工序的报工，再一次读齐同批路线上其余工序的报工（前后关系核对的依赖）。
+    assert calls == {"ledgers": 1, "active_reports": 0, "reports": 2, "current_plans": 1}
     calls.update(ledgers=0, active_reports=0, reports=0, current_plans=0)
     confirmed = success(api.client.post(BASE + "/files/confirm", json=api.confirm_body(preview)))
     assert confirmed["result"] == "unchanged"
-    assert calls == {"ledgers": 1, "active_reports": 0, "reports": 1, "current_plans": 1}
+    assert calls == {"ledgers": 1, "active_reports": 0, "reports": 2, "current_plans": 1}
 
     # Choosing an old plan does not make its tasks the current writable tasks.
     case.plan(3, [case.op_id])
@@ -465,7 +465,7 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
     batches = ['SCALE-' + str(index).zfill(3) for index in range(200)]
     case.conn.executemany("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)",
                           [(batch,) for batch in batches])
-    case.conn.executemany("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+    case.conn.executemany("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
                           "VALUES (?,?,?,'T1','Turning','internal',0,0)",
                           [('SCALE-' + str(index), batch, sequence)
                            for index, (batch, sequence) in enumerate((batch, sequence)
@@ -478,7 +478,7 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
         low = start + timedelta(days=index // 200, minutes=index % 200)
         schedule.append({"op_id": row['id'], "machine_id": "M1", "operator_id": "O1",
                          "start_time": low.isoformat(), "end_time": (low + timedelta(minutes=1)).isoformat()})
-    publish_official_plan(case.conn, 2, schedule, record_source=True)
+    publish_official_plan(case.conn, 2, schedule)
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
     plan_ref, projected, statements = case.plan_ref(2), [], []
@@ -509,6 +509,7 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
     scopes = [({'plan_finish_date_from': '2026-09-09', 'plan_finish_date_to': '2026-09-09'}, 200),
               ({'batch_ids': [batches[0]]}, 100),
               ({'range_start': '2026-09-09T08:00:00', 'range_end': '2026-09-09T08:10:00'}, 10)]
+    source_reads = []
     for scope, expected in scopes:
         statements.clear()
         response = client.post(ACTUAL, json=dict(plan_ref=plan_ref, **scope))
@@ -518,12 +519,12 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
         assert 'availability' not in data and 'items_complete' not in data
         assert data['gantt_graph']['state'] == 'available' and len(data['gantt_graph']['nodes']) == 20000
         assert 'critical_chain' not in data
-        source_reads = [' '.join(sql.upper().replace('"', '').split()) for sql in statements]
-        assert sum(
+        normalized = [' '.join(sql.upper().replace('"', '').split()) for sql in statements]
+        source_reads.append(sum(
             (' FROM SCHEDULE R ' in sql and ' WHERE R.VERSION = 2 ' in sql)
             or (' FROM SCHEDULE S ' in sql and ' WHERE S.VERSION = 2 ' in sql)
-            for sql in source_reads
-        ) == 1
+            for sql in normalized
+        ))
         if scope.get("plan_finish_date_from"):
             prepared_counts.clear()
             with monkeypatch.context() as patch:
@@ -534,6 +535,8 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
             assert exported.status_code == 200, exported.get_json()
             assert exported.headers["X-Workbench-Operation-Count"] == str(expected)
             assert prepared_counts and max(prepared_counts) == expected and sum(prepared_counts) == expected
+    # 200、100、10 道任务的范围读版本源行的条数相同，不随范围内任务数增长。
+    assert source_reads[0] and source_reads == source_reads[:1] * len(scopes)
     whole = client.post(ACTUAL, json={'plan_ref': plan_ref})
     assert whole.status_code == 200 and projected[-1] == 20000
     data = whole.get_json()['data']
@@ -748,7 +751,6 @@ def test_b5r3_actual_gantt_frozen_version_resource_labels_consistent_across_filt
                 "end_time": "2026-09-11T10:00:00",
             },
         ],
-        record_source=True,
     )
     case.conn.commit()
     # 发布 V2 后改活表名称，再由 B1 在 M2/O2 报工。

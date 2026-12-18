@@ -8,8 +8,8 @@ from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import MAX_OPERATIONS
 from core.services.workbench.facts import candidate_facts, run_input_codec
 from core.services.workbench.facts.run_input_codec import prepare_execution_projections, restore_execution_projections
-from core.services.workbench.run import worker as worker_mod
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
 from tests.workbench.run_jobs_support import job_case as job_fixture  # noqa: F401
 
@@ -81,9 +81,8 @@ def test_worker_snapshot_restore_prepares_full_archived_scope_once_without_losin
         return prepare(rows)
 
     monkeypatch.setattr(run_input_codec, "prepare_execution_projections", prepare_once)
-    monkeypatch.setattr(worker_mod, "prepare_execution_projections", prepare_once)
     monkeypatch.setattr(candidate_facts, "prepare_execution_projections", prepare_once)
-    result = WorkbenchRunWorker(job_case.conn, clock=datetime.now).execute(
+    result = WorkbenchRunWorker(job_case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result is not None and result["state"] == "complete"

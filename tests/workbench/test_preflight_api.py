@@ -1,21 +1,34 @@
 """Real preflight API read-only, field, scope, execution and token contracts."""
 
+import re
 from contextlib import nullcontext
 from datetime import date, datetime
 
 import pytest
 
+from core.infrastructure import wire_codec
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+from core.services.workbench.run.preflight_facts import LivePreflightFacts, PreflightFactsView
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.preflight_support import BASE, checked, payload, ref_for
 from tests.workbench.preflight_support import pf as pf_fixture  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as candidate_fixture  # noqa: F401
+from tests.workbench.run_decision_support import operation_ref
 from tests.workbench.run_jobs_support import RUN_NOW
 from tests.workbench.run_jobs_support import job_case as job_case_fixture  # noqa: F401
 from tests.workbench.run_jobs_support import service as run_service
-from web.routes.workbench.preflight import admit_preflight_input_token, evaluate_preflight_input_prepared
+from web.routes.workbench.preflight import admit_preflight_input_token, evaluate_preflight_input, load_preflight_input
 from web.runtime_host import install_wall_clock
+
+
+def continued(conn, admitted, *, material_day, evaluated_at):
+    """续用检查票的两段，与预览、受理同一条路：读事务里读完事实，再不开事务重做检查。"""
+    with LivePreflightFacts.open(conn) as facts:
+        loaded = load_preflight_input(conn, admitted, facts=facts)
+    return evaluate_preflight_input(loaded, admitted, material_day=material_day, evaluated_at=evaluated_at)
 
 
 def test_read_only_zero_hours_and_unavailable_worker(pf, monkeypatch):
@@ -26,7 +39,7 @@ def test_read_only_zero_hours_and_unavailable_worker(pf, monkeypatch):
     from web.public_token_registry import resolve_public_token
     from web.routes.workbench.preflight import INPUT_SCOPE
 
-    pf.conn.execute("UPDATE Batches SET due_date='2026-09-09',ready_date='' WHERE batch_id='PF-0000'")
+    pf.conn.execute("UPDATE Batches SET due_date='2026-09-09',ready_date=NULL WHERE batch_id='PF-0000'")
     pf.conn.commit()
     from core.infrastructure.database import get_connection
     from core.models.content import content_text
@@ -44,24 +57,22 @@ def test_read_only_zero_hours_and_unavailable_worker(pf, monkeypatch):
         previous = native.execute("SELECT due_date,ready_date FROM Batches WHERE batch_id='PF-0000'").fetchone()
         capture = ProductionFactsCapture(native)
         capture.bind_scope(resolve_active_scope(native, extra_batch_ids=["PF-0000"]))
-        business = next(row for row in capture.business_table("Batches") if row["batch_id"] == "PF-0000")
+        # 产品连接与捕获读到的 DATE 列都是存储原文。
         raw = next(row for row in capture.table("Batches") if row["batch_id"] == "PF-0000")
-        assert business["due_date"] == previous[0] and previous[0].isoformat() == "2026-09-09"
-        assert business["ready_date"] is previous[1] is None
-        assert raw["due_date"] == "2026-09-09"
+        assert (raw["due_date"], raw["ready_date"]) == tuple(previous) == ("2026-09-09", None)
         batch_ref = next(
             row["ref"]
             for row in capture.table("WorkbenchEntityRefs")
             if row["kind"] == "batch" and row["entity_key"] == "PF-0000" and row["active"] == 1
         )
-        scoped = json.loads(content_text(capture.scoped_archive([batch_ref], baseline_version=None, busy_operation_refs=())))
+        scoped = json.loads(content_text(capture.scoped_archive(capture.prepare_scoped_archive([batch_ref], baseline_version=None, busy_operations={}))))
         assert set(scoped) == {"columns", "tables", "revisions"}
         saved = table_rows(scoped, "Batches")
         assert [row["batch_id"] for row in saved] == ["PF-0000"]
         assert saved[0]["due_date"] == "2026-09-09"
-        assert raw["ready_date"] == saved[0]["ready_date"] == ""
+        assert raw["ready_date"] is saved[0]["ready_date"] is None
         validate_production_archive(scoped)
-        assert capture.matches_admitted(scoped)
+        assert capture.matches_admitted(ArchivedFactsCapture(scoped))
         with pytest.raises(ValueError, match="Corrupt production facts archive"):
             validate_production_archive({key: value for key, value in scoped.items() if key != "columns"})
         recorded = capture.revisions_record()
@@ -138,7 +149,7 @@ def test_non_text_stored_batch_dates_are_preserved_and_rejected_at_admission(job
             conn.execute("BEGIN")
             try:
                 capture = ProductionFactsCapture(conn)
-                row = next(item for item in capture.business_table("Batches") if item["batch_id"] == "B1")
+                row = next(item for item in capture.table("Batches") if item["batch_id"] == "B1")
                 assert row["due_date"] == bad_due
                 assert conn.execute("SELECT due_date FROM Batches WHERE batch_id='B1'").fetchone()[0] is not None
             finally:
@@ -161,10 +172,10 @@ def test_non_text_stored_batch_dates_are_preserved_and_rejected_at_admission(job
         conn.execute("BEGIN")
         try:
             capture = ProductionFactsCapture(conn)
-            row = next(item for item in capture.business_table("Batches") if item["batch_id"] == "B1")
+            row = next(item for item in capture.table("Batches") if item["batch_id"] == "B1")
             assert row["ready_date"] == 20261005
             with pytest.raises(CandidateRunInputError) as exc_info:
-                batch_model(row, parsed_ready_date=batch_ready_date(row))
+                batch_model(row, ready_date_invalid=batch_ready_date(row)[1])
             assert exc_info.value.code == "invalid_batch_date"
         finally:
             conn.rollback()
@@ -198,33 +209,26 @@ def test_input_ref_uses_the_run_worker_facts_scope(pf, change, stale):
     data = checked(pf)
     pf.conn.execute(change)
     pf.conn.commit()
+    material_day = date.today().isoformat()
     with pf.application.app_context():
-        pf.conn.execute("BEGIN")
-        try:
-            admitted_input = admit_preflight_input_token(data["input_ref"])
-            with PreflightFacts.open(pf.conn) as facts:
-                if stale:
-                    with pytest.raises(WorkbenchCommandRejected, match="有变化"):
-                        evaluate_preflight_input_prepared(
-                            pf.conn, admitted_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-                        )
-                else:
-                    first = evaluate_preflight_input_prepared(
-                        pf.conn, admitted_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-                    )
-                    second = evaluate_preflight_input_prepared(
-                        pf.conn, admitted_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-                    )
-                    assert first.data["normalized_input"] == second.data["normalized_input"] == data["normalized_input"]
-                    assert first.data["normalized_input"]["batch_refs"] == sorted(
-                        [ref_for(pf.conn, "B1"), ref_for(pf.conn)]
-                    )
-                    assert first.preflight_facts is second.preflight_facts is facts
-                    assert first.capture is second.capture is facts.capture
-                    assert all("op_id" in row for row in first.evaluation_rows)
-                    assert all("op_id" not in row for row in first.data["tasks"])
-        finally:
-            pf.conn.rollback()
+        admitted_input = admit_preflight_input_token(data["input_ref"])
+        if stale:
+            with pytest.raises(WorkbenchCommandRejected, match="有变化"):
+                continued(pf.conn, admitted_input, material_day=material_day, evaluated_at=RUN_NOW)
+            return
+        with LivePreflightFacts.open(pf.conn) as facts:
+            loaded = load_preflight_input(pf.conn, admitted_input, facts=facts)
+        # 两次重做检查都只用第一阶段读完的同一份事实。
+        first, second = (
+            evaluate_preflight_input(loaded, admitted_input, material_day=material_day, evaluated_at=RUN_NOW)
+            for _ in range(2)
+        )
+    assert first.data["normalized_input"] == second.data["normalized_input"] == data["normalized_input"]
+    assert first.data["normalized_input"]["batch_refs"] == sorted([ref_for(pf.conn, "B1"), ref_for(pf.conn)])
+    assert first.preflight_facts is second.preflight_facts is facts
+    assert first.capture is second.capture is facts.capture
+    assert first.evaluation_rows and all("op_id" in row for row in first.evaluation_rows)
+    assert first.data["tasks"] and all("op_id" not in row for row in first.data["tasks"])
 
 
 @pytest.mark.parametrize("piece_id", [None, "piece-A"])
@@ -254,10 +258,10 @@ def test_excluded_operation_is_shared_by_preflight_input_and_partial_candidate(c
     assert {item["code"] for item in row["issues"]} == {"machine_missing"}
     downstream = next(row for row in data["tasks"] if row["sequence"] == 3)
     assert downstream["status"] == "skipped"
-    assert {item["code"] for item in downstream["issues"]} == {"predecessor_excluded"}
+    assert [item["code"] for item in downstream["issues"]] == ["predecessor_excluded"]
     _run_ref, candidates = compute(case, settings)
     assert candidates
-    client, _statements = api(case)
+    client = api(case)
     summary = read(client, "/candidates/" + candidates[0])["data"]["candidate"]
     assert summary["status"] == "partial" and summary["task_count"] == 1
     denied = service(case.conn).preview(candidates[0])
@@ -266,19 +270,45 @@ def test_excluded_operation_is_shared_by_preflight_input_and_partial_candidate(c
     assert case.conn.execute("SELECT COUNT(*) FROM Schedule").fetchone()[0] == 0
 
 
+def test_newly_blocked_head_does_not_repeat_the_exclusion_behind_an_already_blocked_operation(candidate_case):
+    """自动派工三道自制链：第 1 道的工种没有可用设备，在内核那一帧里新被阻断；第 2 道缺工时，进帧前已被阻断；第 3 道资料完整。
+    第 3 道只因第 2 道排除被跳过、只记一条前道排除：内核只向后传播本帧新增的失效，不把进帧前已阻断的第 2 道再传一遍。"""
+    from core.services.workbench.run.preflight import PreflightService
+
+    case = candidate_case
+    case.conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_NO_MACH','无设备工种','internal')")
+    case.conn.execute(
+        "UPDATE BatchOperations SET op_type_id='T_NO_MACH', op_type_name='无设备工种', machine_id=NULL WHERE id=?",
+        (case.op_id,),
+    )
+    case.operation(seq=2, unit_us=None)
+    case.operation(seq=3)
+    case.conn.commit()
+    data = PreflightService(case.conn).evaluate_input(
+        case.settings(missing_resource_policy="auto_assign"), material_day=date.today().isoformat(), evaluated_at=RUN_NOW,
+    ).data
+    tasks = {row["sequence"]: row for row in data["tasks"]}
+    assert (tasks[1]["status"], [item["code"] for item in tasks[1]["issues"]]) == (
+        "blocked", ["machine_missing", "auto_assign_missing_machine_pool"])
+    assert (tasks[2]["status"], [item["code"] for item in tasks[2]["issues"]]) == (
+        "blocked", ["hours_missing", "operation_blocked"])
+    assert tasks[3]["status"] == "skipped"
+    assert [(item["code"], item["predecessor_sequence"]) for item in tasks[3]["issues"]] == [("predecessor_excluded", 2)]
+
+
 def test_external_cycle_gap_reports_only_an_unset_cycle(pf):
     # 库里外协周期只剩“没填”和合法值两种（表上限定 (0, 36500]），排产检查只报没填。
     from core.services.workbench.facts.production_capture import resolve_active_scope
 
-    with PreflightFacts.open(pf.conn) as facts:
-        facts.capture.bind_scope(resolve_active_scope(pf.conn, extra_batch_ids=["PF-0000"]))
+    with LivePreflightFacts.open(pf.conn) as facts:
+        facts.bind_scope(resolve_active_scope(pf.conn, extra_batch_ids=["PF-0000"]))
         checks = facts.checks()
         batch = next(row for row in facts.tables["Batches"] if row["batch_id"] == "PF-0000")
         op = next(row for row in facts.tables["BatchOperations"] if row["batch_id"] == "PF-0000")
-        gaps = {days: [gap for gap in checks.fields(batch, dict(op, source="external", supplier_id="S1", ext_days=days))
-                       if gap["code"] == "external_days_missing"] for days in (None, 2)}
+        gaps = {cycle: [gap for gap in checks.fields(batch, dict(op, source="external", supplier_id="S1", ext_us=cycle))
+                        if gap["code"] == "external_days_missing"] for cycle in (None, 2 * DAY_US)}
     assert [gap["message"] for gap in gaps[None]] == ["外协周期没填，缺设备人员时的规则也补不上。请到基础资料补填周期。"]
-    assert gaps[2] == []
+    assert gaps[2 * DAY_US] == []
 
 
 @pytest.mark.parametrize(("patch", "paths", "message"), [
@@ -335,8 +365,6 @@ def test_solve_operation_limit_stops_preflight_and_run_start_by_one_rule(job_cas
     assert context["capabilities"]["scheduling.run"] is True
     # 只把上限调小来代替上万道工序；检查时取得的 input_ref 在开始排产时重新展开，同一条规则照样拦下，
     # 且 R5-OD20 在展开活跃计划范围和装载调度配置之前就短路拦截。
-    from core.services.workbench.run.preflight_facts import PreflightFacts
-
     monkeypatch.setattr(preflight_service, "MAX_SOLVE_OPERATIONS", 1)
     monkeypatch.setattr(
         preflight_service,
@@ -344,7 +372,7 @@ def test_solve_operation_limit_stops_preflight_and_run_start_by_one_rule(job_cas
         lambda *_args, **_kwargs: pytest.fail("超过求解上限时不应先展开活跃计划范围"),
     )
     monkeypatch.setattr(
-        PreflightFacts,
+        PreflightFactsView,
         "configuration",
         lambda *_args, **_kwargs: pytest.fail("超过求解上限时不应先装载调度配置"),
     )
@@ -382,8 +410,9 @@ def test_storage_rejection_in_preflight_logs_the_request_ref_shown_to_the_user(p
 
 
 def test_continued_check_is_stale_right_after_a_changed_official_version_or_chassis(candidate_case):
-    """单批单工序：v1 下留一张没用过的检查票与确认票，另起一轮采用成 v2，旧票的预览与提交在正式版本点查后即 409
-    snapshot_stale；v2 下再留一张，同版撤出这批后，旧票在在用底盘点查后即拒。都不再数工序、取指纹、读配置或整轮准备。"""
+    """单批单工序：v1 下留一张没用过的检查票与确认票，另起一轮采用成 v2，旧票的预览与提交即 409 snapshot_stale；
+    v2 下再留一张，同版撤出这批后旧票同样即拒。拒绝前只点查回执、运行任务、正式版本与实体引用，不数工序、取指纹、
+    读配置或整轮准备。"""
     from core.services.workbench.run.preflight import PREFLIGHT_CHANGED
     from tests.workbench.batch_support import withdraw_batch
     from tests.workbench.test_closed_out_execution_scope import _adopt, _candidate
@@ -399,23 +428,94 @@ def test_continued_check_is_stale_right_after_a_changed_official_version_or_chas
         finally:
             case.conn.set_trace_callback(None)
         assert (stale.value.code, stale.value.status, str(stale.value)) == ("snapshot_stale", 409, PREFLIGHT_CHANGED)
-        return [sql.split(" FROM ", 1)[1].split()[0].strip('"') for sql in statements if sql.startswith("SELECT")]
+        return [table for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))
+                for table in re.findall(r'\b(?:FROM|JOIN)\s+"?(\w+)"?', sql, re.IGNORECASE)]
 
     def rejected(ref, token, key):
         preview = stale_reads(lambda: run_service(case.conn).preview(admit_preflight_input_token(ref), now=RUN_NOW))
-        return preview, stale_reads(lambda: run_service(case.conn).accept(ref, token, key))
+        accept = stale_reads(lambda: run_service(case.conn).accept(ref, token, key))
+        assert preview and accept
+        return set(preview) | set(accept)
 
     _adopt(case, "scope-gate-v1", _candidate(case, "scope-gate-v1", "B1"))
     v1_ref, v1_token = case.intent(case.settings("B1"))
     _adopt(case, "scope-gate-v2", _candidate(case, "scope-gate-v2", "B1"))
-    # 预览：永久消费点查、正式版本点查；提交另有锁外查回执和拒绝后锁内补查回执。
-    receipt, version = ["WorkbenchCommandReceipts"], ["WorkbenchRunJobs", "ScheduleHistory"]
-    assert rejected(v1_ref, v1_token, "scope-gate-stale-v1") == (version, receipt + version + receipt)
+    # 拒绝前每条 SELECT 触碰的表只有回执、运行任务和正式版本；不读 BatchOperations、Schedule、ScheduleConfig。
+    version = {"WorkbenchCommandReceipts", "WorkbenchRunJobs", "ScheduleHistory"}
+    assert rejected(v1_ref, v1_token, "scope-gate-stale-v1") <= version
     v2_ref, v2_token = case.intent(case.settings("B1"))
     withdraw_batch(case.conn, "B1")
-    chassis = version + ["WorkbenchEntityRefs"]
-    assert rejected(v2_ref, v2_token, "scope-gate-stale-v2") == (chassis, receipt + chassis + receipt)
+    # 同版撤批：另按版本批次减撤出记录核对在用批次的实体引用。
+    chassis = {"WorkbenchEntityRefs", "ScheduleVersionBatches", "ScheduleBatchWithdrawals"}
+    assert rejected(v2_ref, v2_token, "scope-gate-stale-v2") <= version | chassis
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunJobs").fetchone()[0] == 2
+
+
+def test_live_and_archived_preflight_facts_read_only_what_their_source_may(candidate_case):
+    """读源状态表：在线事实在读事务里（正常读完之前）拒绝同戳补读；正常退出记下写入标记并封存捕获，未持有的表直接读即拒，
+    经 ``captured_tables`` 在写入标记上补读；补读无论正常返回还是中途抛错，退出后捕获与台账都重新封存。第一阶段因业务
+    拒绝或意外异常退出时同样封存捕获与台账，且没有写入标记，之后任何补读都拒绝。受理归档的事实没有连接、写入标记和任何
+    补读、绑定或物化入口，表都取归档自己的。"""
+    import json
+
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
+    from core.services.workbench.run.preflight_facts import ArchivedPreflightFacts, SelectedBatchMissing
+    from tests.workbench.test_closed_out_execution_scope import _adopt, _candidate
+
+    case = candidate_case
+    _adopt(case, "read-source-v1", _candidate(case, "read-source-v1", "B1"))
+    batch_refs = [case.ref("batch", "B1")]
+    capture = ProductionFactsCapture(case.conn)
+    with LivePreflightFacts.open(case.conn, capture=capture) as live:
+        live.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs))
+        live.materialize_preflight()
+        with pytest.raises(RuntimeError, match="only once their read transaction"):
+            live.read_at_stamp(list)
+        assert live.stamp is None and not capture.holds("MachineDowntimes") and not capture.read_seal.sealed
+    assert live.stamp is not None and capture.read_seal.sealed and live.ledger.sealed
+    with pytest.raises(RuntimeError, match="sealed production facts capture"):
+        capture.table("MachineDowntimes")
+    downtimes = live.captured_tables(("MachineDowntimes",))["MachineDowntimes"]
+    assert downtimes is capture.table("MachineDowntimes") and capture.read_seal.sealed and live.ledger.sealed
+
+    # 补读中途抛错退出：捕获与台账在补读期间解封，退出后照样复封。
+    class ReaderBroke(Exception):
+        pass
+
+    def broken_reader():
+        assert not capture.read_seal.sealed and not live.ledger.sealed
+        raise ReaderBroke()
+
+    with pytest.raises(ReaderBroke):
+        live.read_at_stamp(broken_reader)
+    assert capture.read_seal.sealed and live.ledger.sealed
+
+    # 第一阶段的业务拒绝（所选批次已失效）与意外异常都在读事务里退出：捕获与台账照样封存，没有写入标记。
+    for failure in (lambda facts: facts.selected(["no-such-batch-ref"]), lambda facts: 1 / 0):
+        rejected = ProductionFactsCapture(case.conn)
+        with pytest.raises((SelectedBatchMissing, ZeroDivisionError)):
+            with LivePreflightFacts.open(case.conn, capture=rejected) as failed:
+                failed.bind_scope(resolve_active_scope(case.conn, batch_refs=batch_refs))
+                failed.materialize_preflight()
+                failure(failed)
+        assert failed.stamp is None and rejected.read_seal.sealed and failed.ledger.sealed
+        with pytest.raises(RuntimeError, match="sealed production facts capture"):
+            rejected.table("MachineDowntimes")
+        with pytest.raises(RuntimeError, match="only once their read transaction"):
+            failed.read_at_stamp(list)
+
+    _candidate(case, "read-source-on-v1", "B1")
+    archive = json.loads(case.conn.execute(
+        "SELECT conditions_archive_json FROM WorkbenchRunJobs ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+    admitted = ArchivedFactsCapture(archive)
+    with ArchivedPreflightFacts.open(admitted) as archived:
+        for name in ("conn", "stamp", "read_at_stamp", "bind_scope", "materialize_preflight", "materialize_execution",
+                     "materialize_ledger_facts", "history_documents"):
+            with pytest.raises(AttributeError):
+                getattr(archived, name)
+        tables = archived.captured_tables(("Batches", "MachineDowntimes"))
+        assert tables["Batches"] is admitted.table("Batches") and [row["batch_id"] for row in tables["Batches"]] == ["B1"]
+        assert archived.saved_history_documents(1) is admitted.saved_history_documents(1) is not None
 
 
 def test_unexpected_preflight_failure_logs_the_request_ref_shown_to_the_user(pf, monkeypatch, caplog):
@@ -495,7 +595,7 @@ def _setup_backdated_unproven_m1_o1(case, *, with_m2_o2=True):
 
     def adopt_run(key, *batches, start_date):
         accepted = case.accept(key=key, settings=case.settings(*batches, start_date=start_date))
-        result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         assert result["state"] == "complete", result
         cand_ref = result["candidates"][0]["candidate_ref"]
         outcome = adoption_service(case.conn).adopt(cand_ref, preview(case, cand_ref), key + "-adopt", INTENT)
@@ -532,7 +632,7 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
     b5_2 = case.operation("B5", seq=2, machine_id="M2", operator_id="O2")
     case.conn.commit()
     v3_acc = case.accept(key="r6-b5-v3-accept-0001", settings=case.settings("B2", "B5", start_date="2026-09-10"))
-    v3_res = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(v3_acc["run_ref"], admit_claim=nullcontext(True))
+    v3_res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(v3_acc["run_ref"], admit_claim=nullcontext(True))
     assert v3_res["state"] == "complete", v3_res
     v3_cand = v3_res["candidates"][0]["candidate_ref"]
     adoption_service(case.conn).adopt(v3_cand, adopt_preview(case, v3_cand), "r6-b5-v3-adopt-0001", INTENT)
@@ -549,7 +649,7 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
     assert "execution_resource_interval_unknown" in {item["code"] for item in by_op[1]["issues"]}
     assert by_op[2]["status"] == "skipped"
     assert by_op[2]["held"] is None
-    assert "predecessor_excluded" in {item["code"] for item in by_op[2]["issues"]}
+    assert [item["code"] for item in by_op[2]["issues"]] == ["predecessor_excluded"]
     blocker_codes = {item["code"] for item in b5_pf["blockers"]}
     assert "execution_resource_interval_unknown" in blocker_codes
     assert "operation_blocked" not in blocker_codes
@@ -578,7 +678,7 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
     assert preview_res["write_context"]["blocked_reasons"] == [], preview_res["write_context"]
     assert len(scan_calls) == 1
     b3_acc = case.accept(key="r6-o1-leave-accept-01", settings=b3_settings)
-    b3_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(b3_acc["run_ref"], admit_claim=nullcontext(True))
+    b3_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(b3_acc["run_ref"], admit_claim=nullcontext(True))
     assert b3_run["state"] == "complete", b3_run
     b3_assigned = case.conn.execute(
         "SELECT machine_id, operator_id FROM WorkbenchRunCandidateTasks WHERE candidate_ref=? AND op_id=?",
@@ -614,7 +714,7 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
 def test_backdated_unproven_soft_baseline_fill_marks_card_a_infeasible_and_runs_b_c(candidate_case):
     """R2-A1：无预设工序先由 M1/O1 自动排出原槽并采用，随后新增可用 M2/O2 并回拨排产，预检放行、A 记冲突、B 用 M2/O2 排出且可采用。"""
     from core.models.enums import RunCandidateStrategyRole
-    from core.services.workbench.run.decision import read_run_decision_summary
+    from core.services.workbench.run.decision import load_run_decision_summary
     from core.services.workbench.run.decision_source import admit_decision_query
     from core.services.workbench.run.input_execution import UNPROVEN_RESOURCE_MESSAGE
     from core.services.workbench.run.preflight import PreflightService
@@ -622,6 +722,7 @@ def test_backdated_unproven_soft_baseline_fill_marks_card_a_infeasible_and_runs_
     from tests.workbench.run_candidate_adoption_support import INTENT
     from tests.workbench.run_candidate_adoption_support import preview as adopt_preview
     from tests.workbench.run_candidate_adoption_support import service as adoption_service
+    from tests.workbench.run_decision_support import read_view
 
     case = candidate_case
     b2, v2 = _setup_backdated_unproven_m1_o1(case, with_m2_o2=False)
@@ -646,12 +747,12 @@ def test_backdated_unproven_soft_baseline_fill_marks_card_a_infeasible_and_runs_
     assert preview_res["write_context"]["blocked_reasons"] == [], preview_res["write_context"]
 
     accepted = case.accept(key="r2-a1-soft-unproven-0001", settings=settings)
-    run_res = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run_res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_res["state"] == "complete", run_res
 
-    summary, _ = read_run_decision_summary(
+    summary, _ = read_view(load_run_decision_summary,
         case.conn,
         accepted["run_ref"],
         bind_snapshot=lambda scope, state: {"scope": scope, "state": state},
@@ -691,16 +792,13 @@ def test_backdated_unproven_soft_baseline_fill_marks_card_a_infeasible_and_runs_
 
 
 def test_backdated_unproven_blocks_point_work_across_preflight_admission_solver_adoption_and_trial(candidate_case):
-    """Q1 统一口径：范围外 unproven 资源对真零工时点事件在预检、受理、求解、候选采用、试调五处一致阻断。"""
+    """Q1 统一口径：范围外 unproven 资源对真零工时点事件在预检、受理、候选采用、试调四处一致阻断。"""
     from dataclasses import replace
 
+    from core.models.schedule_arrangement import arrangement_row
     from core.models.workbench_run_adoption import CandidateAdoptionBlocked
-    from core.models.workbench_run_compute import CandidateRunInputError
-    from core.services.scheduler.run.schedule_payload_contract import arrangement_row
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.run.candidate_adoption_constraints import validate_adoption_constraints
-    from core.services.workbench.run.input import prepare_solver_input
-    from core.services.workbench.run.input_runtime import prepare_solver_resources
     from core.services.workbench.run.preflight import PreflightService
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_compute_support import prepare_run_input
@@ -710,9 +808,9 @@ def test_backdated_unproven_blocks_point_work_across_preflight_admission_solver_
     case = candidate_case
     _setup_backdated_unproven_m1_o1(case)
     case.batch("B_PT_BAD")
-    case.operation("B_PT_BAD", setup_hours=0, unit_hours=0, machine_id="M1", operator_id="O1")
+    case.operation("B_PT_BAD", setup_us=0, unit_us=0, machine_id="M1", operator_id="O1")
     case.batch("B_PT_OK")
-    pt_ok = case.operation("B_PT_OK", setup_hours=0, unit_hours=0, machine_id="M2", operator_id="O2")
+    pt_ok = case.operation("B_PT_OK", setup_us=0, unit_us=0, machine_id="M2", operator_id="O2")
     case.conn.commit()
 
     # 1. 预检 + 2. 受理预览：指派给 unproven M1/O1 的真零工时点事件一致阻断。
@@ -729,16 +827,10 @@ def test_backdated_unproven_blocks_point_work_across_preflight_admission_solver_
         item["code"] for item in bad_preview["write_context"]["blocked_reasons"]
     }
 
-    # 3. 求解资源准备：直接走 prepare_solver_resources 同样阻断。
-    bad_business = prepare_run_input(case.conn, bad_settings, case.projections("B2", "B_PT_BAD", start_date="2026-09-09"))
-    with pytest.raises(CandidateRunInputError) as solver_err:
-        prepare_solver_resources(bad_business, prepare_solver_input(bad_business))
-    assert solver_err.value.code == "execution_resource_interval_unknown"
-
-    # 4. 候选采用 + 5. 试调：先在 M2/O2 生成合法点事件候选，改指派到 M1/O1 在采用复核与试调中一致阻断。
+    # 3. 候选采用 + 4. 试调：先在 M2/O2 生成合法点事件候选，改指派到 M1/O1 在采用复核与试调中一致阻断。
     ok_settings = case.settings("B2", "B_PT_OK", start_date="2026-09-09")
     ok_acc = case.accept(key="r6-pt-ok-accept-0001", settings=ok_settings)
-    ok_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(ok_acc["run_ref"], admit_claim=nullcontext(True))
+    ok_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(ok_acc["run_ref"], admit_claim=nullcontext(True))
     assert ok_run["state"] == "complete", ok_run
     ok_cand = ok_run["candidates"][0]["candidate_ref"]
     ok_business = prepare_run_input(case.conn, ok_settings, case.projections("B2", "B_PT_OK", start_date="2026-09-09"))
@@ -763,13 +855,12 @@ def test_backdated_unproven_blocks_point_work_across_preflight_admission_solver_
 
 
 def test_deferred_piece_batch_keeps_ordinary_batch_dispatch_mode_and_predecessors(candidate_case):
-    """Q2：整批待料的分件批次未进入 algo_ops 时，不把同选普通批次的 batch_order/off 强制切为 sgs。"""
+    """Q2：整批待料的分件批次未进入参排范围时，不把同选普通批次的 batch_order/off 强制切为 sgs。"""
     from core.infrastructure.transaction import TransactionManager
     from core.models.workbench_batch_material import normalize_material_changes
     from core.services.workbench.batch.facts import BatchFacts
     from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
     from core.services.workbench.batch.scope import BatchFactScope
-    from core.services.workbench.run.input import prepare_solver_input
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.piece_adoption_support import split
     from tests.workbench.run_compute_support import prepare_run_input
@@ -805,15 +896,13 @@ def test_deferred_piece_batch_keeps_ordinary_batch_dispatch_mode_and_predecessor
 
     settings = case.settings("B1", "B2", start_date="2026-09-09", material_strategy="stage")
     business = prepare_run_input(case.conn, settings, case.projections("B1", "B2", start_date="2026-09-09"))
-    solver_input = prepare_solver_input(business)
     assert business.piece_scope is not None
-    assert [op.id for op in business.algo_ops] == [b2]
+    assert sorted(business.presets) == [b2]
     assert business.config.dispatch_mode == "batch_order"
     assert business.config.graph_analysis_mode == "off"
-    assert solver_input.predecessors == {}
 
     accepted = case.accept(key="r6-q2-deferred-piece", settings=settings)
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "partial", run
     scheduled_ops = [
         row[0]
@@ -842,25 +931,24 @@ def test_admission_reuses_the_preflight_selection_and_piece_scope(candidate_case
     case.conn.commit()
     run_input = admit_preflight_input(case.settings("B1", "B2", start_date="2026-09-09"))
     reads = []
-    with PreflightFacts.open(case.conn) as facts:
-        prepared = PreflightService(case.conn).evaluate_prepared(
-            run_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-        )
-        assert prepared.data["blockers"] == [], prepared.data["blockers"]
-        expected = select_scope(facts, run_input.settings["batch_refs"])
-        with monkeypatch.context() as patch:
-            selected = PreflightFacts.selected
+    prepared = PreflightService(case.conn).evaluate_input(
+        run_input.settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
+    )
+    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    expected = select_scope(prepared.preflight_facts, run_input.settings["batch_refs"])
+    with monkeypatch.context() as patch:
+        selected = PreflightFactsView.selected
 
-            def counted(self, refs):
-                reads.append("selected")
-                return selected(self, refs)
+        def counted(self, refs):
+            reads.append("selected")
+            return selected(self, refs)
 
-            def rebuilt(*_args):
-                raise AssertionError("admission must reuse the preflight's piece scope")
+        def rebuilt(*_args):
+            raise AssertionError("admission must reuse the preflight's piece scope")
 
-            patch.setattr(PreflightFacts, "selected", counted)
-            patch.setattr(business_input, "build_piece_adoption_scope", rebuilt)
-            admission = prepare_candidate_admission(prepared=prepared)
+        patch.setattr(PreflightFactsView, "selected", counted)
+        patch.setattr(business_input, "build_piece_adoption_scope", rebuilt)
+        admission = prepare_candidate_admission(prepared=prepared)
     assert admission.issues == (), admission.issues
     assert reads == []
     assert expected.piece_scope is not None
@@ -870,10 +958,8 @@ def test_admission_reuses_the_preflight_selection_and_piece_scope(candidate_case
     assert business.topology.predecessor_ids_by_op_id[b2] == ()
 
 
-def test_scoped_auto_pairs_and_reachable_operation_field_gaps(candidate_case, monkeypatch):
-    """R9 OD-1 & M4-1：公开入口可达的工序字段缺口按规范阻断分类；
-    ProvenAutoPairChecker 仅查询相关工种活跃设备链接涉及的操作员资格。"""
-    from core.services.workbench.run.input_execution import ProvenAutoPairChecker
+def test_reachable_operation_field_gaps_block_by_canonical_classification(candidate_case):
+    """R9 OD-1：公开入口可达的工序字段缺口按规范阻断分类。"""
     from core.services.workbench.run.preflight import PreflightService
 
     case = candidate_case
@@ -896,7 +982,7 @@ def test_scoped_auto_pairs_and_reachable_operation_field_gaps(candidate_case, mo
         machine_id=None,
         operator_id=None,
         supplier_id="S_OFF",
-        ext_days=2,
+        ext_us=2 * DAY_US,
     )
     case.conn.commit()
 
@@ -910,23 +996,6 @@ def test_scoped_auto_pairs_and_reachable_operation_field_gaps(candidate_case, mo
     assert "supplier_missing" in {item["code"] for item in b2_op["issues"]}
     blocker_codes = {item["code"] for item in data["blockers"]}
     assert "operation_blocked" in blocker_codes
-
-    # ProvenAutoPairChecker 指定 required_op_type_ids={'T1'} 时，绝不查询仅连 T2 设备 M3 的操作员 O3。
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture
-
-    resource_facts = ProductionFactsCapture(case.conn).resource_facts()
-    seen_operator_ids = []
-    original_qualifications = resource_facts.qualifications_for
-
-    def spy_qualifications(operator_ids):
-        seen_operator_ids.append(frozenset(operator_ids))
-        return original_qualifications(operator_ids)
-
-    monkeypatch.setattr(resource_facts, "qualifications_for", spy_qualifications)
-    checker = ProvenAutoPairChecker(resource_facts, required_op_type_ids=frozenset({"T1"}))
-    assert seen_operator_ids and all("O3" not in batch for batch in seen_operator_ids)
-    assert checker.has_pair("T1", machine_id=None, operator_id=None) is True
-    assert checker.has_pair("T2", machine_id=None, operator_id=None) is False
 
 
 def test_preflight_and_admission_block_held_arrangement_overlapping_actual_occupancies(candidate_case, monkeypatch):
@@ -960,7 +1029,7 @@ def test_preflight_and_admission_block_held_arrangement_overlapping_actual_occup
 
     # v1 排入 B1(M1/O1)、B2(M2/O2)、B3(M1/O1)。
     v1_settings = case.settings("B1", "B2", "B3", start_date="2026-09-09")
-    v1_run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    v1_run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="r9-m2-held-overlap-v1", settings=v1_settings)["run_ref"], admit_claim=nullcontext(True)
     )
     assert v1_run["state"] == "complete", v1_run
@@ -1088,7 +1157,7 @@ def test_preflight_operation_blocked_carries_operation_code_and_ref(job_case):
 
     case = job_case
     case.batch("B3", quantity=2, due_date="2026-09-20")
-    case.operation("B3", seq=1, op_code="B3-10", machine_id="M1", operator_id="O1", unit_hours=None, setup_hours=None)
+    case.operation("B3", seq=1, op_code="B3-10", machine_id="M1", operator_id="O1", unit_us=None, setup_us=None)
     case.conn.commit()
     client = create_app(case.conn).test_client()
     gap_res = client.post(BASE, json=case.settings("B3"))
@@ -1100,13 +1169,36 @@ def test_preflight_operation_blocked_carries_operation_code_and_ref(job_case):
     assert op_blockers[0]["operation_ref"] == pf_gap["tasks"][0]["operation_ref"]
 
 
+def test_preflight_blocks_an_operation_whose_total_work_overruns_the_limit(job_case):
+    """批次里一道自制工序的换型 + 单件 × 数量超出 250000 小时：排产检查按工序列出超出范围，阻断原因携带工序与批次身份，
+    整次检查照常返回。"""
+    from tests.workbench.preflight_support import create_app
+
+    case = job_case
+    case.batch("B3", quantity=2, due_date="2026-09-20")
+    case.operation("B3", seq=1, op_code="B3-10", machine_id="M1", operator_id="O1", setup_us=0, unit_us=200_000 * HOUR_US)
+    case.conn.commit()
+    response = create_app(case.conn).test_client().post(BASE, json=case.settings("B3"))
+    assert response.status_code == 200, response.get_data(as_text=True)
+    data = response.get_json()["data"]
+    [task] = data["tasks"]
+    assert (task["status"], [(item["code"], item["message"]) for item in task["issues"]]) == ("blocked", [
+        ("hours_exceeded", "换型工时 + 单件工时 × 数量（2 件）超过 250000 小时，排产算不了这道工序。"
+         "请到批次管理核对这道工序的工时或批次数量。"),
+        ("operation_blocked", "这道工序有资料没填或超出范围。请按下面的明细核对补齐后重新检查。")])
+    [blocker] = [item for item in data["blockers"] if item["code"] == "operation_blocked"]
+    assert (blocker["operation_ref"], blocker["operation_code"], blocker["batch_ref"]) == (
+        task["operation_ref"], "B3-10", task["batch_ref"])
+
+
 def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_protected_ops(candidate_case):
     """MAJOR-1：开启齐套检查时，跨批用料绑定阻断整次预检与 prepare_business_input（混入正常批同样阻断），且保留已报工保护标记。"""
     from core.models.workbench_preflight import admit_preflight_input
     from core.models.workbench_run_compute import CandidateRunInputError
+    from core.services.execution.ledger_reader import project_loaded_fact_map
     from core.services.workbench.facts.production_capture import resolve_active_scope
     from core.services.workbench.run.input import prepare_business_input, select_scope
-    from core.services.workbench.run.jobs_facts import closure_projections
+    from core.services.workbench.run.jobs_facts import materialize_closure
     from core.services.workbench.run.preflight import PreflightService
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_adoption_support import INTENT
@@ -1121,13 +1213,13 @@ def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_pr
         INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O2','T1');
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
-    op_b1_2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M1", operator_id="O1", unit_hours=1)
+    op_b1_2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M1", operator_id="O1", unit_us=HOUR_US)
     case.batch("B2", quantity=2, due_date="2026-09-20")
-    op_b2 = case.operation("B2", seq=1, op_code="B2-10", machine_id="M2", operator_id="O2", unit_hours=1)
+    op_b2 = case.operation("B2", seq=1, op_code="B2-10", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.commit()
     # 先对 B1 第一道工序报工开工，验证已报工工序保持 protected，未开工工序置 blocked。
     accepted = case.accept(key="r7-major1-v1-0001", settings=case.settings("B1", "B2", start_date="2026-09-09"))
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = finished["candidates"][0]["candidate_ref"]
@@ -1175,14 +1267,15 @@ def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_pr
     assert any(item["code"] == "material_stage_invalid" for item in b1_tasks[2]["issues"])
 
     # 2. prepare_business_input 同样以 material_stage_invalid 拒绝整次排产受理（混入正常批 B2 仍阻断）。
-    with PreflightFacts.open(case.conn) as facts:
-        facts.capture.bind_scope(resolve_active_scope(case.conn, batch_refs=checked_settings["batch_refs"]))
+    with LivePreflightFacts.open(case.conn) as facts:
+        scope = facts.bind_scope(resolve_active_scope(case.conn, batch_refs=checked_settings["batch_refs"]))
         selection = select_scope(facts, checked_settings["batch_refs"])
-        closure = closure_projections(facts, {"B1": [case.op_id, op_b1_2], "B2": [op_b2]})
+        closure = project_loaded_fact_map(materialize_closure(facts, {"B1": [case.op_id, op_b1_2], "B2": [op_b2]}))
+        facts.bind_execution(closure)
         with pytest.raises(CandidateRunInputError) as rejected:
             prepare_business_input(
                 admit_preflight_input(checked_settings), closure, facts=facts, selection=selection,
-                evaluated_at=RUN_NOW,
+                evaluated_at=RUN_NOW, baseline_version=scope.latest_version,
             )
     assert rejected.value.reason == "material_stage_invalid"
     assert rejected.value.issues[0]["batch_id"] == "B1"
@@ -1196,14 +1289,13 @@ def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_pr
     assert any(item["batch_id"] == "B1" for item in pf_unchecked["unready_batches"])
 
 
-def test_same_request_admission_reuses_parsed_ready_date_and_rejects_invalid_protected_batch(candidate_case, monkeypatch):
-    """OD-08：同次预检→受理复用 PreparedPreflight.ready_dates_by_batch，且真实已报工受保护批次的非法齐套日仍被受理拒绝。"""
-    from core.models.workbench_preflight import admit_preflight_input
+def test_same_request_admission_reuses_ready_date_verdict_and_rejects_invalid_protected_batch(candidate_case, monkeypatch):
+    """OD-08：同次预检→受理复用 PreparedPreflight.ready_date_invalid_by_batch（只交齐套日无效结论），且真实已报工受保护批次
+    的非法齐套日仍被受理拒绝。"""
     from core.services.workbench.facts import run_input_rows
     from core.services.workbench.run import input as input_mod
     from core.services.workbench.run import preflight as preflight_mod
     from core.services.workbench.run.input_admission import prepare_candidate_admission
-    from core.services.workbench.run.preflight_facts import PreflightFacts
     from core.services.workbench.run.worker import WorkbenchRunWorker
     from tests.workbench.run_candidate_adoption_support import INTENT
     from tests.workbench.run_candidate_adoption_support import preview as adopt_preview
@@ -1218,14 +1310,14 @@ def test_same_request_admission_reuses_parsed_ready_date_and_rejects_invalid_pro
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
     case.batch("B2", quantity=2, due_date="2026-09-20", ready_date="2026-09-10")
-    case.operation("B2", seq=1, op_code="B2-10", machine_id="M2", operator_id="O2", unit_hours=1)
+    case.operation("B2", seq=1, op_code="B2-10", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
     case.conn.execute("UPDATE Batches SET ready_date='2026-09-09' WHERE batch_id='B1'")
     case.conn.commit()
 
     # 先对 B1 排产采用并登记真实完工报工，使其真正成为已报工受保护批次（完工时间晚于排产起日 00:00，未结案退出）。
     settings = case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-15")
     accepted = case.accept(key="od08-protected-v1-0001", settings=settings)
-    finished = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = finished["candidates"][0]["candidate_ref"]
@@ -1258,33 +1350,31 @@ def test_same_request_admission_reuses_parsed_ready_date_and_rejects_invalid_pro
     monkeypatch.setattr(input_mod, "batch_ready_date", counted_ready_date)
 
     # 1. 合法齐套日：已报工受保护批次 B1 + 正常可排批次 B2 预检通过，同次受理零二次解析并复用齐套日。
-    with PreflightFacts.open(case.conn) as facts:
-        prepared = preflight_mod.PreflightService(case.conn).evaluate_prepared(
-            admit_preflight_input(settings), facts=facts, material_day="2026-09-09", evaluated_at=RUN_NOW
-        )
-        assert prepared.data["blockers"] == []
-        statuses = {row["batch_id"]: row["status"] for row in prepared.data["tasks"]}
-        assert statuses == {"B1": "protected", "B2": "eligible"}
-        assert prepared.ready_dates_by_batch == {"B1": ("2026-09-09", False), "B2": ("2026-09-10", False)}
-        admission = prepare_candidate_admission(prepared=prepared)
-        assert admission.issues == () and admission.business_input is not None
-        assert admission.business_input.batches["B1"].ready_date == "2026-09-09"
-        assert admission.business_input.batches["B2"].ready_date == "2026-09-10"
+    prepared = preflight_mod.PreflightService(case.conn).evaluate_input(
+        settings, material_day="2026-09-09", evaluated_at=RUN_NOW
+    )
+    assert prepared.data["blockers"] == []
+    statuses = {row["batch_id"]: row["status"] for row in prepared.data["tasks"]}
+    assert statuses == {"B1": "protected", "B2": "eligible"}
+    assert prepared.ready_date_invalid_by_batch == {"B1": False, "B2": False}
+    admission = prepare_candidate_admission(prepared=prepared)
+    assert admission.issues == () and admission.business_input is not None
+    assert admission.business_input.batches["B1"].ready_date == "2026-09-09"
+    assert admission.business_input.batches["B2"].ready_date == "2026-09-10"
     assert len(calls) == 2 and set(calls) == {"B1", "B2"}
 
-    # 2. 非法齐套日挂在真实已报工受保护批次 B1 上：预检因 B1 受保护跳过行级阻断，同次受理复用 (None, True) 真实拒收。
+    # 2. 非法齐套日挂在真实已报工受保护批次 B1 上：预检因 B1 受保护跳过行级阻断，同次受理复用无效结论真实拒收。
     calls.clear()
     case.conn.execute("UPDATE Batches SET ready_date='not-a-date' WHERE batch_id='B1'")
     case.conn.commit()
-    with PreflightFacts.open(case.conn) as facts:
-        prepared_bad = preflight_mod.PreflightService(case.conn).evaluate_prepared(
-            admit_preflight_input(settings), facts=facts, material_day="2026-09-09", evaluated_at=RUN_NOW
-        )
-        assert prepared_bad.data["blockers"] == []
-        statuses_bad = {row["batch_id"]: row["status"] for row in prepared_bad.data["tasks"]}
-        assert statuses_bad == {"B1": "protected", "B2": "eligible"}
-        assert prepared_bad.ready_dates_by_batch == {"B1": (None, True), "B2": ("2026-09-10", False)}
-        admission_bad = prepare_candidate_admission(prepared=prepared_bad)
+    prepared_bad = preflight_mod.PreflightService(case.conn).evaluate_input(
+        settings, material_day="2026-09-09", evaluated_at=RUN_NOW
+    )
+    assert prepared_bad.data["blockers"] == []
+    statuses_bad = {row["batch_id"]: row["status"] for row in prepared_bad.data["tasks"]}
+    assert statuses_bad == {"B1": "protected", "B2": "eligible"}
+    assert prepared_bad.ready_date_invalid_by_batch == {"B1": True, "B2": False}
+    admission_bad = prepare_candidate_admission(prepared=prepared_bad)
     assert len(calls) == 2 and set(calls) == {"B1", "B2"}
     assert admission_bad.business_input is None
     assert [item["code"] for item in admission_bad.issues] == ["invalid_batch_date"]
@@ -1446,7 +1536,7 @@ def test_preflight_hold_window_admits_subsecond_precision_and_rejects_minute_onl
     norm_in, spec_in = admitted_in.settings, admitted_in.hold_spec
     assert norm_in["hold_window"] == expected_hold
     assert spec_in.mode == "explicit" and spec_in.bounds is not None
-    stored_payload = dict(norm_in, time_budget_seconds=10)
+    stored_payload = dict(norm_in, search_depth_tier="fast")
     checked = check_stored_input(stored_payload)
     assert checked.hold_spec == spec_in
     assert checked.dates.start == datetime(2026, 9, 9)
@@ -1677,14 +1767,14 @@ def test_preflight_pending_predecessor_window_blocks_mandatory_successor_and_war
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_us=HOUR_US // 2)
     case.batch("B0", quantity=2, due_date="2026-09-20")
-    case.operation("B0", seq=1, op_code="B0-10", machine_id="M1", operator_id="O1", unit_hours=0.5)
+    case.operation("B0", seq=1, op_code="B0-10", machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
     case.conn.commit()
 
     accepted = case.accept(key="pf-window-v1-0001", settings=case.settings("B0", "B1", start_date="2026-09-09"))
-    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW).execute(
+    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = finished["candidates"][0]["candidate_ref"]
@@ -1722,7 +1812,7 @@ def test_preflight_pending_predecessor_window_blocks_mandatory_successor_and_war
     prev_p = svc.preview(admit_preflight_input_token(token_p), now=eval_day2)
     assert prev_p["write_context"]["capabilities"]["scheduling.run"] is True
     acc_p = svc.accept(token_p, prev_p["write_context"]["write_token"], "pf-win-partial-run-01")
-    res_p = WorkbenchRunWorker(case.conn, clock=lambda: eval_day2).execute(acc_p["run_ref"], admit_claim=nullcontext(True))
+    res_p = WorkbenchRunWorker(case.conn, clock=lambda: eval_day2, solve_host=SHARED_SOLVE_HOST).execute(acc_p["run_ref"], admit_claim=nullcontext(True))
     assert res_p["state"] == "partial"
 
     # 2. B1 第 2 道补齐完工（成为必出种子）：排产起日 09-10 > 09-09 08:30 时当场硬阻断，KPI 与行级 blocked/issues 100% 同步。
@@ -1775,15 +1865,15 @@ def test_preflight_mandatory_seed_promotes_paused_ancestor_and_blocks_skipped_pr
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
-    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_hours=0.5)
-    op3 = case.operation("B1", seq=3, op_code="B1-30", machine_id="M1", operator_id="O1", unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
+    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_us=HOUR_US // 2)
+    op3 = case.operation("B1", seq=3, op_code="B1-30", machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
     case.batch("B0", quantity=2, due_date="2026-09-20")
-    case.operation("B0", seq=1, op_code="B0-10", machine_id="M1", operator_id="O1", unit_hours=0.5)
+    case.operation("B0", seq=1, op_code="B0-10", machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
     case.conn.commit()
 
     accepted = case.accept(key="pf-mand-closure-v1-01", settings=case.settings("B0", "B1", start_date="2026-09-09"))
-    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW).execute(
+    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = finished["candidates"][0]["candidate_ref"]
@@ -1826,6 +1916,12 @@ def test_preflight_mandatory_seed_promotes_paused_ancestor_and_blocks_skipped_pr
     assert promoted_blockers[0]["operation_ref"] == op1_ref
     assert promoted_blockers[0]["successor_sequence"] == 2
     assert promoted_blockers[0]["successor_start"] == "2026-09-09 08:30:00"
+    # 中间的暂停后道同时是最早固定后道与通往必出种子的那一环：阻断既点名暂停后道，也点名它下游的必出种子。
+    assert promoted_blockers[0]["message"] == (
+        "这道工序最早只能从 2026-09-10 00:00:00 开始，但同批后道第 2 道（Turning）已在 2026-09-09 08:30:00 实际开工"
+        "（当前已暂停），前道无法在后道开工前完工；同时同批后道第 3 道（Turning）已有实际执行记录依赖该前道，不能跳过。"
+        "请到现场记录补录前道实际报工、更正或撤销误登记的后道报工，或把排产开始日期调早、调整保留设置。"
+    )
     assert not any(w["code"] == "predecessor_window_paused_successor_warning" for w in pf_promoted["warnings"])
     assert pf_promoted["counts"]["blocked_tasks"] == 1
     # 共 4 道：B0-10(eligible) + B1-10(eligible但被阻断) + B1-20(paused eligible) + B1-30(protected) -> ready_tasks=2（已扣除 B1-10）。
@@ -1862,11 +1958,7 @@ def test_preflight_continuation_token_detects_same_blocker_code_moving_between_o
     from core.services.workbench.run.preflight import PreflightService
     from core.shared.local_datetime import datetime_to_us
     from tests.workbench.execution_ledger_support import publish_official_plan
-    from web.routes.workbench.preflight import (
-        admit_preflight_input_token,
-        evaluate_preflight_input_prepared,
-        issue_preflight_input_token,
-    )
+    from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
 
     case = candidate_case
     case.conn.executescript("""
@@ -1876,7 +1968,7 @@ def test_preflight_continuation_token_detects_same_blocker_code_moving_between_o
         INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('O2','T1');
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
-    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_hours=0.25)
+    op2 = case.operation("B1", seq=2, op_code="B1-20", machine_id="M2", operator_id="O2", unit_us=HOUR_US // 4)
     publish_official_plan(case.conn, 1, [
         {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"},
@@ -1909,11 +2001,8 @@ def test_preflight_continuation_token_detects_same_blocker_code_moving_between_o
     case.conn.commit()
 
     admitted = admit_preflight_input_token(token)
-    with PreflightFacts.open(case.conn) as facts:
-        with pytest.raises(WorkbenchCommandRejected) as stale:
-            evaluate_preflight_input_prepared(
-                case.conn, admitted, facts=facts, material_day="2026-09-09", evaluated_at=RUN_NOW,
-            )
+    with pytest.raises(WorkbenchCommandRejected) as stale:
+        continued(case.conn, admitted, material_day="2026-09-09", evaluated_at=RUN_NOW)
     assert stale.value.code == "snapshot_stale"
 
 
@@ -1938,13 +2027,13 @@ def test_preflight_piece_common_predecessor_blocked_by_paused_sibling_when_other
         INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2');
     """)
     case.conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    case.conn.execute("UPDATE BatchOperations SET seq=10, unit_hours=0.25 WHERE id=?", (case.op_id,))
-    p1_op = case.operation("B1", seq=20, piece_id="P1", op_code="B1-P1-20", machine_id="M1", operator_id="O1", unit_hours=0.5)
-    p2_op = case.operation("B1", seq=20, piece_id="P2", op_code="B1-P2-20", machine_id="M2", operator_id="O2", unit_hours=0.5)
+    case.conn.execute("UPDATE BatchOperations SET seq=10, unit_us=900000000 WHERE id=?", (case.op_id,))
+    p1_op = case.operation("B1", seq=20, piece_id="P1", op_code="B1-P1-20", machine_id="M1", operator_id="O1", unit_us=HOUR_US // 2)
+    p2_op = case.operation("B1", seq=20, piece_id="P2", op_code="B1-P2-20", machine_id="M2", operator_id="O2", unit_us=HOUR_US // 2)
     case.conn.commit()
 
     accepted = case.accept(key="pf-fork-v1-00001", settings=case.settings("B1", start_date="2026-09-09"))
-    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW).execute(
+    finished = WorkbenchRunWorker(case.conn, clock=lambda: RUN_NOW, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     cand_ref = finished["candidates"][0]["candidate_ref"]
@@ -2003,7 +2092,7 @@ def test_p4_preflight_and_preview_deliver_authoritative_summary_title_and_subjec
 
     case = candidate_case
     # B1 缺工时（operation_blocked），B_NO_ROUTE 无工序（route_not_generated），同时关闭齐套检查产生全局 warning
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=NULL WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=NULL WHERE id=?", (case.op_id,))
     case.batch("B_NO_ROUTE")
     case.conn.commit()
     settings = case.settings("B1", "B_NO_ROUTE", start_date="2026-09-09", ready_check=False)
@@ -2018,11 +2107,14 @@ def test_p4_preflight_and_preview_deliver_authoritative_summary_title_and_subjec
 
     by_code = {item["code"]: item for item in data["run_blocked_reasons"]}
     assert by_code["operation_blocked"]["subject_kind"] == "operation"
-    assert by_code["operation_blocked"]["summary_title"] == "缺少必填资料"
+    assert by_code["operation_blocked"]["summary_title"] == "工序资料缺项或超出范围"
     assert by_code["route_not_generated"]["subject_kind"] == "batch"
     assert by_code["route_not_generated"]["summary_title"] == "尚未生成工艺"
     assert by_code["operation_blocked"]["summary_title"] != by_code["route_not_generated"]["summary_title"]
 
+    # 逐组核对前先证三组都有内容：两条阻断，提醒里有关闭齐套检查的那条。
+    assert [item["code"] for item in data["blockers"]] == ["operation_blocked", "route_not_generated"]
+    assert "ready_check_disabled" in {item["code"] for item in data["warnings"]}, data["warnings"]
     for group in (data["run_blocked_reasons"], data["blockers"], data["warnings"]):
         for item in group:
             assert item["subject_kind"] in ("global", "batch", "operation"), item
@@ -2035,8 +2127,394 @@ def test_p4_preflight_and_preview_deliver_authoritative_summary_title_and_subjec
     )
     preview_by_code = {item["code"]: item for item in preview["write_context"]["blocked_reasons"]}
     assert preview_by_code["operation_blocked"]["subject_kind"] == "operation"
-    assert preview_by_code["operation_blocked"]["summary_title"] == "缺少必填资料"
+    assert preview_by_code["operation_blocked"]["summary_title"] == "工序资料缺项或超出范围"
     assert preview_by_code["route_not_generated"]["subject_kind"] == "batch"
     assert preview_by_code["route_not_generated"]["summary_title"] == "尚未生成工艺"
     assert preview_by_code["run_worker_not_connected"]["subject_kind"] == "global"
     assert preview_by_code["run_worker_not_connected"]["summary_title"] == "排产功能尚未开通，这次排产不能开始。请联系维护人员。"
+
+
+def test_preflight_skipped_predecessor_of_a_merged_group_names_the_group_cycle(candidate_case):
+    """被跳过的前道下游最近的必出种子是按同组报工推出周期的合并外协组成员（组只当后道）时，阻断说它“所在合并外协组已按
+    同组报工固定周期”，不说成它自己有实际执行记录。"""
+    from core.services.workbench.run.preflight import PreflightService
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_preflight_held_arrangements import _merged_external_batch
+
+    case = candidate_case
+    first, second = _merged_external_batch(case)
+    case.operation("EXT", seq=5, op_code="EXT-5", machine_id=None, operator_id=None)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": op_id, "machine_id": None, "operator_id": None,
+         "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-10T08:00:00"}
+        for op_id in (first, second)
+    ])
+    case.conn.commit()
+    # 整组 2 天的实际周期须在报工时钟（2026-09-10 12:00）之前收尾。
+    reported = case.command("create", case.task(1, second), case.external_values(
+        1, actual_start="2026-09-08T08:00:00", actual_end="2026-09-10T08:00:00"))
+    assert reported["result"] == "committed", reported
+
+    data = PreflightService(case.conn).evaluate_input(
+        case.settings("EXT", start_date="2026-09-12", end_date="2026-09-20", hold_window=None,
+                      missing_resource_policy="exclude"),
+        material_day="2026-09-12", evaluated_at=datetime(2026, 9, 12, 8, 0),
+    ).data
+    tasks = {row["sequence"]: row for row in data["tasks"]}
+    assert (tasks[5]["status"], tasks[10]["status"], tasks[20]["status"]) == ("skipped", "protected", "protected")
+    blockers = [item for item in data["blockers"] if item["code"] == "mandatory_seed_predecessor_skipped"]
+    assert [(item["operation_ref"], item["successor_operation_ref"], item["successor_sequence"]) for item in blockers] == [
+        (tasks[5]["operation_ref"], tasks[10]["operation_ref"], 10)
+    ]
+    assert blockers[0]["message"] == (
+        "批次 EXT 第 5 道（Turning）按当前齐套或资源跳过规则未纳入排产，但后道第 10 道（External）所在合并外协组已按同组报工"
+        "固定周期，不能跳过前道单独排。请补齐第 5 道资料、调整跳过规则或核对现场报工。"
+    )
+
+
+def test_pinned_successors_of_a_merged_group_name_the_group_report_not_an_actual_finish(candidate_case):
+    """合并外协组第 10、20 道只有第 10 道报了完工（整组晚 2 小时开工、晚 2 小时完工），第 20 道没报工、周期按同组报工推出；
+    钉死批次里后面的第 30、40 道原安排早于整组完工。两道的前道完工冲突都说第 20 道“所在合并外协组已按同组报工确认实际周期”
+    并让人核对同组外协报工，不把按组推出的完工说成第 20 道自己的实际完工。"""
+    from core.services.workbench.batch.pinning import WorkbenchBatchPinService
+    from core.services.workbench.run.preflight import PreflightService
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_preflight_held_arrangements import _merged_external_batch
+
+    case = candidate_case
+    first, second = _merged_external_batch(case)
+    third = case.operation("EXT", seq=30, op_code="EXT-30")
+    fourth = case.operation("EXT", seq=40, op_code="EXT-40")
+    publish_official_plan(case.conn, 1, [
+        *({"op_id": op_id, "machine_id": None, "operator_id": None,
+           "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-10T08:00:00"} for op_id in (first, second)),
+        {"op_id": third, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-10T08:00:00", "end_time": "2026-09-10T08:15:00"},
+        {"op_id": fourth, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-10T08:15:00", "end_time": "2026-09-10T08:30:00"},
+    ])
+    case.conn.commit()
+    reported = case.command("create", case.task(1, first), case.external_values(
+        1, actual_start="2026-09-08T10:00:00", actual_end="2026-09-10T10:00:00"))
+    assert reported["result"] == "committed", reported
+    pinned = WorkbenchBatchPinService(case.conn).set_pin(
+        case.ref("batch", "EXT"), {"pinned": True}, request_key="pf-merged-group-pin-0001"
+    )
+    assert pinned["result"] == "committed", pinned
+
+    data = PreflightService(case.conn).evaluate_input(
+        case.settings("EXT", start_date="2026-09-10", end_date="2026-09-20", hold_window=None),
+        material_day="2026-09-10", evaluated_at=datetime(2026, 9, 10, 12, 0),
+    ).data
+    tasks = {row["sequence"]: row for row in data["tasks"]}
+    assert [tasks[seq]["held"]["basis"] for seq in (30, 40)] == ["batch_pinned", "batch_pinned"]
+    conflicts = [item for item in data["blockers"] if item["code"] == "locked_predecessor_finish_conflict"]
+    group_finish = (
+        "，因所在批次已钉死保持原安排，但同批前道第 20 道（External）所在合并外协组已按同组报工确认实际周期，"
+        "至 2026-09-10 10:00:00 才完工，晚于这个安排的开工，排产会被拦下。请到现场记录核对同组外协报工时间，或先解除该批次钉死。"
+    )
+    assert [(item["operation_ref"], item["message"]) for item in conflicts] == [
+        (tasks[30]["operation_ref"],
+         "这道工序在正式计划里排在 2026-09-10 08:00:00 至 2026-09-10 08:15:00" + group_finish),
+        (tasks[40]["operation_ref"],
+         "这道工序在正式计划里排在 2026-09-10 08:15:00 至 2026-09-10 08:30:00" + group_finish),
+    ]
+
+
+def test_held_predecessor_after_a_merged_group_reported_start_names_each_successor_basis(candidate_case):
+    """第 5 道自制工序原安排 2026-09-08 08:00–09:00、未报工，落在不重排时段里原样保留；第 10、20 道是同一合并外协组，只有
+    第 20 道登记了报工、实际 08:00 开工，第 10 道没报工、开始时间按同组报工固定为同一时刻。两道都早于第 5 道的保留完工：
+    第 20 道说自己已开工；第 10 道说所在合并外协组已按同组报工固定开始，并让人核对后道同组外协报工，不说成它自己已开工。
+    初检与续用检查票重做的检查是同一结论、同一说法。"""
+    from core.services.workbench.run.preflight import PreflightService
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_preflight_held_arrangements import _merged_external_batch
+    from web.routes.workbench.preflight import issue_preflight_input_token
+
+    case = candidate_case
+    first, second = _merged_external_batch(case)
+    turning = case.operation("EXT", seq=5, op_code="EXT-5", unit_us=HOUR_US)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": turning, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-08T09:00:00"},
+        *({"op_id": op_id, "machine_id": None, "operator_id": None,
+           "start_time": "2026-09-08T09:00:00", "end_time": "2026-09-10T09:00:00"} for op_id in (first, second)),
+    ])
+    case.conn.commit()
+    # 整组 2 天的实际周期须在报工时钟（2026-09-10 12:00）之前收尾。
+    reported = case.command("create", case.task(1, second), case.external_values(
+        1, actual_start="2026-09-08T08:00:00", actual_end="2026-09-10T08:00:00"))
+    assert reported["result"] == "committed", reported
+
+    # 不重排时段只盖住第 5 道的原安排：整组原安排从 09:00 起、不在时段里，第 10 道不当保留安排核实际周期。
+    hold = {"start": "2026-09-08T08:00:00", "end": "2026-09-08T09:00:00"}
+    prepared = PreflightService(case.conn).evaluate_input(
+        case.settings("EXT", start_date="2026-09-08", end_date="2026-09-20", hold_window=hold),
+        material_day="2026-09-10", evaluated_at=RUN_NOW,
+    )
+    admitted = admit_preflight_input_token(issue_preflight_input_token(prepared)[0])
+    rechecked = continued(case.conn, admitted, material_day="2026-09-10", evaluated_at=RUN_NOW)
+
+    held_until = "但同批前道第 5 道（Turning）因不重排时段保持原安排至 2026-09-08 09:00:00，"
+    expected = {
+        10: ("这道工序所在合并外协组已按同组报工固定从 2026-09-08 08:00:00 开始，" + held_until
+             + "晚于后道所在合并外协组的固定开始时间。请到现场记录核对后道同组外协报工，或到排产检查把不重排时段改短或不设。"),
+        20: ("这道工序已在 2026-09-08 08:00:00 开工，" + held_until
+             + "晚于后道实际开工时间。请到现场记录核对前后道报工，或到排产检查把不重排时段改短或不设。"),
+    }
+    for data in (prepared.data, rechecked.data):
+        tasks = {row["sequence"]: row for row in data["tasks"]}
+        assert tasks[5]["held"] == {"basis": "hold_window", "start": "2026-09-08T08:00:00", "end": "2026-09-08T09:00:00"}
+        assert (tasks[10]["status"], tasks[10]["held"], tasks[20]["status"]) == ("protected", None, "protected")
+        assert [(item["code"], item["operation_ref"], item["message"]) for item in data["blockers"]] == [
+            ("locked_predecessor_finish_conflict", tasks[seq]["operation_ref"], message) for seq, message in expected.items()
+        ]
+        for seq, message in expected.items():
+            assert [item["message"] for item in tasks[seq]["issues"]
+                    if item["code"] == "locked_predecessor_finish_conflict"] == [message]
+
+
+def _checked_and_previewed(case, settings, *, material_day, evaluated_at):
+    """同一份设置的排产检查结果与它的检查票在 ``evaluated_at`` 做的运行确认预览阻断。"""
+    from core.services.workbench.run.preflight import PreflightService
+    from web.routes.workbench.preflight import issue_preflight_input_token
+
+    prepared = PreflightService(case.conn).evaluate_input(settings, material_day=material_day, evaluated_at=evaluated_at)
+    preview = run_service(case.conn, clock=lambda: evaluated_at).preview(
+        admit_preflight_input_token(issue_preflight_input_token(prepared)[0]), now=evaluated_at,
+    )
+    return prepared.data, preview["write_context"]["blocked_reasons"]
+
+
+def _titled_operation_reasons(reasons, code, title):
+    """``reasons`` 里码为 ``code`` 的原因：先证命中非空，再证每条都是工序级、汇总标题是权威的 ``title``。"""
+    hits = [item for item in reasons if item["code"] == code]
+    assert hits, reasons
+    assert {(item["subject_kind"], item["summary_title"]) for item in hits} == {("operation", title)}, hits
+    return hits
+
+
+def test_wip_predecessor_eta_after_own_and_merged_group_fixed_starts_has_one_neutral_title(candidate_case):
+    """第 5 道自制工序 2026-09-08 08:00 报开工未完工、预计 2026-09-10 14:00 完工；第 10、20 道是同一合并外协组，只有第
+    20 道登记了 2026-09-08 09:00 至 2026-09-10 09:00 的外协报工，第 10 道按同组报工固定同一开始。两道都早于前道预计
+    完工：第 20 道是自己实际开工，第 10 道是合并外协组未报工派生成员。排产检查与运行确认预览里这两条在制预计完工倒置
+    阻断都是工序级，汇总标题都是同一句中性的“后道固定开始时间早于前道在制预计完工”，不把派生成员说成实际开工。"""
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_execution_wip_disposition import _set_finish_estimate
+    from tests.workbench.test_preflight_held_arrangements import _merged_external_batch
+
+    case = candidate_case
+    first, second = _merged_external_batch(case)
+    turning = case.operation("EXT", seq=5, op_code="EXT-5", unit_us=HOUR_US)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": turning, "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-08T09:00:00"},
+        *({"op_id": op_id, "machine_id": None, "operator_id": None,
+           "start_time": "2026-09-08T09:00:00", "end_time": "2026-09-10T09:00:00"} for op_id in (first, second)),
+    ])
+    case.conn.commit()
+    opened = case.command("create", case.task(1, turning), {
+        "actual_start": "2026-09-08T08:00:00",
+        "actual_machine_ref": case.ref("machine", "M1"), "actual_operator_ref": case.ref("operator", "O1"),
+    })
+    assert opened["result"] == "committed", opened
+    _set_finish_estimate(case.conn, operation_ref(case, turning), "2026-09-10T14:00:00",
+                         at=datetime(2026, 9, 10, 9), key="pf-wip-eta-turning-0001")
+    reported = case.command("create", case.task(1, second), case.external_values(
+        1, actual_start="2026-09-08T09:00:00", actual_end="2026-09-10T09:00:00"))
+    assert reported["result"] == "committed", reported
+
+    data, preview_reasons = _checked_and_previewed(
+        case, case.settings("EXT", start_date="2026-09-10", end_date="2026-09-20", hold_window=None),
+        material_day="2026-09-10", evaluated_at=RUN_NOW,
+    )
+    tasks = {row["sequence"]: row for row in data["tasks"]}
+    eta = "但同批前道第 5 道（Turning）正在加工，预计 2026-09-10 14:00:00 才完工，"
+    expected = {
+        (tasks[10]["operation_ref"],
+         "这道工序所在合并外协组已按同组报工固定从 2026-09-08 09:00:00 开始，" + eta
+         + "晚于后道所在合并外协组的固定开始时间。请到现场记录核对前道的预计完工时间或后道同组外协报工。"),
+        (tasks[20]["operation_ref"],
+         "这道工序已在 2026-09-08 09:00:00 开工，" + eta + "晚于后道实际开工时间。请到现场记录核对前道的预计完工时间或后道报工。"),
+    }
+    for reasons in (data["run_blocked_reasons"], preview_reasons):
+        hits = _titled_operation_reasons(
+            reasons, "execution_continuation_downstream_before_eta", "后道固定开始时间早于前道在制预计完工")
+        assert {(item["operation_ref"], item["message"]) for item in hits} == expected
+
+
+_HOLD_SEPTEMBER_9 = {"start": "2026-09-09T00:00:00", "end": "2026-09-10T00:00:00"}
+
+
+def _held_material_without_arrival_day(case):
+    """B1 第 1 道在不重排时段里原样保留；它的 3 件钢材一件没到，也还没有到料日。"""
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_preflight_held_arrangements import _require_unarrived_material
+
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:15:00"}])
+    case.conn.commit()
+    _require_unarrived_material(case, [])
+    return case.settings("B1", hold_window=_HOLD_SEPTEMBER_9), case.op_id
+
+
+def _held_point_on_a_new_holiday(case):
+    """B1 第 1 道是零工时工序，原安排是 2026-09-09 08:00 的开工即完工；之后工作日历把这一天改成休息日。"""
+    from tests.workbench.execution_ledger_support import publish_official_plan
+
+    case.conn.execute("UPDATE BatchOperations SET unit_us=0 WHERE id=?", (case.op_id,))
+    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:00:00"}])
+    case.conn.execute("INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+                      "VALUES ('2026-09-09','holiday',10000,'yes','yes','休息','[]')")
+    case.conn.commit()
+    return case.settings("B1", hold_window=_HOLD_SEPTEMBER_9), case.op_id
+
+
+def _merged_group_member_reported_without_finish(case):
+    """合并外协组第 10、20 道里第 20 道登记了只有开工、没有完工的外协报工，同组周期核对不了。"""
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from tests.workbench.test_preflight_held_arrangements import _merged_external_batch
+
+    first, second = _merged_external_batch(case)
+    publish_official_plan(case.conn, 1, [
+        {"op_id": op_id, "machine_id": None, "operator_id": None,
+         "start_time": "2026-09-08T08:00:00", "end_time": "2026-09-10T08:00:00"} for op_id in (first, second)
+    ])
+    case.conn.commit()
+    reported = case.command("create", case.task(1, second), {"actual_start": "2026-09-08T08:00:00", "remark": ""})
+    assert reported["result"] == "committed", reported
+    return case.settings("EXT", start_date="2026-09-10", end_date="2026-09-20", hold_window=None), second
+
+
+@pytest.mark.parametrize(("arrange", "code", "title", "cause"), [
+    pytest.param(_held_material_without_arrival_day, "locked_material_late", "保留安排不满足物料齐套条件",
+                 "但本序物料还没到齐。", id="material_without_arrival_day"),
+    pytest.param(_held_point_on_a_new_holiday, "locked_point_conflict", "保留零工时安排在当前日历下该时刻不可开工",
+                 "这一刻不能开工，最早要到 2026-09-10 08:00:00。", id="point_on_a_new_holiday"),
+    pytest.param(_merged_group_member_reported_without_finish, "execution_ledger_requires_reconciliation",
+                 "合并外协组报工记录待核对", "外协工序已有报工但还未报齐完工", id="merged_group_report_unreconciled"),
+])
+def test_held_and_merged_ledger_blockers_deliver_their_authoritative_summary_title(
+    candidate_case, arrange, code, title, cause,
+):
+    """保留安排物料没到齐（没有到料日）、零工时保留安排这一刻按新日历不能开工、合并外协组报工核对不了：排产检查与运行
+    确认预览各报一条落在那道工序上、说明这个原因（``cause``）的阻断，汇总标题是这个码的权威标题。"""
+    case = candidate_case
+    settings, op_id = arrange(case)
+    data, preview_reasons = _checked_and_previewed(case, settings, material_day="2026-09-09", evaluated_at=RUN_NOW)
+    expected_ref = operation_ref(case, op_id)
+    for reasons in (data["run_blocked_reasons"], preview_reasons):
+        hits = _titled_operation_reasons(reasons, code, title)
+        assert [(item["operation_ref"], cause in item["message"]) for item in hits] == [(expected_ref, True)], hits
+
+
+#: 后道自己有执行记录（实际开工、开工后暂停）时，三种前道完工依据的码与文案（已开工后道不会早于前道确认完工或同组已报成员
+#: 确认完工给出的合并外协周期止点，报工写入口已对全部传递前后道拦截）。
+_STARTED_SUCCESSOR_COPY = [
+    pytest.param(
+        wire_codec.PF_FINISH_CONTINUATION, "execution_continuation_downstream_before_eta",
+        "这道工序已在 2026-09-08 08:00:00 开工，但同批前道第 5 道（Turning）正在加工，预计 2026-09-08 09:00:00 才完工，"
+        "晚于后道实际开工时间。请到现场记录核对前道的预计完工时间或后道报工。",
+        id="continuation",
+    ),
+    pytest.param(
+        wire_codec.PF_FINISH_BATCH_PINNED, "locked_predecessor_finish_conflict",
+        "这道工序已在 2026-09-08 08:00:00 开工，但同批前道第 5 道（Turning）因所在批次已钉死保持原安排至 2026-09-08 09:00:00，"
+        "晚于后道实际开工时间。请到现场记录核对前后道报工，或先解除该批次钉死。",
+        id="batch_pinned",
+    ),
+    pytest.param(
+        wire_codec.PF_FINISH_HOLD_WINDOW, "locked_predecessor_finish_conflict",
+        "这道工序已在 2026-09-08 08:00:00 开工，但同批前道第 5 道（Turning）因不重排时段保持原安排至 2026-09-08 09:00:00，"
+        "晚于后道实际开工时间。请到现场记录核对前后道报工，或到排产检查把不重排时段改短或不设。",
+        id="hold_window",
+    ),
+]
+
+#: 后道是合并外协组未报工成员、开始时间按同组报工固定时，三种前道完工依据的码与文案。
+_GROUP_SUCCESSOR_COPY = [
+    pytest.param(
+        wire_codec.PF_FINISH_CONTINUATION, "execution_continuation_downstream_before_eta",
+        "这道工序所在合并外协组已按同组报工固定从 2026-09-08 08:00:00 开始，但同批前道第 5 道（Turning）正在加工，"
+        "预计 2026-09-08 09:00:00 才完工，晚于后道所在合并外协组的固定开始时间。"
+        "请到现场记录核对前道的预计完工时间或后道同组外协报工。",
+        id="continuation",
+    ),
+    pytest.param(
+        wire_codec.PF_FINISH_BATCH_PINNED, "locked_predecessor_finish_conflict",
+        "这道工序所在合并外协组已按同组报工固定从 2026-09-08 08:00:00 开始，但同批前道第 5 道（Turning）因所在批次已钉死"
+        "保持原安排至 2026-09-08 09:00:00，晚于后道所在合并外协组的固定开始时间。"
+        "请到现场记录核对后道同组外协报工，或先解除该批次钉死。",
+        id="batch_pinned",
+    ),
+    pytest.param(
+        wire_codec.PF_FINISH_HOLD_WINDOW, "locked_predecessor_finish_conflict",
+        "这道工序所在合并外协组已按同组报工固定从 2026-09-08 08:00:00 开始，但同批前道第 5 道（Turning）因不重排时段"
+        "保持原安排至 2026-09-08 09:00:00，晚于后道所在合并外协组的固定开始时间。"
+        "请到现场记录核对后道同组外协报工，或到排产检查把不重排时段改短或不设。",
+        id="hold_window",
+    ),
+]
+
+
+def _blocker_copy(start_basis, pred_basis):
+    from core.services.workbench.run.preflight_precedence import _precedence_blocker_copy
+
+    return _precedence_blocker_copy(
+        start_text="2026-09-08 08:00:00", finish_text="2026-09-08 09:00:00",
+        start_basis=start_basis, pred_basis=pred_basis, pred_seq=5, pred_label="Turning",
+    )
+
+
+@pytest.mark.parametrize("start_basis", [wire_codec.FIXED_BASIS_ACTUAL, wire_codec.FIXED_BASIS_PAUSED],
+                         ids=["actual", "paused"])
+@pytest.mark.parametrize(("pred_basis", "code", "message"), _STARTED_SUCCESSOR_COPY)
+def test_inverted_precedence_after_the_successor_own_start_says_it_has_started(start_basis, pred_basis, code, message):
+    """后道自己有执行记录（实际开工，或开工后暂停）时，固定后道倒置按前道完工依据说清前道为什么至那时才完工，后道一律说
+    “这道工序已在……开工”，与后道实际开工时间比较。"""
+    assert _blocker_copy(start_basis, pred_basis) == (code, message)
+
+
+@pytest.mark.parametrize(("pred_basis", "code", "message"), _GROUP_SUCCESSOR_COPY)
+def test_inverted_precedence_after_a_merged_group_fixed_start_names_the_group_report(pred_basis, code, message):
+    """后道是合并外协组未报工成员、开始时间只按同组报工固定时，倒置阻断沿用同一前道依据的码，说后道所在合并外协组已按同组
+    报工固定从那时开始、晚于组的固定开始时间，并让人核对后道同组外协报工；不说后道自己已开工或实际开工。"""
+    assert _blocker_copy(wire_codec.FIXED_BASIS_MERGED_EXTERNAL_GROUP, pred_basis) == (code, message)
+
+
+def test_preflight_projects_operator_qualifications_at_most_once(candidate_case, monkeypatch):
+    """一次排产检查至多投影一次人员资格：纯外协范围一次也不投影；含自制工序时预检资料核资格与内核那一帧的资质表共用同一次
+    投影。"""
+    from core.services.personnel.operator_qualification import OperatorQualificationService
+    from core.services.workbench.run.preflight import PreflightService
+
+    case = candidate_case
+    case.conn.executescript("""
+        INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Outsourcing','external');
+        INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
+        INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
+    """)
+    case.batch("B2")
+    case.operation("B2", seq=1, op_type_id="EXT", op_type_name="Outsourcing", source="external",
+                   machine_id=None, operator_id=None, supplier_id="S1", ext_us=2 * DAY_US)
+    case.conn.commit()
+    loads = []
+    original = OperatorQualificationService.project_facts
+
+    def project(profiles, skills):
+        loads.append(sorted(row["operator_id"] for row in profiles))
+        return original(profiles, skills)
+
+    monkeypatch.setattr(OperatorQualificationService, "project_facts", staticmethod(project))
+
+    def projections(*batch_ids):
+        loads.clear()
+        data = PreflightService(case.conn).evaluate_input(
+            case.settings(*batch_ids, start_date="2026-09-09"), material_day="2026-09-09", evaluated_at=RUN_NOW,
+        ).data
+        assert {row["batch_id"] for row in data["tasks"]} == set(batch_ids)
+        return list(loads)
+
+    assert projections("B2") == []
+    assert projections("B1", "B2") == [["O1"]]

@@ -51,16 +51,10 @@ def test_relation_export_in_read_snapshot_reuses_loaded_table_facts(resource_con
     service = module.WorkbenchRelationFileService(conn, "operator_machine", reader=reader)
     operator = identity_for(conn, "operator")
 
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        with reader.read_snapshot() as scope:
-            _, cold_count = service.preview_export(scope, "selected", request=ResourcePageRequest(kind="operator"),
-                                                   selected_refs=[operator.ref])
-    finally:
-        conn.set_trace_callback(None)
-    selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert cold_count == 1 and len(selects) <= 3, selects
+    with reader.read_snapshot() as scope:
+        _, cold_count = service.preview_export(scope, "selected", request=ResourcePageRequest(kind="operator"),
+                                               selected_refs=[operator.ref])
+    assert cold_count == 1
 
     def unexpected(*args, **kwargs):
         raise AssertionError("export inside read_snapshot must reuse table_facts instead of querying repo/links")

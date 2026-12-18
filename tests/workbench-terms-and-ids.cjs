@@ -15,7 +15,6 @@ const compiledMap = new Map(
       'WorkbenchDatePickerModel.js',
       'PreflightContract.js',
       'PreflightControls.jsx',
-      'PreflightWorkspace.jsx',
       'BatchSplitPanel.jsx',
       'WorkbenchFormat.js',
       'FieldContract.js',
@@ -56,6 +55,7 @@ assert.deepEqual(JSON.parse(JSON.stringify(T)), {
   candidate_statuses: { completed: '计算完成', partial: '工序未排齐' },
   trial_draft_statuses: { editing: '可继续试调', discarded: '已放弃' },
   trial_scenario_status: '已保存',
+  trial_change_kinds: { trial_edit: '试调改动', execution_change: '实绩变化', unchanged: '未变' }, trial_machine_change_pending: '换设备待核',
   material_strategies: { strict: '等整批物料齐套', stage: '按工序物料齐套' },
   material_descriptions: { strict: '这批全部用料到齐后，再安排工序开工。', stage: '每道工序只等本序和前序用料，不等后续用料。' },
   execution_states: { unreported: '待报工', started: '已开工', partial: '部分完成', complete: '已完工' },
@@ -147,7 +147,7 @@ assert.equal(T.condition_value('dispatch_rule', 'atc:k=4.0'), '综合判断更�
 assert.equal(T.condition_value('dispatch_rule', 'unknown_rule'), '其他派工规则');
 assert.equal(T.condition_value('sort_strategy', 'unknown'), '其他取值');
 assert.equal(T.condition_value('freeze_window_enabled', 'yes'), '是');
-assert.equal(T.condition_value('time_budget_seconds', 10), '10');
+assert.equal(T.condition_value('search_depth_tier', 'deep'), '深入');
 assert.equal(T.condition_value('algo_mode', null), '未记录');
 // 是/否只给登记过的开关字段；图号、分件编号这类自由文本恰好写成 yes/no 也照原值显示。
 assert.equal(T.condition_value('freeze_window_enabled', 'no'), '否');
@@ -166,11 +166,8 @@ assert.deepEqual(['active', 'inactive', 'maintain'].map(value => T.condition_val
 assert.equal(T.condition_value('priority', 'new_priority'), '其他取值');
 assert.equal(T.condition_value('status', 'archived'), '其他取值');
 assert.equal(T.condition_value('objective', 'new_objective'), '其他优化目标');
-assert.equal(T.search_stage('graph_ready_v2_repaired'), '修整优化排法');
-assert.equal(T.search_stage('new_stage'), '其他搜索阶段');
-assert.equal(T.execution_kind('decision_reused'), '沿用已算结果');
+assert.equal(T.search_stage('vns'), '换着方式调整排法');
 assert.equal(T.process_flag('final'), '最终记录');
-assert.equal(T.process_flag('new_flag'), '其他标记');
 assert.equal(T.run_status('interrupted'), '已中断');
 assert.equal(T.run_status('new_state'), undefined);
 // 试调草稿状态、方案状态与约束检查结果各自独立：草稿状态只有 editing/discarded，方案状态走 trial_scenario_status。
@@ -298,33 +295,19 @@ assert(nodes(uncheckedTree, node => node.type === 'fieldset')[0].props.disabled)
 assert(nodes(nodes(uncheckedTree, node => node.type === 'fieldset')[0], node => node.type === 'input').every(node => node.props.disabled));
 assert(nodes(uncheckedTree, node => node.type === 'button' && text(node) === '检查物料可开工数量')[0].props.disabled);
 
-// 用同一个组件的实际回调确认：拆批只改选批次，保留用户选定的 stage / ready_check。
-let stateCursor = 0; const states = [], remembered = [];
+// 拆批数量面板紧挨「检查物料可开工数量」那一行，留在规则栏里（拆批只改选批次、进行中锁住范围与检查见 scheduling_preferences_contract.cjs 9b）。
+const splitPanel = React.createElement('SplitPanelFixture', {});
+const expandedRows = nodes(context.__wbRuntime.getModule('PreflightControls.jsx').Rules({ ...props, splitExpanded: true, materialPanel: splitPanel }),
+  node => node.props.className === 'pf-rows')[0];
+const actionRow = expandedRows.props.children.findIndex(node => node && node.props && node.props.className === 'pf-split-action');
+assert(actionRow >= 0, 'The rule column carries the split action');
+assert.equal(expandedRows.props.children[actionRow + 1], splitPanel, 'Quantity inputs appear directly beside the action, inside the rule column');
+
+// 直接调用拆批面板组件：useState 按调用序存槽，其余 Hook 只给一次渲染所需的行为。
+let stateCursor = 0; const states = [];
 React.useState = initial => { const slot = stateCursor++; if (!(slot in states)) states[slot] = typeof initial === 'function' ? initial() : initial;
   return [states[slot], value => { states[slot] = typeof value === 'function' ? value(states[slot]) : value; }]; };
-React.useMemo = fn => fn(); React.useCallback = fn => fn; React.useRef = value => ({ current: value }); React.useEffect = () => {}; React.useLayoutEffect = () => {}; React.useId = () => ':tid:';
-// 没有外层 Provider 时 useContext 取上下文的默认值（页面定位口的默认 unlockSidebar 是空函数）。
-React.useContext = context => context._currentValue;
-context.__wbRuntime.setStubs({
-  'PreflightAPI.js': { create: () => ({}) },
-  'WorkbenchPageContext.jsx': { useSnapshot: value => remembered.push(value) },
-  'BatchSplitPanel.jsx': 'SplitPanelFixture',
-});
-load('PreflightWorkspace.jsx');
-const render = () => { stateCursor = 0; return context.__wbRuntime.getModule('PreflightWorkspace.jsx')({ initialContext: input, renderRunPanel: () => null }); };
-let workspace = render();
-nodes(workspace, node => node.type === 'button' && text(node) === '检查物料可开工数量')[0].props.onClick();
-workspace = render();
-let panel = nodes(workspace, node => node.type === 'SplitPanelFixture')[0];
-const ruleRows = nodes(workspace, node => node.props.className === 'pf-rows')[0], actionRow = ruleRows.props.children.findIndex(node => node && node.props && node.props.className === 'pf-split-action');
-assert.equal(ruleRows.props.children[actionRow + 1], panel, 'Quantity inputs appear directly beside the action, inside the rule column');
-panel.props.onCommitted({ entity_ref: refA, child_ref: refB, business_code: 'B-002', quantity: 1, remaining_quantity: 1 }); workspace = render();
-assert.deepEqual(Array.from(remembered.at(-1).batch_refs), [refB]);
-assert.equal(remembered.at(-1).material_strategy, 'stage'); assert.equal(remembered.at(-1).ready_check, true);
-panel = nodes(workspace, node => node.type === 'SplitPanelFixture')[0]; panel.props.onActivityChange(true); workspace = render();
-assert(nodes(workspace, node => node.type === 'input' && node.props.type === 'date').every(node => node.props.disabled));
-assert(nodes(workspace, node => node.type === 'button' && text(node) === '收起数量检查')[0].props.disabled, 'Do not unmount a pending split command');
-assert(nodes(workspace, node => node.type === 'button' && text(node) === '开始排产检查')[0].props.disabled);
+React.useMemo = fn => fn(); React.useCallback = fn => fn; React.useRef = value => ({ current: value }); React.useEffect = () => {}; React.useLayoutEffect = () => {};
 
 let reads = 0;
 context.__wbRuntime.setStubs({

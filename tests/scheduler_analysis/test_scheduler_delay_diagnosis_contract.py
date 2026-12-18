@@ -7,6 +7,7 @@ from datetime import datetime
 
 from core.infrastructure.database import ensure_schema, get_connection
 from core.services.common.plan_query import SchedulePlanQueryService
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.paths import REPO_ROOT
 from tests.workbench.plan_catalog_support import ensure_history_head, insert_schedule_rows
@@ -66,12 +67,12 @@ def _seed_base(conn) -> None:
           ('B_UNSCHEDULED', 'P002', '零件二', 1, '2026-05-03', 'normal', 'yes'),
           ('B_OK', 'P003', '零件三', 1, '2026-05-20', 'normal', 'yes');
 
-        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_hours, unit_hours)
+        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
         VALUES
-          (10, 'OP-S-10', 'B_SCHEDULED', 'piece-a', 10, '车削', 'internal', 1.0, 0.0),
-          (20, 'OP-S-20', 'B_SCHEDULED', 'piece-a', 20, '钻孔', 'internal', 1.0, 0.0),
-          (30, 'OP-U-10', 'B_UNSCHEDULED', 'piece-b', 10, '铣削', 'internal', 1.0, 0.0),
-          (40, 'OP-OK-10', 'B_OK', 'piece-c', 10, '磨削', 'internal', 1.0, 0.0);
+          (10, 'OP-S-10', 'B_SCHEDULED', 'piece-a', 10, '车削', 'internal', 3600000000, 0),
+          (20, 'OP-S-20', 'B_SCHEDULED', 'piece-a', 20, '钻孔', 'internal', 3600000000, 0),
+          (30, 'OP-U-10', 'B_UNSCHEDULED', 'piece-b', 10, '铣削', 'internal', 3600000000, 0),
+          (40, 'OP-OK-10', 'B_OK', 'piece-c', 10, '磨削', 'internal', 3600000000, 0);
 
         INSERT INTO ScheduleVersionSeq(version) VALUES (11);
 
@@ -119,14 +120,14 @@ def test_overdue_official_source_remains_strict(tmp_path):
         resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(VERSION))
         rows = repo.list_overdue_base_rows(version=resolution.version)
         scheduled = next(row for row in rows if row['batch_id'] == 'B_SCHEDULED')
-        assert (scheduled['finish_dt'], scheduled['finish_basis']) == (datetime(2026, 5, 4, 11, 0), 'planned')
+        assert (scheduled['finish_us'], scheduled['finish_basis']) == (datetime_to_us(datetime(2026, 5, 4, 11, 0)), 'planned')
         assert _snapshot(conn) == before
     finally:
         conn.close()
 
 
 def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_path):
-    from core.services.common.overdue_calculations import compute_overdue_items
+    from core.services.workbench.facts.delivery_projection import project_overdue_items
 
     conn = _seed_db(tmp_path)
     try:
@@ -137,11 +138,11 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
               ('B_PURE_POINT', 'P001', '零件一', 1, '2026-05-03', 'normal', 'yes'),
               ('B_TAIL_POINT', 'P002', '零件二', 1, '2026-05-03', 'normal', 'yes');
 
-            INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_hours, unit_hours)
+            INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
             VALUES
-              (50, 'OP-PP-10', 'B_PURE_POINT', 'piece-pp', 10, '检验', 'internal', 0.0, 0.0),
-              (60, 'OP-TP-10', 'B_TAIL_POINT', 'piece-tp', 10, '车削', 'internal', 1.0, 0.0),
-              (70, 'OP-TP-20', 'B_TAIL_POINT', 'piece-tp', 20, '终检', 'internal', 0.0, 0.0);
+              (50, 'OP-PP-10', 'B_PURE_POINT', 'piece-pp', 10, '检验', 'internal', 0, 0),
+              (60, 'OP-TP-10', 'B_TAIL_POINT', 'piece-tp', 10, '车削', 'internal', 3600000000, 0),
+              (70, 'OP-TP-20', 'B_TAIL_POINT', 'piece-tp', 20, '终检', 'internal', 0, 0);
             """
         )
         insert_schedule_rows(
@@ -161,10 +162,10 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
         resolution = SchedulePlanQueryService(repo).resolve_existing_plan(repo.get_history_row(VERSION))
         rows = repo.list_overdue_base_rows(version=resolution.version)
         by_batch = {row["batch_id"]: row for row in rows}
-        assert by_batch["B_PURE_POINT"]["finish_dt"] == datetime(2026, 5, 4, 12, 0)
-        assert by_batch["B_TAIL_POINT"]["finish_dt"] == datetime(2026, 5, 4, 15, 30)
+        assert by_batch["B_PURE_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 12, 0))
+        assert by_batch["B_TAIL_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 15, 30))
 
-        items = compute_overdue_items(rows, now_dt=datetime.fromisoformat(AS_OF_TIME))
+        items = project_overdue_items(rows, as_of=datetime.fromisoformat(AS_OF_TIME))
         by_label = {}
         for item in items:
             by_label.setdefault(item["bucket_label"], set()).add(item["batch_id"])

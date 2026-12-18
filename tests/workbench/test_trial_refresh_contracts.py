@@ -8,10 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts import trial_policy
 from core.services.workbench.trial import service as trial_service
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.trial_adoption_support import op_ref
 from tests.workbench.trial_support import (
     BASE,
@@ -23,11 +25,13 @@ from tests.workbench.trial_support import (
     move,
     official,
     read_draft,
+    read_scenario,
     report_internal,
     run_and_adopt,
     save_scenario,
     service,
     task_by_op,
+    whole_column_reads,
 )
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 from web import public_token_registry
@@ -40,26 +44,14 @@ def _forbid(name):
     return _boom
 
 
-def _whole_json_reads(statements, column):
-    """``column`` 被整份选回的语句：只在 SQL 里经 ``json_valid`` / ``json_extract`` 定点取值的不算。"""
-    found = []
-    for sql in statements:
-        normalized = " ".join(sql.lower().split())
-        for wrapped in (f"json_valid({column})", f"json_extract({column},"):
-            normalized = normalized.replace(wrapped, "")
-        if column in normalized:
-            found.append(sql)
-    return found
-
-
 def test_refresh_against_new_official_plan_and_rejections(trial_case, monkeypatch):
     """T4 测试 4 + A11/A14/A15：无正式计划 409 no_official_plan 且 0 次读草稿准入；候选根（含候选根派生草稿）只定点读出
     来源身份就报 refresh_candidate_root，不读草稿行、不解码整份准入；正式计划根与派生草稿经 HTTP 刷新，旧票改动后
-    confirm_head 直接 409 stale_write 且 0 次 prepare_refresh_from_scalars；固定时钟下 GET meta['as_of'] 与草稿内部
+    confirm_head 直接 409 stale_write 且 0 次 load_refresh_base；固定时钟下 GET meta['as_of'] 与草稿内部
     evaluated_at 严格一致。"""
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     client = api(case)
 
@@ -86,22 +78,26 @@ def test_refresh_against_new_official_plan_and_rejections(trial_case, monkeypatc
         mp.setattr(trial_policy, "admit_draft_header", _forbid("admit_draft_header"))
         der_prev_409 = client.post(f"{BASE}/drafts/{cand_derived['draft_ref']}/refresh-preview", json={})
     assert der_prev_409.status_code == 409 and der_prev_409.get_json()["error"]["code"] == "refresh_candidate_root"
-    # R2-A13：create 持已过期写票在 confirm_live 立即拒绝，0 次重建底稿
+    # R2-A13：建稿写票受理时有效、在锁外读与核对期间过期：写锁内 confirm_live 就 409 stale_write，不写草稿也不写回执
     svc, create_intent = service(case.conn), {"base": {"plan_ref": v1["plan_ref"]}}
     exp_tok = svc.preview_create(create_intent)["write_context"]["write_token"]
+    drafts_before = case.conn.execute("SELECT COUNT(*) FROM WorkbenchTrialDrafts").fetchone()[0]
     t0 = time.time()
     with monkeypatch.context() as mp:
-        mp.setattr(trial_service, "prepare_create_draft", _forbid("prepare_create_draft"))
         mp.setattr(public_token_registry, "time", SimpleNamespace(time=iter((t0, t0 + 3600)).__next__))
         with pytest.raises(WorkbenchCommandRejected) as exp_err:
             svc.create(create_intent, exp_tok, "create-expired-short-01")
     assert (exp_err.value.code, exp_err.value.status) == ("stale_write", 409)
+    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchTrialDrafts").fetchone()[0] == drafts_before
+    assert case.conn.execute(
+        "SELECT COUNT(*) FROM WorkbenchCommandReceipts WHERE request_key=?", ("create-expired-short-01",)
+    ).fetchone()[0] == 0
 
     op1_ref = op_ref(case.conn, case.op_id)
     v1_draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="refresh-t4-v1-d1")
     v1_draft = move(case, v1_draft, op1_ref, machine="M3", operator="O3", start="2026-09-10T13:00:00", key="refresh-t4-chg-01")
     case.batch("B3")
-    case.operation("B3", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    case.operation("B3", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v2 = run_and_adopt(case, "t4-v2", "B1", "B2", "B3", start_date="2026-09-10", evaluated_at=NOW)
 
@@ -142,9 +138,9 @@ def test_refresh_against_new_official_plan_and_rejections(trial_case, monkeypatc
     old_after = read_draft(case.conn, v1_draft["draft_ref"])
     assert old_after["status"] == "editing"
     old_edited = move(case, old_after, op1_ref, machine="M1", operator="O1", start="2026-09-10T14:00:00", key="refresh-t4-old-edit-01")
-    # A14：持旧 refresh-preview 票在草稿变更后提交 refresh，confirm_head 直接 409 stale_write，0 次调用 prepare_refresh_from_scalars
+    # A14：持旧 refresh-preview 票在草稿变更后提交 refresh，confirm_head 直接 409 stale_write，0 次调用 load_refresh_base
     with monkeypatch.context() as mp:
-        mp.setattr(trial_service, "prepare_refresh_from_scalars", _forbid("prepare_refresh_from_scalars"))
+        mp.setattr(trial_service, "load_refresh_base", _forbid("load_refresh_base"))
         stale_res = client.post(
             f"{BASE}/drafts/{v1_draft['draft_ref']}/refresh",
             json={"request_key": "refresh-t4-exec-02", "write_token": token, "input": {}},
@@ -181,7 +177,7 @@ def test_refresh_skips_operation_missing_in_new_official_plan(trial_case):
     """刷新到新正式计划时，若原稿中某条被调整的工序已整批结案而不在新正式计划中，则跳过并记明原因，其余照常沿用。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "miss-v1", "B1", "B2", start_date="2026-09-10", evaluated_at=NOW)
     op1_ref, op2_ref = op_ref(case.conn, case.op_id), op_ref(case.conn, op2)
@@ -207,7 +203,7 @@ def test_refresh_skips_operation_missing_in_new_official_plan(trial_case):
 
 def test_create_ticket_from_v1_is_stale_after_v2_is_published_without_rebuilding_the_base(trial_case, monkeypatch):
     """R10-A9：V1 时建稿预检拿到的写票，发布 V2 后再提交建稿，在写票轻量头（签票时的最新正式计划）就报 409
-    stale_write，0 次调用 prepare_create_draft；V2 下重新预检的新票照常建稿且只重建一次底稿。"""
+    stale_write，0 次调用 load_create_base；V2 下重新预检的新票照常建稿且只重建一次底稿。"""
     case = trial_case
     intent = official(case)
     client = api(case)
@@ -218,13 +214,13 @@ def test_create_ticket_from_v1_is_stale_after_v2_is_published_without_rebuilding
     case.conn.commit()
 
     calls = []
-    real_prepare = trial_service.prepare_create_draft
+    real_load = trial_service.load_create_base
 
-    def counted_prepare(*args, **kwargs):
+    def counted_load(*args, **kwargs):
         calls.append(kwargs["latest"])
-        return real_prepare(*args, **kwargs)
+        return real_load(*args, **kwargs)
 
-    monkeypatch.setattr(trial_service, "prepare_create_draft", counted_prepare)
+    monkeypatch.setattr(trial_service, "load_create_base", counted_load)
     stale = client.post(f"{BASE}/drafts", json={"request_key": "r10-create-v1-ticket", "write_token": v1_token,
                                                 "input": intent})
     assert stale.status_code == 409, stale.get_json()
@@ -251,7 +247,7 @@ def test_create_and_refresh_previews_label_the_tasks_their_issues_name(trial_cas
     （``{batch_id, sequence, process_label, piece_id}``），只投影问题引用到的对象；旧 ``issue_task_labels`` 归零。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "a7-v1", "B1", "B2", start_date="2026-09-09", evaluated_at=NOW)
     svc = service(case.conn)
@@ -297,7 +293,7 @@ def test_issue_subjects_reads_unarranged_operations_directly_without_building_fu
     from tests.workbench.trial_support import report_internal
 
     case = trial_case
-    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "p6-b6-v1", "B1", start_date="2026-09-09", evaluated_at=NOW)
 
@@ -308,7 +304,7 @@ def test_issue_subjects_reads_unarranged_operations_directly_without_building_fu
         key="p6-b6-partial-run",
         settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-12", missing_resource_policy="exclude"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "partial", run
     cand_ref = run["candidates"][0]["candidate_ref"]
     case.conn.execute("UPDATE Machines SET status='active' WHERE machine_id='M2'")
@@ -334,11 +330,12 @@ def test_issue_subjects_reads_unarranged_operations_directly_without_building_fu
 
 
 def test_refresh_and_derive_previews_read_only_the_admission_fragments_they_keep(trial_case, monkeypatch):
-    """R10 Non-A #3：按现场刷新只定点读草稿准入里的来源身份、显示范围与派生来源名，从方案另起草稿只定点读方案名称与
-    根来源身份：两条预检都不读草稿整份准入或校验其归档，没有一条语句把整份 admission_json / snapshot_json 选回 Python。"""
+    """R10 Non-A #3：按现场刷新得出新基准、显示范围与派生来源名，从方案另起草稿得出方案名称与根来源身份：两条预检都
+    不读草稿整份准入头、归档与草稿行，也不校验草稿准入；它们读草稿与方案表的语句只经 json_extract 定点取值，没有一条
+    把整份 admission_json / snapshot_json 选回 Python。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "r10-narrow-v1", "B1", "B2", start_date="2026-09-10", evaluated_at=NOW)
     draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="r10-narrow-d1-001")
@@ -348,7 +345,7 @@ def test_refresh_and_derive_previews_read_only_the_admission_fragments_they_keep
     _, v2 = run_and_adopt(case, "r10-narrow-v2", "B1", "B2", start_date="2026-09-10", evaluated_at=NOW)
 
     svc = service(case.conn)
-    statements = []
+    statements, full_read = [], []
     case.conn.set_trace_callback(statements.append)
     try:
         with monkeypatch.context() as mp:
@@ -357,6 +354,9 @@ def test_refresh_and_derive_previews_read_only_the_admission_fragments_they_keep
             mp.setattr(trial_policy, "admit_draft_header", _forbid("admit_draft_header"))
             refreshed = svc.preview_refresh(draft["draft_ref"])
             derived = svc.preview_create({"base": {"scenario_ref": saved["scenario_ref"]}})
+        case.conn.set_trace_callback(full_read.append)
+        read_draft(case.conn, draft["draft_ref"])
+        read_scenario(case.conn, saved["scenario_ref"])
     finally:
         case.conn.set_trace_callback(None)
     assert refreshed["baseline"] == {"plan_ref": v2["plan_ref"], "version": v2["version"]}
@@ -364,10 +364,11 @@ def test_refresh_and_derive_previews_read_only_the_admission_fragments_they_keep
     assert refreshed["derivation"]["carried"] == 1 and refreshed["scope"] == draft["scope"]
     assert derived["base_identity"]["plan_ref"] == v1["plan_ref"] and derived["derivation"]["from_name"] == "窄读来源方案"
     assert derived["derivation"]["carried"] == 1
-    assert any("json_extract(admission_json" in sql for sql in statements), statements
-    assert any("json_extract(snapshot_json" in sql for sql in statements), statements
-    assert _whole_json_reads(statements, "admission_json") == []
-    assert _whole_json_reads(statements, "snapshot_json") == []
+    # 正对照：真实读稿、读方案整份读回准入与快照，检查器抓得到；两条预检确实定点读了这两列，却没有一条整列选回。
+    for column in ("admission_json", "snapshot_json"):
+        assert whole_column_reads(full_read, column), (column, full_read)
+        assert any(f"json_extract({column}" in sql for sql in statements), (column, statements)
+        assert whole_column_reads(statements, column) == [], column
 
 
 def test_unedited_first_revision_refresh_and_derive_read_no_rows(trial_case, monkeypatch):
@@ -375,7 +376,7 @@ def test_unedited_first_revision_refresh_and_derive_read_no_rows(trial_case, mon
     与另起草稿只凭窄读的修订号和承接数得出空净调，不读草稿行、方案行；建稿承接了净调的第一版照旧逐行读出并沿用。"""
     case = trial_case
     case.batch("B2")
-    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "r12-19-v1", "B1", "B2", start_date="2026-09-10", evaluated_at=NOW)
     untouched = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="r12-19-untouched-01")

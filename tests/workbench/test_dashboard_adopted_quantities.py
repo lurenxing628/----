@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import pytest
 from flask import Blueprint
 
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.piece_chain_support import adopt_candidate, adopt_trial, piece_candidate, saved_trial
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, app_for, read, read_body
 from tests.workbench.trial_support import snapshot
@@ -96,9 +97,9 @@ def test_trial_adoption_writes_t1_remaining_quantity_after_t0_to_t1_completion(t
 
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = candidate_adopter(case.conn)
 
     # T0：B1 与 B2 均未报工（剩余 3 件），生成正式计划 V1 与候选 C0。

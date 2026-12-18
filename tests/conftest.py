@@ -1,7 +1,8 @@
-"""pytest 共享 fixture 与门禁标注：按 test_debt_registry 把登记的债务节点统一打上 strict xfail；按 tools.test_registry 的门禁必跑清单自动给对应文件的用例打 `required` marker（人用入口：pytest -m required）；并提供 DB/app 共享 fixture（schema_conn/mem_conn/db_path/db_env/app_client）收口回归测试的建库样板。"""
+"""pytest 共享 fixture 与门禁标注：按 tools.test_registry 的门禁必跑清单自动给对应文件的用例打 `required` marker（人用入口：pytest -m required），按 tools.full_test_debt_shards 给需独占进程态的用例打 `serial` marker；并提供 DB/app 共享 fixture（schema_conn/mem_conn/db_path/db_env/app_client）收口回归测试的建库样板。"""
 
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import sys
@@ -16,17 +17,12 @@ if str(REPO_ROOT) not in sys.path:
 
 from core.infrastructure.database import ensure_schema
 from tests._support.excel_templates import point_env_at_shared, publish_shared_dir, reset_shared_dir
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.sqlite_connection import open_test_connection
 from tools.full_test_debt_shards import classify_nodeid
-from tools.long_gate_paths import GateContext, resolve_repo_root
-from tools.test_debt_registry import active_xfail_entries_by_nodeid
 from tools.test_registry import iter_required_tests
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
-
-
-def _test_debt_xfail_reason(entry) -> str:
-    return f"{entry['debt_id']}: {entry['reason']}"
 
 
 def _required_test_paths() -> frozenset:
@@ -34,12 +30,8 @@ def _required_test_paths() -> frozenset:
 
 
 def pytest_collection_modifyitems(items):
-    entries_by_nodeid = active_xfail_entries_by_nodeid(GateContext(resolve_repo_root()).ledger_path)
     required_paths = _required_test_paths()
     for item in items:
-        entry = entries_by_nodeid.get(str(item.nodeid))
-        if entry is not None:
-            item.add_marker(pytest.mark.xfail(reason=_test_debt_xfail_reason(entry), strict=True))
         nodeid_path = str(item.nodeid).split("::", 1)[0].replace("\\", "/")
         if nodeid_path in required_paths:
             item.add_marker(pytest.mark.required)
@@ -50,26 +42,23 @@ def pytest_collection_modifyitems(items):
 
 
 def pytest_sessionfinish(session, exitstatus):
-    """收口 production create_app 同进程化引入的 atexit logging 噪音。
+    """关闭业务用例共用的求解宿主，并收口 production create_app 同进程化引入的 atexit logging 噪音。
 
     production(DEBUG=False)下 create_app 会 atexit.register(_run_exit_backup)。同进程多次调用
     create_app()（或跨模块状态重导入 factory）注册 atexit 后，进程退出（check_full_test_debt 分片
     shard 子进程、pytest capture 流已关闭）时该回调 logging，会报 "I/O operation on closed file"，
     被门禁误判为 collection_error。故双层收口：
-      1) 尽力 unregister 当前 factory 的 _run_exit_backup 回调；
+      1) 本进程已导入 factory 时注销它的 _run_exit_backup 回调（没导入过 factory 就不会注册过该回调，
+         也不为此首次导入它；atexit.unregister 对未注册的回调不做任何事）；
       2) 关闭 logging.raiseExceptions——_run_exit_backup 本身无实际备份副作用，
          唯一危害就是这条写已关闭流的 logging 错误噪音；仅本进程、session 结束后生效，测试期不受影响。
-    走 entrypoint 停机的用例已由 finally 中的 run_exit_backup_now 注销该回调，此处为 no-op。
+    走 entrypoint 停机的用例已由 finally 中的 run_exit_backup_now 注销该回调，此处注销不做任何事。
     """
-    try:
-        import atexit
-
-        from web.bootstrap import factory as _factory
-
-        atexit.unregister(_factory._run_exit_backup)
-        logging.raiseExceptions = False
-    except Exception:  # noqa: BLE001
-        pass
+    SHARED_SOLVE_HOST.close()
+    factory = sys.modules.get("web.bootstrap.factory")
+    if factory is not None:
+        atexit.unregister(factory._run_exit_backup)
+    logging.raiseExceptions = False
 
 
 @pytest.fixture(autouse=True)
@@ -105,8 +94,6 @@ def _isolate_factory_exit_backup_globals():
     factory_request_lifecycle 护了、system_health_route 漏护＝不一致），本 autouse 在 conftest 统一钉死，
     覆盖所有 production create_app 用例（含未来新增），与 pytest_sessionfinish 的 session 末兜底互补。
     """
-    import atexit
-
     from web.bootstrap import factory as _factory
 
     manager = _factory._EXIT_BACKUP_MANAGER
@@ -122,7 +109,7 @@ def _isolate_factory_exit_backup_globals():
 # ---- 共享 DB/app fixture ----
 # 设计依据（最根因路径）：全仓唯一建表入口 ensure_schema（空库→executescript(schema.sql)
 # →快进 SchemaVersion=CURRENT，不进迁移、不撞 MigrationContractError，与生产 create_app 同路）；
-# 测试连接经 open_test_connection 走产品的打开后配置（DATE 转换、Row、外键、SQL 函数）。app 必须经 importlib 延迟导入，
+# 测试连接经 open_test_connection 走产品的打开后配置（Row、外键、SQL 函数）。app 必须经 importlib 延迟导入，
 # 保证 APS_* 环境变量先于 create_app 生效（test_app_factory_runtime_env_refresh 守护的契约）。
 
 

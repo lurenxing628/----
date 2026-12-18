@@ -6,7 +6,9 @@ from datetime import datetime
 import pytest
 from flask import Blueprint, Flask, g
 
+from core.models.duration import HOUR_US
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
@@ -24,7 +26,7 @@ _DONE_AT = "2026-09-09T10:00:00"
 def _candidate_ref(case, key, *, start_date):
     """B1、B2 按 ``start_date`` 起日真实排产，返回这次运行的候选。"""
     accepted = case.accept(key=key, settings=case.settings("B1", "B2", start_date=start_date))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return run["candidates"][0]["candidate_ref"]
 
@@ -88,7 +90,7 @@ def test_completed_point_reads_the_work_its_draft_admitted(trial_case, old_unit_
     case = trial_case
     case.batch("B2")
     target = operation_ref(
-        case, case.operation("B2", setup_hours=0, unit_hours=old_unit_hours, machine_id="M2", operator_id="O2"))
+        case, case.operation("B2", setup_us=0, unit_us=old_unit_hours * HOUR_US, machine_id="M2", operator_id="O2"))
     case.conn.commit()
     old_candidate = _candidate_ref(case, "completed-point-old-run", start_date="2026-09-10")
     if new_unit_hours != old_unit_hours:
@@ -136,7 +138,7 @@ def test_exited_completed_point_reads_its_frozen_execution_in_every_read(trial_c
     三个出口都按建稿冻结的执行结算这一行，执行仍是建稿时的 10:00 零时长完工，当前侧仍是点事件，工时仍是 0 小时、3 件。"""
     case = trial_case
     case.batch("B2")
-    target = operation_ref(case, case.operation("B2", setup_hours=0, unit_hours=0, machine_id="M2", operator_id="O2"))
+    target = operation_ref(case, case.operation("B2", setup_us=0, unit_us=0, machine_id="M2", operator_id="O2"))
     case.conn.commit()
     version = _adopt(case, _candidate_ref(case, "exited-point-first-run", start_date="2026-09-09"))
     task_ref, = case.conn.execute(

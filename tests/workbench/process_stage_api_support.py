@@ -22,8 +22,8 @@ METADATA = {"WorkbenchCommandReceipts"}
 def seed_history(conn, *, scheduled=True):
     conn.execute("ALTER TABLE PartOperations ADD COLUMN private_stage_note TEXT")
     conn.execute("UPDATE PartOperations SET private_stage_note=' hidden original ',created_at='2000-01-01 00:00:00'")
-    conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_hours,unit_hours)
-        VALUES ('STAGE-API-OLD','PROC-B',10,'original batch operation','internal',7.5,8.25)""")
+    conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_us,unit_us)
+        VALUES ('STAGE-API-OLD','PROC-B',10,'original batch operation','internal',27000000000,29700000000)""")
     key = conn.execute("SELECT id FROM BatchOperations WHERE op_code='STAGE-API-OLD'").fetchone()[0]
     record_template_births(conn, "PROC-B")
     if scheduled:
@@ -36,8 +36,8 @@ def seed_stage_scale(conn, code, count):
     with TransactionManager(conn).transaction(begin_immediate=True):
         conn.execute("INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES (?,?,?,'yes')",
                      (code, "Stage scale " + str(count), "existing route"))
-        conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_name,op_type_id,source,setup_hours,unit_hours)
-            VALUES (?,?,'Turning','PROC-IN','internal',0,1)""", [(code, seq) for seq in range(1, count + 1)])
+        conn.executemany("""INSERT INTO PartOperations(part_no,seq,op_type_name,op_type_id,source,setup_us,unit_us)
+            VALUES (?,?,'Turning','PROC-IN','internal',0,3600000000)""", [(code, seq) for seq in range(1, count + 1)])
         settle_part_workflows(conn, [code], now=SETTLED_NOW)
 
 

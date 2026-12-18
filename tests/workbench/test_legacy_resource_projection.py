@@ -9,8 +9,9 @@ from tests._support.gantt_current_js import run_current_js
 from tests.workbench.dashboard_support import api
 from tests.workbench.dashboard_support import dashboard_case as dashboard_case  # noqa: F401
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_candidate_support import compute_two_objectives
 from tests.workbench.run_decision_support import FIRST_READ
-from tests.workbench.test_run_decision_resource_api import WINDOW, reassigned_run
+from tests.workbench.test_run_decision_resource_api import WINDOW
 from tests.workbench.trial_support import changed, create, read_draft, service, written_scenario
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 
@@ -49,21 +50,22 @@ return {shipped_contract:true, capacity_panel:true};
 """, data)
 
 
-def test_old_candidate_comparison_fixed_cohort_and_archived_capacity(candidate_case, monkeypatch):
+def test_old_candidate_comparison_fixed_cohort_and_archived_capacity(candidate_case):
     case = candidate_case
-    _, candidates = reassigned_run(case, monkeypatch=monkeypatch)
+    _, candidates = compute_two_objectives(case)
     rows = []
-    for candidate in (candidates[0], candidates[-1]):
+    for candidate in candidates:
         data, _ = read_candidate_comparison(case.conn, RunCandidateReadScope(candidate, **WINDOW), **FIRST_READ)
         common = data["resource_common"]
         assert common["source"] == "archived_resource_calendar"
         assert common["cohort_basis"] == "all_saved_candidates_and_admission_official"
+        # 两个业务代表都只在 M1/O1 上排（``compute_two_objectives``）：09-09 这一班 8 小时被排满。
         for kind in ("machine", "operator"):
             value = common["after"][kind]
-            assert value["resource_count"] == 2 and value["used_resource_count"] == 1
-            assert value["available_hours"] == 16 and value["occupied_hours"] == 0.75
-            assert value["balance_cv"] == pytest.approx(1)
-        assert len(data["resources"]) == 4
+            assert value["resource_count"] == value["used_resource_count"] == 1
+            assert value["available_hours"] == value["occupied_hours"] == 8
+            assert value["balance_cv"] == 0
+        assert len(data["resources"]) == 2
         # 每个资源两侧只交出界面读的状态与日峰值；缺保存安排的一侧峰值未知。
         assert all(row["before"] == {"state": "partial", "peak_utilization": None}
                    and set(row["after"]) == {"state", "peak_utilization"} for row in data["resources"])

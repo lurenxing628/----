@@ -23,16 +23,19 @@ from core.services.workbench.history_entries.conditions import production_condit
 from core.services.workbench.history_entries.conditions_source import ConditionSource
 from core.services.workbench.history_entries.packets import RunPacket
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.decision_history_support import BASE as HISTORY_BASE
 from tests.workbench.decision_history_support import api as history_api
 from tests.workbench.decision_history_support import read as history_read
 from tests.workbench.execution_ledger_support import publish_official_plan
+from tests.workbench.run_candidate_adoption_support import adopt_public
 from tests.workbench.run_candidate_support import candidate_case as candidate_case
 from tests.workbench.run_candidate_support import retained
-from tests.workbench.test_paused_remainder_resource_metrics import _adopt_public, _op_ref, _report_public, _run_public
+from tests.workbench.run_jobs_support import run_public
 from tests.workbench.trial_adoption_support import INTENT as TRIAL_INTENT
+from tests.workbench.trial_adoption_support import op_ref
 from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import batch_command, create, save_scenario
+from tests.workbench.trial_support import batch_command, create, report_internal, save_scenario
 from tests.workbench.trial_support import trial_case as trial_case
 
 
@@ -44,12 +47,12 @@ def _merged_external_batch(case):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'merged',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'merged',172800000000,'S1');
     """)
     for seq in (10, 20):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,"
-                     "ext_group_id) VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1')", (seq,))
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,"
+                     "ext_group_id) VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,'G1')", (seq,))
     conn.commit()
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -87,13 +90,13 @@ def test_run_freeze_members_are_hold_window_arrangements_not_group_derived_membe
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
 
     accepted = case.accept(key="history-freeze-members-run", settings=case.settings("B1", "EXT", start_date="2026-09-11"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     run_ref, candidate_ref = accepted["run_ref"], run["candidates"][0]["candidate_ref"]
     store = CandidateStore(case.conn)
     with candidate_read_snapshot(case.conn):
         capture = store.capture(run_ref)
-        packet = RunPacket(run_ref, "run:" + run_ref, capture, store.generation_facts(capture),
+        packet = RunPacket(run_ref, capture, store.generation_facts(capture),
                            store.receipt(store.run(run_ref)), store.candidate(candidate_ref), store.tasks(candidate_ref))
     b1_ref, second_ref = _operation_ref(case, case.op_id), _operation_ref(case, second)
     retention = {row["operation_ref"]: row["retention_reason"] for row in packet.raw_tasks}
@@ -143,24 +146,25 @@ def test_paused_report_preceding_a_switch_reads_its_execution_in_every_history_e
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T2')")
     case.batch("B2")
-    b2_id = case.operation("B2", op_type_id="T2", op_type_name="Milling", unit_hours=1 / 3, machine_id="M2",
+    b2_id = case.operation("B2", op_type_id="T2", op_type_name="Milling", unit_us=1_200_000_000, machine_id="M2",
                            operator_id="O2")
     case.conn.commit()
     batch_command(case, "B1", quantity=6)
     t_adopt, t_pause = datetime(2026, 9, 10, 7, 0), datetime(2026, 9, 10, 10, 0)
-    _, v1_cand = _run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_adopt,
+    _, v1_cand = run_public(case, case.settings("B1", start_date="2026-09-10", end_date="2026-09-20"), now=t_adopt,
                              run_key="history-a6-v1-run-000001")
-    v1 = _adopt_public(case, v1_cand, now=t_adopt, adopt_key="history-a6-v1-adopt-00001")
-    _report_public(case, v1["version"], case.op_id, 2, "2026-09-10T08:00:00", "2026-09-10T10:00:00", 2.0, "M2", "O2")
+    v1 = adopt_public(case, v1_cand, now=t_adopt, adopt_key="history-a6-v1-adopt-00001")
+    report_internal(case, v1["version"], case.op_id, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00", hours=2.0,
+                    machine="M2", operator="O2")
     paused = WorkbenchExecutionProgressService(case.conn, clock=lambda: t_pause).register_pause(
-        _op_ref(case.conn, case.op_id), {"reason": "让机转产", "declared_operator": "班长"},
+        op_ref(case.conn, case.op_id), {"reason": "让机转产", "declared_operator": "班长"},
         request_key="history-a6-pause-0000001")
     assert paused["result"] == "committed", paused
-    run_ref, cand_ref = _run_public(case, case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20"),
+    run_ref, cand_ref = run_public(case, case.settings("B1", "B2", start_date="2026-09-10", end_date="2026-09-20"),
                                     now=t_pause, run_key="history-a6-v2-run-000001")
     assert {task["op_id"]: (task["machine_id"], task["start_time"]) for task in CandidateStore(case.conn).tasks(cand_ref)} == {
         case.op_id: ("M1", datetime(2026, 9, 10, 10)), b2_id: ("M2", datetime(2026, 9, 10, 10))}
-    _adopt_public(case, cand_ref, now=t_pause, adopt_key="history-a6-v2-adopt-00001")
+    adopt_public(case, cand_ref, now=t_pause, adopt_key="history-a6-v2-adopt-00001")
     candidate_entry = "adoption:" + case.conn.execute(
         "SELECT receipt_ref FROM WorkbenchCommandReceipts WHERE request_key='history-a6-v2-adopt-00001'").fetchone()[0]
     draft = create(case, {"base": {"candidate_ref": cand_ref}}, key="history-a6-trial-create-01")
@@ -176,8 +180,8 @@ def test_paused_report_preceding_a_switch_reads_its_execution_in_every_history_e
     custom = {"range_start": "2026-09-10T00:00:00", "range_end": "2026-09-12T00:00:00"}
     # 排产日期 09-10 至 09-20：从来源起点数 11 天正是这次运行的默认决策窗。
     default = {"resource_window_days": 11}
-    trial_path, saved_path = "WorkbenchTrialScenarioRows.payload_json.execution", "occupancy_json.changeovers"
-    client, _ = history_api(case)
+    trial_path, saved_path = "WorkbenchTrialScenarioRows.payload_json.execution", "occupancy_json"
+    client = history_api(case)
     for timeline, entry_ref, window, path in (
         ("run", "run:" + run_ref, custom, saved_path),
         ("official", candidate_entry, custom, saved_path),

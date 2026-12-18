@@ -3,8 +3,10 @@
 from contextlib import nullcontext
 from datetime import datetime
 
+from core.models.duration import HOUR_US
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.trial_adoption_support import service as adoption_service
@@ -37,7 +39,7 @@ def test_moving_hold_window_seed_out_warns_saves_only_kept_frozen_and_adopts_wit
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -114,9 +116,9 @@ def test_moved_hold_window_seed_whose_old_slot_overlaps_actuals_adopts_without_l
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.batch("B3", due_date="2026-09-25")
-    b3_op = case.operation("B3", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    b3_op = case.operation("B3", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -187,9 +189,9 @@ def test_non_seed_moved_into_window_warns_unchanged_in_window_silent_and_point_b
     # B2 带 ready_date=2026-09-10，使候选把它排在 09-10 08:00（窗内 [09-10 08:00, 09-11 10:00]）且不是原窗口种子；
     # B3 零时长点由候选排在 09-09 08:00（窗外），之后可精确挪到窗口起点 09-10T08:00:00 与止点 09-11T10:00:00。
     case.batch("B2", due_date="2026-09-25", ready_date="2026-09-10")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.batch("B3", due_date="2026-09-25")
-    point_op = case.operation("B3", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=0)
+    point_op = case.operation("B3", machine_id="M3", operator_id="O3", setup_us=0, unit_us=0)
     publish_official_plan(
         case.conn,
         1,
@@ -222,7 +224,7 @@ def test_non_seed_moved_into_window_warns_unchanged_in_window_silent_and_point_b
             hold_window={"start": "2026-09-10T08:00:00", "end": "2026-09-11T10:00:00"},
         ),
     )
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "complete", run
@@ -307,7 +309,7 @@ def test_blocker_allows_ordinary_save_but_adoption_preview_blocks_only_blocker(t
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -362,9 +364,9 @@ def test_blocker_allows_ordinary_save_but_adoption_preview_blocks_only_blocker(t
 def test_hold_window_prefix_seed_outside_window_still_warns_when_moved(trial_case):
     """同批后道落入不重排时段、前道自身在窗外而被连带保留（prefix seed）：改动前道仍出“已改动保留安排”黄灯。"""
     case = trial_case
-    op2 = case.operation(seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    op2 = case.operation(seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.batch("B2", due_date="2026-09-25")
-    b2_op = case.operation("B2", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     publish_official_plan(
         case.conn,
         1,
@@ -402,7 +404,7 @@ def test_hold_window_prefix_seed_outside_window_still_warns_when_moved(trial_cas
             hold_window={"start": "2026-09-10T00:00:00", "end": "2026-09-12T00:00:00"},
         ),
     )
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "complete", run

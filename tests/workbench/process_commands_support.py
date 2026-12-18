@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import us_to_days, us_to_hours
 from core.models.workbench_process_commands import normalize_process_input
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process.mutations import WorkbenchProcessMutationService
@@ -29,10 +30,10 @@ def stage_database(schema_conn):
         seed_process(schema_conn)
     schema_conn.execute("ALTER TABLE PartOperations ADD COLUMN private_legacy TEXT")
     schema_conn.execute("UPDATE PartOperations SET private_legacy=' keep hidden ',created_at='2000-01-01 00:00:00'")
-    schema_conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('PROC-S2','second',4.5)")
+    schema_conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('PROC-S2','second',388800000000)")
     schema_conn.execute("INSERT INTO WorkbenchSupplierOpTypes VALUES ('PROC-S2','PROC-EX')")
-    schema_conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_hours,unit_hours)
-        VALUES ('STAGE-OLD','PROC-B',10,'historical','internal',7,8)""")
+    schema_conn.execute("""INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_name,source,setup_us,unit_us)
+        VALUES ('STAGE-OLD','PROC-B',10,'historical','internal',25200000000,28800000000)""")
     key = schema_conn.execute("SELECT id FROM BatchOperations WHERE op_code='STAGE-OLD'").fetchone()[0]
     insert_schedule_row(schema_conn, 1, key, "2026-10-01T08:00:00", "2026-10-01T09:00:00")
     schema_conn.commit()
@@ -73,15 +74,20 @@ def source_input(conn, part_no=PART):
             "discard_group_refs": []}
 
 
+def _shown(convert, us):
+    return None if us is None else convert(us)
+
+
 def hours_input(conn, part_no=PART):
     operations, active_groups = [], set()
     for row in active_rows_with_refs(conn, part_no):
-        fields = {"setup_hours": row["setup_hours"], "unit_hours": row["unit_hours"]} if row["source"] == "internal" else {"external_days": row["ext_days"]}
+        fields = ({"setup_hours": _shown(us_to_hours, row["setup_us"]), "unit_hours": _shown(us_to_hours, row["unit_us"])}
+                  if row["source"] == "internal" else {"external_days": _shown(us_to_days, row["ext_us"])})
         operations.append({"ref": row["ref"], **fields})
         active_groups.add(row["ext_group_id"])
     rows = {key: row for key, row in group_rows(conn, part_no).items() if key in active_groups and row["merge_mode"] == "merged"}
     refs = _fixture_refs(conn, "template_external_group", rows)
-    groups = [{"ref": refs[key], "total_days": row["total_days"]} for key, row in rows.items()]
+    groups = [{"ref": refs[key], "total_days": us_to_days(row["total_us"])} for key, row in rows.items()]
     return {"operations": operations, "groups": groups}
 
 

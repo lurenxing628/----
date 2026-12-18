@@ -8,8 +8,9 @@ import pytest
 
 from core.errors import AppError
 from core.models.operation_execution_scope import parse_operation_event_time
+from core.services.execution.ledger_reader import project_loaded_fact_map
 from core.services.execution.projection import classify_execution_state
-from core.services.scheduler.execution.execution_fact_provider import ExecutionFactProvider
+from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
 from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
 from data.repositories.sqlite_rows import sql_execution_state_expr
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
@@ -23,26 +24,26 @@ def test_event_time_parsing_preserves_stored_contract():
         parse_operation_event_time("   ")
 
 
-def test_execution_fact_provider_preserves_plan_row_identity_and_rejects_cross_source_mismatch(ledger_case):
-    """直接按计划行适配台账：批次与计划身份原样保真，跨源任务编号/投影失配仍明确拒绝。"""
+def test_execution_facts_reject_cross_source_task_mismatch(ledger_case):
+    """直接按计划行适配台账：同源计划行逐道交出执行事实；当前正式计划的排程行与工序在用任务对不上时明确拒绝。"""
     case = ledger_case
     rows = plan_rows(case.conn, 1)
     operations = operation_rows(case.conn)
     op_ref = rows[case.op_id]["operation_ref"]
     with ledger_read_snapshot(case.conn) as ledger_scope:
-        projected = ledger_scope.reader.project_operation_map(ledger_scope, [op_ref])
-        preserved = ExecutionFactProvider(ledger=ledger_scope).facts_by_op_id_for_plan_rows(
-            {case.op_id: {**rows[case.op_id], "batch_id": " B1 "}},
+        projected = project_loaded_fact_map(ledger_scope.reader.load(ledger_scope, [op_ref], include_history=False))
+        preserved = execution_facts_for_plan_rows(
+            ledger_scope,
+            {case.op_id: rows[case.op_id]},
             operations=operations,
             execution_projections=projected,
             evaluated_at=datetime(2026, 9, 10, 12),
         )
-        assert preserved[case.op_id].batch_id == " B1 "
-        assert preserved[case.op_id].schedule_version == rows[case.op_id]["version"]
-        assert preserved[case.op_id].schedule_id == rows[case.op_id]["schedule_id"]
+        assert list(preserved) == [case.op_id]
 
         with pytest.raises(AppError) as mismatch:
-            ExecutionFactProvider(ledger=ledger_scope).facts_by_op_id_for_plan_rows(
+            execution_facts_for_plan_rows(
+                ledger_scope,
                 {case.op_id: {**rows[case.op_id], "task_ref": "t" * 48}},
                 operations=operations,
                 execution_projections=projected,

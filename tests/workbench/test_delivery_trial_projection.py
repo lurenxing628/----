@@ -8,12 +8,13 @@ import pytest
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_run_effort import public_effort_ledger
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
-from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.gantt_current_js import run_current_js
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as adoption_service
@@ -24,6 +25,7 @@ from tests.workbench.trial_support import (
     change,
     changed,
     create,
+    load_verified_scenario,
     official,
     read_draft,
     read_scenario,
@@ -120,7 +122,7 @@ def test_candidate_trial_retains_explicit_material_deferral_from_run_capture(tri
     second = case.operation(seq=2)
     add_requirement(case, second, [])
     accepted = case.accept(settings=case.settings(material_strategy="stage"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     ref = result["candidates"][0]["candidate_ref"]
     draft = create(case, {"base": {"candidate_ref": ref}})
     assert draft["validation"]["constraints_status"] != "blocked", draft["validation"]
@@ -156,22 +158,25 @@ def test_candidate_trial_retains_explicit_material_deferral_from_run_capture(tri
     changes = case.conn.total_changes
     assert read_scenario(case.conn, current_saved["scenario_ref"]) == current_saved
     assert case.conn.total_changes == changes
-    assert "freeze_policy" not in current_saved and "unplanned_execution" not in current_saved
+    assert {"freeze_policy", "unplanned_execution", "continuation_tails", "merged_cycles"}.isdisjoint(current_saved)
     raw = load_verified_scenario(case.conn, current_saved["scenario_ref"])
     raw_saved, raw_head, raw_rows = raw.saved, raw.head, raw.rows
-    # 归档头就是公开方案去掉读取时重建的部分：任务只存保存时的执行状态与保护判定，未安排清单不存读取时补回的工时；
-    # 另记保存时的不重排时段、有效未排成员的执行事实与各行有效续占尾段（公开结果不外泄）。
+    # 归档头就是公开方案去掉读取时重建的部分：任务只存保存时的执行状态与保护判定，未安排清单不存读取时补回的工时，
+    # 工时账本按整数微秒存、公开时才换成小时与天；另记保存时的不重排时段、有效未排成员的执行事实与各行有效续占尾段
+    # （公开结果不外泄）。
+    assert public_effort_ledger(raw_saved["operation_effort"]) == current_saved["operation_effort"]
     rebuilt_on_read = {"tasks", "capacity", "change_history", "resources", "impacts", "impact_summary", "time_scope",
-                       "comparison"}
+                       "comparison", "operation_effort"}
     expected_compact = {key: value for key, value in current_saved.items() if key not in rebuilt_on_read}
     expected_compact.update(
         tasks=[{"execution": task["execution"], "locked": task["locked"]} for task in current_saved["tasks"]],
         unplanned_operations=[{key: value for key, value in item.items() if key != "operation_effort"}
                               for item in current_saved["unplanned_operations"]],
-        freeze_policy={"hold_window": None}, continuation_tails={},
+        freeze_policy={"hold_window": None}, continuation_tails={}, merged_cycles={},
         unplanned_execution={pending["operation_ref"]: raw_head["admission"]["execution"][pending["operation_ref"]]},
     )
-    assert raw_saved == expected_compact and raw_saved["scope_complete"] is False
+    assert {key: value for key, value in raw_saved.items() if key != "operation_effort"} == expected_compact
+    assert raw_saved["scope_complete"] is False
     assert "time_scope" not in raw_saved and "comparison" not in raw_saved
     assert {item["operation_ref"] for item in raw_saved["unplanned_operations"]} == {pending["operation_ref"]}
     assert raw_saved["task_count"] == len(raw_saved["tasks"]) == len(raw_rows) == len(current["tasks"])
@@ -213,7 +218,7 @@ def test_trial_includes_selected_batch_with_only_material_deferred_operations(tr
             "row_key": None, "material_ref": case.ref("material", "STEEL"), "required_quantity": 3,
             "available_quantity": 0, "operation_ref": operation_ref, "arrivals": []}]}))
     accepted = case.accept(settings=case.settings("B1", "B2", material_strategy="stage"))
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     draft = create(case, {"base": {"candidate_ref": result["candidates"][0]["candidate_ref"]}})
     assert {task["batch_id"] for task in draft["tasks"]} == {"B1"}
     delivery = {row["batch_id"]: row for row in draft["impacts"]}
@@ -358,7 +363,7 @@ def test_trial_detail_shows_due_from_exact_contract_without_guessing_from_empty(
     shown = json.loads(result.stdout)
     assert {state: value["due"] for state, value in shown.items()} == {"2026-09-20": "2026-09-20", "9999-12-31": "未指定交期",
                                                                       "None": "交期缺失", "bad due": "交期无效"}
-    # 自制工序的原工时依据是有效加工工时（trial/calendar.py original_duration），详情只显示中文叫法。
+    # 自制工序的原工时依据是有效加工工时（trial/effort.py original_duration），详情只显示中文叫法。
     assert {value["basis"] for value in shown.values()} == {"原工时依据：有效加工工时"}
 
 
@@ -367,10 +372,10 @@ def test_trial_delivery_delta_marks_closed_out_report_correction_as_unknown(tria
     case = trial_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-08' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=3_600_000_000)
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = adoption_service(case.conn)
     r_v1 = worker.execute(case.accept(key="m3-closeout-v1-run", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True))
     cand_v1 = r_v1["candidates"][0]["candidate_ref"]
@@ -421,10 +426,10 @@ def test_trial_delivery_marks_in_window_completed_batch_as_completed_actual(tria
     case = trial_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = adoption_service(case.conn)
     r_v1 = worker.execute(case.accept(key="m3-inwin-v1-run-01", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True))
     cand_planned = r_v1["candidates"][0]["candidate_ref"]
@@ -489,10 +494,10 @@ def test_official_trial_before_delivery_keeps_t0_schedule_and_frozen_seeds(trial
     case = trial_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
 
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now)
+    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST)
     adopter = adoption_service(case.conn)
     r_v1 = worker.execute(
         case.accept(key="r8-m4-v1-run-0001", settings=case.settings("B1", "B2", start_date="2026-09-09"))["run_ref"], admit_claim=nullcontext(True)
@@ -559,7 +564,7 @@ def test_changed_batch_work_leaves_only_its_current_delivery_unknown(trial_case,
     兄弟批次 B2 照常按期。"""
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     ref = _candidate_ref(case, "work-change-cand-run", "B1", "B2")
 
@@ -567,7 +572,7 @@ def test_changed_batch_work_leaves_only_its_current_delivery_unknown(trial_case,
         if edit == "quantity":
             batch_command(case, "B1", quantity=15)
         else:
-            case.conn.execute("UPDATE BatchOperations SET unit_hours=5 WHERE id=?", (case.op_id,))
+            case.conn.execute("UPDATE BatchOperations SET unit_us=18000000000 WHERE id=?", (case.op_id,))
             case.conn.commit()
 
     if when == "before_draft":
@@ -593,7 +598,7 @@ def test_whole_batch_completed_actuals_keep_their_finish_after_a_priority_change
     仍然成立的历史实绩，当前侧照常按 14:00 实绩完工交付，不标待核。"""
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     adopter = adoption_service(case.conn)
     planned = _candidate_ref(case, "actual-priority-v1-run", "B1", "B2")
@@ -623,7 +628,7 @@ def _adopted_plan(case, key, *batch_ids, start_date="2026-09-09"):
 
 def _candidate_ref(case, key, *batch_ids, start_date="2026-09-09"):
     accepted = case.accept(key=key + "-run", settings=case.settings(*batch_ids, start_date=start_date))
-    return WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    return WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True))["candidates"][0]["candidate_ref"]
 
 
@@ -681,7 +686,7 @@ def test_undone_only_completion_leaves_the_current_delivery_vouching_no_time(tri
     case = trial_case
     case.conn.execute("UPDATE Batches SET due_date='2026-09-09' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     v1 = _adopted_plan(case, "undone-" + undo + "-v1", "B1", "B2")
     report = case.command("create", case.task(v1["version"], case.op_id), case.values(
@@ -744,7 +749,7 @@ def test_completed_actuals_moved_to_other_resources_at_the_same_finish_keep_the_
     冲突，也不对已做完的工序再查钢材齐套，但原锚已与报工不符，照常拦住改这一行与正式采用。"""
     case = trial_case
     case.batch("B2", due_date="2026-09-20")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
     _steel_on_b1(case, case.op_id, 3)
@@ -798,7 +803,7 @@ def test_participating_batch_made_urgent_after_its_candidate_shows_urgent_in_det
     工序详情与影响账单的优先级都是 urgent；兄弟批次 B2 仍是 normal。"""
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     ref = _candidate_ref(case, "urgent-participant", "B1", "B2")
     batch_command(case, "B1", priority="urgent")
@@ -815,7 +820,7 @@ def test_withdrawn_reference_batch_made_urgent_keeps_its_source_priority_in_deta
     只作对照，草稿、重读与保存后方案重开里它的工序详情与原安排账单都按 v1 冻结的批次头显示 normal。"""
     case = trial_case
     case.batch("B2")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     v1 = _adopted_plan(case, "withdrawn-reference", "B1", "B2")
     withdraw_batch(case.conn, "B2")
@@ -907,9 +912,9 @@ def test_trial_results_renders_three_value_priority_without_is_rush(trial_case):
     """V53 删 is_rush 后，试调结果直接按三值 priority 区分特急、急件与普通件。"""
     case = trial_case
     case.batch("B2", priority="urgent", due_date="2026-09-25")
-    case.operation("B2", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.batch("B3", priority="critical", due_date="2026-09-25")
-    case.operation("B3", machine_id="M2", operator_id="O2", unit_hours=1.0)
+    case.operation("B3", machine_id="M2", operator_id="O2", unit_us=3_600_000_000)
     case.conn.commit()
     ref = _candidate_ref(case, "trial-priority-3val", "B1", "B2", "B3")
     draft = create(case, {"base": {"candidate_ref": ref}}, key="trial-priority-3val-draft")
@@ -931,7 +936,7 @@ def test_r7_a2_ready_check_off_trial_delivery_and_saved_scenario_ignore_ready_st
         key="r7-a2-ready-off-run-01",
         settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-12", ready_check=False),
     )
-    run_result = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0)).execute(
+    run_result = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 8, 0, 0), solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_result is not None and run_result["state"] == "complete", run_result

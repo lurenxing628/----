@@ -10,18 +10,20 @@ from typing import NamedTuple
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.models.workbench_batch_material import normalize_material_changes
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+from core.services.workbench.facts import eval_frame
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.services.workbench.trial import calendar as trial_calendar
 from core.services.workbench.trial import effort as trial_effort
 from core.services.workbench.trial import topology as trial_topology
 from core.services.workbench.trial import validation as trial_validation
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
 from tests.workbench.trial_adoption_support import op_ref, set_shift
@@ -54,20 +56,21 @@ class GroupDraft(NamedTuple):
     draft: dict
 
 
-def _group_route(case):
-    """P1 的工艺：第 1 道车削 3 小时，第 2～4 道送同一供应商的合并外协组 G（周期 1 天），第 5 道车削 1 小时；B1 原有的
-    第 1 道生于这份工艺、与它一致，经公开的批次工序同步原样保留，第 2～5 道按模板新建；返回按工序号排列的工序编号。"""
+def _group_route(case, internal=((1, HOUR_US), (5, HOUR_US // 3))):
+    """P1 的工艺：第 1 道车削 3 小时，第 2～4 道送同一供应商的合并外协组 G（周期 1 天），第 5 道车削 1 小时（``internal``
+    是各车削工序的工序号与单件工时）；B1 原有的第 1 道生于这份工艺、与它一致，经公开的批次工序同步原样保留，其余按模板
+    新建；返回按工序号排列的工序编号。"""
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-                      "VALUES ('G','P1',2,4,'merged',1,'S1')")
-    for seq, unit_hours in ((1, 1), (5, 1 / 3)):
-        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)"
-                          " VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_hours))
+    case.conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+                      "VALUES ('G','P1',2,4,'merged',86400000000,'S1')")
+    for seq, unit_us in internal:
+        case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us)"
+                          " VALUES ('P1',?,'T1','Turning','internal',0,?)", (seq, unit_us))
     for seq in (2, 3, 4):
         case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-                          "ext_group_id,setup_hours,unit_hours) "
+                          "ext_group_id,setup_us,unit_us) "
                           "VALUES ('P1',?,'T1','Turning','external','S1','G',0,0)", (seq,))
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
@@ -77,7 +80,7 @@ def _group_route(case):
 def _adopted_plan(case, start_date):
     """按 B1 真实排产（从 ``start_date`` 排起）并经公开候选采用成为正式计划，返回版本号。"""
     accepted = case.accept(key="group-cycle-run-00000001", settings=case.settings("B1", start_date=start_date))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run is not None and run["state"] == "complete", run
     ref = run["candidates"][0]["candidate_ref"]
     checked = candidate_adoption(case.conn).preview(ref)
@@ -125,6 +128,16 @@ def _task_issues(data, sequence):
     return [item["code"] for item in data["validation"]["issues"] if item.get("task_ref") == task_ref]
 
 
+def _changes(data):
+    """各道工序（按工序号）任务的 ``(changed, change_kind, machine_change_pending)``、批次影响行的
+    ``(op_changed, machine_change_count)`` 与对比汇总的 ``(changed_operations, moved_operations)``。"""
+    return (
+        {task["sequence"]: (task["changed"], task["change_kind"], task["machine_change_pending"]) for task in data["tasks"]},
+        {row["batch_id"]: (row["op_changed"], row["machine_change_count"]) for row in data["impacts"]},
+        (data["comparison"]["changed_operations"], data["comparison"]["moved_operations"]),
+    )
+
+
 def _reread_and_reopened(case, draft, key):
     """旧稿重读与保存后方案重开两处的结果。"""
     reread = read_draft(case.conn, draft["draft_ref"])
@@ -135,11 +148,15 @@ def _reread_and_reopened(case, draft, key):
 
 
 def test_delayed_group_cycle_bounds_its_outside_successor_by_the_live_cycle_end(trial_case):
-    """试调把第 5 道挪到 9 月 10 日 10:40，紧跟组周期 10:30 的终点；之后第 2 道回厂时刻更正为 10:50，现场仍证明同一组的
-    周期，只是终点变了。第 3、4 道仍随组固定，按现场组周期终点 10:50 约束组外后道：第 5 道报 precedence_violation，
-    重读与保存后方案重开都一样；随组固定的成员另报锚过期。"""
+    """正式计划把整组排在 9 月 9 日 11:00 至 10 日 11:00。试调把第 5 道挪到 9 月 10 日 10:40，紧跟组周期 10:30 的终点；
+    之后第 2 道回厂时刻更正为 10:50，现场仍证明同一组的周期，只是终点变了。第 3、4 道仍随组固定，按现场组周期终点 10:50
+    约束组外后道：第 5 道报 precedence_violation，重读与保存后方案重开都一样；随组固定的成员另报锚过期。第 2～4 道与正式
+    计划的周期不同，计实绩变化，连同试调挪动的第 5 道共 4 道。再把回厂更正回正式计划的 11:00：现场组周期与正式计划相同，
+    第 2～4 道都回到未变，只剩第 5 道；重开按保存时的组周期判定，与重读的变更、账单逐项相同。"""
     case = trial_case
     group = _group_draft(case)
+    assert {(_task(group.draft, sequence)["original"]["start"], _task(group.draft, sequence)["original"]["end"])
+            for sequence in (2, 3, 4)} == {("2026-09-09T11:00:00", "2026-09-10T11:00:00")}
     fifth = next(index for index, task in enumerate(group.draft["tasks"]) if task["sequence"] == 5)
     moved = changed(case, group.draft, task=fifth, start="2026-09-10T10:40:00", machine="M2", operator="O2",
                     key="group-cycle-change-0001")
@@ -150,11 +167,22 @@ def test_delayed_group_cycle_bounds_its_outside_successor_by_the_live_cycle_end(
         "reason": "外协实际 10:50 才回厂"})
     assert corrected["result"] == "committed", corrected
 
+    edit, actual, same = (True, "trial_edit", False), (True, "execution_change", False), (False, "unchanged", False)
     for data in _reread_and_reopened(case, moved, "delayed"):
         assert [(item["task_ref"], item["related_task_ref"]) for item in data["validation"]["issues"]
                 if item["code"] == "precedence_violation"] == [(_task(data, 5)["task_ref"], _task(data, 4)["task_ref"])]
         for sequence in (3, 4):
             assert _task_issues(data, sequence) == ["scenario_execution_anchor_outdated"], data["validation"]
+        assert _changes(data) == ({1: same, 2: actual, 3: actual, 4: actual, 5: edit}, {"B1": (4, 0)}, (4, 0))
+
+    on_plan = case.command("correct", report["report_ref"], {
+        "original_revision_ref": corrected["data"]["rows"][0]["revision_ref"], "actual_end": "2026-09-10T11:00:00",
+        "reason": "外协按计划 11:00 回厂"})
+    assert on_plan["result"] == "committed", on_plan
+    for data in _reread_and_reopened(case, moved, "on-plan"):
+        assert [(item["task_ref"], item["related_task_ref"]) for item in data["validation"]["issues"]
+                if item["code"] == "precedence_violation"] == [(_task(data, 5)["task_ref"], _task(data, 4)["task_ref"])]
+        assert _changes(data) == ({1: same, 2: same, 3: same, 4: same, 5: edit}, {"B1": (1, 0)}, (1, 0))
 
 
 def test_group_member_reported_later_at_the_same_cycle_stays_fixed_with_its_group(trial_case):
@@ -206,7 +234,7 @@ def test_unarranged_merged_group_same_cycle_avoids_false_precedence_and_bounds_o
     case = trial_case
     set_shift(case.conn, "07:00", "18:00")
     ops = _group_route(case)
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (1 / 3, ops[0]))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (HOUR_US // 3, ops[0]))
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
 
@@ -243,7 +271,7 @@ def test_unarranged_merged_group_same_cycle_avoids_false_precedence_and_bounds_o
         key="a03-unarr-merged-run-0001",
         settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0)).execute(
+    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run is not None and run["state"] == "partial", run
@@ -312,7 +340,7 @@ def test_plain_draft_get_skips_source_predecessors_and_reuses_normalized_slot_wo
     accepted = case.accept(
         key="perf-cache-run-0001", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
     )
-    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0)).execute(
+    run = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 9, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run is not None and run["state"] == "complete", run
@@ -322,7 +350,7 @@ def test_plain_draft_get_skips_source_predecessors_and_reuses_normalized_slot_wo
     pred_calls = 0
     prep_calls = 0
     orig_preds = trial_topology.source_predecessors
-    orig_prep = trial_calendar.prepare_slot_work
+    orig_prep = trial_effort.prepare_slot_work
 
     def counting_preds(*args, **kwargs):
         nonlocal pred_calls
@@ -336,8 +364,6 @@ def test_plain_draft_get_skips_source_predecessors_and_reuses_normalized_slot_wo
 
     monkeypatch.setattr(trial_topology, "source_predecessors", counting_preds)
     monkeypatch.setattr(trial_validation, "source_predecessors", counting_preds)
-    monkeypatch.setattr(trial_calendar, "prepare_slot_work", counting_prep)
-    monkeypatch.setattr(trial_validation, "prepare_slot_work", counting_prep)
     monkeypatch.setattr(trial_effort, "prepare_slot_work", counting_prep)
 
     # 1) 未改候选 3 件行单次 GET：0 次构前序图，1 次 prepare_slot_work（[None, 3] 归一化命中同一键）
@@ -433,6 +459,34 @@ def test_merged_group_rejoin_cascade_is_symmetric_for_fourth_vs_second_member(tr
         with pytest.raises(WorkbenchCommandRejected) as exc:
             _move(case, split, 1, "2026-09-09T09:00:00", cascade=True, key=f"sym-rejoin-block-{tag}")
         assert (exc.value.code, exc.value.status) == ("cascade_blocked", 422)
+
+
+def test_pure_external_cascade_runs_without_the_work_calendar(trial_case, monkeypatch):
+    """P1 只有第 1 道车削与第 2～4 道合并外协组。第 1 道报齐后建稿，勾选顺延把第 2 道拖到 9 月 10 日 08:00：第 1 道已完工
+    受保护、不随顺延，准入的行全是外协，顺延按外协周期估时，拖动与写后重读都不读工作日历；第 2 道按一天周期回厂，第 3、4
+    道留在原周期，核对报合并外协组拆开。"""
+    case = trial_case
+    ops = _group_route(case, internal=((1, HOUR_US),))
+    version = _adopted_plan(case, "2026-09-09")
+    case.command("create", case.task(version, ops[0]), case.values(
+        3, actual_start="2026-09-09T08:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=3))
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(version)}}, key="pure-external-cascade-draft")
+    group_span = (_task(draft, 3)["start"], _task(draft, 3)["end"])
+
+    work_calendar_reads = []
+    real_work = eval_frame.EvalCalendar.work
+
+    def counting_work(calendar):
+        work_calendar_reads.append(calendar)
+        return real_work.func(calendar)
+
+    monkeypatch.setattr(eval_frame.EvalCalendar, "work", property(counting_work))
+    moved = _move(case, draft, 2, "2026-09-10T08:00:00", cascade=True, key="pure-external-cascade-move")
+    monkeypatch.undo()
+    assert work_calendar_reads == []
+    assert (_task(moved, 2)["start"], _task(moved, 2)["end"]) == ("2026-09-10T08:00:00", "2026-09-11T08:00:00")
+    assert [(_task(moved, seq)["start"], _task(moved, seq)["end"]) for seq in (3, 4)] == [group_span] * 2
+    assert any(item["code"] == "external_group_split" for item in moved["validation"]["issues"]), moved["validation"]
 
 
 def test_single_member_drag_protects_outside_successor_and_checks_split_group_bound(trial_case):

@@ -54,9 +54,9 @@ def test_healthy_wip_and_future_operations_return_exact_integer_risk_without_gap
     case = dashboard_case
     # 将 DB1 设为 16 件、单件 0.625h（冻结定额 10h），计划 09-09 08:00 ~ 09-12 18:00。
     case.conn.execute("UPDATE Batches SET quantity=16 WHERE batch_id='DB1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.625 WHERE id=?", (case.op,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=2250000000 WHERE id=?", (case.op,))
     case.conn.execute(
-        "UPDATE Schedule SET unit_hours=0.625, quantity=16, end_time='2026-09-12T18:00:00', "
+        "UPDATE Schedule SET unit_us=2250000000, quantity=16, end_time='2026-09-12T18:00:00', "
         "end_us=(strftime('%s','2026-09-12 18:00:00')*1000000) WHERE version=1 AND op_id=?",
         (case.op,),
     )
@@ -66,8 +66,8 @@ def test_healthy_wip_and_future_operations_return_exact_integer_risk_without_gap
         "VALUES ('DB2','DP1','Part',10,'2026-09-20','yes')"
     )
     future_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_hours,setup_hours) "
-        "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',1.0,0)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+        "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',3600000000,0)"
     ).lastrowid
     insert_schedule_row(
         case.conn,
@@ -106,9 +106,9 @@ def test_wip_overrun_uses_frozen_plan_quota_and_separates_gap_from_confirmed_ris
     """在制超耗按计划冻结定额判定（不受事后改高定额影响）；同一工序既超耗又另有一张报工缺工时，风险照计入且缺口单列。"""
     case = dashboard_case
     case.conn.execute("UPDATE Batches SET quantity=16 WHERE batch_id='DB1'")
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.625 WHERE id=?", (case.op,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=2250000000 WHERE id=?", (case.op,))
     case.conn.execute(
-        "UPDATE Schedule SET unit_hours=0.625, quantity=16, end_time='2026-09-12T18:00:00', "
+        "UPDATE Schedule SET unit_us=2250000000, quantity=16, end_time='2026-09-12T18:00:00', "
         "end_us=(strftime('%s','2026-09-12 18:00:00')*1000000) WHERE version=1 AND op_id=?",
         (case.op,),
     )
@@ -128,7 +128,7 @@ def test_wip_overrun_uses_frozen_plan_quota_and_separates_gap_from_confirmed_ris
     )
     # 事后把活表定额上调到单件 2.0h（总 32h）并改换型工时，冻结计划基准 10h 仍应判定超耗，且不污染签票 source_revision。
     before_rev = next(row for row in _read_dashboard(case, NOW)["items"] if row["category"] == "actual")["_guard"]["source_revision"]
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=2.0, setup_hours=1.5 WHERE id=?", (case.op,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=7200000000, setup_us=5400000000 WHERE id=?", (case.op,))
     case.conn.commit()
 
     data = _read_dashboard(case, NOW)
@@ -230,8 +230,8 @@ def test_external_due_unregistered_items_exclude_future_and_detect_completed_rec
     insert_schedule_row(case.conn, 1, xo3_id, "2026-09-20T08:00:00", "2026-09-22T18:00:00", supplier_id="XS1")
     # 再加一道到期且已过 planned_end 的未登记外协 XO4。
     xo4_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('XO4','XB1',4,'XT1','Heat treatment','external','XS1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('XO4','XB1',4,'XT1','Heat treatment','external','XS1',172800000000)"
     ).lastrowid
     insert_schedule_row(case.conn, 1, xo4_id, "2026-09-08T08:00:00", "2026-09-09T18:00:00", supplier_id="XS1")
     case.conn.commit()
@@ -350,12 +350,12 @@ def test_external_due_unregistered_same_seq_pieces_preserve_leading_zeros_and_di
         "VALUES ('XB-PIECE','XP1','Part',2,'2026-09-15','yes')"
     )
     p01_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,piece_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('XOP-P01','XB-PIECE','01',10,'XT1','Heat treatment','external','XS1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,piece_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('XOP-P01','XB-PIECE','01',10,'XT1','Heat treatment','external','XS1',172800000000)"
     ).lastrowid
     p02_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,piece_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('XOP-P02','XB-PIECE','02',10,'XT1','Heat treatment','external','XS1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,piece_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('XOP-P02','XB-PIECE','02',10,'XT1','Heat treatment','external','XS1',172800000000)"
     ).lastrowid
     insert_schedule_row(case.conn, 1, p01_id, "2026-09-09T08:00:00", "2026-09-12T18:00:00", supplier_id="XS1")
     insert_schedule_row(case.conn, 1, p02_id, "2026-09-09T09:00:00", "2026-09-12T18:00:00", supplier_id="XS1")

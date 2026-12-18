@@ -6,12 +6,14 @@ from datetime import datetime
 
 import pytest
 
+from core.models.duration import DAY_US, HOUR_US
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.plan import baseline as baseline_mod
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.plan.read_context import PlanReadContext
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import END, START, publish_official_plan
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
 from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
@@ -94,10 +96,12 @@ def _read(case, scope_range, monkeypatch):
     reader = WorkbenchPlanQueryService(case.conn)
     scope = PlanReadScope(case.plan_ref(3), *scope_range)
     with reader.read_snapshot() as context:
-        workspace, _ = reader.workspace(context, scope)
+        loaded = reader.workspace(context, scope)
+    workspace = loaded.project()
     light_reads = (list(whole_versions), list(summary_versions), list(frozen_projections))
     with reader.read_snapshot() as context:
-        detail, _, _ = reader.baseline_comparison(context, scope)
+        loaded = reader.baseline_comparison(context, scope)
+    detail = loaded.project()
     return workspace, light_reads, detail, (
         whole_versions[len(light_reads[0]):],
         paged_versions,
@@ -245,7 +249,8 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
     reader = WorkbenchPlanQueryService(conn)
     scope = PlanReadScope(case.plan_ref(3), START, END)
     with reader.read_snapshot() as context:
-        workspace, _ = reader.workspace(context, scope)
+        loaded = reader.workspace(context, scope)
+    workspace = loaded.project()
 
     # 冻结条目只为前三层未出现的历史独有资源 M2/O2 各构造 1 条，零重复、零后置丢弃。
     assert len(captured_frozen) == 1
@@ -263,7 +268,7 @@ def test_frozen_resource_entries_preserve_four_tier_priority_and_pre_dedupe(ledg
 def _adopt(case, key, *batches, **settings):
     """真实受理、计算并采用算法选中的方案。"""
     accepted = case.accept(key="baseline-run-request-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     ref = run["candidates"][0]["candidate_ref"]
     outcome = service(case.conn).adopt(ref, preview(case, ref), "baseline-adopt-request-" + key, INTENT)
     assert outcome["result"] == "committed", outcome
@@ -283,7 +288,8 @@ def test_operation_of_a_batch_closed_out_at_adoption_is_removed_from_that_versio
     v2 = _adopt(case, "v2", "B2", start_date="2026-09-10")
     reader = WorkbenchPlanQueryService(case.conn)
     with reader.read_snapshot() as context:
-        detail, _, _ = reader.baseline_comparison(context, PlanReadScope(v2["plan_ref"]))
+        loaded = reader.baseline_comparison(context, PlanReadScope(v2["plan_ref"]))
+    detail = loaded.project()
     closed_ref = case.conn.execute("SELECT operation_ref FROM Schedule WHERE op_id=? LIMIT 1", (case.op_id,)).fetchone()[0]
     assert [item["operation_ref"] for item in detail["items"] if item["change"] == "removed"] == [closed_ref]
 
@@ -305,8 +311,8 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     for machine_id in ("M2", "M3"):
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2',?)", (machine_id,))
     conn.execute("UPDATE Batches SET quantity=2 WHERE batch_id='B1'")
-    conn.execute("UPDATE BatchOperations SET seq=1, setup_hours=0, unit_hours=1 WHERE id=?", (case.op_id,))
-    case.operation(batch="B1", seq=2, op_code="OP-TAIL", machine_id="M1", operator_id="O1", setup_hours=1, unit_hours=0)
+    conn.execute("UPDATE BatchOperations SET seq=1, setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
+    case.operation(batch="B1", seq=2, op_code="OP-TAIL", machine_id="M1", operator_id="O1", setup_us=HOUR_US, unit_us=0)
     conn.commit()
 
     def adopt_run(key: str):
@@ -314,7 +320,7 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
             key=f"baseline-frozen-{key}-run-0001",
             settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-12"),
         )
-        finished = WorkbenchRunWorker(conn, clock=datetime.now).execute(
+        finished = WorkbenchRunWorker(conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
             accepted["run_ref"], admit_claim=nullcontext(True)
         )
         assert finished is not None and finished["state"] == "complete", finished
@@ -385,7 +391,8 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
 
     graph_reads.clear()
     with reader.read_snapshot() as context:
-        detail_v2, _, _ = reader.baseline_comparison(context, scope_v2)
+        loaded = reader.baseline_comparison(context, scope_v2)
+    detail_v2 = loaded.project()
     assert sorted(graph_reads) == [v1["version"], v2["version"]]
     op_ref = conn.execute(
         "SELECT operation_ref FROM Schedule WHERE version=? AND op_id=?", (v2["version"], case.op_id)
@@ -415,7 +422,8 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
 
     graph_reads.clear()
     with reader.read_snapshot() as context:
-        detail_v3, _, _ = reader.baseline_comparison(context, scope_v3)
+        loaded = reader.baseline_comparison(context, scope_v3)
+    detail_v3 = loaded.project()
     assert sorted(graph_reads) == [v2["version"], v3["version"]]
     item_v3 = next(row for row in detail_v3["items"] if row["operation_ref"] == op_ref)
     assert item_v3["change"] == "unchanged"
@@ -439,7 +447,8 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     conn.execute("UPDATE Operators SET name='Op 2 Post-v3 Renamed' WHERE operator_id='O2'")
     conn.commit()
     with reader.read_snapshot() as context:
-        reread_v3, _, _ = reader.baseline_comparison(context, scope_v3)
+        loaded = reader.baseline_comparison(context, scope_v3)
+    reread_v3 = loaded.project()
     reread_item = next(row for row in reread_v3["items"] if row["operation_ref"] == op_ref)
     assert reread_item["before_resources"] == {
         "machine": [{"ref": m1, "label": m1_name}, {"ref": m2, "label": "Mill 2"}],
@@ -480,11 +489,11 @@ def test_plan_tasks_expose_each_versions_frozen_supplier_and_resource_labels_acr
     supplier_label；两次正式采用间修改供应商与设备/人员名称时，原安排保留旧版冻结名、当前版展示新名。"""
     case, conn = candidate_case, candidate_case.conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','表面处理','external')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','外协一厂旧名',1)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','外协一厂旧名',86400000000)")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T_EXT')")
     conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('P1',2,'T_EXT','表面处理','external','S1',1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('P1',2,'T_EXT','表面处理','external','S1',86400000000)"
     )
     ext_op_id = case.operation(
         seq=2,
@@ -493,7 +502,7 @@ def test_plan_tasks_expose_each_versions_frozen_supplier_and_resource_labels_acr
         op_type_name="表面处理",
         source="external",
         supplier_id="S1",
-        ext_days=1,
+        ext_us=DAY_US,
         machine_id=None,
         operator_id=None,
     )
@@ -518,9 +527,11 @@ def test_plan_tasks_expose_each_versions_frozen_supplier_and_resource_labels_acr
     reader = WorkbenchPlanQueryService(conn)
     scope = PlanReadScope(v2["plan_ref"])
     with reader.read_snapshot() as context:
-        workspace, _ = reader.workspace(context, scope)
+        loaded = reader.workspace(context, scope)
+    workspace = loaded.project()
     with reader.read_snapshot() as context:
-        detail, _, _ = reader.baseline_comparison(context, scope)
+        loaded = reader.baseline_comparison(context, scope)
+    detail = loaded.project()
 
     assert v1["version"] < v2["version"]
     by_op = {item["operation_ref"]: item for item in detail["items"]}
@@ -547,15 +558,15 @@ def test_baseline_compares_outsourcing_supplier_by_each_versions_frozen_ref(cand
     判为变化；原安排与当前版任务各带本版冻结的供应商名称。"""
     case, conn = candidate_case, candidate_case.conn
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','表面处理','external')")
-    conn.executemany("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES (?,?,1)",
+    conn.executemany("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES (?,?,86400000000)",
                      (("S1", "外协一厂"), ("S2", "外协二厂")))
     conn.executemany("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES (?,'T_EXT')", (("S1",), ("S2",)))
     conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('P1',2,'T_EXT','表面处理','external','S1',1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('P1',2,'T_EXT','表面处理','external','S1',86400000000)"
     )
     ext_op_id = case.operation(seq=2, op_code="OP-EXT", op_type_id="T_EXT", op_type_name="表面处理", source="external",
-                               supplier_id="S1", ext_days=1, machine_id=None, operator_id=None)
+                               supplier_id="S1", ext_us=DAY_US, machine_id=None, operator_id=None)
     conn.commit()
     _adopt(case, "supplier-switch-v1", "B1", start_date="2026-09-09", end_date="2026-09-14")
     conn.execute("UPDATE BatchOperations SET supplier_id='S2' WHERE id=?", (ext_op_id,))
@@ -569,9 +580,11 @@ def test_baseline_compares_outsourcing_supplier_by_each_versions_frozen_ref(cand
     reader = WorkbenchPlanQueryService(conn)
     scope = PlanReadScope(v2["plan_ref"])
     with reader.read_snapshot() as context:
-        workspace, _ = reader.workspace(context, scope)
+        loaded = reader.workspace(context, scope)
+    workspace = loaded.project()
     with reader.read_snapshot() as context:
-        detail, _, _ = reader.baseline_comparison(context, scope)
+        loaded = reader.baseline_comparison(context, scope)
+    detail = loaded.project()
 
     assert "supplier_ref" in detail["compared_fields"]
     by_op = {item["operation_ref"]: item for item in detail["items"]}

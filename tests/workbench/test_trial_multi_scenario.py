@@ -8,9 +8,18 @@ from flask import Blueprint
 
 from core.models.enums import TRIAL_BASE_KIND_VALUES, TRIAL_DRAFT_STATUS_VALUES, TrialBaseKind
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario
 from core.services.workbench.trial.adoption_validation import validate_trial_adoption
-from tests.workbench.trial_support import BASE, api, changed, create, official, read_draft, read_scenario, service
+from tests.workbench.trial_support import (
+    BASE,
+    api,
+    changed,
+    create,
+    load_verified_scenario,
+    official,
+    read_draft,
+    read_scenario,
+    service,
+)
 from tests.workbench.trial_support import trial_case as trial_case  # noqa: F401
 from web.routes.workbench.trial_adoption import register_trial_adoption_routes
 from web.routes.workbench.trial_adoption_history import register_trial_adoption_history_routes
@@ -89,9 +98,11 @@ def test_one_draft_saves_independent_scenarios_and_keeps_editing_and_adoption_ti
     verified_a = load_verified_scenario(case.conn, saved_a["scenario_ref"])
     assert verified_a.rows[0]["current"]["start"] == "2026-09-09T08:00:00"
     assert verified_a.rows[0]["current"]["machine_id"] == "M1"
-    evidence_a = validate_trial_adoption(case.conn, saved_a["scenario_ref"], evaluated_at=datetime(2026, 9, 10, 12))
-    assert evidence_a.outcome.validated_payload.schedule_rows[0].machine_id == "M1"
-    assert evidence_a.outcome.validated_payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 8, 0)
+    evidence_a, _stamp = validate_trial_adoption(
+        case.conn, saved_a["scenario_ref"], clock=lambda: datetime(2026, 9, 10, 12)
+    )
+    assert evidence_a.payload.schedule_rows[0].machine_id == "M1"
+    assert evidence_a.payload.schedule_rows[0].start_time == datetime(2026, 9, 9, 8, 0)
 
     # 5. 草稿修订已推进后，方案甲的采用历史读票依然有效
     hist_a_after = client.get(

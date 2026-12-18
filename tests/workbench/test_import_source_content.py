@@ -33,9 +33,10 @@ _AMBIGUOUS = "内容相同的导入报工无法唯一对应，请填写原报工
 
 
 def _report_row(row=2, report_no="", *, operation_ref=""):
-    """一行按模板解码出来的报工：当前任务的身份列（含工序永久编号）齐全，设备人员留空。"""
+    """一行按模板解码出来的报工：当前任务的身份列（含工序永久编号）齐全，设备人员留空。不填完工时间（未完工分次报工），
+    同工序同内容的几条旧导入报工才不会因报工时段重叠而不合法。"""
     return {"row": row, "values": {"report_no": report_no, "batch_id": "B1", "operation_label": "1 Turning",
-            "completed_quantity": 1, "actual_start": "2026-10-01T08:00:00", "actual_end": "2026-10-01T09:00:00",
+            "completed_quantity": 1, "actual_start": "2026-10-01T08:00:00", "actual_end": None,
             "effective_processing_hours": 1.0, "machine_label": "", "operator_label": "", "remark": "original",
             "task_ref": _TASK_REF, "operation_scope": "共同工序", "piece_id": "", "operation_ref": operation_ref},
             "errors": []}
@@ -140,9 +141,13 @@ def test_field_source_number_is_stable_and_reuses_one_saved_old_report(service):
         _targets(op_ref, [old], generated_excel_report_nos={old.report_no}),
         service.classify_source(next_source),
     )
+    assert [row["row"] for row in recovered.rows] == [2]
     assert all("result" not in row for row in recovered.rows)
     assert recovered.items[0]["payload"]["report_no"] == old.report_no
     assert recovered.generated_report_nos == set()
+    # 认回旧生成单的空单号行由文件解析一次交出补齐目标，报工准备不再按单号反推。
+    assert first.preloaded.supplement_targets == (None,)
+    assert recovered.preloaded.supplement_targets == (old.report_ref,)
     # 手填形如 BG-X-<32hex>-2（不在 generated_excel_report_nos 中）绝不被新空单号行误认回
     manual_bg_x = _saved_report(op_ref, "BG-X-" + "b" * 32 + "-2", first.items[0]["payload"])
     created = service._items_from_classified(

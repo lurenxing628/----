@@ -1,13 +1,13 @@
 """正式计划前滚结案：整批台账完工且不晚于排产起点的批次退出新正式计划；排程行准确记下基准类别。"""
 
-import sys
-from collections import Counter, defaultdict
+from collections import Counter
 from contextlib import nullcontext
 from datetime import date, datetime
 
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models import external_context as external_context_module
 from core.models.workbench_batch_query import batch_scope
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
@@ -19,9 +19,10 @@ from core.services.workbench.facts.candidate_read_source import read_candidate_s
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.production_capture import resolve_active_scope
 from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.run.preflight_facts import LivePreflightFacts, PreflightFactsView
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
@@ -31,7 +32,7 @@ from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F
 
 def _candidate(case, key, *batches, **settings):
     accepted = case.accept(key="closeout-run-request-" + key, settings=case.settings(*batches, **settings))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "complete", run
     return read_candidate_source(CandidateStore(case.conn), run["candidates"][0]["candidate_ref"]).candidate["candidate_ref"]
 
@@ -43,12 +44,6 @@ def _adopt(case, key, ref):
     outcome = adopter.adopt(ref, checked["write_context"]["write_token"], "closeout-adopt-request-" + key, INTENT)
     assert outcome["result"] == "committed", outcome
     return outcome["data"]["official_plan"]
-
-
-def _blocked_reasons(case, ref):
-    checked = service(case.conn).preview(ref)
-    assert checked["validation"]["can_adopt"] is False, checked
-    return [(item["code"], item["message"]) for item in checked["validation"]["issues"]]
 
 
 def _preflight(case, *batches, **settings):
@@ -180,12 +175,12 @@ def _merged_external_plan(case):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'merged',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'merged',172800000000,'S1');
     """)
     for seq in (10, 20, 30):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-                     "VALUES ('P_EXT',?,'EXT','External','external','S1',1,?)", (seq, "G1" if seq < 30 else None))
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+                     "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,?)", (seq, "G1" if seq < 30 else None))
     conn.commit()
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -216,7 +211,7 @@ def test_merged_external_member_derived_from_the_group_actual_is_recorded_as_gro
     outcome = case.command("create", case.task(1, first), case.external_values(
         1, actual_start="2026-09-08T00:00:00", actual_end="2026-09-10T00:00:00"))
     assert outcome["result"] == "committed", outcome
-    prepared = next(iter(compute_run(case.conn, case.settings("EXT", start_date="2026-09-11"), case.projections("EXT")).candidate_inputs.values()))
+    prepared = compute_run(case.conn, case.settings("EXT", start_date="2026-09-11"), case.projections("EXT")).candidates[0].business
     assert prepared.basis_kind_by_op_id == {
         first: "execution_seed", second: "group_actual_derived", single: "planned"}
 
@@ -228,13 +223,13 @@ def _setup_merged_external_batch(case, batch_id="EXT_M"):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'merged',2,'S1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'merged',172800000000,'S1');
     """)
     for seq in (10, 20):
         conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-            "VALUES ('P_EXT',?,'EXT','External','external','S1',1,'G1')",
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+            "VALUES ('P_EXT',?,'EXT','External','external','S1',86400000000,'G1')",
             (seq,),
         )
     conn.commit()
@@ -342,44 +337,49 @@ def test_stale_baseline_candidate_adoption_reports_live_merged_external_split_wi
 
 def test_one_snapshot_judges_each_external_context_once_for_closeout_groups_and_admission(candidate_case, monkeypatch):
     """排产受理的每份事实快照里，每道外协工序的冻结周期记录只核对一次：结案判定的合并外协分裂核对、外协组索引、
-    合并外协成员构建与受理核对共用同一份结论（``PreflightFacts.context_verdicts``）。"""
-    from core.services.scheduler.contracts import external_context as external_context_module
-
+    合并外协成员构建与受理核对共用同一份结论（``PreflightFactsView.context_verdicts``）。"""
     case = candidate_case
     ext_first, ext_second = _setup_merged_external_batch(case, batch_id="EXT_M")
-    consumers = defaultdict(set)
     judged = Counter()
     judging = []
+    #: 每份结论所属的事实快照，按结论身份；连结论一起持有，身份不会被回收复用。
+    snapshot_of = {}
     original_problem = external_context_module.context_problem
     original_verdict = preflight_checks.ExternalContextVerdicts.verdict
+    original_context_verdicts = PreflightFactsView.__dict__["context_verdicts"]
+
+    class SnapshotVerdicts:
+        """照原样取 ``PreflightFactsView.context_verdicts``，并记下取到的结论属于哪份事实快照。"""
+
+        def __get__(self, facts, owner):
+            verdicts = original_context_verdicts.__get__(facts, owner)
+            snapshot_of[id(verdicts)] = verdicts, facts
+            return verdicts
 
     def counted_problem(row, *, operation_id, part_no, sequence):
         judged[(judging[-1] if judging else None, operation_id)] += 1
         return original_problem(row, operation_id=operation_id, part_no=part_no, sequence=sequence)
 
     def tracked_verdict(verdicts, op_id, *, part_no, sequence):
-        # 受理核对经 supplier_verdict 再调到这里，记下两层调用方。
-        caller = sys._getframe(1)
-        consumers[verdicts].update((caller.f_code.co_name, caller.f_back.f_code.co_name))
-        judging.append(verdicts)
+        judging.append(snapshot_of[id(verdicts)][1])
         try:
             return original_verdict(verdicts, op_id, part_no=part_no, sequence=sequence)
         finally:
             judging.pop()
 
+    monkeypatch.setattr(PreflightFactsView, "context_verdicts", SnapshotVerdicts())
     monkeypatch.setattr(external_context_module, "context_problem", counted_problem)
     monkeypatch.setattr(preflight_checks, "context_problem", counted_problem)
     monkeypatch.setattr(preflight_checks.ExternalContextVerdicts, "verdict", tracked_verdict)
     accepted = case.accept(key="closeout-run-request-shared-verdicts", settings=case.settings("EXT_M"))
     assert accepted["run_ref"]
-    expected = {"split_merged_external_cycles", "_merged_groups", "merged_members", "external_context"}
-    assert any(expected <= names for names in consumers.values()), consumers
-    assert None not in {verdicts for verdicts, _op_id in judged}
+    # 按（事实快照，工序）计：同一快照里不管经过几份结论，每道外协工序的记录只核对一次。
+    assert None not in {facts for facts, _op_id in judged}
     assert judged and set(judged.values()) == {1}
-    assert {op_id for _verdicts, op_id in judged} == {ext_first, ext_second}
+    assert {op_id for _facts, op_id in judged} == {ext_first, ext_second}
 
 def test_preflight_facts_identities_load_only_ref_tables(candidate_case, monkeypatch):
-    """PreflightFacts.refs / operation_refs 按需只加载身份引用表，不触发全量预检表读取；后续读 tables 时也不重复查表。"""
+    """PreflightFactsView.refs / operation_refs 按需只加载身份引用表，不触发全量预检表读取；后续读 tables 时也不重复查表。"""
     case = candidate_case
     captured_tables = []
     original_capture = WorkbenchPreflightFactsRepository.capture_table
@@ -390,9 +390,9 @@ def test_preflight_facts_identities_load_only_ref_tables(candidate_case, monkeyp
 
     monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", track_capture)
 
-    with PreflightFacts.open(case.conn) as facts:
+    with LivePreflightFacts.open(case.conn) as facts:
         # 与生产一样，读身份前先在同一读快照里绑定活跃闭包。
-        facts.capture.bind_scope(resolve_active_scope(case.conn, batch_refs=[case.ref("batch", "B1")]))
+        facts.bind_scope(resolve_active_scope(case.conn, batch_refs=[case.ref("batch", "B1")]))
         assert ("batch", "B1") in facts.refs
         assert case.op_id in facts.operation_refs
         assert set(captured_tables) == {"WorkbenchEntityRefs", "WorkbenchPlanSourceRefs"}

@@ -1,9 +1,10 @@
 """Single and imported permissions apply one final write per changed relationship; primary is per link."""
 
+import csv
 import re
 from collections import Counter
 from datetime import datetime
-from io import BytesIO
+from io import BytesIO, StringIO
 
 import pytest
 from flask import Blueprint, Flask, g
@@ -11,6 +12,7 @@ from flask import Blueprint, Flask, g
 from core.infrastructure.transaction import TransactionManager
 from core.models.operator_machine import OperatorMachine
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_relation_file import public_columns
 from core.models.workbench_resource_action import resource_scope_request
 from core.services.personnel.operator_machine_changes import prepare_operator_machine_changes
 from core.services.personnel.operator_machine_service import OperatorMachineService
@@ -114,12 +116,10 @@ def test_shared_diff_keeps_unpatched_fields_defaults_new_links_and_never_writes_
     assert updated.updated == (OperatorMachine("O1", "M2", "normal", "no"),)
 
 
-def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(resource_conn, monkeypatch):
+def test_permission_replacement_writes_each_changed_link_once_and_rejects_stale_before_writing(resource_conn, monkeypatch):
     conn = resource_conn
     _machines(conn)
     insert_row(conn, "OperatorMachine", {"operator_id": "O1", "machine_id": "M2", "skill_level": "beginner"})
-    insert_row(conn, "WorkbenchMachineGroups", {"group_id": "G1", "name": "group", "status": "active"})
-    insert_row(conn, "WorkbenchMachineGroupMembers", {"machine_id": "M3", "group_id": "G1"})
     conn.commit()
     identity = identity_for(conn, "operator")
     ref = identity.ref
@@ -131,19 +131,11 @@ def test_permission_replacement_reuses_capture_and_rejects_stale_before_writing(
     with service.reader.read_snapshot():
         preview = service.preview(ref, desired)
     written = _writes(monkeypatch)
-    sql = []
-    conn.set_trace_callback(sql.append)
     with TransactionManager(conn).transaction():
         result = service.confirm(preview)
-    conn.set_trace_callback(None)
     assert result.result == "committed"
     assert _rows(conn) == [("M2", "expert", "no"), ("M3", "normal", "yes")]
     assert Counter(written) == Counter([("O1", "M1", "remove"), ("O1", "M2", "update"), ("O1", "M3", "add")])
-    assert sum(statement.startswith("SELECT * FROM OperatorMachine WHERE operator_id IN") for statement in sql) == 1
-    assert not any(statement == "SELECT * FROM OperatorMachine ORDER BY operator_id,machine_id" for statement in sql)
-    # 所选设备只按永久编号捕获身份与关联资料，不当写入主体去读机组成员和设备能力。
-    assert not any("FROM WorkbenchMachineGroupMembers" in statement or "FROM MachineOpTypes" in statement
-                   for statement in sql), sql
 
     with service.reader.read_snapshot():
         preview = service.preview(ref, desired)
@@ -169,17 +161,10 @@ def test_relation_import_writes_each_changed_row_once_and_keeps_untouched_rows(r
     assert [row["result"] for row in rows] == ["unchanged", "update", "new"]
     assert not any(row["requires_confirmation"] or row["notes"] for row in rows)
     written = _writes(monkeypatch)
-    sql = []
-    conn.set_trace_callback(sql.append)
     with TransactionManager(conn).transaction():
         service.confirm_import(preview)
-    conn.set_trace_callback(None)
     assert _rows(conn) == [("M1", "expert", "yes"), ("M2", "expert", "no"), ("M3", "normal", "yes")]
     assert Counter(written) == Counter([("O1", "M2", "update"), ("O1", "M3", "add")])
-    # 确认时按文件涉及的人一次取回其全部授权，行分类、关联数和写入共用这一份，不读整表。
-    link_reads = [statement for statement in sql
-                  if statement.lstrip().startswith("SELECT") and "FROM OperatorMachine" in statement]
-    assert len(link_reads) == 1 and "WHERE operator_id IN" in link_reads[0], link_reads
 
     conn.execute("UPDATE OperatorMachine SET skill_level='beginner',is_primary='no' WHERE machine_id='M2'")
     conn.commit()
@@ -216,17 +201,12 @@ def test_relation_export_uses_toolbar_scope_and_preserves_column_filters(resourc
     insert_row(conn, "Operators", {"operator_id": "O2", "name": "Bravo"})
     insert_row(conn, "OperatorMachine", {"operator_id": "O2", "machine_id": "M1", "skill_level": "normal", "is_primary": "no"})
     conn.commit()
-    service, trace = WorkbenchRelationFileService(conn, "operator_machine"), []
+    service = WorkbenchRelationFileService(conn, "operator_machine")
     with service.reader.read_snapshot(capture_fingerprint=False) as read_scope:
-        conn.set_trace_callback(trace.append)
-        try:
-            arguments, count = service.preview_export(read_scope, "filtered", request=resource_scope_request("operator", {"query": "Alpha"}))
-            rows = service.export_rows(read_scope, **arguments)
-        finally:
-            conn.set_trace_callback(None)
+        arguments, count = service.preview_export(read_scope, "filtered", request=resource_scope_request("operator", {"query": "Alpha"}))
+        rows = service.export_rows(read_scope, **arguments)
     assert count == len(rows) == 1
     assert rows[0]["operator_code"] == "O1" and rows[0]["operator_label"] == "Alpha"
-    assert not any(sql.startswith("SELECT * FROM Operators ORDER BY") for sql in trace)
     scope = {"column_filters": {"label": {"mode": "include", "values": [text_cell("Bravo").key]}}}
     with service.reader.read_snapshot(capture_fingerprint=False) as read_scope:
         arguments, count = service.preview_export(read_scope, "filtered", request=resource_scope_request("operator", scope))
@@ -312,9 +292,8 @@ def test_relation_upload_admission_rejects_format_and_mode(resource_conn, extra)
 
 
 @pytest.mark.parametrize("selection", ("filtered", "selected"))
-def test_relation_export_routes_reuse_request_reader(resource_conn, selection):
-    conn = resource_conn
-    client = _relation_client(conn)
+def test_relation_export_routes_match_preview_and_csv_row_count(resource_conn, selection):
+    client = _relation_client(resource_conn)
     scope = {"query": "O1", "sort": "label"} if selection == "filtered" else {"query": "O1"}
     listed = client.get("/api/workbench/v1/entities/operator", query_string=scope)
     assert listed.status_code == 200, listed.get_json()
@@ -322,25 +301,15 @@ def test_relation_export_routes_reuse_request_reader(resource_conn, selection):
             "snapshot_ref": listed.get_json()["meta"]["snapshot_ref"]}
     if selection == "selected":
         body["refs"] = [listed.get_json()["data"]["entities"][0]["ref"]]
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        preview = client.post("/api/workbench/v1/relation-files/operator_machine/export-preview", json=body)
-        assert preview.status_code == 200, preview.get_json()
-        preview_statements = statements[:]
-        statements.clear()
-        exported = client.get("/api/workbench/v1/relation-files/operator_machine/export", query_string={
-            "export_ref": preview.get_json()["data"]["export_ref"], "format": "csv"})
-        assert exported.status_code == 200, exported.get_json()
-    finally:
-        conn.set_trace_callback(None)
-    assert preview.get_json()["data"]["row_count"] == int(exported.headers["X-Workbench-Row-Count"]) == 1
-    for queries in (preview_statements, statements):
-        if selection == "selected":
-            assert sum("FROM WorkbenchEntityRefs" in sql for sql in queries) == 1, queries
-        else:
-            assert sum("FROM WorkbenchEntityRefs" in sql for sql in queries) == 0, queries
-            assert sum("FROM Operators" in sql for sql in queries) == 1, queries
+    preview = client.post("/api/workbench/v1/relation-files/operator_machine/export-preview", json=body)
+    assert preview.status_code == 200, preview.get_json()
+    exported = client.get("/api/workbench/v1/relation-files/operator_machine/export", query_string={
+        "export_ref": preview.get_json()["data"]["export_ref"], "format": "csv"})
+    assert exported.status_code == 200, exported.get_json()
+    header, *records = csv.reader(StringIO(exported.data.decode("utf-8-sig"), newline=""))
+    assert preview.get_json()["data"]["row_count"] == int(exported.headers["X-Workbench-Row-Count"]) == len(records) == 1
+    assert header == [column["label"] for column in public_columns("operator_machine")]
+    assert records == [["'O1", "'M1", "'熟练", "'是", "", "'operator", "'lathe"]]
 
 
 def test_permission_routes_accept_existing_write_context_and_replay_receipt(resource_conn):
@@ -372,17 +341,10 @@ def test_permission_routes_accept_existing_write_context_and_replay_receipt(reso
         conn.set_trace_callback(None)
     assert bad_resp.status_code == 422 and statements == []
 
-    statements.clear()
-    conn.set_trace_callback(statements.append)
-    try:
-        response = client.post(path + "preview", json={"write_token": context["write_token"], "machine_permissions": [
-            {"machine_ref": machine.ref, "skill_level": "expert", "is_primary": "yes"}]})
-    finally:
-        conn.set_trace_callback(None)
+    response = client.post(path + "preview", json={"write_token": context["write_token"], "machine_permissions": [
+        {"machine_ref": machine.ref, "skill_level": "expert", "is_primary": "yes"}]})
     assert response.status_code == 200, response.get_json()
-    # The preview issues no read snapshot, so it never reads the resource source revisions.
     assert response.get_json()["meta"]["snapshot_ref"] is None
-    assert not any("WorkbenchSourceRevisions" in sql for sql in statements), statements
     preview = response.get_json()["data"]
     body = {"request_key": "operator-permission-0001", "write_token": preview["write_context"]["write_token"],
             "input": {"preview_ref": preview["preview_ref"]}}

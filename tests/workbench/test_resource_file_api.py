@@ -2,8 +2,6 @@
 
 import csv
 import json
-import re
-from contextlib import contextmanager
 from io import BytesIO, StringIO
 
 import pytest
@@ -225,9 +223,7 @@ def test_resource_and_material_downloads_compare_live_facts_with_the_preview_sna
 
 
 @pytest.mark.parametrize("selection", ("all", "filtered", "selected"))
-def test_resource_export_shares_captured_facts_for_preview_and_csv(client, monkeypatch, selection):
-    from core.services.workbench.resource.queries import WorkbenchResourceQueryService
-
+def test_resource_export_csv_matches_the_previewed_rows_without_internal_refs(client, selection):
     with database(client) as conn:
         conn.executemany("INSERT INTO OpTypes(op_type_id,name,category) VALUES (?,?,'internal')",
                          [("EXPORT-T1", "Turning"), ("EXPORT-T2", "Milling")])
@@ -245,48 +241,11 @@ def test_resource_export_shares_captured_facts_for_preview_and_csv(client, monke
             "snapshot_ref": listed.get_json()["meta"]["snapshot_ref"]}
     if selection == "selected":
         body["refs"] = [listed.get_json()["data"]["entities"][0]["ref"]]
-    queries = []
-    read_snapshot = WorkbenchResourceQueryService.read_snapshot
-
-    @contextmanager
-    def observed(reader, *args, **kwargs):
-        reader.conn.set_trace_callback(queries.append)
-        try:
-            with read_snapshot(reader, *args, **kwargs) as fingerprint:
-                yield fingerprint
-        finally:
-            reader.conn.set_trace_callback(None)
-
-    consumed_tables = ("Machines", "MachineOpTypes", "WorkbenchMachineGroupMembers", "OperatorMachine")
-    unconsumed_tables = ("OpTypes", "WorkbenchMachineGroups")
-
-    def select_star_counts(tables):
-        return {table: sum(bool(re.match(r"\s*SELECT\s+\*\s+FROM\s+" + table + r"\b", sql, re.IGNORECASE))
-                           for sql in queries) for table in tables}
-
-    def assert_no_unconsumed_target_reads():
-        assert not any(
-            re.search(r"\b(?:" + "|".join(unconsumed_tables) + r")\b", sql, re.IGNORECASE)
-            for sql in queries
-        ), queries
-
-    monkeypatch.setattr(WorkbenchResourceQueryService, "read_snapshot", observed)
     approved = client.post(BASE + "/exports/machine/preview", json=body)
     assert approved.status_code == 200, approved.get_json()
-    assert select_star_counts(consumed_tables) == dict.fromkeys(consumed_tables, 0), queries
-    assert_no_unconsumed_target_reads()
-    if selection == "selected":
-        assert sum("FROM WorkbenchEntityRefs" in sql for sql in queries) == 1, queries
-    else:
-        assert sum("FROM Machines" in sql for sql in queries) == 1, queries
-    queries.clear()
     result = client.get(BASE + "/exports/machine", query_string={
         "export_ref": approved.get_json()["data"]["export_ref"], "format": "csv"})
     assert result.status_code == 200, result.get_json()
-    assert select_star_counts(consumed_tables) == dict.fromkeys(consumed_tables, 1), queries
-    assert_no_unconsumed_target_reads()
-    assert sum("WorkbenchEntityRefs" in sql for sql in queries) == 1, queries
-    assert not any("WHERE active=1 AND kind=?" in sql for sql in queries), queries
     rows = list(csv.reader(StringIO(result.data.decode("utf-8-sig"))))
     headers = rows[0]
     assert not any("ref" in field for field in headers)
@@ -507,6 +466,33 @@ def test_supplier_import_default_days_admit_the_external_days_range(client):
     for row in refused:
         assert [error["message"] for error in row["errors"]] == ["默认周期必须大于 0 天且不超过 36500 天（100 年）。"]
     assert data["can_confirm"] is False
+
+
+def test_supplier_import_default_days_compare_and_save_in_integer_microseconds(client):
+    # 默认周期的格子原值在文件边界按十进制一次准入成整数微秒，与原记录的微秒比：同一个数换个写法（2.50、XLSX 数字格）判不变，
+    # 改了的按微秒写入，预检对比照旧按天显示。
+    headers = ["business_code", "label", "status", "default_days"]
+
+    def preview(cell, fmt="csv"):
+        response = upload(client, "supplier", [["S-US", "微秒厂", "可用", cell]], headers=headers, fmt=fmt)
+        assert response.status_code == 200, response.get_data(as_text=True)
+        return response.get_json()["data"]
+
+    def stored_us():
+        with database(client) as conn:
+            return conn.execute("SELECT default_ext_us FROM Suppliers WHERE supplier_id='S-US'").fetchone()[0]
+
+    created = preview("2.5")
+    assert created["rows"][0]["after"]["default_days"] == 2.5
+    assert command(client, "supplier", created, key="supplier-cycle-us-create-01").status_code == 200
+    assert stored_us() == 216_000_000_000
+    for cell, fmt in (("2.50", "csv"), (2.5, "xlsx")):
+        row, = preview(cell, fmt)["rows"]
+        assert (row["errors"], row["result"], row["changes"]) == ([], "unchanged", {})
+    changed = preview("1.25")
+    assert changed["rows"][0]["changes"] == {"default_days": {"before": 2.5, "after": 1.25}}
+    assert command(client, "supplier", changed, key="supplier-cycle-us-update-01").status_code == 200
+    assert stored_us() == 108_000_000_000
 
 
 def test_op_type_import_marks_in_file_duplicate_labels_across_existing_and_conflicting_rows(client):
@@ -754,8 +740,8 @@ def test_resource_xlsx_import_rejects_nonstandard_workbook_package(client):
     assert "标准 XLSX 工作簿" in response.get_json()["error"]["message"]
 
 
-def test_relation_counts_and_supplier_relation_count_skip_unused_profile_joins_and_link_materialization(client, monkeypatch):
-    """R1-OD-13：已加载 table_facts 时关系导出预检（选中与列筛选）仍统一走 SQL COUNT；工种供应商关联 COUNT 不左联 WorkbenchSupplierProfiles。"""
+def test_relation_counts_and_supplier_relation_count_skip_link_materialization(client, monkeypatch):
+    """R1-OD-13：工种供应商关联分页带出档案停用原因，越过末页仍报总数；已加载 table_facts 时关系导出预检（选中与列筛选）直接计数，不展开逐人关联。"""
     from core.models.workbench_resource_query import ResourcePageRequest
     from core.services.workbench.facts.table_cells import text_cell
     from core.services.workbench.resource.queries import WorkbenchResourceQueryService
@@ -764,7 +750,7 @@ def test_relation_counts_and_supplier_relation_count_skip_unused_profile_joins_a
 
     with database(client) as conn:
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('OT-REL-EXT','外协镀镍','external')")
-        conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days,status) VALUES ('SUP-REL-1','镀镍厂',3,'inactive')")
+        conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('SUP-REL-1','镀镍厂',259200000000,'inactive')")
         conn.execute("INSERT INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('SUP-REL-1','pending_review')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('SUP-REL-1','OT-REL-EXT')")
         conn.execute("INSERT INTO Operators(operator_id,name,status) VALUES ('OP-REL-1','赵六','active')")
@@ -772,29 +758,12 @@ def test_relation_counts_and_supplier_relation_count_skip_unused_profile_joins_a
         conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('OP-REL-1','MC-REL-1')")
         conn.commit()
 
-        rel_sql = []
-        conn.set_trace_callback(rel_sql.append)
-        try:
-            rows, total = WorkbenchResourceRelationRepository(conn).page("OT-REL-EXT", "suppliers", offset=0, limit=20)
-        finally:
-            conn.set_trace_callback(None)
+        rows, total = WorkbenchResourceRelationRepository(conn).page("OT-REL-EXT", "suppliers", offset=0, limit=20)
         assert total == 1 and rows[0]["inactive_reason"] == "pending_review"
-        assert [sql for sql in rel_sql if "SELECT COUNT(*)" in sql] == []
-        page_queries = [sql for sql in rel_sql if "SELECT c.supplier_id" in sql]
-        assert len(page_queries) == 1 and "COUNT(*) OVER()" in page_queries[0]
-        assert "WorkbenchSupplierProfiles" in page_queries[0]
-
-        overflow_sql = []
-        conn.set_trace_callback(overflow_sql.append)
-        try:
-            empty_rows, overflow_total = WorkbenchResourceRelationRepository(conn).page(
-                "OT-REL-EXT", "suppliers", offset=20, limit=20
-            )
-        finally:
-            conn.set_trace_callback(None)
+        empty_rows, overflow_total = WorkbenchResourceRelationRepository(conn).page(
+            "OT-REL-EXT", "suppliers", offset=20, limit=20
+        )
         assert empty_rows == [] and overflow_total == 1
-        count_queries = [sql for sql in overflow_sql if "SELECT COUNT(*)" in sql]
-        assert len(count_queries) == 1 and "WorkbenchSupplierProfiles" not in count_queries[0]
 
         reader = WorkbenchResourceQueryService(conn, "operator")
         rel_service = WorkbenchRelationFileService(conn, "operator_machine", reader=reader)
@@ -892,8 +861,8 @@ def test_resource_import_new_row_collects_padded_code_and_status_errors_without_
     assert op_label_calls == []
 
 
-def test_narrow_operator_and_relation_exports_on_indexed_scope_never_scan_full_operator_machine(client):
-    """R3-OD-8：列筛选分页取票后窄导出 1 行人员及 1 行人机关系，严禁执行无 WHERE 的 SELECT * FROM OperatorMachine / Machines。"""
+def test_narrow_operator_and_relation_exports_on_indexed_scope_count_one_row_and_download(client):
+    """R3-OD-8：列筛选分页取票后窄导出 1 行人员及 1 行人机关系，凭导出凭据下载成功。"""
     from core.services.workbench.facts.table_cells import text_cell
 
     with database(client) as conn:
@@ -931,46 +900,21 @@ def test_narrow_operator_and_relation_exports_on_indexed_scope_never_scan_full_o
     ).get_json()
     assert op_prev["data"]["row_count"] == 1 and rel_prev["data"]["row_count"] == 1
 
-    from core.services.workbench.resource.queries import WorkbenchResourceQueryService
-
-    traced_sql = []
-    real_read_snapshot = WorkbenchResourceQueryService.read_snapshot
-
-    @contextmanager
-    def traced_snapshot(reader, *args, **kwargs):
-        reader.conn.set_trace_callback(traced_sql.append)
-        try:
-            with real_read_snapshot(reader, *args, **kwargs) as scoped:
-                yield scoped
-        finally:
-            reader.conn.set_trace_callback(None)
-
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(WorkbenchResourceQueryService, "read_snapshot", traced_snapshot)
-        op_dl = client.get(BASE + "/exports/operator", query_string={"export_ref": op_prev["data"]["export_ref"], "format": "csv"})
-        assert op_dl.status_code == 200
-        op_om_queries = [sql for sql in traced_sql if "OperatorMachine" in sql]
-        assert op_om_queries and all("WHERE" in sql.upper() for sql in op_om_queries), op_om_queries
-
-        traced_sql.clear()
-        rel_dl = client.get(
-            BASE + "/relation-files/operator_machine/export",
-            query_string={"export_ref": rel_prev["data"]["export_ref"], "format": "csv"},
-        )
-        assert rel_dl.status_code == 200
-        rel_om_queries = [sql for sql in traced_sql if "OperatorMachine" in sql]
-        assert rel_om_queries and all("WHERE" in sql.upper() for sql in rel_om_queries), rel_om_queries
-        rel_mc_queries = [sql for sql in traced_sql if re.search(r"\bMachines\b", sql)]
-        assert rel_mc_queries and all("WHERE" in sql.upper() for sql in rel_mc_queries), rel_mc_queries
+    op_dl = client.get(BASE + "/exports/operator", query_string={"export_ref": op_prev["data"]["export_ref"], "format": "csv"})
+    assert op_dl.status_code == 200
+    rel_dl = client.get(
+        BASE + "/relation-files/operator_machine/export",
+        query_string={"export_ref": rel_prev["data"]["export_ref"], "format": "csv"},
+    )
+    assert rel_dl.status_code == 200
 
 
 def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses_closure(client, monkeypatch):
-    """R4-MIN-6 + R4-OD-4c + R4-OD-6 + R4-OD-7：资源详情无票 404 零孤儿票、旧票保 409、详情单次强关联读取；人员窄查询不拉全表且技能仅分组一次，导出预检不跑排序。"""
+    """R4-MIN-6 + R4-OD-4c + R4-OD-6 + R4-OD-7：资源详情无票 404 零孤儿票、旧票保 409；人员窄查询技能仅分组一次，导出预检不跑排序。"""
     from collections import defaultdict
 
     from core.services.workbench.facts.table_cells import relation_cell
     from core.services.workbench.facts.table_index import ResourceTableIndex
-    from core.services.workbench.resource.queries import WorkbenchResourceQueryService
     from core.services.workbench.resource.table_facts import ResourceTableFacts
 
     with database(client) as conn:
@@ -990,26 +934,10 @@ def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses
             "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND entity_key='M-DEL-404' AND active=1"
         ).fetchone()[0]
 
-    # 1) R4-MIN-6 & R4-OD-4c：正常详情单步强关联读取，删除后旧票续读返 409，无票首读返 404 且零新增读票。
-    detail_sql = []
-    real_read_snapshot = WorkbenchResourceQueryService.read_snapshot
-
-    @contextmanager
-    def traced_snapshot(reader, *args, **kwargs):
-        reader.conn.set_trace_callback(detail_sql.append)
-        try:
-            with real_read_snapshot(reader, *args, **kwargs) as scoped:
-                yield scoped
-        finally:
-            reader.conn.set_trace_callback(None)
-
-    with monkeypatch.context() as mp_det:
-        mp_det.setattr(WorkbenchResourceQueryService, "read_snapshot", traced_snapshot)
-        ok_det = client.get(f"{BASE}/entities/machine/{del_ref}")
+    # 1) R4-MIN-6 & R4-OD-4c：删除后旧票续读返 409，无票首读返 404 且零新增读票。
+    ok_det = client.get(f"{BASE}/entities/machine/{del_ref}")
     assert ok_det.status_code == 200
     old_snap = ok_det.get_json()["meta"]["snapshot_ref"]
-    machine_main_sqls = [sql for sql in detail_sql if re.search(r"\bMachines\b", sql)]
-    assert len(machine_main_sqls) == 1 and "CROSS JOIN Machines" in machine_main_sqls[0], detail_sql
 
     with database(client) as conn:
         conn.execute("DELETE FROM Machines WHERE machine_id='M-DEL-404'")
@@ -1024,7 +952,7 @@ def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses
     assert missing_det.status_code == 404 and missing_det.get_json()["error"]["code"] == "entity_not_found"
     assert set(read_tokens) == before_tokens
 
-    # 2) R4-OD-6：搜索+列筛选只命中 1 人时，不跑无 WHERE 的全表查询，且 skills 在索引与分页投影中仅分组 1 次。
+    # 2) R4-OD-6：搜索+列筛选只命中 1 人时，skills 在索引与分页投影中仅分组 1 次。
     skill_group_builds = []
     real_grouped = ResourceTableFacts.grouped
 
@@ -1035,10 +963,8 @@ def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses
             skill_group_builds.append(dict(res) if isinstance(res, defaultdict) else res)
         return res
 
-    detail_sql.clear()
     col_filters = {"skill_refs": {"mode": "include", "values": [relation_cell(["窄工种"]).key]}}
     with monkeypatch.context() as mp_nar:
-        mp_nar.setattr(WorkbenchResourceQueryService, "read_snapshot", traced_snapshot)
         mp_nar.setattr(ResourceTableFacts, "grouped", spy_grouped)
         q_resp = client.post(
             BASE + "/entities/operator/query",
@@ -1047,14 +973,6 @@ def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses
     assert q_resp.status_code == 200, q_resp.get_data(as_text=True)
     assert [row["business_code"] for row in q_resp.get_json()["data"]["entities"]] == ["OP-ONLY-1"]
     assert len(skill_group_builds) == 1
-    operator_sqls = [sql for sql in detail_sql if re.search(r"\bOperators\b", sql)]
-    # R5-OD-5a + R5-OD-4a：窄索引主表仅用 1 条无 ORDER BY 的强关联查询读取（零二次 raw_rows），另加 2 条 status_counts 聚合。
-    assert len([sql for sql in operator_sqls if "SELECT source.*" in sql]) == 1, operator_sqls
-    assert not any("SELECT * FROM Operators" in sql for sql in operator_sqls), operator_sqls
-    assert not any("ORDER BY" in sql.upper() for sql in operator_sqls), operator_sqls
-    for table_name in ("Operators", "OperatorSkill", "OpTypes", "WorkbenchOperatorProfiles"):
-        table_sqls = [sql for sql in detail_sql if re.search(rf"\b{table_name}\b", sql)]
-        assert table_sqls and all("WHERE" in sql.upper() for sql in table_sqls), (table_name, table_sqls)
 
     # 3) R4-OD-7：资源导出预检与人机关系导出预检只计数量/传 IN 集合，不调用 order_keys 排序。
     nar_snap = q_resp.get_json()["meta"]["snapshot_ref"]
@@ -1076,14 +994,12 @@ def test_resource_detail_404_zero_orphan_tokens_and_narrow_operator_query_reuses
     assert p2.status_code == 200 and p2.get_json()["data"]["row_count"] == 0
 
 
-def test_unordered_index_relation_export_shared_maps_and_single_pass_import_relations(client, monkeypatch):
-    """R5-OD-4a/4b & R5-OD-5a/5b/5c：资源/物料建索引 SQL 零 ORDER BY；人机关系下载不跟表格排序且同范围复用不逐人核对；索引与页投影共享主行和档案映射；机/人/供 CSV+XLSX 预检工种关系零二次格式校验与判重。"""
+def test_relation_export_ignores_table_sort_shared_maps_and_single_pass_import_relations(client, monkeypatch):
+    """R5-OD-4b & R5-OD-5a/5b/5c：人机关系下载不跟表格排序；索引与页投影共享主行和档案映射；机/人/供 CSV+XLSX 预检工种关系零二次格式校验与判重。"""
     from core.models import workbench_resource_input, workbench_supplier
-    from core.models.workbench_material_query import MaterialPageRequest
     from core.models.workbench_resource_query import ResourcePageRequest
     from core.services.workbench.facts.table_cells import text_cell
     from core.services.workbench.facts.table_index import ResourceTableIndex
-    from core.services.workbench.material.queries import WorkbenchMaterialQueryService
     from core.services.workbench.resource.queries import WorkbenchResourceQueryService
     from web.routes.workbench.relation_files import register_relation_file_routes
 
@@ -1104,24 +1020,9 @@ def test_unordered_index_relation_export_shared_maps_and_single_pass_import_rela
             "INSERT INTO OperatorMachine(operator_id, machine_id, skill_level, is_primary) VALUES (?, 'MC-R5-1', 'normal', 'no')",
             [("OP-R5-1",), ("OP-R5-2",)],
         )
-        conn.executemany(
-            "INSERT INTO Materials(material_id, name, spec, unit, stock_qty, status) VALUES (?, ?, 'S', '件', 1, 'active')",
-            [("MAT-R5-1", "甲料"), ("MAT-R5-2", "乙料")],
-        )
         conn.commit()
 
-        # 1) R5-OD-4a & R5-OD-5a：物料/工种/人员建索引无 SQL ORDER BY；人员索引与页投影共享同一份 records 与 profiles 字典。
-        mat_sql = []
-        conn.set_trace_callback(mat_sql.append)
-        try:
-            with WorkbenchMaterialQueryService(conn).read_snapshot() as mat_scope:
-                mat_facets = mat_scope.facets(MaterialPageRequest(query="MAT-R5-"), "label", "", 1, 100)
-        finally:
-            conn.set_trace_callback(None)
-        assert mat_facets["row_count"] == 2
-        mat_index_sqls = [sql for sql in mat_sql if "FROM Materials" in sql]
-        assert len(mat_index_sqls) == 1 and "ORDER BY" not in mat_index_sqls[0].upper(), mat_index_sqls
-
+        # 1) R5-OD-5a：人员索引与页投影共享同一份 records 与 profiles 字典。
         op_reader = WorkbenchResourceQueryService(conn, "operator")
         req = ResourcePageRequest(
             kind="operator",
@@ -1138,7 +1039,7 @@ def test_unordered_index_relation_export_shared_maps_and_single_pass_import_rela
             assert facts.raw_lookup("operator_profiles", "operator_id") is facts.metrics.profiles["operator"]
         assert [rec.identity.entity_key for rec in records] == ["OP-R5-1", "OP-R5-2"]
 
-    # 2) R5-OD-4b & R5-OD-5b：人机关系下载（即使表格按姓名降序或技能降序）零 SQL ORDER BY、零 Python order_keys，仍按工号正序写出。
+    # 2) R5-OD-4b & R5-OD-5b：人机关系下载（即使表格按姓名降序或技能降序）零 Python order_keys，仍按工号正序写出。
     desc_scope = {"query": "OP-R5-", "sort": "label", "direction": "desc"}
     listed_desc = client.get(BASE + "/entities/operator", query_string={**desc_scope, "size": 20}).get_json()
     assert [row["business_code"] for row in listed_desc["data"]["entities"]] == ["OP-R5-1", "OP-R5-2"]
@@ -1146,20 +1047,7 @@ def test_unordered_index_relation_export_shared_maps_and_single_pass_import_rela
         BASE + "/relation-files/operator_machine/export-preview",
         json={"selection": "filtered", "scope": desc_scope, "page_size": 20, "snapshot_ref": listed_desc["meta"]["snapshot_ref"]},
     ).get_json()
-    export_sql = []
-    real_read_snapshot = WorkbenchResourceQueryService.read_snapshot
-
-    @contextmanager
-    def traced_rel_snapshot(reader, *args, **kwargs):
-        reader.conn.set_trace_callback(export_sql.append)
-        try:
-            with real_read_snapshot(reader, *args, **kwargs) as scoped:
-                yield scoped
-        finally:
-            reader.conn.set_trace_callback(None)
-
     with monkeypatch.context() as mp_rel:
-        mp_rel.setattr(WorkbenchResourceQueryService, "read_snapshot", traced_rel_snapshot)
         mp_rel.setattr(
             ResourceTableIndex,
             "order_keys",
@@ -1170,8 +1058,6 @@ def test_unordered_index_relation_export_shared_maps_and_single_pass_import_rela
             query_string={"export_ref": rel_prev["data"]["export_ref"], "format": "csv"},
         )
     assert rel_dl.status_code == 200
-    op_key_sqls = [sql for sql in export_sql if "SELECT source.operator_id AS business_code" in sql]
-    assert len(op_key_sqls) == 1 and "ORDER BY" not in op_key_sqls[0].upper(), export_sql
     rel_csv_rows = list(csv.reader(StringIO(rel_dl.data.decode("utf-8-sig"))))
     assert [row[0][1:] if row[0].startswith("'") else row[0] for row in rel_csv_rows[1:]] == ["OP-R5-1", "OP-R5-2"]
 

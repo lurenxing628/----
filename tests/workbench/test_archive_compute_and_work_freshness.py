@@ -12,6 +12,8 @@ from core.services.workbench.facts.production_capture import ProductionFactsCapt
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
+from data.repositories.workbench_run_repo import DECISION_BASELINE_FIELDS
+from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_candidate_adoption_support import INTENT, preview
 from tests.workbench.run_candidate_adoption_support import service as adoption_service
@@ -26,7 +28,7 @@ def _op_ref(conn, op_id: int) -> str:
     ).fetchone()[0]
 
 
-def test_worker_saves_candidates_after_non_work_mutations(candidate_case):
+def test_worker_saves_candidates_after_non_work_mutations(candidate_case, solve_host):
     """T5-1: 受理后改批次备注、报工只补备注、改设备名，worker 仍只读受理归档并照常保存候选。"""
     case = candidate_case
     _, refs = compute_candidate(case)
@@ -66,7 +68,7 @@ def test_worker_saves_candidates_after_non_work_mutations(candidate_case):
         },
     )
 
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result["state"] == "complete", result
@@ -77,11 +79,9 @@ def test_worker_saves_candidates_after_non_work_mutations(candidate_case):
     assert persisted == "complete"
 
 
-@pytest.mark.parametrize("mode", ["thread", "process"])
-def test_worker_compute_reads_no_business_db_in_thread_and_process_modes(job_case, mode, monkeypatch):
-    """T5-1: worker 计算期间（线程与子进程两种模式）只读受理归档，不读业务库、不写 snapshot.db。"""
+def test_worker_compute_reads_no_business_db(job_case, monkeypatch, solve_host):
+    """T5-1: worker 计算期间只读受理归档，不读业务库、不写 snapshot.db。"""
     from core.services.workbench.run import worker as worker_module
-    from web.bootstrap import run_compute_process
 
     case = job_case
     # 建一版正式计划并再添一批新单，确保归档计算走完基线底盘、资源、日历与台账全链路。
@@ -100,40 +100,68 @@ def test_worker_compute_reads_no_business_db_in_thread_and_process_modes(job_cas
     case.operation("B2")
     case.conn.commit()
 
-    accepted = case.accept(key=f"arch-zero-db-{mode}", settings=case.settings("B1", "B2"))
+    accepted = case.accept(key="arch-zero-db-thread", settings=case.settings("B1", "B2"))
 
     compute_queries = []
-    if mode == "thread":
-        original_compute = worker_module.compute_archived_run
+    original_compute = worker_module.compute_archived_run
 
-        def traced_compute(row, decision_baseline):
-            case.conn.set_trace_callback(compute_queries.append)
-            try:
-                return original_compute(row, decision_baseline)
-            finally:
-                case.conn.set_trace_callback(None)
+    def traced_compute(row, capture, facts, *, solve_host):
+        case.conn.set_trace_callback(compute_queries.append)
+        try:
+            return original_compute(row, capture, facts, solve_host=solve_host)
+        finally:
+            case.conn.set_trace_callback(None)
 
-        monkeypatch.setattr(worker_module, "compute_archived_run", traced_compute)
-        runner = None
-    else:
-        original_runner = run_compute_process.run_compute_in_process
-
-        def traced_runner(row, decision_baseline):
-            assert isinstance(row, dict) and isinstance(decision_baseline, dict)
-            case.conn.set_trace_callback(compute_queries.append)
-            try:
-                return original_runner(row, decision_baseline)
-            finally:
-                case.conn.set_trace_callback(None)
-
-        runner = traced_runner
-
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now, compute_runner=runner).execute(
+    monkeypatch.setattr(worker_module, "compute_archived_run", traced_compute)
+    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert result["state"] == "complete", result
     assert result["candidates"], result
     assert compute_queries == [], compute_queries
+
+
+def _traced_execute(case, run_ref, solve_host):
+    statements = []
+    case.conn.set_trace_callback(statements.append)
+    try:
+        result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
+            run_ref, admit_claim=nullcontext(True)
+        )
+    finally:
+        case.conn.set_trace_callback(None)
+    return result, statements
+
+
+def _decision_baseline_reads(statements):
+    columns = tuple(field + "_json" for field in DECISION_BASELINE_FIELDS)
+    return [
+        sql for sql in statements
+        if sql.lstrip().upper().startswith("SELECT") and "WorkbenchRunDecisionReadModels" in sql
+        and any(column in sql for column in columns)
+    ]
+
+
+def test_rejected_run_never_reads_its_decision_baseline(job_case, solve_host):
+    """只有求解成功的排产才读受理时保存的决策基线来组装结果；确定性业务拒绝（1 个 8 小时工作日排 3 件各 8 小时）从认领到
+    失败终态都不读它，失败终态照常写下决策读模型表头。同一跟踪在成功的排产上能看到这次读取。"""
+    case = job_case
+    solved_ref = case.accept(key="baseline-read-solved-01")["run_ref"]
+    solved, solved_statements = _traced_execute(case, solved_ref, solve_host)
+    assert solved["state"] == "complete", solved
+    assert _decision_baseline_reads(solved_statements), solved_statements
+
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=28800000000 WHERE id=?", (case.op_id,))
+    case.conn.commit()
+    rejected_ref = case.accept(
+        key="baseline-read-rejected-01", settings=case.settings("B1", start_date="2026-09-09", end_date="2026-09-09")
+    )["run_ref"]
+    rejected, rejected_statements = _traced_execute(case, rejected_ref, solve_host)
+    assert (rejected["state"], rejected["error"]["code"]) == ("failed", "schedule_window_exceeded"), rejected
+    assert case.conn.execute(
+        "SELECT header_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?", (rejected_ref,)
+    ).fetchone()[0] is not None
+    assert _decision_baseline_reads(rejected_statements) == []
 
 
 def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
@@ -169,8 +197,9 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     assert work_scope.same_work_fields is same_work_fields
 
     case = job_case
-    # 先形成正式底盘，使公开钉死命令与运行归档均在真实底盘上执行。
-    publish_official_plan(case.conn, 1, [{
+    # 先形成正式底盘，使公开钉死命令与运行归档均在真实底盘上执行；两侧工作范围都按这一正式版判撤出。
+    version = 1
+    publish_official_plan(case.conn, version, [{
         "op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00",
     }])
@@ -193,7 +222,7 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
         return cap
 
     assert same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
 
     # 非工作字段变更（批次备注、设备展示名、工序编号/工种名）不破坏 same_work_scope。
@@ -202,7 +231,7 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     case.conn.execute("UPDATE BatchOperations SET op_code='B1-RENAMED', op_type_name='改名工种' WHERE id=?", (case.op_id,))
     case.conn.commit()
     assert same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
 
     # 仅改 Batches.ready_date：ready_check=True 判定工作变化，ready_check=False 仅作展示不触发误拒。
@@ -210,10 +239,10 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     case.conn.execute("UPDATE Batches SET ready_date='2026-09-12' WHERE batch_id='B1'")
     case.conn.commit()
     assert not same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
     assert same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=False,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=False,
     )
     case.conn.execute("UPDATE Batches SET ready_date=? WHERE batch_id='B1'", (orig_ready_date,))
     case.conn.commit()
@@ -224,22 +253,22 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
         batch_refs[0], {"pinned": True}, request_key="arch-fresh-pin-0001"
     )["result"] == "committed"
     assert not same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
     assert pin_svc.set_pin(
         batch_refs[0], {"pinned": False}, request_key="arch-fresh-unpin-0001"
     )["result"] == "committed"
     assert same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
 
     # 工序工时变化破坏 same_work_scope。
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.75 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=2700000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     assert not same_work_scope(
-        archived_capture, live_capture(), batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
+        archived_capture, live_capture(), baseline_version=version, batch_refs=batch_refs, assigned_resources=assigned, ready_check=True,
     )
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.25 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=900000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
 
     # 同号删建设备（永久身份改变）破坏 same_work_scope。
@@ -251,7 +280,7 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     )
     archived_m2 = ArchivedFactsCapture(archive_m2)
     assert same_work_scope(
-        archived_m2, live_capture(), batch_refs=batch_refs,
+        archived_m2, live_capture(), baseline_version=version, batch_refs=batch_refs,
         assigned_resources=[("machine", "M2"), ("operator", "O1")],
         ready_check=True,
     )
@@ -259,7 +288,7 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','重建车床')")
     case.conn.commit()
     assert not same_work_scope(
-        archived_m2, live_capture(), batch_refs=batch_refs,
+        archived_m2, live_capture(), baseline_version=version, batch_refs=batch_refs,
         assigned_resources=[("machine", "M2"), ("operator", "O1")],
         ready_check=True,
     )
@@ -388,7 +417,7 @@ def test_work_freshness_constants_scope_and_disposition_semantics(job_case):
     assert p2_sem != p1_sem and p2_sem != cancel_sem
 
 
-def test_material_freshness_follows_operation_readiness_semantics(candidate_case):
+def test_material_freshness_follows_operation_readiness_semantics(candidate_case, solve_host):
     """同源物料新鲜度：按 operation_readiness / disposition_semantics 判定，不因存储自增行号或不影响齐套结果的冗余到货编辑误拒；
     真影响齐套结果（待复核、推迟到齐日、缺料、需求超量）准确拒绝 candidate_disposition_mismatch。"""
     from core.infrastructure.transaction import TransactionManager
@@ -449,7 +478,7 @@ def test_material_freshness_follows_operation_readiness_semantics(candidate_case
         accepted = case.accept(
             key=key, settings=case.settings("B1", start_date="2026-09-09", material_strategy="stage")
         )
-        run_res = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+        run_res = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(
             accepted["run_ref"], admit_claim=nullcontext(True)
         )
         assert run_res is not None and run_res["state"] == "complete" and run_res["candidates"], run_res
@@ -646,48 +675,3 @@ def test_preflight_for_selected_batch_does_not_load_deferred_rows(candidate_case
     )
     assert result.data["counts"]["blocked_tasks"] == 0
     assert "ScheduleDeferredOperations" not in captured_tables
-
-
-def test_execution_fact_adaptation_uses_live_operation_hours_not_version_row_hours(candidate_case):
-    """T6-5: 工艺改工时后，执行事实适配取调用方读源 BatchOperations 的现场工时，而非版本排程行旧工时。"""
-    from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
-    from core.services.scheduler.run.schedule_execution_resource_facts import collect_resource_execution_facts
-
-    case = candidate_case
-    # v1 发布时 B1-1 是非零工时（unit_hours=0.25），Schedule 行冻结为非零工时。
-    _, refs = compute_candidate(case)
-    adopted = adoption_service(case.conn).adopt(refs[0], preview(case, refs[0]), "arch-live-hours-v1", INTENT)
-    version = adopted["data"]["official_plan"]["version"]
-    # 登记一条零时长点报工（起止同刻，有效工时 0）。
-    created = case.command(
-        "create",
-        case.task(version, case.op_id),
-        {
-            "actual_start": "2026-09-09T08:00:00",
-            "actual_end": "2026-09-09T08:00:00",
-            "completed_quantity": 3,
-            "effective_processing_hours": 0,
-            "actual_machine_ref": case.ref("machine", "M1"),
-            "actual_operator_ref": case.ref("operator", "O1"),
-        },
-    )
-    op_ref = created["data"]["rows"][0]["operation_ref"]
-
-    # 工艺将现场 BatchOperations 改为零工时（setup_hours=0, unit_hours=0），但 Schedule 版本行仍是 0.25。
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=0 WHERE id=?", (case.op_id,))
-    case.conn.commit()
-    assert case.conn.execute("SELECT unit_hours FROM Schedule WHERE version=? AND op_id=?", (version, case.op_id)).fetchone()[0] == 0.25
-
-    capture = ProductionFactsCapture(case.conn)
-    capture.bind_scope(resolve_active_scope(case.conn, batch_refs=[case.ref("batch", "B1")]))
-    with ledger_read_snapshot(case.conn) as ledger_scope:
-        projections = ledger_scope.reader.project_operation_map(ledger_scope, [op_ref])
-        facts, _ = collect_resource_execution_facts(
-            prev_version=version,
-            execution_projections=projections,
-            capture=capture,
-            ledger=ledger_scope,
-            evaluated_at=datetime(2026, 9, 10, 12),
-        )
-    # 若误用版本行旧工时 0.25，零时长报工会被判 execution_ledger_actual_interval_missing；用现场零工时则合法通过。
-    assert facts[case.op_id].execution_protection_reasons == ()

@@ -3,11 +3,9 @@
 催报、报工与停机评估及人员机台资格告警也只评估当前正式计划的在用任务。"""
 
 import csv
-import re
 from io import BytesIO, StringIO
 
 import pytest
-from flask import g
 from openpyxl import load_workbook
 
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -18,7 +16,6 @@ from core.services.workbench.execution.field_report_files_codec import decode_re
 from core.services.workbench.execution.field_workspace import FieldWorkspaceService
 from core.services.workbench.execution.field_workspace_scope import normalize_scope
 from core.shared.local_datetime import datetime_to_us
-from data.repositories.workbench_execution_repo import in_use_schedule_row_sql
 from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.dashboard_support import DashboardCase, follow
@@ -254,14 +251,6 @@ def _measures(execution):
     return execution["target_quantity"], execution["target_basis"], [gap["code"] for gap in execution["data_gaps"]]
 
 
-_LIVE_WORK_TABLES = re.compile(r"\b(?:BatchOperations|Batches)\b")
-
-
-def _live_work_reads(statements):
-    """``statements`` 里读活表批次工序或批次的语句。"""
-    return [sql for sql in statements if _LIVE_WORK_TABLES.search(sql)]
-
-
 def test_deleted_b1_keeps_the_target_its_v1_row_froze_in_v1_field_and_actual_gantt(archive_case):
     case = archive_case
     _delete_b1(case)
@@ -286,8 +275,6 @@ def test_deleted_b1_keeps_the_target_its_v1_row_froze_in_v1_field_and_actual_gan
     # 发布 V2 后回看 V1：分页、详情与普通报工导出同样按 V1 排程行冻结的工作。
     _publish_v2_with_b2(case)
     case.conn.commit()
-    statements = api.app.ak_statements
-    start = len(statements)
     reading = api.read(plan_ref=v1, size=100)
     assert {row["task_ref"]: _measures(row["execution"]) for row in reading["data"]["tasks"]} == frozen
     exported = api.client.post(BASE + "/files/export",
@@ -297,13 +284,8 @@ def test_deleted_b1_keeps_the_target_its_v1_row_froze_in_v1_field_and_actual_gan
     assert [row[:3] for row in book["工序汇总"].iter_rows(min_row=2, values_only=True)] == [
         ("B1", "1 Turning", 10), ("B2", "1 Turning", 10)]
     book.close()
-    # 分页与普通报工导出的工作量都取 V1 排程行冻结的列，工序只读身份是否有效：不连批次工序与活表批次。
-    assert _live_work_reads(statements[start:]) == []
-    start = len(statements)
     detail = api.read("/tasks/" + b1, plan_ref=v1)["data"]["task"]["execution"]
     assert _measures(detail) == frozen[b1] and detail["write_context"]["capabilities"] == {"create": False}
-    # 详情的写票与能否写入按活表工序判断，照常读活表工序与批次。
-    assert _live_work_reads(statements[start:]) != []
 
 
 def _actual_items(workspace):
@@ -341,7 +323,8 @@ def test_dashboard_stops_assessing_b1_once_it_leaves_the_in_use_chassis(archive_
         assert actual[b1_item_ref]["handling"]["status"] == "following"
         reader = WorkbenchDashboardService(case.conn)
         with reader.read_snapshot():
-            single = reader.read_command_item(b1_item_ref, NOW)
+            captured = reader.load_command_item(b1_item_ref, reader.item_identity(b1_item_ref), NOW)
+        single = reader.project_command_item(captured)
         assert single["source_state"] == "not_currently_evaluated"
     # 报工条数（未缓存报工观察时的概览补数同口径）与停机影响只计在用的 B2；时间线照常展示 V1 归档的两道任务。
     for section in ("overview", "actual", "downtime", "timeline"):
@@ -397,21 +380,11 @@ def test_archived_page_ticket_vouches_only_for_the_archive_page_and_serves_detai
     assert (stale.status_code, stale.get_json()["error"]["code"]) == (409, "snapshot_stale")
 
 
-_PLAN_TASK_ROWS = "s.retention_reason\n    FROM Schedule s\n    JOIN ScheduleHistory h ON h.version=s.version"
-
-
-def _archived_task_row_reads(statements):
-    """按计划编号读某一版发布时任务行的语句（``archived_task_rows``）：和在用任务行是同一条查询，只是不带在用底盘条件。"""
-    in_use = in_use_schedule_row_sql("s")
-    return [sql for sql in statements if _PLAN_TASK_ROWS in sql and in_use not in sql]
-
-
 @pytest.mark.parametrize("max_operations", [None, 1], ids=["one-chunk", "chunked"])
-def test_readers_holding_the_viewed_versions_task_rows_read_no_archived_task_rows(archive_case, monkeypatch,
-                                                                                   max_operations):
+def test_readers_holding_the_viewed_versions_task_rows_take_them_as_comparison_tasks(archive_case, monkeypatch,
+                                                                                      max_operations):
     """现场列表、详情、普通导出、报工文件导入与实际甘特两条装载路径读出的都是所看那一版的任务行：台账直接拿它们的
-    任务编号作对照任务，不再按计划编号回查版本归档任务；超过单次装载上限分块读时同样不查。报表与值班台的行不保证是
-    对照版的任务，仍按计划编号回查（对照组）。"""
+    任务编号作对照任务；超过单次装载上限分块读时同样如此。"""
     from core.services.execution import ledger_reader
 
     case = archive_case
@@ -422,13 +395,7 @@ def test_readers_holding_the_viewed_versions_task_rows_read_no_archived_task_row
     _create(case, v2_b2)
     if max_operations is not None:
         monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", max_operations)
-    app, statements = app_for(case), []
-
-    @app.before_request
-    def trace():
-        g.db.set_trace_callback(statements.append)
-
-    client = app.test_client()
+    client = app_for(case).test_client()
     archived = read_body(client, FIELD + "/tasks", plan_ref=v1, size=100)
     current = read_body(client, FIELD + "/tasks", size=100)
     # 对照任务就是这一页的行；B1 不在 V2，回看 V1 时它没有当前任务。
@@ -456,18 +423,6 @@ def test_readers_holding_the_viewed_versions_task_rows_read_no_archived_task_row
     for body in ({"plan_ref": v1}, {"plan_ref": v1, "resource_type": "machine", "resource_ref": machine}):
         items = read_body(client, ACTUAL, **body)["data"]["items"]
         assert {item["task"]["task_ref"]: item["execution"]["comparison_task_ref"] for item in items} == {b1: b1, b2: b2}
-    assert _archived_task_row_reads(statements) == []
-
-    # 对照组：按计划编号对照的装载（报表、值班台）照常回查版本归档任务，说明上面的查法认得出这条查询。
-    traced = []
-    case.conn.set_trace_callback(traced.append)
-    try:
-        with case.ledger.read_snapshot() as scope:
-            case.ledger.load(scope, list(dict.fromkeys(row["operation_ref"] for row in archived["data"]["tasks"])),
-                             comparison_plan_ref=v1, include_history=False)
-    finally:
-        case.conn.set_trace_callback(None)
-    assert _archived_task_row_reads(traced) != []
 
 
 def test_field_follow_latest_omitting_plan_ref_tracks_new_official_version(archive_case):

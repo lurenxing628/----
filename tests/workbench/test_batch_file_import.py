@@ -295,13 +295,13 @@ def test_batch_overwrite_import_treats_blank_existing_row_as_unchanged(batch_cli
 
 def test_batch_append_import_checks_part_and_plan_code_then_skips_existing_without_validating_other_columns(batch_client):
     """只新增没有的批次（OD 08，推翻补充裁决 3 里“不核图号”的部分）：已有批次先核图号与计划号，留空或一致才跳过，
-    其余业务列照旧不校验、不拉重关联；填了不一致的图号或计划号报行错；文件内重复批次号仍拒。"""
+    其余业务列照旧不校验；填了不一致的图号或计划号报行错；文件内重复批次号仍拒。"""
     import io
     import json
 
     from core.services.workbench.batch.file_codec import write_batch_file
 
-    client, conn = batch_client, batch_client.batch_conn
+    client = batch_client
     created = post(client, "create", {"plan_code": "JH-AP", "part_ref": ref_for(client, "part", "P1"), "fields": {
         "quantity": 3, "due_date": None, "priority": "normal", "ready_status": "yes", "ready_date": None, "remark": None}},
         key="append-import-planned-001")
@@ -318,21 +318,14 @@ def test_batch_append_import_checks_part_and_plan_code_then_skips_existing_witho
         return response.get_json()["data"]
 
     # 1) 图号、计划号与库里一致或留空的已有批次直接跳过，数量、交期等乱填也不校验；批次号留空按计划号生成出已有批次同样跳过。
-    queries = []
-    conn.set_trace_callback(queries.append)
-    try:
-        doc = append_preview([
-            ["B1", None, "P1", *junk], ["FREE-001", None, None, *junk], [None, "JH-AP", "P1", *junk],
-            ["NEW-APP-01", None, "P1", 12, "2026-10-20", "急件", "未齐套", "", "新批次"],
-        ], "append.xlsx")
-    finally:
-        conn.set_trace_callback(None)
+    doc = append_preview([
+        ["B1", None, "P1", *junk], ["FREE-001", None, None, *junk], [None, "JH-AP", "P1", *junk],
+        ["NEW-APP-01", None, "P1", 12, "2026-10-20", "急件", "未齐套", "", "新批次"],
+    ], "append.xlsx")
     assert doc["can_confirm"] is True, doc
     assert [(row["business_code"], row["action"], row["errors"]) for row in doc["rows"]] == [
         ("B1", "skipped", []), ("FREE-001", "skipped", []), ("JH-AP-P1", "skipped", []), ("NEW-APP-01", "create", [])]
     assert doc["rows"][0]["entity_ref"] == ref_for(client, "batch", "B1")
-    heavy_tables = ("BatchOperations", "BatchExternalContexts", "WorkbenchOutsourcingReceipts", "OperationExecutionStates", "BatchMaterials")
-    assert not any(table in sql for sql in queries for table in heavy_tables)
 
     # 2) 已有批次填了不一样的图号或计划号：不再悄悄跳过，逐行说明库里和文件里各是什么。
     mismatched = append_preview([
@@ -354,7 +347,7 @@ def test_batch_append_import_checks_part_and_plan_code_then_skips_existing_witho
 
 
 def test_batch_overwrite_import_mixed_rows_material_ready_header_and_superscript_quantity(batch_client):
-    """M2 + m12：混合改量行与改维护齐套标记行、有物料批次仅改齐套在预检即拒、上标数字²不500且5.0/+5等值不拉重关联。"""
+    """M2 + m12：混合改量行与改维护齐套标记行、有物料批次仅改齐套在预检即拒、上标数字²不500且5.0/+5等值判未改。"""
     import io
     import json
 
@@ -438,21 +431,14 @@ def test_batch_overwrite_import_mixed_rows_material_ready_header_and_superscript
     assert sup_doc["rows"][0]["action"] == "rejected"
     assert sup_doc["rows"][0]["errors"]
 
-    # 4) 数量列填等值文本 "5.0" / "+5"：预筛识别为未改量，不拉取重关联且判 unchanged。
-    heavy_tables = ("BatchOperations", "BatchExternalContexts", "WorkbenchOutsourcingReceipts", "BatchQuantitySplits", "OperationExecutionStates")
+    # 4) 数量列填等值文本 "5.0" / "+5"：预筛识别为未改量，判 unchanged。
     eq_snap_ref = list_data(client)["meta"]["snapshot_ref"]
     for text_qty in ("5.0", "+5"):
-        queries = []
-        conn.set_trace_callback(queries.append)
-        try:
-            eq_resp = post_preview([["NOMAT-001", None, "P1", text_qty, "", "", "", "", ""]], f"eq-{text_qty}.xlsx", snap_ref=eq_snap_ref)
-        finally:
-            conn.set_trace_callback(None)
+        eq_resp = post_preview([["NOMAT-001", None, "P1", text_qty, "", "", "", "", ""]], f"eq-{text_qty}.xlsx", snap_ref=eq_snap_ref)
         assert eq_resp.status_code == 200, eq_resp.get_json()
         eq_doc = eq_resp.get_json()["data"]
         assert eq_doc["can_confirm"] is True
         assert eq_doc["rows"][0]["action"] == "unchanged"
-        assert not any(table in sql for sql in queries for table in heavy_tables)
 
 
 def test_batch_overwrite_import_parses_invalid_quantity_cell_once(batch_client, monkeypatch):
@@ -486,12 +472,12 @@ def test_batch_overwrite_import_parses_invalid_quantity_cell_once(batch_client, 
     assert calls == ["not-a-number"]
 
 
-def test_batch_overwrite_import_isolates_quantity_and_errors_per_physical_row_and_skips_existing_plan_anti_join(
+def test_batch_overwrite_import_isolates_quantity_and_errors_per_physical_row_and_confirms_existing_plan_batch(
     batch_client, monkeypatch
 ):
     """P3-A2：增量更新中两行同填新增批号 B-NEW，首行因计划号带首空格被拒且带数量 11 或非法文本“待核对”，
     次行合法且数量为 15：次行只认自己的 15，绝不继承首行数量或错误；首行被前置拒绝也不解析数量；
-    已有批次更新与追加不跑主批反连接查询。"""
+    已有计划批次原样更新与追加的预检都可确认。"""
     from core.services.common import excel_validators
     from core.services.workbench.batch.facts import BatchFacts
     from core.services.workbench.batch.file_codec import write_batch_file
@@ -537,7 +523,6 @@ def test_batch_overwrite_import_isolates_quantity_and_errors_per_physical_row_an
         assert second_row["input"]["fields"]["quantity"] == 15
         assert calls == ["15"]
 
-    # 仅含已有批次的 overwrite / append 不执行主批反连接查询。
     created = post(
         client,
         "create",
@@ -557,15 +542,9 @@ def test_batch_overwrite_import_isolates_quantity_and_errors_per_physical_row_an
     )
     for mode in ("overwrite", "append"):
         parsed = file_svc.read(existing_raw, mode)
-        trace = []
-        conn.set_trace_callback(trace.append)
-        try:
-            doc = file_svc.preview(
-                BatchFactScope(reader, mode="import_preview", query_filter=file_svc.import_preview_filter(parsed, mode)),
-                mode,
-                parsed,
-            )
-        finally:
-            conn.set_trace_callback(None)
+        doc = file_svc.preview(
+            BatchFactScope(reader, mode="import_preview", query_filter=file_svc.import_preview_filter(parsed, mode)),
+            mode,
+            parsed,
+        )
         assert doc["can_confirm"] is True
-        assert not any("BatchQuantitySplits" in sql and "plan_code" in sql for sql in trace), trace

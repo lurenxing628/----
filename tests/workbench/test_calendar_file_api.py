@@ -75,7 +75,7 @@ def test_preview_does_not_write_and_confirm_commits_once(client, monkeypatch):
     assert [item["label"] for item in preview["columns"]] == list(HEADERS) + PERIOD_HEADERS + ["可排工时（小时）（只读）"]
     assert "entity_key" not in json.dumps(preview) and "revision" not in json.dumps(preview)
 
-    from core.services.scheduler.calendar.admin import CalendarAdmin
+    from core.services.workbench.resource.calendar_admin import CalendarAdmin
     from core.services.workbench.resource.calendar_files import files as cal_files_mod
     from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
@@ -90,7 +90,7 @@ def test_preview_does_not_write_and_confirm_commits_once(client, monkeypatch):
         raise AssertionError("File receipts do not consume permanent calendar refs")
 
     def no_confirm_cell_reparse(*args, **kwargs):
-        raise AssertionError("confirm_import must reuse PreparedCalendarRow without re-parsing file cells")
+        raise AssertionError("Confirmation must reuse PreparedCalendarRow without re-parsing file cells")
 
     monkeypatch.setattr(CalendarAdmin, "build_work_calendar_from_payload", build_once)
     monkeypatch.setattr(WorkbenchCalendarQueryRepository, "created_refs", no_receipt_refs)
@@ -237,8 +237,8 @@ def test_stored_calendar_csv_roundtrip_without_false_diff(client):
     with database(client) as conn:
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-CSV','张三')")
         conn.execute(
-            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-            "VALUES ('OP-CSV',?,'workday',1,'yes','yes',NULL,'[{\"start\":\"08:00\",\"end\":\"12:00\",\"day_offset\":0}]')",
+            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+            "VALUES ('OP-CSV',?,'workday',10000,'yes','yes',NULL,'[{\"start\":\"08:00\",\"end\":\"12:00\",\"day_offset\":0}]')",
             (DAY,),
         )
         conn.commit()
@@ -378,8 +378,8 @@ def test_operator_zero_hour_workday_roundtrip_and_fullwidth_clock_rejected(clien
 
     with database(client) as conn:
         conn.execute(
-            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-            "VALUES ('OP-ZERO',?,'holiday',1,'no','no',NULL,'[]')",
+            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+            "VALUES ('OP-ZERO',?,'holiday',10000,'no','no',NULL,'[]')",
             (OTHER,),
         )
         conn.commit()
@@ -612,7 +612,7 @@ def test_operator_calendar_identity_binding_readonly_formula_and_xlsx_crlf_round
 
     public_calls.clear()
     with database(client) as conn:
-        conn.execute("UPDATE OperatorCalendar SET efficiency=0.5 WHERE operator_id='OP-REF' AND date=?", (DAY,))
+        conn.execute("UPDATE OperatorCalendar SET efficiency_bp=5000 WHERE operator_id='OP-REF' AND date=?", (DAY,))
         conn.commit()
     stale_xlsx = client.get(
         BASE + "/operator_calendar/export",
@@ -689,13 +689,13 @@ def test_operator_calendar_import_batch_reuses_normalized_periods_without_json_r
     spaced_json = '[{"start": "08:00", "end": "16:00", "day_offset": 0}]'
     with database(client) as conn:
         conn.execute(
-            "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-            "VALUES (?,'workday',1,'yes','yes','初值',?)",
+            "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+            "VALUES (?,'workday',10000,'yes','yes','初值',?)",
             (DAY, spaced_json),
         )
         conn.execute(
-            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency,allow_normal,allow_urgent,remark,periods_json) "
-            "VALUES ('OP-B1',?,'workday',1,'yes','yes','初值',?)",
+            "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,remark,periods_json) "
+            "VALUES ('OP-B1',?,'workday',10000,'yes','yes','初值',?)",
             (DAY, spaced_json),
         )
         conn.commit()
@@ -891,39 +891,26 @@ def test_operator_calendar_file_preserves_internal_whitespace_without_touching_s
     assert _normalize_batch_date_cell("２０２６-１０-０１", "交期")[0] is None
 
 
-def test_single_day_calendar_saves_avoid_default_engine_and_context_reuses_encoded_defaults(client, monkeypatch):
-    """OD-22：个人单日显式时段保存不触碰 _base_engine；全局单日保存通过公开 snapshot + apply_checked 复用同一 projection
-    （仅建 1 次引擎、读 1 次默认时段）；CalendarNormalizationContext 直接复用已编码默认时段 JSON。"""
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.scheduler.calendar import admin as calendar_admin_mod
-    from core.services.scheduler.calendar.engine import CalendarEngine
+def test_single_day_calendar_saves_avoid_default_reads_and_reuse_one_kernel_reading(client, monkeypatch):
+    """OD-22：个人单日显式时段保存不调内核；全局单日保存读事务外的 day_state + prepare_day 复用同一次策略日读取
+    （只调 1 次内核），写锁内的 write_day 不读默认时段与排产配置。"""
+    from core.infrastructure.transaction import TransactionManager, has_active_transaction_on_current_thread
+    from core.services.workbench.facts.project_frame import ProjectFrame
     from core.services.workbench.resource.calendars import WorkbenchCalendarService
     from core.services.workbench.resource.operator_calendars import WorkbenchOperatorCalendarService
 
+    kernel_calls = []
+    run = ProjectFrame.run
+
+    def counted_run(frame):
+        kernel_calls.append(has_active_transaction_on_current_thread())
+        return run(frame)
+
+    monkeypatch.setattr(ProjectFrame, "run", counted_run)
     with database(client) as conn:
         conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-NODFT','无默认')")
         conn.commit()
         op_service = WorkbenchOperatorCalendarService(conn, "OP-NODFT")
-
-        def fail_base_engine(_self):
-            raise AssertionError("显式时段个人单日保存不应初始化 _base_engine 或读取 WorkbenchCalendarDefaults")
-
-        monkeypatch.setattr(WorkbenchOperatorCalendarService, "_base_engine", fail_base_engine)
-        monkeypatch.setattr(
-            CalendarEngine,
-            "register_period_facts",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("单日保存不应向引擎缓存写入无读者的 PeriodFacts")),
-        )
-        op_engines = 0
-        orig_engine_init = CalendarEngine.__init__
-
-        def fail_op_engine(engine_self, *args, **kwargs):
-            nonlocal op_engines
-            op_engines += 1
-            return orig_engine_init(engine_self, *args, **kwargs)
-
-        monkeypatch.setattr(CalendarEngine, "__init__", fail_op_engine)
-
         with TransactionManager(conn).transaction(begin_immediate=True):
             op_before = op_service.day_state(DAY, op_service.range_states(DAY, DAY))
             op_payload = WorkbenchOperatorCalendarService.normalize(
@@ -943,7 +930,7 @@ def test_single_day_calendar_saves_avoid_default_engine_and_context_reuses_encod
             op_out = op_service.apply_checked("upsert", op_payload, op_before)
             assert op_out.result == "committed"
 
-            # 沿用既有个人行时段只改备注，同样不触碰 _base_engine
+            # 沿用既有个人行时段只改备注，同样不调内核
             op_before_update = op_service.day_state(DAY, op_service.range_states(DAY, DAY))
             op_note_payload = WorkbenchOperatorCalendarService.normalize(
                 "upsert",
@@ -960,12 +947,12 @@ def test_single_day_calendar_saves_avoid_default_engine_and_context_reuses_encod
             )
             op_note_out = op_service.apply_checked("upsert", op_note_payload, op_before_update)
             assert op_note_out.result == "committed"
-            assert op_engines == 0
 
             # 存量个人行 periods_json 损坏时，沿用旧时段保存仍经 decode_period_facts 报存储损坏 500
             from core.models.content import StoredJsonCorrupt
 
-            conn.execute("UPDATE OperatorCalendar SET periods_json='broken' WHERE operator_id='OP-NODFT' AND date=?", (DAY,))
+            conn.execute("UPDATE OperatorCalendar SET periods_json='broken' WHERE operator_id='OP-NODFT' AND date=?",
+                         (DAY,))
             op_corrupt_before = op_service.day_state(DAY, op_service.range_states(DAY, DAY))
             with pytest.raises(StoredJsonCorrupt):
                 op_service.apply_checked("upsert", op_note_payload, op_corrupt_before)
@@ -974,65 +961,58 @@ def test_single_day_calendar_saves_avoid_default_engine_and_context_reuses_encod
                 "WHERE operator_id='OP-NODFT' AND date=?",
                 (DAY,),
             )
+        assert kernel_calls == []
 
-    # 全局单日保存通过公开 snapshot + apply_checked：只构建 1 次 CalendarEngine，只读 1 次默认时段，不新建第二份引擎。
-    monkeypatch.undo()
+    # 全局单日保存：读事务外只调 1 次内核，写锁内只写这一天、不读默认时段与排产配置。
     with database(client) as conn:
         global_service = WorkbenchCalendarService(conn)
-        engines_created = 0
-        orig_init = CalendarEngine.__init__
-
-        def count_engine(engine_self, *args, **kwargs):
-            nonlocal engines_created
-            engines_created += 1
-            return orig_init(engine_self, *args, **kwargs)
-
-        monkeypatch.setattr(CalendarEngine, "__init__", count_engine)
         statements = []
         conn.set_trace_callback(statements.append)
         try:
-            with TransactionManager(conn).transaction(begin_immediate=True):
-                checked = global_service.snapshot(DAY)
-                monkeypatch.setattr(
-                    CalendarEngine,
-                    "register_period_facts",
-                    lambda *_a, **_kw: (_ for _ in ()).throw(
-                        AssertionError("全局单日保存不应向引擎缓存写入无读者的 PeriodFacts")
-                    ),
-                )
-                g_payload = WorkbenchCalendarService.normalize(
-                    "upsert",
-                    {
-                        "date": DAY,
-                        "fields": {
-                            "type": "work",
-                            "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}],
-                            "eff": 100,
-                            "allowNormal": "yes",
-                            "allowUrgent": "yes",
-                            "note": "显式全局",
-                        },
+            facts, _stamp = global_service.read_facts(DAY, DAY)
+            checked = global_service.day_state(facts, DAY)
+            g_payload = WorkbenchCalendarService.normalize(
+                "upsert",
+                {
+                    "date": DAY,
+                    "fields": {
+                        "type": "work",
+                        "periods": [{"start": "08:00", "end": "16:00", "day_offset": 0}],
+                        "eff": 100,
+                        "allowNormal": "yes",
+                        "allowUrgent": "yes",
+                        "note": "显式全局",
                     },
-                )
-                g_out = global_service.apply_checked("upsert", g_payload, checked)
-                assert g_out.result == "committed"
+                },
+            )
+            change = global_service.prepare_day("upsert", g_payload, facts, checked)
+            with TransactionManager(conn).transaction(begin_immediate=True):
+                locked_from = len(statements)
+                g_out = global_service.write_day(change)
+                locked = statements[locked_from:]
         finally:
             conn.set_trace_callback(None)
-        assert engines_created == 1
-        default_reads = [sql for sql in statements if "WorkbenchCalendarDefaults" in sql and "SELECT" in sql.upper()]
-        assert len(default_reads) == 1
+        assert g_out.result == "committed" and g_out.data["calendar_ref"]
+        assert kernel_calls == [False]
+        assert locked and not any("WorkbenchCalendarDefaults" in sql or "ScheduleConfig" in sql for sql in locked)
 
-    # 验证 WorkCalendarNormalizationContext 复用引擎 default_period_entry().periods_json，不再调用 admin.encode_periods 二次编码。
-    monkeypatch.undo()
-    with database(client) as conn:
-        global_service = WorkbenchCalendarService(conn)
-        expected_json = global_service._base_engine().default_period_entry().periods_json
-        monkeypatch.setattr(
-            calendar_admin_mod,
-            "encode_periods",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("不应重复编码已校验的默认时段 JSON")),
-        )
-        assert global_service._normalization_context().workday_periods_json() == expected_json
+
+def test_global_calendar_file_takes_policy_days_only_for_days_created_from_the_domain_default(client, monkeypatch):
+    """全局日历文件预检与确认只为按领域默认新建的日子（库里没有这一天、类型留空）取全局策略日：填了类型或已登记过的
+    日子一个内核调用都没有；有这样的日子时一次取回，新建行就是那一天的领域默认（周末按假期存）。"""
+    from core.services.workbench.facts.project_frame import ProjectFrame
+
+    frames = []
+    run = ProjectFrame.run
+    monkeypatch.setattr(ProjectFrame, "run", lambda frame: frames.append(frame) or run(frame))
+    seed = preview_ok(client, [(DAY, "工作日", "08:00", "16:00", "100", "是", "是", "原备注")])
+    assert confirm(client, seed, key="calendar-file-policy-days-seed").status_code == 200
+    explicit = preview_ok(client, [(DAY, "", "", "", "", "", "", "只改备注"), (OTHER, "工作日", "", "", "", "", "", "")])
+    assert [row["result"] for row in explicit["rows"]] == ["update", "new"]
+    assert frames == []
+    (weekend,) = preview_ok(client, [("2026-10-17", "", "", "", "", "", "", "周六备注")])["rows"]
+    assert len(frames) == 1
+    assert weekend["result"] == "new" and weekend["after"]["day_type"] == "假期" and weekend["after"]["remark"] == "周六备注"
 
 
 def test_calendar_xlsx_rejects_hidden_date_in_shift_columns_and_preserves_remark_text(client):
@@ -1242,9 +1222,9 @@ def test_calendar_import_preview_is_unbound_and_exports_bind_narrow_source_revis
     assert still_ok.status_code == 200, still_ok.get_data(as_text=True)
     with database(client) as conn:
         conn.execute(
-            "INSERT INTO WorkCalendar(date,day_type,efficiency,allow_normal,allow_urgent,periods_json) "
-            "VALUES (?,'holiday',1.0,'no','no','[]') "
-            "ON CONFLICT(date) DO UPDATE SET day_type=excluded.day_type, efficiency=excluded.efficiency, "
+            "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+            "VALUES (?,'holiday',10000,'no','no','[]') "
+            "ON CONFLICT(date) DO UPDATE SET day_type=excluded.day_type, efficiency_bp=excluded.efficiency_bp, "
             "allow_normal=excluded.allow_normal, allow_urgent=excluded.allow_urgent, periods_json=excluded.periods_json",
             (DAY,),
         )
@@ -1676,3 +1656,34 @@ def test_excel_cells_import_by_their_actual_value_in_both_calendar_files(client)
                           fmt="xlsx", number_formats=formats)
         assert [[err["field"] for err in item["errors"]] for item in rejected["rows"]] == [
             ["date"], ["shift_start"], ["efficiency"]]
+
+
+def test_efficiency_previews_in_percent_and_saves_basis_points_in_both_calendar_files(client):
+    """效率按百分数回显、按万分比保存：CSV 与 XLSX 的预检和剔错重检里，``values.efficiency`` 就是填的百分数（80.25，
+    整百分是整数 80），``after.efficiency`` 写成 80.25；确认后存 8025 万分比。全局与个人日历同一口径。"""
+    with database(client) as conn:
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('OP-EFF','钱八')")
+        conn.commit()
+    cases = ((KIND, (), (), "SELECT date, efficiency_bp FROM WorkCalendar WHERE date IN (?, ?, ?) ORDER BY date"),
+             ("operator_calendar", ("OP-EFF",), ("工号",),
+              "SELECT date, efficiency_bp FROM OperatorCalendar WHERE operator_id='OP-EFF' AND date IN (?, ?, ?) ORDER BY date"))
+    for kind, lead, lead_headers, stored_sql in cases:
+        headers = lead_headers + ("日期", "类型", "班次开始", "班次结束", "效率（%）")
+        for fmt, cells, days in (("csv", ("80.25", "80", "80.255"), ("2026-11-02", "2026-11-03", "2026-11-04")),
+                                 ("xlsx", (80.25, 80, 80.255), ("2026-11-09", "2026-11-10", "2026-11-11"))):
+            preview = upload(client, kind, [lead + (day, "工作日", "08:00", "16:00", cell) for day, cell in zip(days, cells)],
+                             headers, fmt=fmt)
+            fine, whole, bad = preview["rows"]
+            assert (fine["values"]["efficiency"], fine["after"]["efficiency"]) == (80.25, "80.25")
+            assert (whole["values"]["efficiency"], whole["after"]["efficiency"]) == (80, "80")
+            assert type(whole["values"]["efficiency"]) is int
+            assert [err["field"] for err in bad["errors"]] == ["efficiency"]
+            response = client.post(BASE + "/" + kind + "/preview-prune", json={"preview_ref": preview["preview_ref"]})
+            assert response.status_code == 200, response.get_data(as_text=True)
+            pruned = response.get_json()["data"]
+            assert [(row["row"], row["values"]["efficiency"], row["after"]["efficiency"]) for row in pruned["rows"]] == [
+                (fine["row"], 80.25, "80.25"), (whole["row"], 80, "80")]
+            commit(client, kind, pruned, kind + "-" + fmt + "-efficiency")
+            with database(client) as conn:
+                stored = [tuple(row) for row in conn.execute(stored_sql, days)]
+            assert stored == [(days[0], 8025), (days[1], 8000)]

@@ -12,15 +12,18 @@ from core.services.workbench.facts.gantt_graph import build_gantt_graph, frozen_
 from core.shared.local_datetime import datetime_to_us, row_interval, us_to_iso
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
-from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS, ScheduleVersionArchiveRepository
+from data.repositories.schedule_version_archive_repo import (
+    VERSION_HEAD_FIELDS,
+    ScheduleVersionArchiveRepository,
+    encode_deferred_operations,
+    encode_version_batches,
+)
 
 START = "2026-09-09T08:00:00"
 END = "2026-09-09T09:00:00"
 _UNSET = object()
-# 版本批次头从活表 Batches 冻结的列（交期取存储原文，跳过 DATE 转换器），与正式落库同一份字段清单。
-_HEAD_SELECT = ", ".join(
-    "+b.due_date AS due_date" if column == "due_date" else "b." + column for column in ("batch_id",) + VERSION_HEAD_FIELDS
-)
+# 版本批次头从活表 Batches 冻结的列（存储原文），与正式落库同一份字段清单。
+_HEAD_SELECT = ", ".join("b." + column for column in ("batch_id",) + VERSION_HEAD_FIELDS)
 
 
 def normalize_schedule_time(raw: str) -> Tuple[str, int]:
@@ -32,7 +35,7 @@ def seed_operation(conn):
     conn.execute("INSERT INTO Parts(part_no, part_name) VALUES ('CAT-P', 'Catalog part')")
     conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('CAT-B', 'CAT-P', 1)")
     return conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_hours, unit_hours) "
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
         "VALUES ('CAT-OP', 'CAT-B', 1, 'Catalog op', 0, 0)"
     ).lastrowid
 
@@ -62,8 +65,8 @@ def _archive_version_batches(conn, version: int, batch_ids: Iterable[str]) -> Di
         (json.dumps(missing),),
     )
     cols = [d[0] for d in cursor.description]
-    heads = [{"version": int(version), **dict(zip(cols, row))} for row in cursor.fetchall()]
-    ScheduleVersionArchiveRepository(conn).create(heads, ())
+    heads = [dict(zip(cols, row)) for row in cursor.fetchall()]
+    ScheduleVersionArchiveRepository(conn).create(int(version), encode_version_batches(heads), ())
     archived.update((head["batch_id"], head["batch_ref"]) for head in heads)
     return archived
 
@@ -72,7 +75,7 @@ def _live_operations(conn, op_ids: Iterable[int]) -> List[Dict[str, Any]]:
     ids = sorted({int(op_id) for op_id in op_ids})
     cursor = conn.execute(
         """SELECT bo.id, bo.op_code, bo.batch_id, bo.seq, bo.piece_id, bo.op_type_id, bo.op_type_name, bo.source,
-                  bo.setup_hours, bo.unit_hours, bo.ext_days, bo.supplier_id, b.quantity AS batch_quantity,
+                  bo.setup_us, bo.unit_us, bo.ext_us, bo.supplier_id, b.quantity AS batch_quantity,
                   r.ref AS operation_ref
            FROM BatchOperations bo
            JOIN Batches b ON b.batch_id = bo.batch_id
@@ -97,14 +100,11 @@ def ensure_history_head(
     declared_operator: Optional[str] = None,
     application_operator: Optional[str] = None,
     reason: Optional[str] = None,
-    source_kind: str = "candidate_adoption",
     source_ref: Optional[str] = None,
     source_label: Optional[str] = None,
     run_ref: Any = _UNSET,
-    draft_ref: Any = _UNSET,
     accepted_at: Optional[str] = None,
     finished_at: Optional[str] = None,
-    algorithm_json: Optional[str] = None,
     baseline_version: Optional[int] = None,
     baseline_ref: Optional[str] = None,
     baseline_kind: Optional[str] = None,
@@ -112,7 +112,6 @@ def ensure_history_head(
     baseline_captured_task_count: int = 0,
     material_policy: Optional[Dict[str, Any]] = None,
     deferred_op_ids: Iterable[int] = (),
-    operation_effort: Optional[Dict[str, Any]] = None,
 ) -> str:
     """新建正式版本头行；``deferred_op_ids`` 是本版待料工序（活表工序主键），与它们所在批次的版本批次头一起写入
     版本归档。夹具没有排产处置行可判原因，延后原因统一记为物料未齐（生产按
@@ -123,11 +122,8 @@ def ensure_history_head(
     ref = plan_ref if plan_ref is not None else new_ref()
     adopted_iso, _ = normalize_schedule_time(adopted_at if adopted_at is not None else schedule_time)
     src_ref = source_ref if source_ref is not None else new_ref()
-    resolved_run_ref = (new_ref() if source_kind == "candidate_adoption" else None) if run_ref is _UNSET else run_ref
-    resolved_draft_ref = (new_ref() if source_kind == "trial_adoption" else None) if draft_ref is _UNSET else draft_ref
-    b_kind = baseline_kind if baseline_kind is not None else (
-        "trial_creation_official" if source_kind == "trial_adoption" else "admission_official"
-    )
+    resolved_run_ref = new_ref() if run_ref is _UNSET else run_ref
+    b_kind = baseline_kind if baseline_kind is not None else "admission_official"
     b_captured_at = baseline_captured_at if baseline_captured_at is not None else (accepted_at or adopted_iso)
     policy_json = canonical_json(
         material_policy
@@ -140,7 +136,6 @@ def ensure_history_head(
         }
     )
     deferred_ops = _live_operations(conn, deferred_op_ids)
-    effort_json = canonical_json(operation_effort) if operation_effort is not None else None
     conn.execute(
         """INSERT INTO ScheduleHistory (
             version, plan_ref, schedule_time, adopted_at, batch_count, op_count,
@@ -148,7 +143,7 @@ def ensure_history_head(
             source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
             algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
             baseline_captured_task_count, material_policy_json,
-            operation_effort_json, plan_start_time, plan_end_time, end_includes_point,
+            plan_start_time, plan_end_time, end_includes_point,
             gantt_node_count, gantt_graph_json
         ) VALUES (
             ?, ?, ?, ?, ?, 0,
@@ -156,7 +151,7 @@ def ensure_history_head(
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?,
-            ?, ?, ?, 0,
+            ?, ?, 0,
             0, ?
         )""",
         (
@@ -169,21 +164,20 @@ def ensure_history_head(
             declared_operator,
             application_operator,
             reason,
-            source_kind,
+            "candidate_adoption",
             src_ref,
             source_label,
             resolved_run_ref,
-            resolved_draft_ref,
+            None,
             accepted_at,
             finished_at,
-            algorithm_json,
+            None,
             baseline_version,
             baseline_ref,
             b_kind,
             b_captured_at,
             int(baseline_captured_task_count),
             policy_json,
-            effort_json,
             adopted_iso,
             adopted_iso,
             _empty_graph_json(),
@@ -194,10 +188,10 @@ def ensure_history_head(
     ot_refs, ot_names = _resource_maps(conn, "op_type", "OpTypes", "op_type_id", (op["op_type_id"] for op in deferred_ops))
     s_refs, s_names = _resource_maps(conn, "supplier", "Suppliers", "supplier_id", (op["supplier_id"] for op in deferred_ops))
     ScheduleVersionArchiveRepository(conn).create(
+        int(version),
         (),
-        [
+        encode_deferred_operations([
             {
-                "version": int(version),
                 "operation_ref": op["operation_ref"],
                 "op_code": op["op_code"],
                 "batch_ref": batch_refs[op["batch_id"]],
@@ -208,9 +202,9 @@ def ensure_history_head(
                 "op_type_ref": ot_refs.get(op["op_type_id"]),
                 "op_type_label": ot_names.get(op["op_type_id"]),
                 "source": op["source"],
-                "setup_hours": op["setup_hours"],
-                "unit_hours": op["unit_hours"],
-                "ext_days": op["ext_days"],
+                "setup_us": op["setup_us"],
+                "unit_us": op["unit_us"],
+                "ext_us": op["ext_us"],
                 "quantity": 1 if op["piece_id"] is not None else op["batch_quantity"],
                 "batch_quantity": op["batch_quantity"],
                 "quantity_basis": "run_admission",
@@ -221,7 +215,7 @@ def ensure_history_head(
                 "reason": DeferredOperationReason.MATERIAL_NOT_READY.value,
             }
             for op in deferred_ops
-        ],
+        ]),
     )
     return ref
 
@@ -424,7 +418,7 @@ def insert_schedule_rows(
     op_ids = sorted({int(item["op_id"]) for item in item_list})
     op_cursor = conn.execute(
         """SELECT bo.id AS op_id, bo.op_code, bo.batch_id, bo.piece_id, bo.seq, bo.op_type_id, bo.op_type_name,
-                  bo.source, bo.setup_hours, bo.unit_hours, bo.machine_id, bo.operator_id, bo.supplier_id,
+                  bo.source, bo.setup_us, bo.unit_us, bo.machine_id, bo.operator_id, bo.supplier_id,
                   b.priority AS batch_priority, b.quantity AS batch_quantity,
                   r.ref AS operation_ref
            FROM BatchOperations bo
@@ -527,8 +521,8 @@ def insert_schedule_rows(
                 ot_ref,
                 ot_label,
                 source,
-                float(op["setup_hours"]) if op["setup_hours"] is not None else None,
-                float(op["unit_hours"]) if op["unit_hours"] is not None else None,
+                op["setup_us"],
+                op["unit_us"],
                 qty,
                 rem_qty,
                 batch_qty,
@@ -556,7 +550,7 @@ def insert_schedule_rows(
             start_time, end_time, start_us, end_us, is_point_event,
             batch_id, batch_priority, piece_id, seq,
             op_type_name, op_type_ref, op_type_label,
-            source, setup_hours, unit_hours,
+            source, setup_us, unit_us,
             quantity, remaining_quantity, batch_quantity, quantity_basis, quantity_reason,
             machine_id, machine_ref, machine_label,
             operator_id, operator_ref, operator_label,

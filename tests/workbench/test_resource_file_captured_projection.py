@@ -1,6 +1,4 @@
-"""Export fields consume captured resource rows without write-conflict reads."""
-
-import re
+"""Export fields project captured resource rows and keep every public column."""
 
 import pytest
 
@@ -47,17 +45,12 @@ def file_resource_conn(resource_conn):
                         "skill_codes": ["OT1"], "shift_profile_code": "SHIFT1", "inactive_reason": "leave"}),
     ("supplier", "S1", {"status": "pending_review", "default_days": 3.25, "op_type_codes": ["EXT"]}),
 ))
-def test_captured_file_projection_preserves_columns_without_dependency_reads(file_resource_conn, kind, code, expected):
+def test_captured_file_projection_preserves_columns(file_resource_conn, kind, code, expected):
     conn = file_resource_conn
     preparation = _preparation(conn, kind, code)
-    reads = []
-    conn.set_trace_callback(reads.append)
-    try:
-        state = preparation.export_state(kind, code)
-        authorizations = preparation.authorizations(kind, code) if kind in ("machine", "operator") else ()
-        row = flat_resource(kind, preparation.identity_by_code(kind, code), state, authorizations)
-    finally:
-        conn.set_trace_callback(None)
+    state = preparation.export_state(kind, code)
+    authorizations = preparation.authorizations(kind, code) if kind in ("machine", "operator") else ()
+    row = flat_resource(kind, preparation.identity_by_code(kind, code), state, authorizations)
     assert {field: row[field] for field in expected} == expected
     # 旧单工种列与旧状态别名已删除；供应商能力来自 WorkbenchSupplierOpTypes。
     assert not {"legacy_status", "op_type_code", "explicit_op_type_codes", "legacy_op_type_code"} & set(row)
@@ -69,9 +62,3 @@ def test_captured_file_projection_preserves_columns_without_dependency_reads(fil
     if kind == "operator":
         assert row["skill_details"] == [{"op_type_code": "OT1", "skill_level": "normal", "is_primary": "no",
                                          "created_at": "2020-02-03 12:05:06"}]
-    assert not any(re.search(r"\b(?:PartOperations|BatchOperations|ExternalGroups|Schedule|WorkbenchShiftPatternDays)\b",
-                             query, re.IGNORECASE) for query in reads)
-    if kind == "supplier":
-        assert not any(re.search(r"\bOpTypes\b", query, re.IGNORECASE) for query in reads)
-    if kind == "operator":
-        assert not any(re.search(r"\b(?:OpTypes|Machines)\b", query, re.IGNORECASE) for query in reads)

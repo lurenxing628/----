@@ -34,7 +34,6 @@ def make_app(path):
     app = Flask('ak-field-only')
     install_wall_clock(app, datetime.now)
     app.config['TESTING'] = True
-    statements = []
     bp = Blueprint('workbench', __name__)
     register_execution_routes(bp)
     register_resource_routes(bp)
@@ -45,13 +44,11 @@ def make_app(path):
         g.db = open_test_connection(path)
         if request.method == 'GET' or request.path.endswith('/preview') or request.endpoint in READS:
             g.db.execute('PRAGMA query_only=ON')
-        g.db.set_trace_callback(statements.append)
 
     @app.teardown_request
     def close(error):
         g.db.close()
 
-    app.ak_statements = statements
     return app
 
 
@@ -87,6 +84,17 @@ class FieldAPI:
 
     def confirm_body(self, preview):
         return self.body(preview['data']['write_context'], {'preview_ref': preview['data']['preview_ref']})
+
+
+def traced_statements(api):
+    """在 ``api`` 之后每个请求的连接上依次记下执行的 SQL，返回这份记录；只给读库边界测试用，须在首个请求前调用。"""
+    statements = []
+
+    @api.app.before_request
+    def trace():
+        g.db.set_trace_callback(statements.append)
+
+    return statements
 
 
 @pytest.fixture(name='field_api')

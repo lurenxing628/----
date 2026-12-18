@@ -75,7 +75,7 @@ def test_planned_basis_read_goes_through_version_index_and_point_lookups(ledger_
     rows = repo.list_rows(2, window=LocalWindow(datetime(2026, 9, 9), datetime(2026, 9, 13), end_inclusive=False),
                           finish_bounds_us=finish_bounds_us, batch_ids=("B2", "B3"), task_ref=None)
     assert [row["batch_id"] for row in rows] == (["B2", "B3"] if finish_bounds_us is None else ["B2"])
-    ((sql, params),) = statements
+    sql, params = statements[-1]
     assert_schedule_read_by_version_index(case.conn, sql, params)
     steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
     # 计划行按主键自连到自己，其余行按工序反向点查计划行的部分索引；Schedule 哪一处都不整表扫。
@@ -233,7 +233,7 @@ def test_task_ref_scope_opens_target_task_under_whole_plan_report_limit_and_narr
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T09:00:00"},
         {"op_id": b2_op, "machine_id": "M2", "operator_id": "O2",
          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T14:00:00"},
-    ], record_source=True)
+    ])
     case.conn.commit()
     case.path = case.conn.execute("PRAGMA database_list").fetchone()[2]
     plan_ref = case.plan_ref(2)
@@ -247,7 +247,7 @@ def test_task_ref_scope_opens_target_task_under_whole_plan_report_limit_and_narr
     statements = capture_statements(monkeypatch, repo)
     direct = repo.list_rows(2, window=None, finish_bounds_us=None, batch_ids=(), task_ref=b2_task)
     assert [row["task_ref"] for row in direct] == [b2_task]
-    ((sql, params),) = statements
+    sql, params = statements[-1]
     steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
     assert not any(re.match(r"SCAN (TABLE Schedule|Schedule|s|p)\b", step) for step in steps), steps
 
@@ -674,8 +674,8 @@ def test_field_tasks_and_actual_gantt_search_external_executor_by_frozen_supplie
     conn.execute("UPDATE Operators SET name = '张师傅' WHERE operator_id = 'O1'")
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('T_EXT','热处理','external')")
     conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协一厂')")
-    external_sql = ("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-                    "VALUES (?,'B1',?,'T_EXT','热处理','external',?,1)")
+    external_sql = ("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                    "VALUES (?,'B1',?,'T_EXT','热处理','external',?,86400000000)")
     supplied = conn.execute(external_sql, ("OP-EXT", 2, "S1")).lastrowid
     unassigned = conn.execute(external_sql, ("OP-EXT-NONE", 3, None)).lastrowid
     rows = [

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from flask import Flask
 
+from core.infrastructure import runtime_paths
 from core.services.workbench.facts.system_journal import system_journal_directory
 from tests.workbench.system_maintenance_support import SystemTestAPI
 from web.bootstrap import factory, launcher_paths
@@ -40,7 +41,7 @@ def test_portable_factory_and_lock_use_local_paths_under_any_account(portable_di
     app = Flask("portable-path-contract")
     app.config.update(factory._runtime_path_config(base_dir=str(portable_dir)))
     data = portable_dir / "user-data"
-    assert launcher_paths.resolve_runtime_paths(str(portable_dir)).data_root == str(data)
+    assert runtime_paths.resolve_runtime_paths(str(portable_dir)).data_root == str(data)
     assert app.config["DATABASE_PATH"] == str(data / "db" / "aps.db")
     assert launcher_paths.resolve_runtime_db_path(str(portable_dir)) == app.config["DATABASE_PATH"]
     assert app.config["LOG_DIR"] == str(data / "logs")
@@ -113,7 +114,7 @@ def test_moving_portable_directory_preserves_data_and_resolves_new_paths(portabl
 def test_portable_directory_named_logs_resolves_stop_context_to_user_data_logs(tmp_path):
     portable_root = tmp_path / "logs"
     portable_root.mkdir()
-    (portable_root / launcher_paths.PORTABLE_MARKER_FILE).write_text("portable\n", encoding="ascii")
+    (portable_root / runtime_paths.PORTABLE_MARKER_FILE).write_text("portable\n", encoding="ascii")
     expected_state_dir = portable_root / "user-data" / "logs"
 
     assert launcher_paths.resolve_runtime_stop_context(str(portable_root)) == (

@@ -10,6 +10,7 @@ from io import StringIO
 
 import pytest
 
+from core.models.duration import HOUR_US
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.plan_read_support import make_api
 from tests.workbench.run_candidate_adoption_support import INTENT, service
@@ -24,7 +25,7 @@ _SNAPSHOT_COLUMNS = ("数据版本", "读取时间")
 def _publish_v1(case):
     case.conn.execute("UPDATE Batches SET due_date='2026-09-20', part_name='发布时零件一' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-21", part_name="零件二")
-    case.operation("B2", unit_hours=1.0)
+    case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     _, refs = compute(case, case.settings("B1", "B2", start_date=DAY))
     adopter = service(case.conn)
@@ -49,7 +50,7 @@ def _mutate(case, change):
     else:
         _delete_b1(case)
         case.batch("B1", due_date="2026-12-31", part_name="重建零件一")
-        case.operation("B1", unit_hours=2.0)
+        case.operation("B1", unit_us=2 * HOUR_US)
     case.conn.commit()
 
 

@@ -1655,7 +1655,7 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
           const R = sb.ctx.React;
           sb.ctx.__wbStubs = {
             'resource-contract.js': { blocked: () => '', monthGrid: () => [] },
-            'CalendarContract.js': { sameWorkdaySchedule: () => true },
+            'CalendarContract.js': { sameWorkdaySchedule: () => true, zeroHoursNote: '零工时' },
             'OperatorCalendarContract.js': {
               draftOf: () => ({ explicit: false, type: 'work', periods: [], eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '' }),
               tag: () => ({ tone: 'ok', text: '上班' }),
@@ -1671,7 +1671,6 @@ def test_calendar_range_lease_release_and_ui_recovery_contracts():
             },
             'ResourceControls.jsx': controlsStub(R),
             'WorkPeriodFields.jsx': () => null,
-            'WorkPeriods.js': { zeroHoursNote: { message: '零工时' } },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'oc-g', confirmLeave: async () => true },
             'WorkbenchTerms.js': { personal_calendar: '个人日历' },
           };
@@ -1905,7 +1904,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
             'ResourceControls.jsx': controlsStub(R2),
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cd-r2', confirmLeave: async () => true },
             'WorkPeriodFields.jsx': ({ value }) => R2.createElement('div', { 'data-periods': String(value.length) }),
-            'WorkPeriods.js': { validate: () => '', describe: () => '08:00-12:00' },
+            'CalendarContract.js': { periodsText: () => '08:00-12:00' },
             'ResourceForms.jsx': { Feedback: ({ command }) => command.unconfirmed ? R2.createElement('button', { onClick: command.replay }, '重试核对上次结果') : null },
           };
           const getMod2 = sb2.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'shared/session/query.js', 'CalendarDefaultsDialog.jsx']);
@@ -1939,12 +1938,11 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           const R3 = sb3.ctx.React;
           sb3.ctx.__wbStubs = {
             'resource-contract.js': { blocked: () => '', monthGrid: () => [] },
-            'CalendarContract.js': { sameWorkdaySchedule: () => true },
+            'CalendarContract.js': { sameWorkdaySchedule: () => true, zeroHoursNote: '零工时' },
             'OperatorCalendarContract.js': { draftOf: () => ({ explicit: false, type: 'work', periods: [], eff: '100', allowNormal: 'yes', allowUrgent: 'yes', note: '' }), tag: () => ({ tone: 'ok', text: '上班' }) },
             'resource-api.js': { forNamespace: () => ({ query: async () => { throw new Error('本月读取失败'); } }) },
             'ResourceControls.jsx': controlsStub(R3),
             'WorkPeriodFields.jsx': () => null,
-            'WorkPeriods.js': { zeroHoursNote: { message: '零工时' } },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'oc-r2', confirmLeave: async () => true },
             'WorkbenchTerms.js': { personal_calendar: '个人日历' },
           };
@@ -2215,7 +2213,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
         {
           const sb = createSandbox({});
           sb.ctx.__wbStubs = { 'WorkbenchTerms.js': { op_type_categories: {}, merge_modes: {} } };
-          const getMod = sb.load(['shared/contract/kit.js', 'WorkPeriods.js', 'resource-contract.js', 'CalendarContract.js']);
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'CalendarContract.js']);
           const K = getMod('CalendarContract.js');
           const holidayWithPeriods = {
             explicit: true,
@@ -2289,7 +2287,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
             'WorkbenchFormat.js': { dateTime: String, date: String },
             'ResourceDetailRelations.jsx': () => null,
             'ResourceCatalogModel.js': { names: { machine_group: '设备组' }, memberCount: () => 2 },
-            'WorkPeriods.js': { describe: String },
+            'CalendarContract.js': { periodsText: String },
             'WorkPeriodFields.jsx': () => null,
           };
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/write-basis.js', 'ResourceForms.jsx', 'ResourceCatalogEditor.jsx']);
@@ -2783,7 +2781,7 @@ def test_v52_r3_closure_slice1_contracts():
               write_context: { write_token: tok('f'), capabilities: { 'calendar.confirm': true }, blocked_reasons: [] },
             },
           });
-          const getMod = sb.load(['shared/contract/kit.js', 'WorkPeriods.js', 'resource-contract.js', 'CalendarContract.js', 'CalendarRangeDialog.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'CalendarContract.js', 'CalendarRangeDialog.jsx']);
           const { CalendarRangeDialog } = getMod('CalendarRangeDialog.jsx');
           let abandonCalls = 0;
           const crM4Frozen = Object.freeze({ requestKey: 'cr-m4' });
@@ -2938,12 +2936,12 @@ def test_v52_r3_closure_slice1_contracts():
           let recheckDef = null, acceptCalls = 0, confirmLeaveCalls = 0;
           const sbR = createSandbox({});
           const RR = sbR.ctx.React;
-          const mkPreflight = (inRef, secs) => ({
+          const mkPreflight = (inRef, tier) => ({
             input_ref: inRef,
-            normalized_input: { batch_refs: [ref(401)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            normalized_input: { batch_refs: [ref(401)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', search_depth_tier: tier },
             selected_batch_refs: [ref(401)], chassis_batch_refs: [], effective_batch_refs: [ref(401)],
             effective_config: { hold_window_source: 'default', hold_window: null },
-            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
             included_batches: [{ batch_ref: ref(401), batch_id: 'B-401' }], excluded_batches: [], counts: { selected_tasks: 3 }, blockers: [], warnings: [],
           });
           const mkRunPrev = inRef => ({
@@ -2956,7 +2954,7 @@ def test_v52_r3_closure_slice1_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(RR), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'RunGenerationContract.js': { depthTiers: { fast: '快速', standard: '常规', deep: '深入' }, depthTierLabel: tier => ({ fast: '快速', standard: '常规', deep: '深入' })[tier], objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(RR).ErrorBox },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-m2', confirmLeave: async () => { confirmLeaveCalls++; return true; }, clearOwner() {} },
@@ -2970,7 +2968,7 @@ def test_v52_r3_closure_slice1_contracts():
           const getModR = sbR.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getModR('RunJobPanel.jsx');
           const mR = sbR.mount(RR.createElement(RunJobPanel, {
-            preflight: mkPreflight(tok('1'), 10),
+            preflight: mkPreflight(tok('1'), 'fast'),
             preflightOwner: null,
             onRecheck: (body) => new Promise((res, rej) => { recheckDef = { res, rej, body }; }),
             onNavigate() {},
@@ -2981,14 +2979,14 @@ def test_v52_r3_closure_slice1_contracts():
           sbR.click(sbR.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
           await sbR.turns();
           assert.equal(acceptCalls, 1);
-          const budgetSel = sbR.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间');
+          const budgetSel = sbR.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度');
           const retryBtn = sbR.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重新核对');
           assert(budgetSel && !budgetSel.disabled, 'MAJOR 2: Budget stays interactive when unconfirmed && !busy');
           assert(retryBtn && !retryBtn.disabled, 'MAJOR 2: 重新核对 button shown inside modal when unconfirmed && !busy');
           sbR.click(retryBtn);
           await sbR.turns();
           assert.equal(confirmLeaveCalls, 1, 'MAJOR 2: 重新核对 asks confirmLeave when unconfirmed');
-          recheckDef.res({ data: mkPreflight(tok('2'), 10), commit: () => true });
+          recheckDef.res({ data: mkPreflight(tok('2'), 'fast'), commit: () => true });
           await sbR.turns();
           assert(!sbR.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重试核对上次结果'), 'MAJOR 2: landed recheck abandons unconfirmed key');
           mR.unmount();
@@ -3042,19 +3040,19 @@ def test_r5_closure_shard1_frontend_contracts():
     report = _run_node(
         _SANDBOX_PREAMBLE
         + r"""
-        // 1. MAJOR 1 + MIN2: RunJobPanel atomic recheckBudget commits confirmationData/timeBudget/preview/abandon only after both onRecheck & preview succeed;
-        //    Budget blur/select same value while unconfirmed does not trigger confirmLeave or onRecheck.
+        // 1. MAJOR 1 + MIN2: RunJobPanel atomic recheckTier commits confirmationData/preview/abandon only after both onRecheck & preview succeed;
+        //    choosing the same tier while unconfirmed does not trigger confirmLeave or onRecheck.
         {
           let recheckDef = null, previewShouldFail = false, confirmLeaveCalls = 0;
           const acceptPayloads = [];
           const sb = createSandbox({});
           const R = sb.ctx.React;
-          const mkPreflight = (inRef, secs, tasks) => ({
+          const mkPreflight = (inRef, tier, tasks) => ({
             input_ref: inRef,
-            normalized_input: { batch_refs: [ref(501)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            normalized_input: { batch_refs: [ref(501)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', search_depth_tier: tier },
             selected_batch_refs: [ref(501)], chassis_batch_refs: [], effective_batch_refs: [ref(501)],
             effective_config: { hold_window_source: 'default', hold_window: null },
-            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
             included_batches: [{ batch_ref: ref(501), batch_id: 'B-501' }], excluded_batches: [], counts: { selected_tasks: tasks }, blockers: [], warnings: [],
           });
           let rjKeySeq = 0;
@@ -3063,7 +3061,7 @@ def test_r5_closure_shard1_frontend_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'RunGenerationContract.js': { depthTiers: { fast: '快速', standard: '常规', deep: '深入' }, depthTierLabel: tier => ({ fast: '快速', standard: '常规', deep: '深入' })[tier], objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-r5', confirmLeave: async () => { confirmLeaveCalls++; return true; }, clearOwner() {} },
@@ -3083,7 +3081,7 @@ def test_r5_closure_shard1_frontend_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(RunJobPanel, {
-            preflight: mkPreflight(tok('1'), 17, 3),
+            preflight: mkPreflight(tok('1'), 'standard', 3),
             preflightOwner: null,
             onRecheck: body => new Promise((res, rej) => { recheckDef = { res, rej, body }; }),
             onNavigate() {},
@@ -3091,29 +3089,27 @@ def test_r5_closure_shard1_frontend_contracts():
           await sb.turns();
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns();
-          // Submit -> timeout -> enters unconfirmed with input_ref=tok('1'), 3 tasks, 17s custom budget
+          // Submit -> timeout -> enters unconfirmed with input_ref=tok('1'), 3 tasks, standard tier
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
           await sb.turns();
           assert.equal(acceptPayloads.length, 1);
           assert.equal(acceptPayloads[0].inRef, tok('1'));
-          // MIN2: blurring unchanged custom budget '17' while unconfirmed does NOT prompt confirmLeave or call onRecheck!
-          const customInput = sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '自定义计算秒数');
-          assert(customInput && customInput.value === '17');
-          sb.handlers(customInput).onBlur();
+          // MIN2: choosing the unchanged standard tier while unconfirmed does NOT prompt confirmLeave or call onRecheck!
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度'), 'standard');
           await sb.turns();
-          assert.equal(confirmLeaveCalls, 0, 'MIN2: unchanged custom budget blur while unconfirmed must not trigger confirmLeave');
-          assert.equal(recheckDef, null, 'MIN2: unchanged custom budget blur while unconfirmed must not trigger onRecheck');
-          // MAJOR 1: change budget to 30 -> onRecheck succeeds with 9 tasks & tok('2'), then A.preview fails ->
-          // confirmationData MUST stay at 3 tasks (not 9), budget stays 17, and replay still sends tok('1')!
+          assert.equal(confirmLeaveCalls, 0, 'MIN2: choosing the unchanged tier while unconfirmed must not trigger confirmLeave');
+          assert.equal(recheckDef, null, 'MIN2: choosing the unchanged tier while unconfirmed must not trigger onRecheck');
+          // MAJOR 1: change tier to deep -> onRecheck succeeds with 9 tasks & tok('2'), then A.preview fails ->
+          // confirmationData MUST stay at 3 tasks (not 9), the tier stays standard, and replay still sends tok('1')!
           previewShouldFail = true;
-          const budgetSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间');
-          sb.change(budgetSel, '30');
+          const budgetSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度');
+          sb.change(budgetSel, 'deep');
           await sb.turns();
           assert.equal(confirmLeaveCalls, 1);
-          recheckDef.res({ data: mkPreflight(tok('2'), 30, 9), commit: () => true });
+          recheckDef.res({ data: mkPreflight(tok('2'), 'deep', 9), commit: () => true });
           await sb.turns();
           assert(sb.document.body.textContent.includes('3 道工序') && !sb.document.body.textContent.includes('9 道工序'), 'MAJOR 1: failed preview must NOT tear confirmationData to new preflight');
-          assert(sb.document.body.textContent.includes('17 秒'), 'MAJOR 1: failed preview keeps original timeBudget');
+          assert(sb.document.find(n => n.tagName === 'DIV' && n.textContent === '搜索深度常规'), 'MAJOR 1: failed preview keeps the original tier');
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '重试核对上次结果'));
           await sb.turns();
           assert.equal(acceptPayloads.length, 2);
@@ -3467,30 +3463,31 @@ def test_r6_closure_shard1_frontend_contracts():
         _SANDBOX_PREAMBLE
         + r"""
         // 1. R5-MAJ1: real parent-child <PreflightWorkspace> + <RunJobPanel> atomic commit.
-        //    17s -> 30s preflight 200, /runs/preview 500 -> close modal -> re-click 核对并开始排产
-        //    MUST still send original 17s input_ref (not leaked 30s input_ref).
+        //    standard-tier -> deep-tier preflight 200, /runs/preview 500 -> close modal -> re-click 核对并开始排产
+        //    MUST still send original standard-tier input_ref (not leaked deep-tier input_ref).
         {
           const batchRef = ref(601);
+          // 偏好首读按真实应答形状交回已存输入与服务端默认日期范围；草稿准入走真实 PreflightContract，输入取真实值域。
           const baseInput = {
             batch_refs: [batchRef], start_date: '2026-10-12', end_date: '2026-10-15',
-            material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip',
-            completed_policy: 'keep', hold_window: null,
+            material_strategy: 'strict', ready_check: true, missing_resource_policy: 'exclude',
+            completed_policy: 'preserve_actuals', hold_window: null,
           };
-          const mkPrefResp = (inRef, secs, tasks) => ({
+          const mkPrefResp = (inRef, tier, tasks) => ({
             meta: { source: 'production', snapshot_ref: tok('s') },
             data: {
               input_ref: inRef,
-              normalized_input: { ...baseInput, time_budget_seconds: secs },
+              normalized_input: { ...baseInput, search_depth_tier: tier },
               selected_batch_refs: [batchRef], chassis_batch_refs: [], effective_batch_refs: [batchRef],
               effective_config: { hold_window_source: 'default', hold_window: null },
-              run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+              run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
               included_batches: [{ batch_ref: batchRef, batch_id: 'B-601' }],
               excluded_batches: [],
               no_route_batches: [], unready_batches: [], tasks: [], blockers: [], warnings: [],
               counts: { selected_batches: 1, selected_tasks: tasks, ready_tasks: tasks, auto_assign_required: 0, skipped_tasks: 0, blocked_tasks: 0, protected_tasks: 0, eligible_tasks: tasks, no_route_batches: 0, unready_batches: 0, missing_resource_tasks: 0, actual_fact_tasks: 0, held_tasks: 0, hold_window_tasks: 0 },
             },
           });
-          let preflightSeq = 0, fail30Preview = true;
+          let preflightSeq = 0, failDeepPreview = true;
           const previewRefs = [];
           const sb = createSandbox({});
           const R = sb.ctx.React;
@@ -3499,25 +3496,20 @@ def test_r6_closure_shard1_frontend_contracts():
             'shared/network/transport.js': { requestKey: p => p + '-' + (++rjKeySeq).toString(16).padStart(48, '0') },
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
-            'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { exclude: '跳过' }, completed_policies: { preserve_actuals: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox, WorkbenchReference: () => null },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-r6-maj1', confirmLeave: async () => true, clearOwner() {} },
             'WorkbenchPageContext.jsx': { useSnapshot() {} },
             'WorkbenchCaption.jsx': { useCaption() {} },
-            'PreflightContract.js': {
-              initialState: v => ({ value: { ...baseInput, ...(v || {}) }, bounds: { min: '2026-10-12T00:00:00', max: '2026-10-16T00:00:00' } }),
-              admitDraft: v => ({ input: { ...baseInput, ...v }, bounds: { min: '2026-10-12T00:00:00', max: '2026-10-16T00:00:00' }, error: null, holdProblem: '' }),
-            },
             'PreflightAPI.js': {
-              preferences: async () => ({ data: { input: baseInput, chassis_batch_refs: [] } }),
+              preferences: async () => ({ data: { input: baseInput, chassis_batch_refs: [], default_date_window: { start_date: '2026-10-12', end_date: '2026-10-18' } } }),
               savePreferences: async v => v,
               replayPreferences: async () => baseInput,
               preflight: async inp => {
                 preflightSeq++;
-                const secs = inp.time_budget_seconds || 17;
-                return mkPrefResp(secs === 17 ? tok('1') : tok(String(preflightSeq)), secs, secs === 17 ? 3 : 9);
+                const tier = inp.search_depth_tier || 'standard';
+                return mkPrefResp(tier === 'standard' ? tok('1') : tok(String(preflightSeq)), tier, tier === 'standard' ? 3 : 9);
               },
             },
             'PreflightControls.jsx': {
@@ -3530,7 +3522,7 @@ def test_r6_closure_shard1_frontend_contracts():
               terminal: () => false,
               preview: async inRef => {
                 previewRefs.push(inRef);
-                if (fail30Preview && inRef !== tok('1')) {
+                if (failDeepPreview && inRef !== tok('1')) {
                   throw Object.assign(new Error('预览服务失败'), { status: 500, code: 'storage_failure' });
                 }
                 return { input_ref: inRef, write_context: { write_token: tok('w'), capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] };
@@ -3538,7 +3530,8 @@ def test_r6_closure_shard1_frontend_contracts():
               accept: async () => ({ ok: true, result: 'accepted', run_ref: ref(602), receipt_ref: tok('r'), replayed: false }),
             },
           };
-          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'PreflightWorkspace.jsx']);
+          const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunGenerationContract.js', 'PreflightContract.js',
+            'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx', 'PreflightWorkspace.jsx']);
           const { PreflightWorkspace } = getMod('PreflightWorkspace.jsx');
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(PreflightWorkspace, {
@@ -3549,35 +3542,35 @@ def test_r6_closure_shard1_frontend_contracts():
           assert.deepEqual(previewRefs, [], '进页只跑只读预检，不自动调 /runs/preview');
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
-          assert.deepEqual(previewRefs, [tok('1')], 'R5-MAJ1: initial 17s preflight opens confirmation via /runs/preview');
-          // Switch budget to 30s -> preflight succeeds with tok('2'), /runs/preview fails 500
-          const budgetSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间');
-          sb.change(budgetSel, '30');
+          assert.deepEqual(previewRefs, [tok('1')], 'R5-MAJ1: initial standard-tier preflight opens confirmation via /runs/preview');
+          // Switch tier to deep -> preflight succeeds with tok('2'), /runs/preview fails 500
+          const budgetSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度');
+          sb.change(budgetSel, 'deep');
           await sb.turns(4);
-          assert.deepEqual(previewRefs, [tok('1'), tok('2')], 'R5-MAJ1: 30s preflight reached /runs/preview and failed');
+          assert.deepEqual(previewRefs, [tok('1'), tok('2')], 'R5-MAJ1: deep-tier preflight reached /runs/preview and failed');
           assert(sb.document.body.textContent.includes('3 道工序') && !sb.document.body.textContent.includes('9 道工序'),
-            'R5-MAJ1: failed preview keeps modal on original 17s data');
+            'R5-MAJ1: failed preview keeps modal on original standard-tier data');
           // Close confirmation modal, then click 核对并开始排产 -> MUST still send tok('1'), NOT leaked tok('2')!
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '取消'));
           await sb.turns(2);
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
           assert.deepEqual(previewRefs, [tok('1'), tok('2'), tok('1')],
-            'R6-MIN06: reopening after failed 30s preview MUST use original 17s input_ref, never leaked 30s input_ref');
-          // Positive path: now allow 30s preview to succeed -> parent & child commit atomically -> preview sequence is [1, 2, 1, 3]
-          fail30Preview = false;
-          const budgetSel2 = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间');
-          sb.change(budgetSel2, '30');
+            'R6-MIN06: reopening after failed deep-tier preview MUST use original standard-tier input_ref, never leaked deep-tier input_ref');
+          // Positive path: now allow deep-tier preview to succeed -> parent & child commit atomically -> preview sequence is [1, 2, 1, 3]
+          failDeepPreview = false;
+          const budgetSel2 = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度');
+          sb.change(budgetSel2, 'deep');
           await sb.turns(4);
           assert.deepEqual(previewRefs, [tok('1'), tok('2'), tok('1'), tok('3')],
-            'R6-MIN06: successful 30s preflight + preview commits tok(3) with exact request sequence [1, 2, 1, 3]');
+            'R6-MIN06: successful deep-tier preflight + preview commits tok(3) with exact request sequence [1, 2, 1, 3]');
           assert(sb.document.body.textContent.includes('9 道工序'), 'R5-MAJ1: committed modal shows 9 tasks');
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '取消'));
           await sb.turns(2);
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
           assert.deepEqual(previewRefs, [tok('1'), tok('2'), tok('1'), tok('3'), tok('3')],
-            'R6-MIN06: reopening after atomic commit uses newly committed 30s input_ref');
+            'R6-MIN06: reopening after atomic commit uses newly committed deep-tier input_ref');
           m.unmount();
         }
 
@@ -3586,14 +3579,14 @@ def test_r6_closure_shard1_frontend_contracts():
         {
           const allRefs = Array.from({ length: 21 }, (_, idx) => ref(700 + idx));
           const allBatches = allRefs.map((batch_ref, idx) => ({ batch_ref, batch_id: 'B-' + String(idx + 1).padStart(2, '0') }));
-          const mkPreflight = (inRef, secs, count) => {
+          const mkPreflight = (inRef, tier, count) => {
             const refs = allRefs.slice(0, count);
             return {
               input_ref: inRef,
-              normalized_input: { batch_refs: refs, start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+              normalized_input: { batch_refs: refs, start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', search_depth_tier: tier },
               selected_batch_refs: refs, chassis_batch_refs: [], effective_batch_refs: refs,
               effective_config: { hold_window_source: 'default', hold_window: null },
-              run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+              run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
               included_batches: allBatches.slice(0, count), excluded_batches: [], counts: { selected_tasks: count }, blockers: [], warnings: [],
             };
           };
@@ -3609,7 +3602,7 @@ def test_r6_closure_shard1_frontend_contracts():
               ),
             }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'RunGenerationContract.js': { depthTiers: { fast: '快速', standard: '常规', deep: '深入' }, depthTierLabel: tier => ({ fast: '快速', standard: '常规', deep: '深入' })[tier], objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-a5', confirmLeave: async () => true, clearOwner() {} },
@@ -3623,9 +3616,9 @@ def test_r6_closure_shard1_frontend_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(RunJobPanel, {
-            preflight: mkPreflight(tok('1'), 10, 21),
+            preflight: mkPreflight(tok('1'), 'fast', 21),
             preflightOwner: null,
-            onRecheck: async () => ({ data: mkPreflight(tok('2'), 30, 20), commit: () => true }),
+            onRecheck: async () => ({ data: mkPreflight(tok('2'), 'deep', 20), commit: () => true }),
             onNavigate() {},
           }));
           await sb.turns(2);
@@ -3636,7 +3629,7 @@ def test_r6_closure_shard1_frontend_contracts():
           let ol = sb.document.find(n => n.tagName === 'OL' && n.className === 'rj-confirm-batches');
           assert(ol && ol.attributes.start === '21' && ol.childNodes.length === 1 && ol.childNodes[0].textContent === 'B-21',
             'A5: page 2 initially renders 21st batch');
-          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间'), '30');
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度'), 'deep');
           await sb.turns(4);
           ol = sb.document.find(n => n.tagName === 'OL' && n.className === 'rj-confirm-batches');
           assert(ol && ol.attributes.start === '1' && ol.childNodes.length === 20,
@@ -3646,18 +3639,17 @@ def test_r6_closure_shard1_frontend_contracts():
           m.unmount();
         }
 
-        // 2. R5-MIN01: RunJobControls Budget Enter + immediate blur while confirmLeave is pending
-        //    must NOT fire duplicate commit / confirmLeave / drop intentSeq.
+        // 2. R5-MIN01: 未决提交时改选搜索深度：只经一次 confirmLeave，确认前不重新检查，确认后一次重新检查并换上新档位。
         {
           let resolveConfirm = null, confirmLeaveCalls = 0, recheckCalls = 0;
           const sb = createSandbox({});
           const R = sb.ctx.React;
-          const mkPreflight = (inRef, secs) => ({
+          const mkPreflight = (inRef, tier) => ({
             input_ref: inRef,
-            normalized_input: { batch_refs: [ref(610)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', time_budget_seconds: secs },
+            normalized_input: { batch_refs: [ref(610)], start_date: '2026-10-12', end_date: '2026-10-15', material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip', completed_policy: 'keep', search_depth_tier: tier },
             selected_batch_refs: [ref(610)], chassis_batch_refs: [], effective_batch_refs: [ref(610)],
             effective_config: { hold_window_source: 'default', hold_window: null },
-            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
             included_batches: [{ batch_ref: ref(610), batch_id: 'B-610' }], excluded_batches: [], counts: { selected_tasks: 2 }, blockers: [], warnings: [],
           });
           sb.ctx.__wbStubs = {
@@ -3665,7 +3657,7 @@ def test_r6_closure_shard1_frontend_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'RunGenerationContract.js': { depthTiers: { fast: '快速', standard: '常规', deep: '深入' }, depthTierLabel: tier => ({ fast: '快速', standard: '常规', deep: '深入' })[tier], objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox },
             'WorkbenchGuards.js': {
@@ -3683,8 +3675,8 @@ def test_r6_closure_shard1_frontend_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m = sb.mount(R.createElement(RunJobPanel, {
-            preflight: mkPreflight(tok('1'), 17), preflightOwner: null,
-            onRecheck: async body => { recheckCalls++; return { data: mkPreflight(tok('2'), body.time_budget_seconds), commit: () => true }; },
+            preflight: mkPreflight(tok('1'), 'standard'), preflightOwner: null,
+            onRecheck: async body => { recheckCalls++; return { data: mkPreflight(tok('2'), body.search_depth_tier), commit: () => true }; },
             onNavigate() {},
           }));
           await sb.turns();
@@ -3693,21 +3685,14 @@ def test_r6_closure_shard1_frontend_contracts():
           // Enter unconfirmed state
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
           await sb.turns();
-          const inputEl = sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '自定义计算秒数');
-          sb.change(inputEl, '27');
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度'), 'deep');
           await sb.turns();
-          // Fire Enter followed immediately by onBlur (simulating focus moving to confirmLeave modal)
-          sb.ctx.ReactDOM.flushSync(() => {
-            sb.handlers(inputEl).onKeyDown({ key: 'Enter', preventDefault() {} });
-            sb.handlers(inputEl).onBlur();
-          });
-          await sb.turns();
-          assert.equal(confirmLeaveCalls, 1, 'R5-MIN01: Enter + immediate blur invokes confirmLeave only ONCE');
-          assert.equal(recheckCalls, 0);
+          assert.equal(confirmLeaveCalls, 1, 'R5-MIN01: choosing a new tier while unconfirmed invokes confirmLeave once');
+          assert.equal(recheckCalls, 0, 'R5-MIN01: no recheck before the pending confirmLeave settles');
           resolveConfirm(true);
           await sb.turns(4);
-          assert.equal(recheckCalls, 1, 'R5-MIN01: single in-flight commit proceeds to onRecheck and settles cleanly');
-          assert(sb.document.body.textContent.includes('27 秒'), 'R5-MIN01: committed budget updates to 27s');
+          assert.equal(recheckCalls, 1, 'R5-MIN01: the confirmed choice proceeds to one onRecheck and settles cleanly');
+          assert(sb.document.find(n => n.tagName === 'DIV' && n.textContent === '搜索深度深入'), 'R5-MIN01: committed tier updates to deep');
           m.unmount();
         }
 
@@ -4731,22 +4716,22 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
         _SANDBOX_PREAMBLE
         + r"""
         // 1. RunJobPanel + PreflightWorkspace:
-        // (a) 17s -> 30s step-2 /runs/preview 500 keeps original 17s preview active for immediate 确认开始排产 without closing modal;
-        // (b) 10s -> 30s (in-flight) -> revert to 10s cancels in-flight 30s recheck immediately and blocks late 30s overwrite.
+        // (a) standard -> deep step-2 /runs/preview 500 keeps the original standard preview active for immediate 确认开始排产 without closing modal;
+        // (b) fast -> deep (in-flight) -> revert to fast cancels the in-flight deep recheck immediately and blocks a late deep overwrite.
         {
           const acceptedInputs = [];
-          let fail30Preview = true, pending30Recheck = null, pending30Aborted = false;
+          let failDeepPreview = true, pendingDeepRecheck = null, pendingDeepAborted = false;
           const base17 = {
             batch_refs: [ref(801)], start_date: '2026-10-12', end_date: '2026-10-15',
             material_strategy: 'all', ready_check: true, missing_resource_policy: 'skip',
-            completed_policy: 'keep', time_budget_seconds: 17,
+            completed_policy: 'keep', search_depth_tier: 'standard',
           };
-          const mkPref = (inRef, secs, tasks) => ({
+          const mkPref = (inRef, tier, tasks) => ({
             input_ref: inRef,
-            normalized_input: { ...base17, time_budget_seconds: secs },
+            normalized_input: { ...base17, search_depth_tier: tier },
             selected_batch_refs: [ref(801)], chassis_batch_refs: [], effective_batch_refs: [ref(801)],
             effective_config: { hold_window_source: 'default', hold_window: null },
-            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], time_budget_seconds: secs, algo_mode: 'unified' },
+            run_options: { primary_objective: 'tardiness', target_objectives: ['tardiness'], search_depth_tier: tier, algo_mode: 'unified' },
             included_batches: [{ batch_ref: ref(801), batch_id: 'B-801' }], excluded_batches: [],
             counts: { selected_tasks: tasks }, blockers: [], warnings: [],
           });
@@ -4757,7 +4742,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'resource-contract.js': { fieldErrors: () => [], stale: () => false },
             'ResourceControls.jsx': Object.assign(controlsStub(R), { Pager: () => null }),
             'WorkbenchTerms.js': { material_strategy: () => '全齐', missing_resource_policies: { skip: '跳过' }, completed_policies: { keep: '保留' }, hold_window: () => '不设', condition_value: () => '统一', run_status: String },
-            'RunGenerationContract.js': { budget: n => Number.isInteger(n) && n >= 1, objectiveLabel: String },
+            'RunGenerationContract.js': { depthTiers: { fast: '快速', standard: '常规', deep: '深入' }, depthTierLabel: tier => ({ fast: '快速', standard: '常规', deep: '深入' })[tier], objectiveLabel: String },
             'WorkbenchFormat.js': { date: String, dateTime: String },
             'WorkbenchReferences.jsx': { WorkbenchError: controlsStub(R).ErrorBox, WorkbenchReference: () => null },
             'WorkbenchGuards.js': { useDirtyGuard: () => 'rj-b4', confirmLeave: async () => true, clearOwner() {} },
@@ -4765,8 +4750,8 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'RunJobAPI.js': {
               terminal: () => false,
               preview: async inRef => {
-                if (fail30Preview && inRef === tok('2')) {
-                  throw Object.assign(new Error('30秒预览失败'), { status: 500, code: 'storage_failure' });
+                if (failDeepPreview && inRef === tok('2')) {
+                  throw Object.assign(new Error('深入档预览失败'), { status: 500, code: 'storage_failure' });
                 }
                 return { input_ref: inRef, write_context: { write_token: inRef, capabilities: { 'scheduling.run': true }, blocked_reasons: [] }, warnings: [] };
               },
@@ -4779,47 +4764,47 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'shared/session/command-session.js', 'WorkbenchDatePickerModel.js', 'RunPresentation.js', 'RunJobControls.jsx', 'RunJobPanel.jsx']);
           const { RunJobPanel } = getMod('RunJobPanel.jsx');
           const m1 = sb.mount(R.createElement(RunJobPanel, {
-            preflight: mkPref(tok('1'), 17, 3), preflightOwner: null,
-            onRecheck: async body => ({ data: mkPref(tok('2'), body.time_budget_seconds, 9), commit: () => true }),
+            preflight: mkPref(tok('1'), 'standard', 3), preflightOwner: null,
+            onRecheck: async body => ({ data: mkPref(tok('2'), body.search_depth_tier, 9), commit: () => true }),
             onNavigate() {},
           }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
-          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间'), '30');
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度'), 'deep');
           await sb.turns(4);
           const confirmBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产');
-          assert.equal(confirmBtn.disabled, false, 'B4: failed 30s step-2 preview leaves original 17s confirmation immediately actionable');
+          assert.equal(confirmBtn.disabled, false, 'B4: failed deep-tier step-2 preview leaves original standard-tier confirmation immediately actionable');
           sb.click(confirmBtn);
           await sb.turns(4);
-          sameJson(acceptedInputs, [{ inRef: tok('1'), writeToken: tok('1') }], 'B4: direct confirm after failed 30s preview submits original 17s input_ref and write_token');
+          sameJson(acceptedInputs, [{ inRef: tok('1'), writeToken: tok('1') }], 'B4: direct confirm after failed deep-tier preview submits original standard-tier input_ref and write_token');
           m1.unmount();
 
           acceptedInputs.length = 0;
-          fail30Preview = false;
+          failDeepPreview = false;
           const m2 = sb.mount(R.createElement(RunJobPanel, {
-            preflight: mkPref(tok('a'), 10, 4), preflightOwner: null,
+            preflight: mkPref(tok('a'), 'fast', 4), preflightOwner: null,
             onRecheck: (body, signal) => new Promise((res, rej) => {
               signal.addEventListener('abort', () => {
-                pending30Aborted = true;
+                pendingDeepAborted = true;
                 rej(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
               }, { once: true });
-              pending30Recheck = () => res({ data: mkPref(tok('b'), body.time_budget_seconds, 8), commit: () => true });
+              pendingDeepRecheck = () => res({ data: mkPref(tok('b'), body.search_depth_tier, 8), commit: () => true });
             }),
             onNavigate() {},
           }));
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '核对并开始排产'));
           await sb.turns(4);
-          const sel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '计算时间');
-          sb.change(sel, '30');
+          const sel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '搜索深度');
+          sb.change(sel, 'deep');
           await sb.turns(2);
-          assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产').disabled, true, 'B4: confirm locked while 30s recheck in flight');
-          sb.change(sel, '10');
+          assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产').disabled, true, 'B4: confirm locked while deep-tier recheck in flight');
+          sb.change(sel, 'fast');
           await sb.turns(3);
-          assert.equal(pending30Aborted, true, 'B4: reverting 30s -> 10s aborts in-flight 30s recheck signal');
-          assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产').disabled, false, 'B4: reverting to published 10s immediately unlocks confirm');
-          pending30Recheck();
+          assert.equal(pendingDeepAborted, true, 'B4: reverting deep-tier -> fast-tier aborts in-flight deep-tier recheck signal');
+          assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产').disabled, false, 'B4: reverting to published fast-tier immediately unlocks confirm');
+          pendingDeepRecheck();
           await sb.turns(4);
-          assert(sb.document.body.textContent.includes('4 道工序') && !sb.document.body.textContent.includes('8 道工序'), 'B4: late 30s response never overwrites 10s');
+          assert(sb.document.body.textContent.includes('4 道工序') && !sb.document.body.textContent.includes('8 道工序'), 'B4: late deep-tier response never overwrites fast-tier');
           sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '确认开始排产'));
           await sb.turns(4);
           sameJson(acceptedInputs, [{ inRef: tok('a'), writeToken: tok('a') }]);
@@ -5489,7 +5474,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'CalendarRangeDialog.jsx': () => null,
           };
           const getModG = sbG.load([
-            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkPeriods.js', 'resource-contract.js',
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchFormat.js', 'resource-contract.js',
             'CalendarContract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
             'shared/session/query.js', 'CalendarDayDialog.jsx', 'ResourceCalendar.jsx',
           ]);
@@ -5560,7 +5545,7 @@ def test_block4_preview_session_subject_lifecycle_and_expiry_contracts():
             'WorkbenchTerms.js': { personal_calendar: '个人日历', outcomes: { stale: '已过期' }, op_type_categories: {}, merge_modes: {} },
           };
           const getModO = sbO.load([
-            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkPeriods.js', 'resource-contract.js',
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchFormat.js', 'resource-contract.js',
             'CalendarContract.js', 'OperatorCalendarContract.js', 'shared/session/command-session.js',
             'shared/session/preview-session.js', 'shared/session/query.js', 'shared/session/subject-lifecycle.js',
             'OperatorCalendarPanel.jsx',
@@ -6935,7 +6920,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             'CalendarRangeDialog.jsx': () => null,
           };
           const getMod = sb.load([
-            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkPeriods.js', 'resource-contract.js',
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchFormat.js', 'resource-contract.js',
             'CalendarContract.js', 'shared/session/command-session.js', 'shared/session/preview-session.js',
             'shared/session/query.js', 'CalendarDayDialog.jsx', 'ResourceCalendar.jsx',
           ]);
@@ -7185,7 +7170,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             'WorkbenchTerms.js': { personal_calendar: '个人日历', outcomes: { stale: '已过期' }, op_type_categories: {}, merge_modes: {} },
           };
           const getMod = sb.load([
-            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkPeriods.js', 'resource-contract.js',
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchFormat.js', 'resource-contract.js',
             'CalendarContract.js', 'OperatorCalendarContract.js', 'shared/session/command-session.js',
             'shared/session/preview-session.js', 'shared/session/query.js', 'shared/session/subject-lifecycle.js',
             'OperatorCalendarPanel.jsx',
@@ -7260,7 +7245,7 @@ def test_m1_calendar_day_and_field_report_keep_stale_write_token_across_close_re
             'ResourceControls.jsx': controlsStub(R),
             'WorkbenchGuards.js': { useDirtyGuard: () => 'cd-m1', confirmLeave: async () => true },
             'WorkPeriodFields.jsx': ({ onChange, disabled }) => R.createElement('button', { type: 'button', disabled: Boolean(disabled), onClick: () => onChange(local) }, '改成本地时段'),
-            'WorkPeriods.js': { validate: () => '', describe: value => JSON.stringify(value) },
+            'CalendarContract.js': { periodsText: value => JSON.stringify(value) },
             'ResourceForms.jsx': { Feedback: () => null },
           };
           const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js', 'CalendarDefaultsDialog.jsx']);
@@ -8945,7 +8930,7 @@ def test_fe5_resource_calendar_and_file_previews_follow_published_confirmability
             'WorkbenchTerms.js': { personal_calendar: '个人日历', outcomes: { stale: '已过期', done: verb => verb + '已完成。' }, op_type_categories: {}, merge_modes: {} },
           };
           const getMod = sb.load([
-            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkPeriods.js', 'resource-contract.js',
+            'shared/contract/kit.js', 'WorkbenchGuards.js', 'WorkbenchFormat.js', 'resource-contract.js',
             'CalendarContract.js', 'OperatorCalendarContract.js', 'shared/session/command-session.js',
             'shared/session/preview-session.js', 'shared/session/query.js', 'shared/session/subject-lifecycle.js',
             'ResourceForms.jsx', 'OperatorCalendarPanel.jsx',

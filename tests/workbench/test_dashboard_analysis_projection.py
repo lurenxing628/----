@@ -67,8 +67,8 @@ def test_zero_unit_hours_reports_evaluate_quota_and_reuse_planned_end_interval(
     from core.services.workbench.facts import execution_values
 
     case = dashboard_case
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0 WHERE id=?", (case.op,))
-    case.conn.execute("UPDATE Schedule SET unit_hours=0 WHERE version=1 AND op_id=?", (case.op,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=0 WHERE id=?", (case.op,))
+    case.conn.execute("UPDATE Schedule SET unit_us=0 WHERE version=1 AND op_id=?", (case.op,))
     case.conn.commit()
     case.report(quantity=2, effective_processing_hours=reported_hours, actual_end="2026-09-09T10:00:00")
     reader = WorkbenchDashboardService(case.conn)
@@ -100,22 +100,22 @@ def test_zero_unit_hours_reports_evaluate_quota_and_reuse_planned_end_interval(
 
 
 @pytest.mark.parametrize(
-    ("unit_hours", "target", "reports", "expected_quota", "expected_overrun"),
+    ("unit_us", "target", "reports", "expected_quota", "expected_overrun"),
     [
-        # 0.15 × 3 × 1.2 恰好是 0.54：浮点乘法会得到 0.5399999999999999 并误判超耗。
-        (0.15, 3, [(3, 0.54)], 0.45, False),
-        (0.15, 3, [(3, 0.541)], 0.45, True),
+        # 0.15h × 3 × 1.2 恰好是 0.54h：浮点乘法会得到 0.5399999999999999 并误判超耗。
+        (540_000_000, 3, [(3, 0.54)], 0.45, False),
+        (540_000_000, 3, [(3, 0.541)], 0.45, True),
     ],
 )
 def test_processing_hours_overrun_compares_exact_120_percent_of_quota(
-    dashboard_case, unit_hours, target, reports, expected_quota, expected_overrun
+    dashboard_case, unit_us, target, reports, expected_quota, expected_overrun
 ):
     case = dashboard_case
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=? WHERE id=?", (unit_hours, case.op))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=? WHERE id=?", (unit_us, case.op))
     case.conn.execute("UPDATE Batches SET quantity=? WHERE batch_id='DB1'", (target,))
     case.conn.execute(
-        "UPDATE Schedule SET unit_hours=?, quantity=? WHERE version=1 AND op_id=?",
-        (unit_hours, target, case.op),
+        "UPDATE Schedule SET unit_us=?, quantity=? WHERE version=1 AND op_id=?",
+        (unit_us, target, case.op),
     )
     case.conn.commit()
     for quantity, hours in reports:

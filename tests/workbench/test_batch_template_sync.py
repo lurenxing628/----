@@ -27,15 +27,15 @@ def sync_database(batch_client):
         UPDATE Materials SET status='active' WHERE material_id='MAT1';
         INSERT INTO Materials(material_id,name,unit,status) VALUES ('MAT2','垫圈','件','active');
         INSERT INTO Parts(part_no,part_name,route_raw,route_parsed) VALUES ('SY-P','同步件','""" + ROUTE + """','no');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) VALUES
-            ('G-SY','SY-P',30,40,'merged',2,'S1'),('G-SY50','SY-P',50,50,'separate',NULL,'S1');
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id,
-            setup_hours,unit_hours) VALUES
-            ('SY-P',10,'SY-CUT','车削','internal',NULL,NULL,NULL,1,2),
-            ('SY-P',20,'SY-MILL','铣削','internal',NULL,NULL,NULL,0.5,1),
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) VALUES
+            ('G-SY','SY-P',30,40,'merged',172800000000,'S1'),('G-SY50','SY-P',50,50,'separate',NULL,'S1');
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id,
+            setup_us,unit_us) VALUES
+            ('SY-P',10,'SY-CUT','车削','internal',NULL,NULL,NULL,3600000000,7200000000),
+            ('SY-P',20,'SY-MILL','铣削','internal',NULL,NULL,NULL,1800000000,3600000000),
             ('SY-P',30,'SY-HEAT','热处理','external','S1',NULL,'G-SY',0,0),
             ('SY-P',40,'SY-HEAT','热处理','external','S1',NULL,'G-SY',0,0),
-            ('SY-P',50,'SY-HEAT','热处理','external','S1',1.5,'G-SY50',0,0);
+            ('SY-P',50,'SY-HEAT','热处理','external','S1',129600000000,'G-SY50',0,0);
     """)
     return batch_client
 
@@ -490,3 +490,25 @@ def test_sync_skips_template_and_carry_work_for_decided_kept_and_delete_only_ste
     assert resource_facts_builds == [1]
     assert carry_calls == [10]
     assert_confirmed_as_previewed(client, c, mixed)
+
+
+def test_template_operations_inserted_by_sync_are_bounded_by_the_batch_quantity_work_limit(sync_client):
+    """A 没动过、B 手改过第 10 道的换型工时，两批都是 3 件；之后工艺把第 10 道单件工时改成 100000 小时（换型 1 + 100000 × 3
+    超过 250000 小时）。A 的第 10 道按模板替换，预检列出总工时超限、不签确认票；B 的第 10 道待人选，还没选或选保留批次现状
+    时现有工序不变、不报超限，选用新工艺才按模板新插入、报超限。"""
+    client, conn = sync_client, sync_client.batch_conn
+    a, b = synced_batches(client, "SYA-001", "SYB-001")
+    edit_operation(client, b, 10, "template-sync-demand-edit01", setup_hours=1.25)
+    revise_hours(conn, "template-sync-demand-unit01", {10: {"unit_hours": 100000}})
+    over = {"code": "hours_exceeded", "message": "零件工艺第 10 道（车削）的总工时（换型工时 + 单件工时 × 数量）超过 250000 小时，"
+            "请核对工时或数量。"}
+
+    data = preview(client, a)
+    assert outcomes(data)[10] == "replace"
+    assert (data["problems"], data["can_confirm"], data["write_context"]) == ([over], False, None)
+
+    waiting = refs(client, b)[10]
+    assert problem_codes(preview(client, b)) == ["choice_missing"]
+    assert preview(client, b, choices={waiting: "keep_batch"})["problems"] == []
+    data = preview(client, b, choices={waiting: "use_template"})
+    assert (data["problems"], data["can_confirm"]) == ([over], False)

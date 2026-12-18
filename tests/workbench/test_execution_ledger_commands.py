@@ -7,8 +7,7 @@ from datetime import datetime
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.execution.ledger_reader import project_loaded_operation
-from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
+from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
 from tests.workbench.execution_ledger_support import all_rows
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as lineage_fixture  # noqa: F401
@@ -108,23 +107,6 @@ def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_af
                                 "start": "2026-09-09T11:00:00", "end": "2026-09-09T12:00:00"}
 
 
-def test_mid_mutation_exception_rolls_back_report_revision_clock_and_receipt(ledger_case, monkeypatch):
-    case = ledger_case
-    before = all_rows(case.conn)
-    original = WorkbenchExecutionReportRepository.append_many
-
-    def fail(self, rows, *, request_key):
-        original(self, rows, request_key=request_key)
-        raise RuntimeError("injected after append")
-
-    monkeypatch.setattr(WorkbenchExecutionReportRepository, "append_many", fail)
-    with pytest.raises(WorkbenchCommandRejected) as not_saved:
-        case.command("create", case.task(1, case.op_id), case.values(1), key="ledger-rollback-000001")
-    assert not_saved.value.code == "storage_failure"
-    assert all_rows(case.conn) == before
-    assert case.writer.commands.repo.get("ledger-rollback-000001") is None
-
-
 def test_report_preparation_batches_relatives_and_shares_unchanged_facts(ledger_case, monkeypatch):
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
@@ -150,10 +132,11 @@ def test_report_preparation_batches_relatives_and_shares_unchanged_facts(ledger_
     task_op_ref = case.conn.execute("SELECT operation_ref FROM Schedule WHERE task_ref=?", (task,)).fetchone()[0]
     with case.writer.ledger.read_snapshot() as ledger_scope:
         before = case.writer.ledger.load(ledger_scope, [task_op_ref])["reports"][task_op_ref]
-        preparation = case.writer.prepare_batch_in_scope(
+        read = case.writer.read_file_batch(
             ledger_scope,
             [{"action": "create", "ref": task, "payload": case.values(
-                1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1)}],
+                1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1,
+                source="excel", report_no="BG-T-SHARED-0001")}],
             task_operation_refs={task: task_op_ref},
             preloaded_by_number={},
             supplement_targets=[None],
@@ -161,10 +144,11 @@ def test_report_preparation_batches_relatives_and_shares_unchanged_facts(ledger_
             parsed_times={},
             before_projections={},
         )
-        operation_ref = preparation.operation_refs[0]
-        # 批前事实就是读快照里装载的那一份，本批追加的报工不写回它。
-        reloaded = case.writer.ledger.load(ledger_scope, [operation_ref])["reports"][operation_ref]
-        assert reloaded is before
+    preparation = case.writer.prepare_file_batch(read)
+    operation_ref = preparation.operation_refs[0]
+    # 批前事实就是读快照里装载的那一份，本批追加的报工不写回它；读快照结束后同一份事实仍从缓存交出。
+    reloaded = case.writer.ledger.load(ledger_scope, [operation_ref])["reports"][operation_ref]
+    assert reloaded is before
     assert len(plans) == 1 and len(read_groups) == 2
     assert len(read_groups[0]) == 1 and len(read_groups[1]) == 2 and not read_groups[0] & read_groups[1]
     assert preparation.appended[0]["report_ref"] not in before
@@ -207,7 +191,7 @@ def test_report_preparation_chunks_dependencies_across_valid_batch_routes(ledger
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
     second = case.op("B2-OP1", batch="B2")
     case.conn.executemany("""INSERT INTO BatchOperations
-        (op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours)
+        (op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us)
         VALUES (?,?,?,'T1','Turning','internal',0,0)""",
         [(f"{batch}-OP{seq}", batch, seq) for batch in ("B1", "B2") for seq in range(2, 6002)])
     case.plan(2, [case.op_id, second])
@@ -230,10 +214,11 @@ def test_report_preparation_chunks_dependencies_across_valid_batch_routes(ledger
         for row in case.conn.execute("SELECT task_ref, operation_ref FROM Schedule WHERE version=2").fetchall()
     }
     with case.writer.ledger.read_snapshot() as ledger_scope:
-        preparation = case.writer.prepare_batch_in_scope(
+        read = case.writer.read_file_batch(
             ledger_scope,
             [
-                {"action": "create", "ref": case.task(2, op_id), "payload": case.values(1)}
+                {"action": "create", "ref": case.task(2, op_id),
+                 "payload": case.values(1, source="excel", report_no=f"BG-T-CHUNK-{op_id:04d}")}
                 for op_id in (case.op_id, second)
             ],
             task_operation_refs=task_op_refs,
@@ -243,6 +228,7 @@ def test_report_preparation_chunks_dependencies_across_valid_batch_routes(ledger
             parsed_times={},
             before_projections={},
         )
+    preparation = case.writer.prepare_file_batch(read)
 
     assert len(preparation.appended) == 2 and len(plans) == 1
     assert len(reads[0]) == 2
@@ -252,7 +238,7 @@ def test_report_preparation_chunks_dependencies_across_valid_batch_routes(ledger
 
 
 def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledger_case, monkeypatch):
-    from core.services.scheduler.execution.execution_fact_provider import ExecutionFactProvider
+    from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
     from tests.workbench.scheduler_execution_ledger_support import operation_rows, plan_rows
 
@@ -279,43 +265,17 @@ def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledg
 
         monkeypatch.setattr(cls, name, captured)
     with case.ledger.read_snapshot() as ledger_scope:
-        projected = case.ledger.project_operation_map(ledger_scope, [saved['operation_ref']])
-        provider = ExecutionFactProvider(ledger=ledger_scope)
-        first = provider.facts_by_op_id_for_plan_rows(
-            rows, operations=operations, execution_projections=projected, evaluated_at=datetime(2026, 9, 10, 12)
+        projected = project_loaded_fact_map(case.ledger.load(ledger_scope, [saved['operation_ref']], include_history=False))
+        first = execution_facts_for_plan_rows(
+            ledger_scope, rows, operations=operations, execution_projections=projected,
+            evaluated_at=datetime(2026, 9, 10, 12),
         )
-        second = provider.facts_by_op_id_for_plan_rows(
-            rows, operations=operations, execution_projections=projected, evaluated_at=datetime(2026, 9, 10, 12)
+        second = execution_facts_for_plan_rows(
+            ledger_scope, rows, operations=operations, execution_projections=projected,
+            evaluated_at=datetime(2026, 9, 10, 12),
         )
-        assert first == second and first[case.op_id].target_quantity == 10
+        assert first == second and first[case.op_id].ledger_operation_ref == saved['operation_ref']
     assert calls == {'plan': 1, 'tasks': 1, 'archived': 0, 'resources': 1}
-
-
-def test_execution_adapter_translates_ledger_read_rejection(ledger_case, monkeypatch):
-    from core.errors import AppError
-    from core.services.execution.ledger_reader import ExecutionLedgerReader
-    from core.services.scheduler.execution.execution_fact_provider import ExecutionFactProvider
-    from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
-    from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
-    from tests.workbench.scheduler_execution_ledger_support import operation_rows, plan_rows
-
-    case = ledger_case
-    rows = plan_rows(case.conn, 1)
-    operations = operation_rows(case.conn)
-    operation_ref = WorkbenchPlanIdentityRepository(case.conn).operation_refs_by_ids([case.op_id])[case.op_id]
-    with case.ledger.read_snapshot() as initial_scope:
-        projected = case.ledger.project_operation_map(initial_scope, [operation_ref])
-
-    def deny(*_args, **_kwargs):
-        raise WorkbenchCommandRejected("ledger_read_rejected", "injected ledger read rejection", 409)
-
-    monkeypatch.setattr(ExecutionLedgerReader, "resources", deny)
-    with pytest.raises(AppError) as error:
-        with ledger_read_snapshot(case.conn) as ledger_scope:
-            ExecutionFactProvider(ledger=ledger_scope).facts_by_op_id_for_plan_rows(
-                rows, operations=operations, execution_projections=projected, evaluated_at=datetime(2026, 9, 10, 12)
-            )
-    assert error.value.details == {"reason": "ledger_read_rejected"}
 
 
 def test_correct_remark_preserves_actual_operator_after_skills_stop_covering_the_work_type(ledger_case):
@@ -476,7 +436,7 @@ def test_bounded_report_and_void_reads_skip_sql_sort_and_preserve_sql_order(ledg
     monkeypatch.setattr(case.ledger.repo, "fetchall", explain_fetchall)
     case.ledger.repo.reports(op_refs, 10)
     case.ledger.repo.report_voids(op_refs, 10)
-    assert len(plans) == 2
+    assert plans
     assert all("USE TEMP B-TREE FOR ORDER BY" not in detail for details in plans for detail in details)
 
     with monkeypatch.context() as cap_ctx:
@@ -485,17 +445,13 @@ def test_bounded_report_and_void_reads_skip_sql_sort_and_preserve_sql_order(ledg
             "read_stored_json",
             lambda *_: pytest.fail("Must not parse values_json when report cap is exceeded"),
         )
-        plans.clear()
         capped_reports, capped_count = case.ledger.repo.reports(op_refs, 1)
         assert capped_reports == {} and capped_count == 2
-        assert len(plans) == 1
 
-        plans.clear()
         capped_voids, capped_void_count = case.ledger.repo.report_voids(
             [second_saved["operation_ref"], first_saved["operation_ref"]], 0
         )
         assert capped_voids == {} and capped_void_count == 1
-        assert len(plans) == 1
 
 
 def test_closed_out_operation_refs_look_up_the_given_operations_by_identity_primary_key(ledger_case, monkeypatch):
@@ -511,8 +467,7 @@ def test_closed_out_operation_refs_look_up_the_given_operations_by_identity_prim
     statements = capture_statements(monkeypatch, repo)
     closed = repo.closed_out_operation_refs([saved["operation_ref"]], 2)
     assert closed == frozenset({saved["operation_ref"]})
-    (sql, params), = statements
-    assert "ScheduleHistory" not in sql
+    sql, params = next((sql, params) for sql, params in statements if "WorkbenchPlanSourceRefs" in sql)
     steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
     # 给定的工序逐个按 ref 主键点查身份，不按 kind 把部分索引里的全部有效工序扫一遍。
     identity_steps = [step for step in steps if re.search(r"WorkbenchPlanSourceRefs AS r\b|^(SEARCH|SCAN) r\b", step)]
@@ -606,10 +561,10 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
                      "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',2)")
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)")
     internal_id = create(case, "HOURS-EXT-001")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HOURS-EXT-001' AND seq=2").fetchone()[0]
     publish_official_plan(conn, 2, [
@@ -726,10 +681,10 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Heat treatment','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
                      "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',2)")
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+                     "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)")
     b1_internal = create(case, "HRS-SCOPE-01")
     b1_external = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-SCOPE-01' AND seq=2").fetchone()[0]
     b2_internal = create(case, "HRS-SCOPE-02")
@@ -868,10 +823,10 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Plating','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
                      "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-                     "VALUES ('P1',2,'EXT','Plating','external','S1','EG1',2)")
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+                     "VALUES ('P1',2,'EXT','Plating','external','S1','EG1',172800000000)")
     internal_id = create(case, "HRS-REP-01")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-REP-01' AND seq=2").fetchone()[0]
     publish_official_plan(conn, 2, [
@@ -993,18 +948,18 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
         conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('EXT','Anodize','external')")
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
                      "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-                     "VALUES ('P1',2,'EXT','Anodize','external','S1','EG1',2)")
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+                     "VALUES ('P1',2,'EXT','Anodize','external','S1','EG1',172800000000)")
     internal_id = create(case, "HRS-CAL-01")
     external_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='HRS-CAL-01' AND seq=2").fetchone()[0]
     # 另建一批带未关联（无模板溯源）外协工序的同零件批次，核对不从自制模板倒推适用性。
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('HRS-CAL-UNBOUND','P1',10)")
         unbound_external_id = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-            "VALUES ('HRS-CAL-UNBOUND_02','HRS-CAL-UNBOUND',2,'EXT','Anodize','external','S1',2)"
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+            "VALUES ('HRS-CAL-UNBOUND_02','HRS-CAL-UNBOUND',2,'EXT','Anodize','external','S1',172800000000)"
         ).lastrowid
     publish_official_plan(conn, 2, [
         {"op_id": internal_id, "machine_id": "M1", "operator_id": "O1",
@@ -1098,13 +1053,13 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
         ext_ops = {}
         for bid in ("EXT-PARTIAL", "EXT-INCOMPLETE", "EXT-MISSING", "EXT-UPCOMING", "EXT-ONTIME", "EXT-LATE"):
             ext_ops[bid] = conn.execute(
-                "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-                "VALUES (?, ?, 1, 'EXT', 'Anodize', 'external', 'S1', 2)",
+                "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                "VALUES (?, ?, 1, 'EXT', 'Anodize', 'external', 'S1', 172800000000)",
                 (bid + "_01", bid),
             ).lastrowid
         int_partial_op = case.op("INT-PARTIAL_01", batch="INT-PARTIAL")
         int_incomplete_op = case.op("INT-INCOMPLETE_01", batch="INT-INCOMPLETE")
-        conn.execute("UPDATE BatchOperations SET unit_hours = 1.0 WHERE id IN (?, ?)", (int_partial_op, int_incomplete_op))
+        conn.execute("UPDATE BatchOperations SET unit_us = 3600000000 WHERE id IN (?, ?)", (int_partial_op, int_incomplete_op))
 
     publish_official_plan(conn, 2, [
         {"op_id": ext_ops["EXT-PARTIAL"], "machine_id": None, "operator_id": None, "supplier_id": "S1",

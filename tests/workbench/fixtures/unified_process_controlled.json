@@ -1,35 +1,469 @@
 {
   "provenance": {
-    "source_kind": "controlled_real_metrics_pure_shared_producer_and_projection",
+    "source_kind": "controlled_synthetic_v2_saved_process",
     "actual_http": false,
     "database_access": false,
     "solver_calls": 0,
     "decoder_calls": 0,
-    "metrics_computations": 2,
-    "archive_observations": 3,
-    "observation_elapsed_ms": [
-      10,
-      15,
-      20
+    "process_version": "unified-optimization-process-v2",
+    "projection": "core.services.workbench.run.decision_process.process_details",
+    "regenerate": "APS_PROCESS_GOLDEN_WRITE=1 .venv/bin/python -m pytest -q tests/workbench/test_unified_process_projection.py",
+    "evidence_boundary": "saved 是按契约第 6 节手工构造的已知评分改善运行（前期部分排齐、第 146 次首次排齐、切换方向第 205 次改善）；unavailable 下是两类无赢家运行：缺料整次运行评分分量都不可用、两张策略卡排齐的工序集合不同而不可比，均无最终点。improvement、improvement_changeover 与各 view 是对应 saved 经真实投影的公开读模型。没有真实排产、HTTP 信封或数据库快照。"
+  },
+  "saved": {
+    "run_ref": "000000000000000000000000000000000000000000000384",
+    "scope": {
+      "batch_count": 3,
+      "comparison_mode": "candidates",
+      "delta_basis": "candidate_minus_reference",
+      "metric_scope": "full_admission",
+      "operation_count": 3,
+      "range_end": "2026-10-15T00:00:00",
+      "range_start": "2026-10-13T00:00:00",
+      "reference": {
+        "kind": "candidate",
+        "candidate_ref": "000000000000000000000000000000000000000000000385"
+      },
+      "reference_state": "available",
+      "resource_refs": {
+        "machine": [
+          "0000000000000000000000000000000000000000000003e9"
+        ],
+        "operator": [
+          "00000000000000000000000000000000000000000000044d",
+          "00000000000000000000000000000000000000000000044e",
+          "00000000000000000000000000000000000000000000044f"
+        ]
+      },
+      "resource_view": "selected_batches",
+      "run_options": {
+        "primary_objective": "min_overdue",
+        "target_objectives": [
+          "min_overdue",
+          "min_tardiness",
+          "min_changeover"
+        ],
+        "search_depth_tier": "standard",
+        "algo_mode": "improve",
+        "graph_analysis_mode": "off"
+      },
+      "run_ref": "000000000000000000000000000000000000000000000384",
+      "selected_candidate_ref": "000000000000000000000000000000000000000000000385",
+      "time_basis": "factory_local"
+    },
+    "baseline": {
+      "baseline_ref": null,
+      "candidate_ref": "000000000000000000000000000000000000000000000385",
+      "kind": "candidate",
+      "label": "交期优先 · 拖期更轻",
+      "source_candidate_ref": null,
+      "state": "available",
+      "version": null
+    },
+    "selected_candidate_ref": "000000000000000000000000000000000000000000000385",
+    "candidates": [
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000385",
+        "label": "交期优先 · 拖期更轻",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_overdue",
+          "min_tardiness"
+        ],
+        "origin": {
+          "search_objective": "min_overdue",
+          "phase": "repair",
+          "strategy": "priority_first",
+          "dispatch_mode": "sgs",
+          "dispatch_rule": "atc:k=0.5"
+        },
+        "first_found_seq": 146
+      },
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000386",
+        "label": "切换更少",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_changeover"
+        ],
+        "origin": {
+          "search_objective": "min_changeover",
+          "phase": "vns",
+          "strategy": "due_date_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
+        },
+        "first_found_seq": 205
+      }
     ],
-    "runtime_ms": 100,
-    "strict_improvement_elapsed_ms": 15,
-    "final_elapsed_ms": 100,
-    "source_event_id": 2,
-    "first_found_elapsed_ms": 15,
-    "test_run_ref": "000000000000000000000000000000000000000000000384",
-    "test_candidate_ref": "000000000000000000000000000000000000000000000385",
-    "target_objectives": [
-      "min_overdue",
-      "min_tardiness",
-      "min_changeover"
-    ],
-    "wrapper_shape_donor": "/Users/lurenxing/GitHub/----/evidence/unified-scheduling-optimization/2026-10-14/u4/process-api/actual-new-process-http/process-min_overdue.json",
-    "producer": "build_shared_process",
-    "permanent_scope_conversion": "result_preparation._scope_references",
-    "projection": "project_unified_process",
-    "frontend_required_path": "strict RunDecisionAPI.processDetails, then RunDecisionProcessChart",
-    "evidence_boundary": "Controlled fixture with real ScheduleResult/compute_metrics and real collector; public outer wrapper adapted from an actual HTTP donor. No HTTP envelope or DB snapshot is claimed."
+    "process": {
+      "version": "unified-optimization-process-v2",
+      "primary_objective": "min_overdue",
+      "target_objectives": [
+        "min_overdue",
+        "min_tardiness",
+        "min_changeover"
+      ],
+      "search_depth_tier": "standard",
+      "elapsed_ms": 812,
+      "stop_reason": "stagnated",
+      "budget_decodes": 420,
+      "consumed_decodes": 318,
+      "reused_decodes": 29,
+      "first_complete_seq": 146,
+      "targets": {
+        "min_overdue": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 120,
+          "first_improvement_seq": 7,
+          "last_improvement_seq": 7,
+          "winner_reason_code": null,
+          "event_total_count": 4,
+          "field_order": [
+            "failed_ops",
+            "overdue_count",
+            "weighted_tardiness_hours",
+            "total_tardiness_hours",
+            "makespan_hours",
+            "changeover_count"
+          ],
+          "stages": [
+            {
+              "phase": "construct",
+              "first_seq": 1,
+              "last_seq": 3,
+              "decodes": 3,
+              "improvements": 0
+            },
+            {
+              "phase": "profiles",
+              "first_seq": 4,
+              "last_seq": 40,
+              "decodes": 37,
+              "improvements": 1
+            },
+            {
+              "phase": "repair",
+              "first_seq": 41,
+              "last_seq": 200,
+              "decodes": 80,
+              "improvements": 0
+            }
+          ],
+          "points": [
+            {
+              "seq": 1,
+              "phase": "construct",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "first_valid"
+              ],
+              "score": [
+                1,
+                1,
+                6.0,
+                4.0,
+                30.0,
+                3
+              ]
+            },
+            {
+              "seq": 7,
+              "phase": "profiles",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "strict_improvement"
+              ],
+              "score": [
+                1,
+                0,
+                0.0,
+                0.0,
+                28.5,
+                2
+              ]
+            },
+            {
+              "seq": 146,
+              "phase": "repair",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [
+                "first_complete"
+              ],
+              "score": [
+                0,
+                1,
+                12.5,
+                10.0,
+                188.0,
+                7
+              ]
+            },
+            {
+              "seq": 318,
+              "phase": "repair",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [
+                "final"
+              ],
+              "score": [
+                0,
+                1,
+                12.5,
+                10.0,
+                188.0,
+                7
+              ]
+            }
+          ]
+        },
+        "min_tardiness": {
+          "objective_status": "paused_no_gain",
+          "allotted_decodes": 140,
+          "consumed_decodes": 60,
+          "first_improvement_seq": 7,
+          "last_improvement_seq": 7,
+          "winner_reason_code": null,
+          "event_total_count": 4,
+          "field_order": [
+            "failed_ops",
+            "total_tardiness_hours",
+            "overdue_count",
+            "weighted_tardiness_hours",
+            "makespan_hours",
+            "changeover_count"
+          ],
+          "stages": [
+            {
+              "phase": "iterated_greedy",
+              "first_seq": 41,
+              "last_seq": 240,
+              "decodes": 60,
+              "improvements": 0
+            }
+          ],
+          "points": [
+            {
+              "seq": 1,
+              "phase": "construct",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "first_valid"
+              ],
+              "score": [
+                1,
+                4.0,
+                1,
+                6.0,
+                30.0,
+                3
+              ]
+            },
+            {
+              "seq": 7,
+              "phase": "profiles",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "strict_improvement"
+              ],
+              "score": [
+                1,
+                0.0,
+                0,
+                0.0,
+                28.5,
+                2
+              ]
+            },
+            {
+              "seq": 146,
+              "phase": "repair",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [
+                "first_complete"
+              ],
+              "score": [
+                0,
+                10.0,
+                1,
+                12.5,
+                188.0,
+                7
+              ]
+            },
+            {
+              "seq": 318,
+              "phase": "repair",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [
+                "final"
+              ],
+              "score": [
+                0,
+                10.0,
+                1,
+                12.5,
+                188.0,
+                7
+              ]
+            }
+          ]
+        },
+        "min_changeover": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 138,
+          "first_improvement_seq": 7,
+          "last_improvement_seq": 205,
+          "winner_reason_code": null,
+          "event_total_count": 5,
+          "field_order": [
+            "failed_ops",
+            "changeover_count",
+            "overdue_count",
+            "total_tardiness_hours",
+            "weighted_tardiness_hours",
+            "makespan_hours"
+          ],
+          "stages": [
+            {
+              "phase": "vns",
+              "first_seq": 201,
+              "last_seq": 318,
+              "decodes": 138,
+              "improvements": 1
+            }
+          ],
+          "points": [
+            {
+              "seq": 1,
+              "phase": "construct",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "first_valid"
+              ],
+              "score": [
+                1,
+                3,
+                1,
+                4.0,
+                6.0,
+                30.0
+              ]
+            },
+            {
+              "seq": 7,
+              "phase": "profiles",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "strict_improvement"
+              ],
+              "score": [
+                1,
+                2,
+                0,
+                0.0,
+                0.0,
+                28.5
+              ]
+            },
+            {
+              "seq": 146,
+              "phase": "repair",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [
+                "first_complete"
+              ],
+              "score": [
+                0,
+                7,
+                1,
+                10.0,
+                12.5,
+                188.0
+              ]
+            },
+            {
+              "seq": 205,
+              "phase": "vns",
+              "search_objective": "min_changeover",
+              "scope_ref": "2",
+              "flags": [
+                "strict_improvement"
+              ],
+              "score": [
+                0,
+                5,
+                3,
+                41.0,
+                45.0,
+                196.0
+              ]
+            },
+            {
+              "seq": 318,
+              "phase": "vns",
+              "search_objective": "min_changeover",
+              "scope_ref": "2",
+              "flags": [
+                "final"
+              ],
+              "score": [
+                0,
+                5,
+                3,
+                41.0,
+                45.0,
+                196.0
+              ]
+            }
+          ]
+        }
+      },
+      "scopes": {
+        "1": {
+          "objective_scope": "completed_batches_only",
+          "components_known": true,
+          "is_complete": false,
+          "scheduled_operation_refs": [
+            "000000000000000000000000000000000000000000000391",
+            "000000000000000000000000000000000000000000000392"
+          ],
+          "complete_batch_refs": [
+            "000000000000000000000000000000000000000000000321"
+          ]
+        },
+        "2": {
+          "objective_scope": "all_batches",
+          "components_known": true,
+          "is_complete": true,
+          "scheduled_operation_refs": [
+            "000000000000000000000000000000000000000000000391",
+            "000000000000000000000000000000000000000000000392",
+            "000000000000000000000000000000000000000000000393"
+          ],
+          "complete_batch_refs": [
+            "000000000000000000000000000000000000000000000321",
+            "000000000000000000000000000000000000000000000322",
+            "000000000000000000000000000000000000000000000323"
+          ]
+        }
+      }
+    }
   },
   "improvement": {
     "run_ref": "000000000000000000000000000000000000000000000384",
@@ -65,7 +499,7 @@
           "min_tardiness",
           "min_changeover"
         ],
-        "time_budget_seconds": 1,
+        "search_depth_tier": "standard",
         "algo_mode": "improve",
         "graph_analysis_mode": "off"
       },
@@ -77,130 +511,13 @@
       "baseline_ref": null,
       "candidate_ref": "000000000000000000000000000000000000000000000385",
       "kind": "candidate",
-      "label": "受控真实指标 · 三方向代表",
+      "label": "交期优先 · 拖期更轻",
       "source_candidate_ref": null,
       "state": "available",
       "version": null
     },
-    "process_version": "unified-optimization-process-v1",
-    "summary": {
-      "elapsed_ms": 100,
-      "first_complete_elapsed_ms": 10,
-      "first_improvement_elapsed_ms": 15,
-      "last_improvement_elapsed_ms": 15
-    },
-    "counts": {
-      "actual_decoder_calls": 0,
-      "new_decisions": 0,
-      "decision_reuses": 0,
-      "skipped_requests": 0,
-      "failed_decoder_calls": 0,
-      "request_count": 0,
-      "execution_counts": {}
-    },
-    "budget": {
-      "policy": "shared_search_budget_v1",
-      "clock": "shared_monotonic",
-      "configured_seconds": 1.0,
-      "elapsed_seconds": 0.1,
-      "remaining_seconds": 0.9,
-      "deadline_overrun_seconds": 0.0,
-      "actual_decoder_count": 0,
-      "actual_decode_seconds": 0.0,
-      "decode_counts_by_kind": {
-        "batch_order_full": 0,
-        "sgs_full": 0,
-        "sgs_resume": 0
-      },
-      "cost_samples": {
-        "batch_order_full": [],
-        "sgs_full": [],
-        "sgs_resume": []
-      },
-      "cost_estimates": {
-        "batch_order_full": 0.0,
-        "sgs_full": 0.0,
-        "sgs_resume": 0.0
-      },
-      "admission_skips": {},
-      "action_count": 0,
-      "new_decisions": 0,
-      "reused_decisions": 0,
-      "phase_elapsed_seconds": {},
-      "first_complete_elapsed_seconds": null,
-      "last_improvement_elapsed_seconds": 0,
-      "stalled_new_decisions": 0,
-      "stall_decision_limit": 6,
-      "stall_seconds": 2.0,
-      "auxiliary_probe_limit": 2,
-      "stop_reason": null,
-      "objective_status": {
-        "min_overdue": "not_searched_budget",
-        "min_tardiness": "not_searched_budget",
-        "min_changeover": "not_searched_budget"
-      },
-      "objectives": {
-        "min_overdue": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.6,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        },
-        "min_tardiness": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.2,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        },
-        "min_changeover": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.2,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        }
-      }
-    },
-    "stop_reason": "completed",
-    "bridges": [],
+    "process_version": "unified-optimization-process-v2",
+    "stop_reason": "stagnated",
     "objectives": [
       {
         "name": "min_overdue",
@@ -356,6 +673,106 @@
         ]
       }
     ],
+    "scopes": {
+      "1": {
+        "objective_scope": "completed_batches_only",
+        "components_known": true,
+        "is_complete": false,
+        "scheduled_operation_count": 2,
+        "complete_batch_count": 1
+      },
+      "2": {
+        "objective_scope": "all_batches",
+        "components_known": true,
+        "is_complete": true,
+        "scheduled_operation_count": 3,
+        "complete_batch_count": 3
+      }
+    },
+    "candidate": {
+      "candidate_ref": "000000000000000000000000000000000000000000000385",
+      "label": "交期优先 · 拖期更轻",
+      "strategy_role": null,
+      "status": "completed",
+      "representative_objectives": [
+        "min_overdue",
+        "min_tardiness"
+      ],
+      "origin": {
+        "search_objective": "min_overdue",
+        "phase": "repair",
+        "strategy": "priority_first",
+        "dispatch_mode": "sgs",
+        "dispatch_rule": "atc:k=0.5"
+      },
+      "first_found_seq": 146
+    },
+    "candidates": [
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000385",
+        "label": "交期优先 · 拖期更轻",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_overdue",
+          "min_tardiness"
+        ],
+        "origin": {
+          "search_objective": "min_overdue",
+          "phase": "repair",
+          "strategy": "priority_first",
+          "dispatch_mode": "sgs",
+          "dispatch_rule": "atc:k=0.5"
+        },
+        "first_found_seq": 146
+      },
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000386",
+        "label": "切换更少",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_changeover"
+        ],
+        "origin": {
+          "search_objective": "min_changeover",
+          "phase": "vns",
+          "strategy": "due_date_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
+        },
+        "first_found_seq": 205
+      }
+    ],
+    "summary": {
+      "elapsed_ms": 812,
+      "first_complete_seq": 146,
+      "first_improvement_seq": 7,
+      "last_improvement_seq": 7
+    },
+    "budget": {
+      "search_depth_tier": "standard",
+      "budget_decodes": 420,
+      "consumed_decodes": 318,
+      "reused_decodes": 29,
+      "objectives": {
+        "min_overdue": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 120
+        },
+        "min_tardiness": {
+          "objective_status": "paused_no_gain",
+          "allotted_decodes": 140,
+          "consumed_decodes": 60
+        },
+        "min_changeover": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 138
+        }
+      }
+    },
     "selected_objective": {
       "name": "min_overdue",
       "label": "最少超期",
@@ -407,415 +824,198 @@
         }
       ]
     },
+    "stages": [
+      {
+        "phase": "construct",
+        "first_seq": 1,
+        "last_seq": 3,
+        "decodes": 3,
+        "improvements": 0
+      },
+      {
+        "phase": "profiles",
+        "first_seq": 4,
+        "last_seq": 40,
+        "decodes": 37,
+        "improvements": 1
+      },
+      {
+        "phase": "repair",
+        "first_seq": 41,
+        "last_seq": 200,
+        "decodes": 80,
+        "improvements": 0
+      }
+    ],
     "progress": {
       "points": [
         {
-          "elapsed_ms": 10,
-          "entry_id": 1,
-          "source_event_id": 1,
+          "seq": 1,
+          "phase": "construct",
           "search_objective": "min_overdue",
-          "origin": "controlled_real_arrangement",
-          "score": [
-            0,
-            3.0,
-            22.0,
-            12.0,
-            5.0,
-            2.0
-          ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "scope_ref": "1",
-          "segment": 0,
           "flags": [
-            "first_valid",
-            "first_expected_complete"
+            "first_valid"
           ],
-          "phase": "initial_construct",
-          "verified": true,
-          "primary_value": 3.0
+          "score": [
+            1,
+            1,
+            6.0,
+            4.0,
+            30.0,
+            3
+          ],
+          "primary_value": 1
         },
         {
-          "elapsed_ms": 15,
-          "entry_id": 2,
-          "source_event_id": 2,
+          "seq": 7,
+          "phase": "profiles",
           "search_objective": "min_overdue",
-          "origin": "controlled_real_arrangement",
-          "score": [
-            0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "scope_ref": "1",
-          "segment": 0,
           "flags": [
             "strict_improvement"
           ],
-          "phase": "improve",
-          "verified": true,
-          "primary_value": 0.0
-        },
-        {
-          "elapsed_ms": 100,
-          "entry_id": 2,
-          "source_event_id": 2,
-          "search_objective": "min_overdue",
-          "origin": "controlled_real_arrangement",
           "score": [
+            1,
             0,
             0.0,
             0.0,
-            0.0,
-            3.0,
-            1.0
+            28.5,
+            2
           ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
+          "primary_value": 0
+        },
+        {
+          "seq": 146,
+          "phase": "repair",
+          "search_objective": "min_overdue",
+          "scope_ref": "2",
+          "flags": [
+            "first_complete"
           ],
-          "scope_ref": "1",
-          "segment": 0,
+          "score": [
+            0,
+            1,
+            12.5,
+            10.0,
+            188.0,
+            7
+          ],
+          "primary_value": 1
+        },
+        {
+          "seq": 318,
+          "phase": "repair",
+          "search_objective": "min_overdue",
+          "scope_ref": "2",
           "flags": [
             "final"
           ],
-          "phase": "improve",
-          "verified": true,
-          "primary_value": 0.0
-        }
-      ],
-      "sampling": {
-        "policy": "elapsed_equal_width_bucket_end_best_v1",
-        "point_budget": 200,
-        "event_total_count": 3,
-        "retained_point_count": 3,
-        "bucket_count": 198,
-        "bucket_width_ms": 0.5050505050505051,
-        "mandatory": [
-          "first_valid",
-          "first_expected_complete",
-          "final"
-        ]
-      }
-    },
-    "scopes": {
-      "1": {
-        "scheduled_operation_count": 3,
-        "complete_batch_count": 3,
-        "objective_scope": "all_batches",
-        "components_known": true,
-        "is_complete": true
-      }
-    },
-    "stages": [],
-    "candidate": {
-      "candidate_ref": "000000000000000000000000000000000000000000000385",
-      "label": "受控真实指标 · 三方向代表",
-      "status": "completed",
-      "representative_objectives": [
-        "min_overdue",
-        "min_tardiness",
-        "min_changeover"
-      ],
-      "origin": {
-        "search_objective": "min_overdue",
-        "phase": "improve",
-        "origin": "controlled_real_arrangement",
-        "dispatch_mode": "sgs",
-        "dispatch_rule": "cr",
-        "strategy": "None",
-        "repair_decision": null
-      },
-      "first_found_elapsed_ms": 15,
-      "search_evidence_ref": {
-        "run_ref": "000000000000000000000000000000000000000000000384",
-        "source_event_id": 2
-      }
-    },
-    "candidates": [
-      {
-        "candidate_ref": "000000000000000000000000000000000000000000000385",
-        "label": "受控真实指标 · 三方向代表",
-        "status": "completed",
-        "representative_objectives": [
-          "min_overdue",
-          "min_tardiness",
-          "min_changeover"
-        ],
-        "origin": {
-          "search_objective": "min_overdue",
-          "phase": "improve",
-          "origin": "controlled_real_arrangement",
-          "dispatch_mode": "sgs",
-          "dispatch_rule": "cr",
-          "strategy": "None",
-          "repair_decision": null
-        },
-        "first_found_elapsed_ms": 15,
-        "search_evidence_ref": {
-          "run_ref": "000000000000000000000000000000000000000000000384",
-          "source_event_id": 2
-        }
-      }
-    ],
-    "source_event": {
-      "search_objective": "min_overdue",
-      "phase": "improve",
-      "verified": true,
-      "entry_id": 2,
-      "improved_objectives": [
-        "min_overdue",
-        "min_tardiness",
-        "min_changeover"
-      ],
-      "parent_entry_id": 1,
-      "origin": "controlled_real_arrangement",
-      "dispatch_mode": "sgs",
-      "dispatch_rule": "cr",
-      "strategy": "None",
-      "repair_decision": null,
-      "event_type": "archive_observation",
-      "elapsed_ms": 15,
-      "reason": null,
-      "content_reused": false,
-      "restored": false,
-      "initialized_objectives": [],
-      "event_id": 2,
-      "evaluations": {
-        "min_overdue": {
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "score": [
             0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ]
-        },
-        "min_tardiness": {
-          "field_order": [
-            "failed_ops",
-            "total_tardiness_hours",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
+            1,
+            12.5,
+            10.0,
+            188.0,
+            7
           ],
-          "score": [
-            0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ]
-        },
-        "min_changeover": {
-          "field_order": [
-            "failed_ops",
-            "changeover_count",
-            "overdue_count",
-            "total_tardiness_hours",
-            "weighted_tardiness_hours",
-            "makespan_hours"
-          ],
-          "score": [
-            0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            3.0
-          ]
+          "primary_value": 1
         }
-      },
-      "scope_ref": "1"
+      ],
+      "event_total_count": 4,
+      "winner_reason_code": null,
+      "winner_reason_text": null
     },
     "items": [
       {
-        "elapsed_ms": 10,
-        "entry_id": 1,
-        "source_event_id": 1,
+        "seq": 1,
+        "phase": "construct",
         "search_objective": "min_overdue",
-        "origin": "controlled_real_arrangement",
-        "score": [
-          0,
-          3.0,
-          22.0,
-          12.0,
-          5.0,
-          2.0
-        ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
-        ],
         "scope_ref": "1",
-        "segment": 0,
         "flags": [
-          "first_valid",
-          "first_expected_complete"
+          "first_valid"
         ],
-        "phase": "initial_construct",
-        "verified": true,
-        "primary_value": 3.0
+        "score": [
+          1,
+          1,
+          6.0,
+          4.0,
+          30.0,
+          3
+        ],
+        "primary_value": 1
       },
       {
-        "elapsed_ms": 15,
-        "entry_id": 2,
-        "source_event_id": 2,
+        "seq": 7,
+        "phase": "profiles",
         "search_objective": "min_overdue",
-        "origin": "controlled_real_arrangement",
-        "score": [
-          0,
-          0.0,
-          0.0,
-          0.0,
-          3.0,
-          1.0
-        ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
-        ],
         "scope_ref": "1",
-        "segment": 0,
         "flags": [
           "strict_improvement"
         ],
-        "phase": "improve",
-        "verified": true,
-        "primary_value": 0.0
-      },
-      {
-        "elapsed_ms": 100,
-        "entry_id": 2,
-        "source_event_id": 2,
-        "search_objective": "min_overdue",
-        "origin": "controlled_real_arrangement",
         "score": [
+          1,
           0,
           0.0,
           0.0,
-          0.0,
-          3.0,
-          1.0
+          28.5,
+          2
         ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
+        "primary_value": 0
+      },
+      {
+        "seq": 146,
+        "phase": "repair",
+        "search_objective": "min_overdue",
+        "scope_ref": "2",
+        "flags": [
+          "first_complete"
         ],
-        "scope_ref": "1",
-        "segment": 0,
+        "score": [
+          0,
+          1,
+          12.5,
+          10.0,
+          188.0,
+          7
+        ],
+        "primary_value": 1
+      },
+      {
+        "seq": 318,
+        "phase": "repair",
+        "search_objective": "min_overdue",
+        "scope_ref": "2",
         "flags": [
           "final"
         ],
-        "phase": "improve",
-        "verified": true,
-        "primary_value": 0.0
+        "score": [
+          0,
+          1,
+          12.5,
+          10.0,
+          188.0,
+          7
+        ],
+        "primary_value": 1
       }
     ],
     "page": {
       "number": 1,
       "size": 20,
-      "total": 3,
+      "total": 4,
       "pages": 1,
       "has_more": false
     },
     "filters": {
       "section": "process",
       "process_candidate_ref": "000000000000000000000000000000000000000000000385",
-      "record_kind": "progress",
-      "sort": "elapsed_ms",
-      "order": "asc",
-      "objective": "min_overdue"
+      "objective": "min_overdue",
+      "sort": "seq",
+      "order": "asc"
     }
   },
-  "sampled_provenance": {
-    "source_kind": "controlled_real_metrics_pure_shared_producer_and_projection_sampled",
-    "actual_http": false,
-    "database_access": false,
-    "solver_calls": 0,
-    "decoder_calls": 0,
-    "metrics_computations": 2,
-    "archive_observations": 2,
-    "observation_elapsed_ms": [
-      10,
-      999
-    ],
-    "runtime_ms": 1000,
-    "first_improvement_elapsed_ms": 999,
-    "last_improvement_elapsed_ms": 999,
-    "source_event_id": 2,
-    "source_event_elapsed_ms": 999,
-    "first_found_elapsed_ms": 999,
-    "sampling": {
-      "policy": "elapsed_equal_width_bucket_end_best_v1",
-      "point_budget": 200,
-      "event_total_count": 3,
-      "retained_point_count": 3,
-      "bucket_count": 198,
-      "bucket_width_ms": 5.05050505050505,
-      "mandatory": [
-        "first_valid",
-        "first_expected_complete",
-        "final"
-      ]
-    },
-    "retained_point_elapsed_ms": [
-      10,
-      999,
-      1000
-    ],
-    "expected_frontend_path": "strict RunDecisionAPI.processDetails then RunDecisionProcessChart; within POINT_BUDGET all 3 points (10ms, 999ms strict_improvement, 1000ms final) are retained",
-    "wrapper_shape_donor": "/Users/lurenxing/GitHub/----/evidence/unified-scheduling-optimization/2026-10-14/u4/process-api/controlled-improvement/process-min_overdue.json",
-    "test_case_source": "tests/workbench/test_unified_process_projection.py existing real collector 10ms/999ms/runtime1000ms boundary",
-    "producer": "build_shared_process",
-    "permanent_scope_conversion": "result_preparation._scope_references",
-    "projection": "project_unified_process",
-    "evidence_boundary": "Controlled real ScheduleResult/compute_metrics and real collector with controlled timestamps. No HTTP envelope, live DB snapshot or decode run is claimed."
-  },
-  "sampled_improvement": {
+  "improvement_changeover": {
     "run_ref": "000000000000000000000000000000000000000000000384",
     "capture_ref": "000000000000000000000000000000000000000000000384",
     "scope": {
@@ -849,7 +1049,7 @@
           "min_tardiness",
           "min_changeover"
         ],
-        "time_budget_seconds": 1,
+        "search_depth_tier": "standard",
         "algo_mode": "improve",
         "graph_analysis_mode": "off"
       },
@@ -861,130 +1061,13 @@
       "baseline_ref": null,
       "candidate_ref": "000000000000000000000000000000000000000000000385",
       "kind": "candidate",
-      "label": "受控真实指标 · 抽样省略末改善",
+      "label": "交期优先 · 拖期更轻",
       "source_candidate_ref": null,
       "state": "available",
       "version": null
     },
-    "process_version": "unified-optimization-process-v1",
-    "summary": {
-      "elapsed_ms": 1000,
-      "first_complete_elapsed_ms": 10,
-      "first_improvement_elapsed_ms": 999,
-      "last_improvement_elapsed_ms": 999
-    },
-    "counts": {
-      "actual_decoder_calls": 0,
-      "new_decisions": 0,
-      "decision_reuses": 0,
-      "skipped_requests": 0,
-      "failed_decoder_calls": 0,
-      "request_count": 0,
-      "execution_counts": {}
-    },
-    "budget": {
-      "policy": "shared_search_budget_v1",
-      "clock": "shared_monotonic",
-      "configured_seconds": 1.0,
-      "elapsed_seconds": 1,
-      "remaining_seconds": 0,
-      "deadline_overrun_seconds": 0,
-      "actual_decoder_count": 0,
-      "actual_decode_seconds": 0.0,
-      "decode_counts_by_kind": {
-        "batch_order_full": 0,
-        "sgs_full": 0,
-        "sgs_resume": 0
-      },
-      "cost_samples": {
-        "batch_order_full": [],
-        "sgs_full": [],
-        "sgs_resume": []
-      },
-      "cost_estimates": {
-        "batch_order_full": 0.0,
-        "sgs_full": 0.0,
-        "sgs_resume": 0.0
-      },
-      "admission_skips": {},
-      "action_count": 0,
-      "new_decisions": 0,
-      "reused_decisions": 0,
-      "phase_elapsed_seconds": {},
-      "first_complete_elapsed_seconds": null,
-      "last_improvement_elapsed_seconds": 0,
-      "stalled_new_decisions": 0,
-      "stall_decision_limit": 6,
-      "stall_seconds": 2.0,
-      "auxiliary_probe_limit": 2,
-      "stop_reason": "time_budget",
-      "objective_status": {
-        "min_overdue": "not_searched_budget",
-        "min_tardiness": "not_searched_budget",
-        "min_changeover": "not_searched_budget"
-      },
-      "objectives": {
-        "min_overdue": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.6,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        },
-        "min_tardiness": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.2,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        },
-        "min_changeover": {
-          "objective_status": "not_searched_budget",
-          "weight": 0.2,
-          "elapsed_seconds": 0.0,
-          "charged_seconds": 0.0,
-          "preparation_seconds": 0.0,
-          "action_count": 0,
-          "new_decisions": 0,
-          "reused_decisions": 0,
-          "probe_decisions": 0,
-          "minimum_opportunity": false,
-          "improvement_action_count": 0,
-          "has_gain": false,
-          "feedback_rate": 0.0,
-          "feedback_bonus": 0.0,
-          "unavailable_reason": null,
-          "budget_reason": null,
-          "phase_elapsed_seconds": {}
-        }
-      }
-    },
-    "stop_reason": "time_budget",
-    "bridges": [],
+    "process_version": "unified-optimization-process-v2",
+    "stop_reason": "stagnated",
     "objectives": [
       {
         "name": "min_overdue",
@@ -1140,12 +1223,111 @@
         ]
       }
     ],
+    "scopes": {
+      "1": {
+        "objective_scope": "completed_batches_only",
+        "components_known": true,
+        "is_complete": false,
+        "scheduled_operation_count": 2,
+        "complete_batch_count": 1
+      },
+      "2": {
+        "objective_scope": "all_batches",
+        "components_known": true,
+        "is_complete": true,
+        "scheduled_operation_count": 3,
+        "complete_batch_count": 3
+      }
+    },
+    "candidate": {
+      "candidate_ref": "000000000000000000000000000000000000000000000386",
+      "label": "切换更少",
+      "strategy_role": null,
+      "status": "completed",
+      "representative_objectives": [
+        "min_changeover"
+      ],
+      "origin": {
+        "search_objective": "min_changeover",
+        "phase": "vns",
+        "strategy": "due_date_first",
+        "dispatch_mode": "batch_order",
+        "dispatch_rule": null
+      },
+      "first_found_seq": 205
+    },
+    "candidates": [
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000385",
+        "label": "交期优先 · 拖期更轻",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_overdue",
+          "min_tardiness"
+        ],
+        "origin": {
+          "search_objective": "min_overdue",
+          "phase": "repair",
+          "strategy": "priority_first",
+          "dispatch_mode": "sgs",
+          "dispatch_rule": "atc:k=0.5"
+        },
+        "first_found_seq": 146
+      },
+      {
+        "candidate_ref": "000000000000000000000000000000000000000000000386",
+        "label": "切换更少",
+        "strategy_role": null,
+        "status": "completed",
+        "representative_objectives": [
+          "min_changeover"
+        ],
+        "origin": {
+          "search_objective": "min_changeover",
+          "phase": "vns",
+          "strategy": "due_date_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
+        },
+        "first_found_seq": 205
+      }
+    ],
+    "summary": {
+      "elapsed_ms": 812,
+      "first_complete_seq": 146,
+      "first_improvement_seq": 7,
+      "last_improvement_seq": 205
+    },
+    "budget": {
+      "search_depth_tier": "standard",
+      "budget_decodes": 420,
+      "consumed_decodes": 318,
+      "reused_decodes": 29,
+      "objectives": {
+        "min_overdue": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 120
+        },
+        "min_tardiness": {
+          "objective_status": "paused_no_gain",
+          "allotted_decodes": 140,
+          "consumed_decodes": 60
+        },
+        "min_changeover": {
+          "objective_status": "searched",
+          "allotted_decodes": 140,
+          "consumed_decodes": 138
+        }
+      }
+    },
     "selected_objective": {
-      "name": "min_overdue",
-      "label": "最少超期",
-      "primary_metric_key": "overdue_count",
-      "primary_metric_label": "算法超期批次",
-      "unit": "批次",
+      "name": "min_changeover",
+      "label": "最少算法工种切换次数",
+      "primary_metric_key": "changeover_count",
+      "primary_metric_label": "算法工种切换",
+      "unit": "次",
       "score_fields": [
         {
           "index": 0,
@@ -1156,16 +1338,16 @@
         },
         {
           "index": 1,
-          "key": "overdue_count",
-          "label": "算法超期批次",
-          "unit": "批次",
+          "key": "changeover_count",
+          "label": "算法工种切换",
+          "unit": "次",
           "direction": "lower"
         },
         {
           "index": 2,
-          "key": "weighted_tardiness_hours",
-          "label": "算法加权拖期",
-          "unit": "小时",
+          "key": "overdue_count",
+          "label": "算法超期批次",
+          "unit": "批次",
           "direction": "lower"
         },
         {
@@ -1177,382 +1359,1651 @@
         },
         {
           "index": 4,
-          "key": "makespan_hours",
-          "label": "已排跨度",
+          "key": "weighted_tardiness_hours",
+          "label": "算法加权拖期",
           "unit": "小时",
           "direction": "lower"
         },
         {
           "index": 5,
-          "key": "changeover_count",
-          "label": "算法工种切换",
-          "unit": "次",
+          "key": "makespan_hours",
+          "label": "已排跨度",
+          "unit": "小时",
           "direction": "lower"
         }
       ]
     },
+    "stages": [
+      {
+        "phase": "vns",
+        "first_seq": 201,
+        "last_seq": 318,
+        "decodes": 138,
+        "improvements": 1
+      }
+    ],
     "progress": {
       "points": [
         {
-          "elapsed_ms": 10,
-          "entry_id": 1,
-          "source_event_id": 1,
+          "seq": 1,
+          "phase": "construct",
           "search_objective": "min_overdue",
-          "origin": "controlled_sampled_real_arrangement",
-          "score": [
-            0,
-            3.0,
-            22.0,
-            12.0,
-            5.0,
-            2.0
-          ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "scope_ref": "1",
-          "segment": 0,
           "flags": [
-            "first_valid",
-            "first_expected_complete"
+            "first_valid"
           ],
-          "phase": "initial_construct",
-          "verified": true,
-          "primary_value": 3.0
+          "score": [
+            1,
+            3,
+            1,
+            4.0,
+            6.0,
+            30.0
+          ],
+          "primary_value": 3
         },
         {
-          "elapsed_ms": 999,
-          "entry_id": 2,
-          "source_event_id": 2,
+          "seq": 7,
+          "phase": "profiles",
           "search_objective": "min_overdue",
-          "origin": "controlled_sampled_real_arrangement",
-          "score": [
-            0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "scope_ref": "1",
-          "segment": 0,
           "flags": [
             "strict_improvement"
           ],
-          "phase": "improve",
-          "verified": true,
-          "primary_value": 0.0
-        },
-        {
-          "elapsed_ms": 1000,
-          "entry_id": 2,
-          "source_event_id": 2,
-          "search_objective": "min_overdue",
-          "origin": "controlled_sampled_real_arrangement",
           "score": [
+            1,
+            2,
             0,
             0.0,
             0.0,
-            0.0,
-            3.0,
-            1.0
+            28.5
           ],
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
+          "primary_value": 2
+        },
+        {
+          "seq": 146,
+          "phase": "repair",
+          "search_objective": "min_overdue",
+          "scope_ref": "2",
+          "flags": [
+            "first_complete"
           ],
-          "scope_ref": "1",
-          "segment": 0,
+          "score": [
+            0,
+            7,
+            1,
+            10.0,
+            12.5,
+            188.0
+          ],
+          "primary_value": 7
+        },
+        {
+          "seq": 205,
+          "phase": "vns",
+          "search_objective": "min_changeover",
+          "scope_ref": "2",
+          "flags": [
+            "strict_improvement"
+          ],
+          "score": [
+            0,
+            5,
+            3,
+            41.0,
+            45.0,
+            196.0
+          ],
+          "primary_value": 5
+        },
+        {
+          "seq": 318,
+          "phase": "vns",
+          "search_objective": "min_changeover",
+          "scope_ref": "2",
           "flags": [
             "final"
           ],
-          "phase": "improve",
-          "verified": true,
-          "primary_value": 0.0
-        }
-      ],
-      "sampling": {
-        "policy": "elapsed_equal_width_bucket_end_best_v1",
-        "point_budget": 200,
-        "event_total_count": 3,
-        "retained_point_count": 3,
-        "bucket_count": 198,
-        "bucket_width_ms": 5.05050505050505,
-        "mandatory": [
-          "first_valid",
-          "first_expected_complete",
-          "final"
-        ]
-      }
-    },
-    "scopes": {
-      "1": {
-        "scheduled_operation_count": 3,
-        "complete_batch_count": 3,
-        "objective_scope": "all_batches",
-        "components_known": true,
-        "is_complete": true
-      }
-    },
-    "stages": [],
-    "candidate": {
-      "candidate_ref": "000000000000000000000000000000000000000000000385",
-      "label": "受控真实指标 · 抽样省略末改善",
-      "status": "completed",
-      "representative_objectives": [
-        "min_overdue",
-        "min_tardiness",
-        "min_changeover"
-      ],
-      "origin": {
-        "search_objective": "min_overdue",
-        "phase": "improve",
-        "origin": "controlled_sampled_real_arrangement",
-        "dispatch_mode": "sgs",
-        "dispatch_rule": "cr",
-        "strategy": "None",
-        "repair_decision": null
-      },
-      "first_found_elapsed_ms": 999,
-      "search_evidence_ref": {
-        "run_ref": "000000000000000000000000000000000000000000000384",
-        "source_event_id": 2
-      }
-    },
-    "candidates": [
-      {
-        "candidate_ref": "000000000000000000000000000000000000000000000385",
-        "label": "受控真实指标 · 抽样省略末改善",
-        "status": "completed",
-        "representative_objectives": [
-          "min_overdue",
-          "min_tardiness",
-          "min_changeover"
-        ],
-        "origin": {
-          "search_objective": "min_overdue",
-          "phase": "improve",
-          "origin": "controlled_sampled_real_arrangement",
-          "dispatch_mode": "sgs",
-          "dispatch_rule": "cr",
-          "strategy": "None",
-          "repair_decision": null
-        },
-        "first_found_elapsed_ms": 999,
-        "search_evidence_ref": {
-          "run_ref": "000000000000000000000000000000000000000000000384",
-          "source_event_id": 2
-        }
-      }
-    ],
-    "source_event": {
-      "search_objective": "min_overdue",
-      "phase": "improve",
-      "verified": true,
-      "entry_id": 2,
-      "improved_objectives": [
-        "min_overdue",
-        "min_tardiness",
-        "min_changeover"
-      ],
-      "parent_entry_id": 1,
-      "origin": "controlled_sampled_real_arrangement",
-      "dispatch_mode": "sgs",
-      "dispatch_rule": "cr",
-      "strategy": "None",
-      "repair_decision": null,
-      "event_type": "archive_observation",
-      "elapsed_ms": 999,
-      "reason": null,
-      "content_reused": false,
-      "restored": false,
-      "initialized_objectives": [],
-      "event_id": 2,
-      "evaluations": {
-        "min_overdue": {
-          "field_order": [
-            "failed_ops",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "total_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
-          ],
           "score": [
             0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ]
-        },
-        "min_tardiness": {
-          "field_order": [
-            "failed_ops",
-            "total_tardiness_hours",
-            "overdue_count",
-            "weighted_tardiness_hours",
-            "makespan_hours",
-            "changeover_count"
+            5,
+            3,
+            41.0,
+            45.0,
+            196.0
           ],
-          "score": [
-            0,
-            0.0,
-            0.0,
-            0.0,
-            3.0,
-            1.0
-          ]
-        },
-        "min_changeover": {
-          "field_order": [
-            "failed_ops",
-            "changeover_count",
-            "overdue_count",
-            "total_tardiness_hours",
-            "weighted_tardiness_hours",
-            "makespan_hours"
-          ],
-          "score": [
-            0,
-            1.0,
-            0.0,
-            0.0,
-            0.0,
-            3.0
-          ]
+          "primary_value": 5
         }
-      },
-      "scope_ref": "1"
+      ],
+      "event_total_count": 5,
+      "winner_reason_code": null,
+      "winner_reason_text": null
     },
     "items": [
       {
-        "elapsed_ms": 10,
-        "entry_id": 1,
-        "source_event_id": 1,
+        "seq": 1,
+        "phase": "construct",
         "search_objective": "min_overdue",
-        "origin": "controlled_sampled_real_arrangement",
-        "score": [
-          0,
-          3.0,
-          22.0,
-          12.0,
-          5.0,
-          2.0
-        ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
-        ],
         "scope_ref": "1",
-        "segment": 0,
         "flags": [
-          "first_valid",
-          "first_expected_complete"
+          "first_valid"
         ],
-        "phase": "initial_construct",
-        "verified": true,
-        "primary_value": 3.0
+        "score": [
+          1,
+          3,
+          1,
+          4.0,
+          6.0,
+          30.0
+        ],
+        "primary_value": 3
       },
       {
-        "elapsed_ms": 999,
-        "entry_id": 2,
-        "source_event_id": 2,
+        "seq": 7,
+        "phase": "profiles",
         "search_objective": "min_overdue",
-        "origin": "controlled_sampled_real_arrangement",
-        "score": [
-          0,
-          0.0,
-          0.0,
-          0.0,
-          3.0,
-          1.0
-        ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
-        ],
         "scope_ref": "1",
-        "segment": 0,
         "flags": [
           "strict_improvement"
         ],
-        "phase": "improve",
-        "verified": true,
-        "primary_value": 0.0
-      },
-      {
-        "elapsed_ms": 1000,
-        "entry_id": 2,
-        "source_event_id": 2,
-        "search_objective": "min_overdue",
-        "origin": "controlled_sampled_real_arrangement",
         "score": [
+          1,
+          2,
           0,
           0.0,
           0.0,
-          0.0,
-          3.0,
-          1.0
+          28.5
         ],
-        "field_order": [
-          "failed_ops",
-          "overdue_count",
-          "weighted_tardiness_hours",
-          "total_tardiness_hours",
-          "makespan_hours",
-          "changeover_count"
+        "primary_value": 2
+      },
+      {
+        "seq": 146,
+        "phase": "repair",
+        "search_objective": "min_overdue",
+        "scope_ref": "2",
+        "flags": [
+          "first_complete"
         ],
-        "scope_ref": "1",
-        "segment": 0,
+        "score": [
+          0,
+          7,
+          1,
+          10.0,
+          12.5,
+          188.0
+        ],
+        "primary_value": 7
+      },
+      {
+        "seq": 205,
+        "phase": "vns",
+        "search_objective": "min_changeover",
+        "scope_ref": "2",
+        "flags": [
+          "strict_improvement"
+        ],
+        "score": [
+          0,
+          5,
+          3,
+          41.0,
+          45.0,
+          196.0
+        ],
+        "primary_value": 5
+      },
+      {
+        "seq": 318,
+        "phase": "vns",
+        "search_objective": "min_changeover",
+        "scope_ref": "2",
         "flags": [
           "final"
         ],
-        "phase": "improve",
-        "verified": true,
-        "primary_value": 0.0
+        "score": [
+          0,
+          5,
+          3,
+          41.0,
+          45.0,
+          196.0
+        ],
+        "primary_value": 5
       }
     ],
     "page": {
       "number": 1,
       "size": 20,
-      "total": 3,
+      "total": 5,
       "pages": 1,
       "has_more": false
     },
     "filters": {
       "section": "process",
-      "process_candidate_ref": "000000000000000000000000000000000000000000000385",
-      "record_kind": "progress",
-      "sort": "elapsed_ms",
-      "order": "asc",
-      "objective": "min_overdue"
+      "process_candidate_ref": "000000000000000000000000000000000000000000000386",
+      "objective": "min_changeover",
+      "sort": "seq",
+      "order": "asc"
+    }
+  },
+  "unavailable": {
+    "score_components_unavailable": {
+      "saved": {
+        "run_ref": "000000000000000000000000000000000000000000000484",
+        "scope": {
+          "batch_count": 3,
+          "comparison_mode": "candidates",
+          "delta_basis": "candidate_minus_reference",
+          "metric_scope": "full_admission",
+          "operation_count": 3,
+          "range_end": "2026-10-15T00:00:00",
+          "range_start": "2026-10-13T00:00:00",
+          "reference": {
+            "kind": "candidate",
+            "candidate_ref": "000000000000000000000000000000000000000000000485"
+          },
+          "reference_state": "available",
+          "resource_refs": {
+            "machine": [
+              "0000000000000000000000000000000000000000000003e9"
+            ],
+            "operator": [
+              "00000000000000000000000000000000000000000000044d",
+              "00000000000000000000000000000000000000000000044e",
+              "00000000000000000000000000000000000000000000044f"
+            ]
+          },
+          "resource_view": "selected_batches",
+          "run_options": {
+            "primary_objective": "min_overdue",
+            "target_objectives": [
+              "min_overdue",
+              "min_tardiness",
+              "min_changeover"
+            ],
+            "search_depth_tier": "standard",
+            "algo_mode": "improve",
+            "graph_analysis_mode": "off"
+          },
+          "run_ref": "000000000000000000000000000000000000000000000484",
+          "selected_candidate_ref": "000000000000000000000000000000000000000000000485",
+          "time_basis": "factory_local"
+        },
+        "baseline": {
+          "baseline_ref": null,
+          "candidate_ref": "000000000000000000000000000000000000000000000485",
+          "kind": "candidate",
+          "label": "算法选中的部分结果",
+          "source_candidate_ref": null,
+          "state": "available",
+          "version": null
+        },
+        "selected_candidate_ref": "000000000000000000000000000000000000000000000485",
+        "candidates": [
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000485",
+            "label": "算法选中的部分结果",
+            "strategy_role": null,
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "profiles",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 4
+          }
+        ],
+        "process": {
+          "version": "unified-optimization-process-v2",
+          "primary_objective": "min_overdue",
+          "target_objectives": [
+            "min_overdue",
+            "min_tardiness",
+            "min_changeover"
+          ],
+          "search_depth_tier": "standard",
+          "elapsed_ms": 96,
+          "stop_reason": "stagnated",
+          "budget_decodes": 420,
+          "consumed_decodes": 12,
+          "reused_decodes": 0,
+          "first_complete_seq": null,
+          "targets": {
+            "min_overdue": {
+              "objective_status": "searched",
+              "allotted_decodes": 140,
+              "consumed_decodes": 12,
+              "first_improvement_seq": null,
+              "last_improvement_seq": null,
+              "winner_reason_code": "score_components_unavailable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "overdue_count",
+                "weighted_tardiness_hours",
+                "total_tardiness_hours",
+                "makespan_hours",
+                "changeover_count"
+              ],
+              "stages": [
+                {
+                  "phase": "construct",
+                  "first_seq": 1,
+                  "last_seq": 3,
+                  "decodes": 3,
+                  "improvements": 0
+                },
+                {
+                  "phase": "profiles",
+                  "first_seq": 4,
+                  "last_seq": 12,
+                  "decodes": 9,
+                  "improvements": 0
+                }
+              ],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "construct",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [],
+                  "score": [
+                    1
+                  ]
+                },
+                {
+                  "seq": 4,
+                  "phase": "profiles",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "2",
+                  "flags": [],
+                  "score": [
+                    0
+                  ]
+                }
+              ]
+            },
+            "min_tardiness": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 140,
+              "consumed_decodes": 0,
+              "first_improvement_seq": null,
+              "last_improvement_seq": null,
+              "winner_reason_code": "score_components_unavailable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "total_tardiness_hours",
+                "overdue_count",
+                "weighted_tardiness_hours",
+                "makespan_hours",
+                "changeover_count"
+              ],
+              "stages": [],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "construct",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [],
+                  "score": [
+                    1
+                  ]
+                },
+                {
+                  "seq": 4,
+                  "phase": "profiles",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "2",
+                  "flags": [],
+                  "score": [
+                    0
+                  ]
+                }
+              ]
+            },
+            "min_changeover": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 140,
+              "consumed_decodes": 0,
+              "first_improvement_seq": null,
+              "last_improvement_seq": null,
+              "winner_reason_code": "score_components_unavailable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "changeover_count",
+                "overdue_count",
+                "total_tardiness_hours",
+                "weighted_tardiness_hours",
+                "makespan_hours"
+              ],
+              "stages": [],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "construct",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [],
+                  "score": [
+                    1
+                  ]
+                },
+                {
+                  "seq": 4,
+                  "phase": "profiles",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "2",
+                  "flags": [],
+                  "score": [
+                    0
+                  ]
+                }
+              ]
+            }
+          },
+          "scopes": {
+            "1": {
+              "objective_scope": "unknown",
+              "components_known": false,
+              "is_complete": false,
+              "scheduled_operation_refs": [
+                "000000000000000000000000000000000000000000000491"
+              ],
+              "complete_batch_refs": []
+            },
+            "2": {
+              "objective_scope": "unknown",
+              "components_known": false,
+              "is_complete": false,
+              "scheduled_operation_refs": [
+                "000000000000000000000000000000000000000000000491",
+                "000000000000000000000000000000000000000000000492"
+              ],
+              "complete_batch_refs": [
+                "000000000000000000000000000000000000000000000421"
+              ]
+            }
+          }
+        }
+      },
+      "view": {
+        "run_ref": "000000000000000000000000000000000000000000000484",
+        "capture_ref": "000000000000000000000000000000000000000000000484",
+        "scope": {
+          "batch_count": 3,
+          "comparison_mode": "candidates",
+          "delta_basis": "candidate_minus_reference",
+          "metric_scope": "full_admission",
+          "operation_count": 3,
+          "range_end": "2026-10-15T00:00:00",
+          "range_start": "2026-10-13T00:00:00",
+          "reference": {
+            "kind": "candidate",
+            "candidate_ref": "000000000000000000000000000000000000000000000485"
+          },
+          "reference_state": "available",
+          "resource_refs": {
+            "machine": [
+              "0000000000000000000000000000000000000000000003e9"
+            ],
+            "operator": [
+              "00000000000000000000000000000000000000000000044d",
+              "00000000000000000000000000000000000000000000044e",
+              "00000000000000000000000000000000000000000000044f"
+            ]
+          },
+          "resource_view": "selected_batches",
+          "run_options": {
+            "primary_objective": "min_overdue",
+            "target_objectives": [
+              "min_overdue",
+              "min_tardiness",
+              "min_changeover"
+            ],
+            "search_depth_tier": "standard",
+            "algo_mode": "improve",
+            "graph_analysis_mode": "off"
+          },
+          "run_ref": "000000000000000000000000000000000000000000000484",
+          "selected_candidate_ref": "000000000000000000000000000000000000000000000485",
+          "time_basis": "factory_local"
+        },
+        "baseline": {
+          "baseline_ref": null,
+          "candidate_ref": "000000000000000000000000000000000000000000000485",
+          "kind": "candidate",
+          "label": "算法选中的部分结果",
+          "source_candidate_ref": null,
+          "state": "available",
+          "version": null
+        },
+        "process_version": "unified-optimization-process-v2",
+        "stop_reason": "stagnated",
+        "objectives": [
+          {
+            "name": "min_overdue",
+            "label": "最少超期",
+            "primary_metric_key": "overdue_count",
+            "primary_metric_label": "算法超期批次",
+            "unit": "批次",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              }
+            ]
+          },
+          {
+            "name": "min_tardiness",
+            "label": "最少拖期小时",
+            "primary_metric_key": "total_tardiness_hours",
+            "primary_metric_label": "算法总拖期",
+            "unit": "小时",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              }
+            ]
+          },
+          {
+            "name": "min_changeover",
+            "label": "最少算法工种切换次数",
+            "primary_metric_key": "changeover_count",
+            "primary_metric_label": "算法工种切换",
+            "unit": "次",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              }
+            ]
+          }
+        ],
+        "scopes": {
+          "1": {
+            "objective_scope": "unknown",
+            "components_known": false,
+            "is_complete": false,
+            "scheduled_operation_count": 1,
+            "complete_batch_count": 0
+          },
+          "2": {
+            "objective_scope": "unknown",
+            "components_known": false,
+            "is_complete": false,
+            "scheduled_operation_count": 2,
+            "complete_batch_count": 1
+          }
+        },
+        "candidate": {
+          "candidate_ref": "000000000000000000000000000000000000000000000485",
+          "label": "算法选中的部分结果",
+          "strategy_role": null,
+          "status": "partial",
+          "representative_objectives": [],
+          "origin": {
+            "search_objective": "min_overdue",
+            "phase": "profiles",
+            "strategy": "priority_first",
+            "dispatch_mode": "sgs",
+            "dispatch_rule": "slack"
+          },
+          "first_found_seq": 4
+        },
+        "candidates": [
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000485",
+            "label": "算法选中的部分结果",
+            "strategy_role": null,
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "profiles",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 4
+          }
+        ],
+        "summary": {
+          "elapsed_ms": 96,
+          "first_complete_seq": null,
+          "first_improvement_seq": null,
+          "last_improvement_seq": null
+        },
+        "budget": {
+          "search_depth_tier": "standard",
+          "budget_decodes": 420,
+          "consumed_decodes": 12,
+          "reused_decodes": 0,
+          "objectives": {
+            "min_overdue": {
+              "objective_status": "searched",
+              "allotted_decodes": 140,
+              "consumed_decodes": 12
+            },
+            "min_tardiness": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 140,
+              "consumed_decodes": 0
+            },
+            "min_changeover": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 140,
+              "consumed_decodes": 0
+            }
+          }
+        },
+        "selected_objective": {
+          "name": "min_overdue",
+          "label": "最少超期",
+          "primary_metric_key": "overdue_count",
+          "primary_metric_label": "算法超期批次",
+          "unit": "批次",
+          "score_fields": [
+            {
+              "index": 0,
+              "key": "failed_ops",
+              "label": "未安排工序",
+              "unit": "道",
+              "direction": "lower"
+            },
+            {
+              "index": 1,
+              "key": "overdue_count",
+              "label": "算法超期批次",
+              "unit": "批次",
+              "direction": "lower"
+            },
+            {
+              "index": 2,
+              "key": "weighted_tardiness_hours",
+              "label": "算法加权拖期",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 3,
+              "key": "total_tardiness_hours",
+              "label": "算法总拖期",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 4,
+              "key": "makespan_hours",
+              "label": "已排跨度",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 5,
+              "key": "changeover_count",
+              "label": "算法工种切换",
+              "unit": "次",
+              "direction": "lower"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "phase": "construct",
+            "first_seq": 1,
+            "last_seq": 3,
+            "decodes": 3,
+            "improvements": 0
+          },
+          {
+            "phase": "profiles",
+            "first_seq": 4,
+            "last_seq": 12,
+            "decodes": 9,
+            "improvements": 0
+          }
+        ],
+        "progress": {
+          "points": [
+            {
+              "seq": 1,
+              "phase": "construct",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [],
+              "score": [
+                1
+              ],
+              "primary_value": null
+            },
+            {
+              "seq": 4,
+              "phase": "profiles",
+              "search_objective": "min_overdue",
+              "scope_ref": "2",
+              "flags": [],
+              "score": [
+                0
+              ],
+              "primary_value": null
+            }
+          ],
+          "event_total_count": 2,
+          "winner_reason_code": "score_components_unavailable",
+          "winner_reason_text": "该方向所选范围缺少完整评分依据，未单独指定最优方案。"
+        },
+        "items": [
+          {
+            "seq": 1,
+            "phase": "construct",
+            "search_objective": "min_overdue",
+            "scope_ref": "1",
+            "flags": [],
+            "score": [
+              1
+            ],
+            "primary_value": null
+          },
+          {
+            "seq": 4,
+            "phase": "profiles",
+            "search_objective": "min_overdue",
+            "scope_ref": "2",
+            "flags": [],
+            "score": [
+              0
+            ],
+            "primary_value": null
+          }
+        ],
+        "page": {
+          "number": 1,
+          "size": 20,
+          "total": 2,
+          "pages": 1,
+          "has_more": false
+        },
+        "filters": {
+          "section": "process",
+          "process_candidate_ref": "000000000000000000000000000000000000000000000485",
+          "objective": "min_overdue",
+          "sort": "seq",
+          "order": "asc"
+        }
+      }
+    },
+    "partial_scopes_incomparable": {
+      "saved": {
+        "run_ref": "000000000000000000000000000000000000000000000584",
+        "scope": {
+          "batch_count": 3,
+          "comparison_mode": "candidates",
+          "delta_basis": "candidate_minus_reference",
+          "metric_scope": "full_admission",
+          "operation_count": 3,
+          "range_end": "2026-10-15T00:00:00",
+          "range_start": "2026-10-13T00:00:00",
+          "reference": {
+            "kind": "candidate",
+            "candidate_ref": "000000000000000000000000000000000000000000000585"
+          },
+          "reference_state": "available",
+          "resource_refs": {
+            "machine": [
+              "0000000000000000000000000000000000000000000003e9"
+            ],
+            "operator": [
+              "00000000000000000000000000000000000000000000044d",
+              "00000000000000000000000000000000000000000000044e",
+              "00000000000000000000000000000000000000000000044f"
+            ]
+          },
+          "resource_view": "selected_batches",
+          "run_options": {
+            "primary_objective": "min_overdue",
+            "target_objectives": [
+              "min_overdue",
+              "min_tardiness",
+              "min_changeover"
+            ],
+            "search_depth_tier": "fast",
+            "algo_mode": "improve",
+            "graph_analysis_mode": "off"
+          },
+          "run_ref": "000000000000000000000000000000000000000000000584",
+          "selected_candidate_ref": "000000000000000000000000000000000000000000000586",
+          "time_basis": "factory_local"
+        },
+        "baseline": {
+          "baseline_ref": null,
+          "candidate_ref": "000000000000000000000000000000000000000000000585",
+          "kind": "candidate",
+          "label": "A 原计划不动·见缝插针",
+          "source_candidate_ref": null,
+          "state": "available",
+          "version": null
+        },
+        "selected_candidate_ref": "000000000000000000000000000000000000000000000586",
+        "candidates": [
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000585",
+            "label": "A 原计划不动·见缝插针",
+            "strategy_role": "insert_only",
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "insert_only",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 1
+          },
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000586",
+            "label": "B 急单按期·最小顺延（推荐）",
+            "strategy_role": "rush_minimal_shift",
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "cutpoints",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 9
+          }
+        ],
+        "process": {
+          "version": "unified-optimization-process-v2",
+          "primary_objective": "min_overdue",
+          "target_objectives": [
+            "min_overdue",
+            "min_tardiness",
+            "min_changeover"
+          ],
+          "search_depth_tier": "fast",
+          "elapsed_ms": 41,
+          "stop_reason": "search_exhausted",
+          "budget_decodes": 60,
+          "consumed_decodes": 12,
+          "reused_decodes": 0,
+          "first_complete_seq": null,
+          "targets": {
+            "min_overdue": {
+              "objective_status": "searched",
+              "allotted_decodes": 20,
+              "consumed_decodes": 12,
+              "first_improvement_seq": 5,
+              "last_improvement_seq": 5,
+              "winner_reason_code": "partial_scopes_incomparable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "overdue_count",
+                "weighted_tardiness_hours",
+                "total_tardiness_hours",
+                "makespan_hours",
+                "changeover_count"
+              ],
+              "stages": [
+                {
+                  "phase": "insert_only",
+                  "first_seq": 1,
+                  "last_seq": 1,
+                  "decodes": 1,
+                  "improvements": 0
+                },
+                {
+                  "phase": "cutpoints",
+                  "first_seq": 2,
+                  "last_seq": 12,
+                  "decodes": 11,
+                  "improvements": 1
+                }
+              ],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "insert_only",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "first_valid"
+                  ],
+                  "score": [
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    5.0,
+                    1
+                  ]
+                },
+                {
+                  "seq": 5,
+                  "phase": "cutpoints",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "strict_improvement"
+                  ],
+                  "score": [
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    4.5,
+                    1
+                  ]
+                }
+              ]
+            },
+            "min_tardiness": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 20,
+              "consumed_decodes": 0,
+              "first_improvement_seq": 5,
+              "last_improvement_seq": 5,
+              "winner_reason_code": "partial_scopes_incomparable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "total_tardiness_hours",
+                "overdue_count",
+                "weighted_tardiness_hours",
+                "makespan_hours",
+                "changeover_count"
+              ],
+              "stages": [],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "insert_only",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "first_valid"
+                  ],
+                  "score": [
+                    1,
+                    0.0,
+                    0,
+                    0.0,
+                    5.0,
+                    1
+                  ]
+                },
+                {
+                  "seq": 5,
+                  "phase": "cutpoints",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "strict_improvement"
+                  ],
+                  "score": [
+                    1,
+                    0.0,
+                    0,
+                    0.0,
+                    4.5,
+                    1
+                  ]
+                }
+              ]
+            },
+            "min_changeover": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 20,
+              "consumed_decodes": 0,
+              "first_improvement_seq": 5,
+              "last_improvement_seq": 5,
+              "winner_reason_code": "partial_scopes_incomparable",
+              "event_total_count": 2,
+              "field_order": [
+                "failed_ops",
+                "changeover_count",
+                "overdue_count",
+                "total_tardiness_hours",
+                "weighted_tardiness_hours",
+                "makespan_hours"
+              ],
+              "stages": [],
+              "points": [
+                {
+                  "seq": 1,
+                  "phase": "insert_only",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "first_valid"
+                  ],
+                  "score": [
+                    1,
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    5.0
+                  ]
+                },
+                {
+                  "seq": 5,
+                  "phase": "cutpoints",
+                  "search_objective": "min_overdue",
+                  "scope_ref": "1",
+                  "flags": [
+                    "strict_improvement"
+                  ],
+                  "score": [
+                    1,
+                    1,
+                    0,
+                    0.0,
+                    0.0,
+                    4.5
+                  ]
+                }
+              ]
+            }
+          },
+          "scopes": {
+            "1": {
+              "objective_scope": "completed_batches_only",
+              "components_known": true,
+              "is_complete": false,
+              "scheduled_operation_refs": [
+                "000000000000000000000000000000000000000000000591",
+                "000000000000000000000000000000000000000000000592"
+              ],
+              "complete_batch_refs": [
+                "000000000000000000000000000000000000000000000521"
+              ]
+            }
+          }
+        }
+      },
+      "view": {
+        "run_ref": "000000000000000000000000000000000000000000000584",
+        "capture_ref": "000000000000000000000000000000000000000000000584",
+        "scope": {
+          "batch_count": 3,
+          "comparison_mode": "candidates",
+          "delta_basis": "candidate_minus_reference",
+          "metric_scope": "full_admission",
+          "operation_count": 3,
+          "range_end": "2026-10-15T00:00:00",
+          "range_start": "2026-10-13T00:00:00",
+          "reference": {
+            "kind": "candidate",
+            "candidate_ref": "000000000000000000000000000000000000000000000585"
+          },
+          "reference_state": "available",
+          "resource_refs": {
+            "machine": [
+              "0000000000000000000000000000000000000000000003e9"
+            ],
+            "operator": [
+              "00000000000000000000000000000000000000000000044d",
+              "00000000000000000000000000000000000000000000044e",
+              "00000000000000000000000000000000000000000000044f"
+            ]
+          },
+          "resource_view": "selected_batches",
+          "run_options": {
+            "primary_objective": "min_overdue",
+            "target_objectives": [
+              "min_overdue",
+              "min_tardiness",
+              "min_changeover"
+            ],
+            "search_depth_tier": "fast",
+            "algo_mode": "improve",
+            "graph_analysis_mode": "off"
+          },
+          "run_ref": "000000000000000000000000000000000000000000000584",
+          "selected_candidate_ref": "000000000000000000000000000000000000000000000586",
+          "time_basis": "factory_local"
+        },
+        "baseline": {
+          "baseline_ref": null,
+          "candidate_ref": "000000000000000000000000000000000000000000000585",
+          "kind": "candidate",
+          "label": "A 原计划不动·见缝插针",
+          "source_candidate_ref": null,
+          "state": "available",
+          "version": null
+        },
+        "process_version": "unified-optimization-process-v2",
+        "stop_reason": "search_exhausted",
+        "objectives": [
+          {
+            "name": "min_overdue",
+            "label": "最少超期",
+            "primary_metric_key": "overdue_count",
+            "primary_metric_label": "算法超期批次",
+            "unit": "批次",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              }
+            ]
+          },
+          {
+            "name": "min_tardiness",
+            "label": "最少拖期小时",
+            "primary_metric_key": "total_tardiness_hours",
+            "primary_metric_label": "算法总拖期",
+            "unit": "小时",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              }
+            ]
+          },
+          {
+            "name": "min_changeover",
+            "label": "最少算法工种切换次数",
+            "primary_metric_key": "changeover_count",
+            "primary_metric_label": "算法工种切换",
+            "unit": "次",
+            "score_fields": [
+              {
+                "index": 0,
+                "key": "failed_ops",
+                "label": "未安排工序",
+                "unit": "道",
+                "direction": "lower"
+              },
+              {
+                "index": 1,
+                "key": "changeover_count",
+                "label": "算法工种切换",
+                "unit": "次",
+                "direction": "lower"
+              },
+              {
+                "index": 2,
+                "key": "overdue_count",
+                "label": "算法超期批次",
+                "unit": "批次",
+                "direction": "lower"
+              },
+              {
+                "index": 3,
+                "key": "total_tardiness_hours",
+                "label": "算法总拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 4,
+                "key": "weighted_tardiness_hours",
+                "label": "算法加权拖期",
+                "unit": "小时",
+                "direction": "lower"
+              },
+              {
+                "index": 5,
+                "key": "makespan_hours",
+                "label": "已排跨度",
+                "unit": "小时",
+                "direction": "lower"
+              }
+            ]
+          }
+        ],
+        "scopes": {
+          "1": {
+            "objective_scope": "completed_batches_only",
+            "components_known": true,
+            "is_complete": false,
+            "scheduled_operation_count": 2,
+            "complete_batch_count": 1
+          }
+        },
+        "candidate": {
+          "candidate_ref": "000000000000000000000000000000000000000000000586",
+          "label": "B 急单按期·最小顺延（推荐）",
+          "strategy_role": "rush_minimal_shift",
+          "status": "partial",
+          "representative_objectives": [],
+          "origin": {
+            "search_objective": "min_overdue",
+            "phase": "cutpoints",
+            "strategy": "priority_first",
+            "dispatch_mode": "sgs",
+            "dispatch_rule": "slack"
+          },
+          "first_found_seq": 9
+        },
+        "candidates": [
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000585",
+            "label": "A 原计划不动·见缝插针",
+            "strategy_role": "insert_only",
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "insert_only",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 1
+          },
+          {
+            "candidate_ref": "000000000000000000000000000000000000000000000586",
+            "label": "B 急单按期·最小顺延（推荐）",
+            "strategy_role": "rush_minimal_shift",
+            "status": "partial",
+            "representative_objectives": [],
+            "origin": {
+              "search_objective": "min_overdue",
+              "phase": "cutpoints",
+              "strategy": "priority_first",
+              "dispatch_mode": "sgs",
+              "dispatch_rule": "slack"
+            },
+            "first_found_seq": 9
+          }
+        ],
+        "summary": {
+          "elapsed_ms": 41,
+          "first_complete_seq": null,
+          "first_improvement_seq": 5,
+          "last_improvement_seq": 5
+        },
+        "budget": {
+          "search_depth_tier": "fast",
+          "budget_decodes": 60,
+          "consumed_decodes": 12,
+          "reused_decodes": 0,
+          "objectives": {
+            "min_overdue": {
+              "objective_status": "searched",
+              "allotted_decodes": 20,
+              "consumed_decodes": 12
+            },
+            "min_tardiness": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 20,
+              "consumed_decodes": 0
+            },
+            "min_changeover": {
+              "objective_status": "not_applicable",
+              "allotted_decodes": 20,
+              "consumed_decodes": 0
+            }
+          }
+        },
+        "selected_objective": {
+          "name": "min_overdue",
+          "label": "最少超期",
+          "primary_metric_key": "overdue_count",
+          "primary_metric_label": "算法超期批次",
+          "unit": "批次",
+          "score_fields": [
+            {
+              "index": 0,
+              "key": "failed_ops",
+              "label": "未安排工序",
+              "unit": "道",
+              "direction": "lower"
+            },
+            {
+              "index": 1,
+              "key": "overdue_count",
+              "label": "算法超期批次",
+              "unit": "批次",
+              "direction": "lower"
+            },
+            {
+              "index": 2,
+              "key": "weighted_tardiness_hours",
+              "label": "算法加权拖期",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 3,
+              "key": "total_tardiness_hours",
+              "label": "算法总拖期",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 4,
+              "key": "makespan_hours",
+              "label": "已排跨度",
+              "unit": "小时",
+              "direction": "lower"
+            },
+            {
+              "index": 5,
+              "key": "changeover_count",
+              "label": "算法工种切换",
+              "unit": "次",
+              "direction": "lower"
+            }
+          ]
+        },
+        "stages": [
+          {
+            "phase": "insert_only",
+            "first_seq": 1,
+            "last_seq": 1,
+            "decodes": 1,
+            "improvements": 0
+          },
+          {
+            "phase": "cutpoints",
+            "first_seq": 2,
+            "last_seq": 12,
+            "decodes": 11,
+            "improvements": 1
+          }
+        ],
+        "progress": {
+          "points": [
+            {
+              "seq": 1,
+              "phase": "insert_only",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "first_valid"
+              ],
+              "score": [
+                1,
+                0,
+                0.0,
+                0.0,
+                5.0,
+                1
+              ],
+              "primary_value": 0
+            },
+            {
+              "seq": 5,
+              "phase": "cutpoints",
+              "search_objective": "min_overdue",
+              "scope_ref": "1",
+              "flags": [
+                "strict_improvement"
+              ],
+              "score": [
+                1,
+                0,
+                0.0,
+                0.0,
+                4.5,
+                1
+              ],
+              "primary_value": 0
+            }
+          ],
+          "event_total_count": 2,
+          "winner_reason_code": "partial_scopes_incomparable",
+          "winner_reason_text": "该方向候选方案完成的工序或批次集合不同，无法直接比较，未单独指定最优方案。"
+        },
+        "items": [
+          {
+            "seq": 1,
+            "phase": "insert_only",
+            "search_objective": "min_overdue",
+            "scope_ref": "1",
+            "flags": [
+              "first_valid"
+            ],
+            "score": [
+              1,
+              0,
+              0.0,
+              0.0,
+              5.0,
+              1
+            ],
+            "primary_value": 0
+          },
+          {
+            "seq": 5,
+            "phase": "cutpoints",
+            "search_objective": "min_overdue",
+            "scope_ref": "1",
+            "flags": [
+              "strict_improvement"
+            ],
+            "score": [
+              1,
+              0,
+              0.0,
+              0.0,
+              4.5,
+              1
+            ],
+            "primary_value": 0
+          }
+        ],
+        "page": {
+          "number": 1,
+          "size": 20,
+          "total": 2,
+          "pages": 1,
+          "has_more": false
+        },
+        "filters": {
+          "section": "process",
+          "process_candidate_ref": "000000000000000000000000000000000000000000000586",
+          "objective": "min_overdue",
+          "sort": "seq",
+          "order": "asc"
+        }
+      }
     }
   }
 }

@@ -1,110 +1,31 @@
 """Actual type identity, full-sequence predecessors and incomplete event facts."""
 
-from dataclasses import replace
-from datetime import datetime
 from types import SimpleNamespace
 
-from core.algorithm_contracts.changeover_events import (
-    CHANGEOVER_METRIC_VERSION,
-    ChangeoverArrangement,
-    count_known_changeovers,
-    scan_changeovers,
+from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION, ChangeoverArrangement
+from core.services.workbench.facts.changeover_scans import (
+    UNAVAILABLE_CHANGEOVER_SCAN,
+    ChangeoverScans,
+    changeover_input,
 )
-from core.algorithm_runtime.resource_quality import MachineTypeState, slot_changeover_penalty
-from core.algorithm_runtime.run_state import ScheduleRunState
-from core.algorithm_runtime.runtime_state import update_machine_last_state
-from core.algorithms.greedy.internal_operation import _build_internal_result
-from core.models.content import read_stored_json
-from core.services.capacity.plan_calendar_intervals import instant
-from core.services.scheduler.run.baseline_retention_seeds import (
-    FREEZE_WINDOW_SEED_SOURCE,
-    materialize_baseline_retention_seeds,
-)
-from core.services.scheduler.run.schedule_seed_contracts import coerce_seed_result_item
 from core.services.workbench.facts.changeovers import (
-    EMPTY_ACTUAL_BACKGROUND,
     ActualBackground,
-    SideOccupancy,
+    background_entries_outside,
     encode_actual_background,
-    encode_side_occupancy,
-    side_changeover_arrangements,
 )
-from core.services.workbench.facts.decision_metrics import metric_definitions, metric_delta
-from core.services.workbench.facts.decision_read_models import (
-    build_changeover_metrics,
-    build_segments_by_row,
-    expand_resource_tasks,
+from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_definitions, metric_delta
+from core.services.workbench.facts.decision_read_models import build_changeover_metrics
+from tests._support.changeover_scan import (
+    MACHINE,
+    WHOLE_DAY,
+    at,
+    changeovers,
+    instant,
+    saved_side,
+    scan,
+    stored,
+    task,
 )
-from core.services.workbench.run.decision_changeovers import DecisionChangeovers
-from core.services.workbench.run.decision_source import DecisionSource
-from core.shared.local_datetime import datetime_to_us
-from core.shared.strict_json import canonical_json
-from tests._support.algo_operations import make_algo_op
-
-DAY = "2026-09-09"
-MACHINE = {"ref": "machine:one", "label": "归档设备"}
-
-
-def at(hour):
-    return DAY + "T" + hour
-
-
-# Every row of these cases starts on DAY: its whole day covers each row's machine time.
-WHOLE_DAY = {"start": instant(at("00:00:00")), "end": instant("2026-09-10T00:00:00")}
-
-
-def task(ref, type_ref, label, start, end, **values):
-    return {"row_ref": "row:" + ref, "operation_ref": "operation:" + ref, "batch_ref": "batch:" + ref,
-            "batch_label": "B-" + ref, "process_label": "工序 " + ref, "source": "internal", "machine": MACHINE,
-            "operator": None, "process_type_ref": type_ref, "process_type_label": label, "start": start, "end": end,
-            "retention_reason": "none", **values}
-
-
-def intervals_of(rows):
-    return {row["row_ref"]: (instant(row["start"]), instant(row["end"])) for row in rows}
-
-
-def occupancy_of(rows, actual=None):
-    """The rows' resource occupancy rows and intervals, as every changeover reader builds them."""
-    occupancy, intervals, _ = expand_resource_tasks(rows, build_segments_by_row(rows, intervals_of(rows), actual or {}))
-    return occupancy, intervals
-
-
-def stored(value):
-    """``value`` as the read model stores and reads it back."""
-    return read_stored_json(canonical_json(value), dict)
-
-
-def saved_side(rows, actual=None, background=(), entries=()):
-    """The rows' saved compact occupancy (``encode_side_occupancy``) as a decision read decodes it; ``entries`` of the
-    run's ``background`` precede its changeovers."""
-    occupancy, intervals = occupancy_of(rows, actual)
-    return SideOccupancy(stored(encode_side_occupancy(occupancy, intervals, intervals_of(rows), background, entries)))
-
-
-def decision_source(sides, subjects, *, start, end, available=True, background=EMPTY_ACTUAL_BACKGROUND):
-    """A decision read of the saved ``sides`` by computation key under the window ``[start, end)``: changeovers read
-    through ``DecisionSource.changeover_scan``; a reference side is available unless ``available`` is false."""
-    source = SimpleNamespace(
-        computation_key=lambda key: key, baseline={"state": "available" if available else "selection_required"},
-        operation_refs=frozenset(subjects), selected_ref="candidate", window_bounds=(start, end),
-        side_occupancy=sides.__getitem__, actual_background=background, _changeover_sequences={})
-    for name in ("arrangement_available", "_changeover_sequence", "changeover_scan"):
-        setattr(source, name, getattr(DecisionSource, name).__get__(source))
-    return source
-
-
-def scan(rows, actual=None, *, start, end, next_operation_refs=None):
-    """The rows' changeover scan from their saved side; every row's operation is in scope unless a case names its own
-    ``next_operation_refs``, as each production reader passes its scope."""
-    subjects = {row["operation_ref"] for row in rows} if next_operation_refs is None else next_operation_refs
-    return decision_source({"candidate": saved_side(rows, actual)}, subjects, start=start, end=end).changeover_scan(
-        "candidate")
-
-
-def changeovers(rows, actual=None, **values):
-    """The scan's details, as event details show them and the decision read model archives them."""
-    return scan(rows, actual, **values).details()
 
 
 def physical(machine, ref, low, high):
@@ -112,14 +33,17 @@ def physical(machine, ref, low, high):
     return machine, "operation:" + ref, instant(at(low)), instant(at(high))
 
 
-def decision_summary(reference, candidate, subjects):
-    """The decision's changeover summary of two sides under the fixed window 08:00-10:00 (``DecisionChangeovers``)."""
-    sides = {"reference": saved_side(reference), "candidate": saved_side(candidate)}
-    source = decision_source(sides, subjects, start=instant(at("08:00:00")), end=instant(at("10:00:00")))
-    return DecisionChangeovers(source).public_summary()
+def changeover_delta(reference, candidate, subjects):
+    """The decision's changeover count difference of two sides under the fixed window 08:00-10:00, as its public
+    summary compares them (``DecisionChangeovers.public_summary``)."""
+    window = {"start": instant(at("08:00:00")), "end": instant(at("10:00:00"))}
+    before, after = (build_changeover_metrics(scan(rows, next_operation_refs=subjects, **window).summary())
+                     for rows in (reference, candidate))
+    key = "type_changeover_count"
+    return metric_delta(METRIC_DEFINITIONS_BY_KEY[key], after[key], before[key])
 
 
-def test_actual_type_identity_drives_shared_events_and_runtime_result_seed_count():
+def test_actual_type_identity_drives_shared_events():
     rows = [task("a", "type:T1", "车削", at("08:00:00"), at("09:00:00")),
             task("b", "type:T1", "精车", at("09:00:00"), at("10:00:00")),
             task("c", "type:T2", "精车", at("10:00:00"), at("11:00:00")),
@@ -134,58 +58,6 @@ def test_actual_type_identity_drives_shared_events_and_runtime_result_seed_count
     assert (event["previous_operation_ref"], event["next_operation_ref"]) == ("operation:b", "operation:c")
     assert event["previous_type"] == event["next_type"] == "精车"
     assert event["previous_type_ref"] == "type:T1" and event["next_type_ref"] == "type:T2"
-    # Fresh internal results and frozen seed coercion carry real IDs into the
-    # same event rule, including same ID/different name and different ID/same name.
-    operations = [make_algo_op(id=index + 1, op_code=str(index), seq=index + 1, op_type_id=type_ref, op_type_name=label)
-                  for index, (type_ref, label) in enumerate((("T1", "车削"), ("T1", "精车"), ("T2", "精车")))]
-    first = _build_internal_result(op=operations[0], batch_id="B1", machine_id="M1", operator_id="O1",
-                                  estimate=SimpleNamespace(start_time=datetime.fromisoformat(rows[0]["start"]),
-                                                           end_time=datetime.fromisoformat(rows[0]["end"])))
-    seeds = materialize_baseline_retention_seeds(
-        {2, 3},
-        plan_rows={
-            index + 1: {
-                "machine_id": "M1",
-                "operator_id": "O1",
-                "start_us": datetime_to_us(datetime.fromisoformat(rows[index]["start"])),
-                "end_us": datetime_to_us(datetime.fromisoformat(rows[index]["end"])),
-            }
-            for index in (1, 2)
-        },
-        op_by_id={op.id: op for op in operations},
-        seed_source=FREEZE_WINDOW_SEED_SOURCE,
-    )
-    results = [first] + [coerce_seed_result_item(row) for row in seeds]
-    assert count_known_changeovers({"M1": list(reversed(results))}, candidate_op_ids={r.op_id for r in results}) == projected["count"]
-    state, ends = MachineTypeState(), {}
-    update_machine_last_state(last_end_by_machine=ends, last_op_type_by_machine=state, machine_id="M1",
-                              start_time=first.start_time, end_time=first.end_time, op_id=first.op_id,
-                              op_type_id=first.op_type_id, seed_mode=False)
-    same = slot_changeover_penalty(state, op=operations[1], machine_id="M1", start=results[1].start_time,
-                                    end=results[1].end_time)
-    different = slot_changeover_penalty(state, op=make_algo_op(id=3, op_type_id="T2", op_type_name="车削"),
-                                         machine_id="M1", start=results[1].start_time, end=results[1].end_time)
-    assert same == 0 and different == 1
-    # A point event, fresh or seeded, is an event only: no busy hours, tail end, tail type or neighbour row.
-    point = datetime.fromisoformat(at("09:30:00"))
-    point_result = replace(first, op_id=4, op_code="point", start_time=point, end_time=point,
-                           op_type_name="磨削", op_type_id="T3")
-    run = ScheduleRunState(base_time=first.start_time)
-    run.record_dispatch_success(first)
-    run.record_dispatch_success(point_result)
-    run.record_seed_result(replace(point_result, op_id=5), occupancies=())
-    assert run.last_end_by_machine == {"M1": first.end_time}
-    assert dict(run.last_op_type_by_machine) == {"M1": first.op_type_id}
-    assert run.machine_busy_hours == {"M1": 1.0} and run.operator_busy_hours == {"O1": 1.0}
-    assert slot_changeover_penalty(run.last_op_type_by_machine, op=operations[1], machine_id="M1", start=point,
-                                   end=results[2].end_time) == 0
-    assert slot_changeover_penalty(run.last_op_type_by_machine, op=operations[2], machine_id="M1", start=point, end=point) == 0
-    point_only = ScheduleRunState(base_time=point)
-    point_only.record_dispatch_success(point_result)
-    assert point_only.last_end_by_machine == {} and dict(point_only.last_op_type_by_machine) == {}
-    assert slot_changeover_penalty(point_only.last_op_type_by_machine, op=operations[1], machine_id="M1", start=point,
-                                   end=results[2].end_time) == 0
-    assert slot_changeover_penalty(None, op=operations[1], machine_id="M1", start=point, end=results[2].end_time) == 0
 
 
 def test_window_uses_next_start_and_retains_full_sequence_predecessor():
@@ -205,7 +77,7 @@ def test_window_uses_next_start_and_retains_full_sequence_predecessor():
     assert event["next_start"] == at("08:00:00") and event["previous_start"] == at("07:00:00")
     assert event["previous_row_ref"] == "row:before" and event["next_row_ref"] == "row:inside"
     assert changeovers(rows, start=instant(at("09:00:00")), end=instant(at("10:00:00")))["count"] == 0
-    difference = decision_summary(rows, rows[2:], {"operation:inside", "operation:right"})["deltas"]["type_changeover_count"]
+    difference = changeover_delta(rows, rows[2:], {"operation:inside", "operation:right"})
     assert difference["state"] == "different_coverage" and difference["value"] is None
 
 
@@ -227,7 +99,7 @@ def test_moving_one_operation_out_of_the_window_changes_its_members_not_the_whol
     assert (previous["total_count"], selected["total_count"]) == (4, 3)
     definition = next(row for row in metric_definitions() if row["key"] == "type_changeover_count")
     for difference in (metric_delta(definition, selected, previous),
-                       decision_summary(first, second, subjects)["deltas"]["type_changeover_count"]):
+                       changeover_delta(first, second, subjects)):
         assert (difference["state"], difference["direction"], difference["value"]) == ("different_coverage", "neutral", None)
 
 
@@ -346,8 +218,7 @@ def test_missing_type_is_a_barrier_and_missing_work_is_unavailable():
     assert result["count"] is None and result["known_count"] == 0 and result["events"] == []
     # The missing type leaves both its own changeover and the next operation's unknown.
     assert result["unknown_count"] == 2 and result["issues"][0]["code"] == "process_type_unknown"
-    unavailable = decision_source({"reference": saved_side([])}, set(), available=False, **WHOLE_DAY).changeover_scan(
-        "reference")
+    unavailable = UNAVAILABLE_CHANGEOVER_SCAN
     missing_source = unavailable.details()
     assert missing_source["count"] is missing_source["known_count"] is None and missing_source["state"] == "unavailable"
     assert missing_source["unknown_count"] == 1 and missing_source["covered_operation_refs"] == []
@@ -395,9 +266,10 @@ def test_affected_predecessor_outside_scope_leaves_selected_successor_unknown():
     assert metric["covered_operation_refs"] == sorted(refs)
 
 
-def test_saved_sequences_read_every_window_as_one_scan_built_for_it():
-    """A side's saved changeover sequences, preceded by the run's historical work it holds no row of, read any window
-    as one scan of the whole arrangement built for that window does: counts, events, issues and consulted segments."""
+def test_saved_side_with_run_background_reads_every_window_from_one_input():
+    """A side's saved occupancy, followed by the run's historical work it holds no row of, is one input every window
+    scans: its saved columns are the arrangements it materializes, and only a window starting at the side's first
+    member reads that background as the member's predecessor."""
     operator = {"ref": "operator:one", "label": "归档人员"}
     rows = [task("a", "T1", "车削", at("06:00:00"), at("07:00:00")),
             task("b", "T2", "铣削", at("08:00:00"), at("09:00:00")),
@@ -405,136 +277,71 @@ def test_saved_sequences_read_every_window_as_one_scan_built_for_it():
             task("d", None, "精车", at("11:00:00"), at("11:30:00")),
             task("e", "T2", "铣削", at("11:30:00"), at("12:30:00")),
             task("unplaced", "T1", "车削", at("12:00:00"), at("13:00:00"), machine=None)]
+    machine_two = {"ref": "machine:two", "label": "二号设备"}
     actual = {"row:c": tuple((instant(at(low)), instant(at(high)), MACHINE, operator)
                              for low, high in (("09:00:00", "10:00:00"), ("10:15:00", "11:00:00")))}
-    done = {"operation_ref": "operation:done", "batch_ref": "batch:done", "batch_label": "B-done",
-            "process_label": "工序 done", "process_type_ref": "T3", "process_type_label": "磨削"}
-    facts = SimpleNamespace(operation=lambda ref, op_id=None: ref, base_operation_labels=lambda ref, _operation: done)
-    background = [ChangeoverArrangement(
-        machine_ref=MACHINE["ref"], machine_label=MACHINE["label"], operation_ref="operation:done", row_ref=None,
-        segment_index=0, type_ref="T3", type_label="磨削", start=instant(at("05:00:00")), end=instant(at("06:00:00")),
-        source="internal", sort_key=("operation:done", "", 0))]
-    saved = saved_side(rows, actual, background, [0])
-    history = ActualBackground(stored(encode_actual_background(facts, background)))
-    assert history.labels("operation:done") == done
-    occupancy, intervals = occupancy_of(rows, actual)
-    arrangements = side_changeover_arrangements(occupancy, intervals) + background
+    labels = {ref: {"operation_ref": "operation:" + ref, "batch_ref": "batch:" + ref, "batch_label": "B-" + ref,
+                    "process_label": "工序 " + ref, "process_type_ref": type_ref, "process_type_label": label}
+              for ref, type_ref, label in (("c", "T1", "车削"), ("done", "T3", "磨削"), ("legacy", "T2", "铣削"))}
+    facts = SimpleNamespace(operation=lambda ref, op_id=None: ref,
+                            base_operation_labels=lambda ref, _operation: labels[ref.split(":")[1]])
+    # 运行的有效历史直接按占用段编码：点工序没有占用段，不进背景；这一侧排了 c 的行，背景里 c 的两段（条目 0、1）
+    # 不归它，它只存 done 与 legacy 的条目 2、3。
+    encoded = encode_actual_background(facts, {
+        "operation:c": actual["row:c"],
+        "operation:done": ((instant(at("05:00:00")), instant(at("06:00:00")), MACHINE, operator),),
+        "operation:legacy": ((instant(at("07:00:00")), instant(at("08:00:00")), machine_two, operator),),
+        "operation:point": ()})
+    assert encoded["operations"]["operation_ref"] == ["operation:c", "operation:done", "operation:legacy"]
+    entries = background_entries_outside(encoded, {row["operation_ref"] for row in rows})
+    assert entries == [2, 3]
+    history = ActualBackground(stored(encoded))
+    assert history.labels("operation:done") == labels["done"]
+    side = saved_side(rows, actual, entries)
+    columns = side.changeover_input(history)
+    materialized = changeover_input([columns.arrangement(index) for index in range(len(columns.start_us))])
+    # 本侧 7 个占用段之后依次是条目 2、3：第 i 个背景位置物化的是它保存的条目，不是背景的第 i 条。
+    assert len(columns.start_us) == 9 and [columns.arrangement(7), columns.arrangement(8)] == [
+        ChangeoverArrangement(
+            machine_ref=MACHINE["ref"], machine_label=MACHINE["label"], operation_ref="operation:done", row_ref=None,
+            segment_index=0, type_ref="T3", type_label="磨削", start=instant(at("05:00:00")),
+            end=instant(at("06:00:00")), sort_key=("operation:done", "", 0)),
+        ChangeoverArrangement(
+            machine_ref=machine_two["ref"], machine_label=machine_two["label"], operation_ref="operation:legacy",
+            row_ref=None, segment_index=0, type_ref="T2", type_label="铣削", start=instant(at("07:00:00")),
+            end=instant(at("08:00:00")), sort_key=("operation:legacy", "", 0))]
+    assert columns[:-1] == materialized[:-1]
     subjects = {row["operation_ref"] for row in rows} - {"operation:e"}
-    for low, high in (("00:00:00", "23:00:00"), ("06:00:00", "07:00:00"), ("07:00:00", "10:00:00"),
-                      ("09:30:00", "10:30:00"), ("11:00:00", "12:00:00"), ("12:00:00", "14:00:00")):
-        window = {"start": instant(at(low)), "end": instant(at(high))}
-        source = decision_source({"candidate": saved}, subjects, background=history, **window)
-        read, built = source.changeover_scan("candidate"), scan_changeovers(arrangements, next_operation_refs=subjects, **window)
-        assert read.details() == built.details(), (low, high)
-        assert read.consulted_keys == built.consulted_keys, (low, high)
-        assert (read.consulted_row_actuals, read.consulted_background) == (built.consulted_row_actuals,
-                                                                           built.consulted_background), (low, high)
-    # 窗口 06:00–07:00 的成员 a 前序是候选没有排程行的历史完工：事件明细显示运行保存的那道工序标签。
-    source = decision_source({"candidate": saved}, subjects, background=history, start=instant(at("06:00:00")),
-                             end=instant(at("07:00:00")))
-    changeovers = DecisionChangeovers(source)
-    metrics = changeovers.metrics("candidate")
-    assert {name: (item["value"], item["metric_version"]) for name, item in metrics.items()} == {
+    expected = {("00:00:00", "23:00:00"): ("partial", 0, True), ("06:00:00", "07:00:00"): ("complete", 1, True),
+                ("07:00:00", "10:00:00"): ("complete", 2, False), ("09:30:00", "10:30:00"): ("complete", 0, False),
+                ("11:00:00", "12:00:00"): ("partial", 0, False), ("12:00:00", "14:00:00"): ("partial", 0, False)}
+    # 同一请求的各个窗口登记在一个批量器里：这一侧的列只读出一次，各窗口共用它。
+    loads = []
+
+    def load():
+        loads.append(side)
+        return side.changeover_input(history)
+
+    scans = ChangeoverScans()
+    handles = {window: scans.register("candidate", load, scope=side.operation_refs & subjects,
+                                      window=(instant(at(window[0])), instant(at(window[1])))) for window in expected}
+    for window, (state, known, read_background) in expected.items():
+        projected = scans.scan(handles[window])
+        assert (projected.state, projected.known_count, projected.consulted_background) == (state, known, read_background), window
+    assert len(loads) == 1
+    # 窗口 06:00–07:00 的成员 a 前序是候选没有排程行的历史完工（背景条目 2）：事件指名那道工序、它的设备、工种与实占段，
+    # 不指名任何行。
+    first = scans.scan(handles["06:00:00", "07:00:00"])
+    assert {name: (item["value"], item["metric_version"]) for name, item in build_changeover_metrics(first.summary()).items()} == {
         "type_changeover_count": (1, CHANGEOVER_METRIC_VERSION), "changed_machine_count": (1, CHANGEOVER_METRIC_VERSION)}
-    event, = changeovers.impacts({"event_side": "selected", "machine_ref": None, "sort": "next_start", "order": "asc"})
-    assert (event["previous"], event["next"]["operation_ref"]) == ({
-        "operation_ref": "operation:done", "batch_ref": "batch:done", "batch_label": "B-done",
-        "process_label": "工序 done", "type_ref": "T3", "type_label": "磨削"}, "operation:a")
-    assert event["previous_row_ref"] is None and event["predecessor_outside_window"] is True
-
-
-def test_auto_assign_machine_probe_order_uses_op_type_id_across_padded_and_trimmed_names(monkeypatch):
-    from core.algorithm_contracts.resource_pool import ResourcePool
-    from core.algorithm_runtime.owned_timeline import OwnedTimeline
-    from core.algorithms.greedy import auto_assign as auto_assign_module
-    from core.algorithms.greedy.scheduler import GreedyScheduler, prepare_native_schedule_inputs
-    from tests._support.algo_operations import make_batch
-    from tests._support.optimizer_graph_ready_benchmark import ContinuousCalendar
-    from tests._support.schedule_decode import config_snapshot, required_hours_by_op_id
-
-    padded = make_algo_op(
-        id=10, batch_id="B1", seq=1, op_type_id="T1", op_type_name=" A ",
-        machine_id=None, operator_id=None, setup_hours=1.0, unit_hours=0.0,
-    )
-    trimmed = make_algo_op(
-        id=11, batch_id="B1", seq=2, op_type_id="T1", op_type_name="A",
-        machine_id=None, operator_id=None, setup_hours=1.0, unit_hours=0.0,
-    )
-    batch = make_batch(batch_id="B1", quantity=1)
-    batches = {"B1": batch}
-    pool = ResourcePool(
-        enabled=True,
-        machines_by_op_type={"T1": ("M1", "M2")},
-        operators_by_machine={"M1": ("O1",), "M2": ("O1",)},
-        machines_by_operator={"O1": ("M1", "M2")},
-        pair_rank={("O1", "M1"): 0, ("O1", "M2"): 0},
-        operator_skills=None,
-    )
-    scheduler = GreedyScheduler(ContinuousCalendar(), config_snapshot(auto_assign_enabled="yes"))
-    preparation = prepare_native_schedule_inputs(
-        {},
-        scheduler=scheduler,
-        operations=[padded, trimmed],
-        batches=batches,
-        required_hours_by_op_id=required_hours_by_op_id([padded, trimmed], batches),
-        seed_results=[],
-        historical_occupancies=(),
-        resource_pool=pool,
-        graph_ready_context=None,
-    )
-    state, ends = MachineTypeState(), {}
-    update_machine_last_state(
-        last_end_by_machine=ends,
-        last_op_type_by_machine=state,
-        machine_id="M1",
-        start_time=datetime.fromisoformat(at("07:00:00")),
-        end_time=datetime.fromisoformat(at("08:00:00")),
-        op_id=1,
-        op_type_id="T2",
-        seed_mode=False,
-    )
-    update_machine_last_state(
-        last_end_by_machine=ends,
-        last_op_type_by_machine=state,
-        machine_id="M2",
-        start_time=datetime.fromisoformat(at("07:00:00")),
-        end_time=datetime.fromisoformat(at("08:00:00")),
-        op_id=2,
-        op_type_id="T1",
-        seed_mode=False,
-    )
-    assert dict(state) == {"M1": "T2", "M2": "T1"}
-
-    probed_by_name = {" A ": [], "A": []}
-    orig_pair_score = auto_assign_module._pair_score
-
-    def record_probe(**kwargs):
-        probed_by_name[kwargs["op"].op_type_name].append(kwargs["machine_id"])
-        return orig_pair_score(**kwargs)
-
-    monkeypatch.setattr(auto_assign_module, "_pair_score", record_probe)
-
-    for candidate_op in (padded, trimmed):
-        attempt = auto_assign_module.auto_assign_internal_resources_attempt(
-            calendar=scheduler.calendar,
-            fallback_counts={},
-            op=candidate_op,
-            batch=batch,
-            batch_progress={},
-            machine_timeline=OwnedTimeline(),
-            operator_timeline=OwnedTimeline(),
-            base_time=datetime.fromisoformat(at("08:00:00")),
-            end_dt_exclusive=None,
-            machine_downtimes=None,
-            resource_pool=pool,
-            last_op_type_by_machine=state,
-            machine_busy_hours={},
-            operator_busy_hours={},
-            resource_preparation=preparation,
-            overlap_reuse=None,
-            score_cache=None,
-        )
-        assert (attempt.machine_id, attempt.operator_id) == ("M2", "O1")
-
-    assert probed_by_name[" A "] == ["M2", "M1"]
-    assert probed_by_name["A"] == ["M2", "M1"]
+    assert first.events() == [{
+        "machine_ref": MACHINE["ref"], "machine_label": MACHINE["label"],
+        "previous_operation_ref": "operation:done", "next_operation_ref": "operation:a",
+        "previous_row_ref": None, "next_row_ref": "row:a", "previous_segment_index": 0, "next_segment_index": None,
+        "previous_display_segment_index": None, "next_display_segment_index": None,
+        "previous_start": at("05:00:00"), "previous_end": at("06:00:00"),
+        "next_start": at("06:00:00"), "next_end": at("07:00:00"),
+        "previous_type_ref": "T3", "next_type_ref": "T1", "previous_type": "磨削", "next_type": "车削",
+        "sequence": 1, "overlap": False, "conflict": False, "state": "complete"}]
+    assert first.consulted_keys == {physical(MACHINE["ref"], "done", "05:00:00", "06:00:00"),
+                                    physical(MACHINE["ref"], "a", "06:00:00", "07:00:00")}

@@ -585,15 +585,15 @@ def test_actual_resource_drilldown_orthogonal_reconciliation_and_exports(ledger_
     case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B3', 'P1', 5)")
     case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B4', 'P1', 5)")
     op2_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
-        "VALUES ('OP2', 'B2', 1, 'T1', 'Turning', 'internal', 0.5, 0.5)"
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+        "VALUES ('OP2', 'B2', 1, 'T1', 'Turning', 'internal', 1800000000, 1800000000)"
     ).lastrowid
     op3_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
-        "VALUES ('OP3', 'B3', 1, 'T1', 'Turning', 'internal', 0.5, 1.0)"
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+        "VALUES ('OP3', 'B3', 1, 'T1', 'Turning', 'internal', 1800000000, 3600000000)"
     ).lastrowid
     op4_id = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
         "VALUES ('OP4', 'B4', 1, 'T-EXT', '电镀', 'external', 0, 0)"
     ).lastrowid
     publish_official_plan(
@@ -882,8 +882,8 @@ def test_two_axis_drilldown_pushes_index_filter_before_limit_and_scopes_report_l
         INSERT INTO Operators(operator_id, name) VALUES ('O2', '二号工');
         INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O2', 'M2');
         INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B2', 'P1', 5);
-        INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_hours, unit_hours)
-        VALUES ('B2-OP1', 'B2', 1, 'T1', 'Turning', 'internal', 0.5, 1.0);
+        INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us)
+        VALUES ('B2-OP1', 'B2', 1, 'T1', 'Turning', 'internal', 1800000000, 3600000000);
         """
     )
     case.conn.commit()

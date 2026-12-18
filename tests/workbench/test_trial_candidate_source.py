@@ -11,6 +11,7 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.trial_policy import load_draft_admission_head, load_draft_source, root_base
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.trial_adoption_support import service as trial_adoption_service
 from tests.workbench.trial_support import changed, create, read_draft, service, written_scenario
@@ -56,7 +57,7 @@ def test_candidate_trial_omits_dispositions_copy_and_completes_full_lifecycle(tr
         )
 
     accepted = case.accept(settings=case.settings("B1", "B2", material_strategy="stage"))
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "partial", run
@@ -115,7 +116,7 @@ def test_load_draft_source_dispatches_by_document_identity_kind(trial_case, monk
 
     case = trial_case
     accepted = case.accept()
-    run = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "complete", run
@@ -141,7 +142,7 @@ def test_load_draft_source_dispatches_by_document_identity_kind(trial_case, monk
     repo = service(case.conn).repo
     for draft_ref in (draft["draft_ref"], derived["draft_ref"]):
         head = load_draft_admission_head(repo, draft_ref)
-        loaded = load_draft_source(case.conn, head)
+        loaded = load_draft_source(CandidateStore(case.conn), head, (), names=False)
         assert "candidate_ref" not in loaded.document
         assert loaded.document["identity"]["candidate_ref"] == candidate_ref
         assert loaded.run_ref == loaded.saved_run.run_ref == accepted["run_ref"]

@@ -119,16 +119,16 @@ def _scheduled_external_batch(conn, *, merged):
     """两道连续外协工序走工艺结算与批次工序同步；``merged`` 时它们是同一合并外协组。"""
     conn.executescript(
         "INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT1','Heat treatment','external');"
-        "INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('XS1','Supplier',2);"
+        "INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('XS1','Supplier',172800000000);"
         "INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT1');"
         "INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('XP1','Part','yes');"
     )
     if merged:
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-                     "VALUES ('XG1','XP1',1,2,'merged',2,'XS1')")
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+                     "VALUES ('XG1','XP1',1,2,'merged',172800000000,'XS1')")
     for seq in (1, 2):
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id) "
-                     "VALUES ('XP1',?,'XT1','Heat treatment','external','XS1',1,?)", (seq, "XG1" if merged else None))
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id) "
+                     "VALUES ('XP1',?,'XT1','Heat treatment','external','XS1',86400000000,?)", (seq, "XG1" if merged else None))
     conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity) VALUES ('XB1','XP1','Part',10)")
     conn.commit()
     with TransactionManager(conn).transaction(begin_immediate=True):
@@ -171,13 +171,13 @@ def outsourcing_case(tmp_path):
     ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(REPO_ROOT / "schema.sql"))
     conn = get_connection(str(path))
     conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('XT1','Heat treatment','external')")
-    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('XS1','Supplier',2)")
+    conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('XS1','Supplier',172800000000)")
     conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('XS1','XT1')")
     conn.execute("INSERT INTO Parts(part_no,part_name,remark) VALUES ('XP1','Part',?)", (b"original\x00\xff",))
     conn.execute("INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_date) VALUES ('XB1','XP1','Part',10,'2026-09-11','2026-09-01')")
     for index in range(1, 4):
-        conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-                     "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',2)", ("XO" + str(index), index))
+        conn.execute("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+                     "VALUES (?,'XB1',?,'XT1','Heat treatment','external','XS1',172800000000)", ("XO" + str(index), index))
     conn.commit()
     with Flask(__name__).app_context():
         yield OutsourcingCase(path, conn)

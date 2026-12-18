@@ -41,7 +41,7 @@ def _free_op(conn):
 
 def _schedule(conn, version, op_id):
     """把一道工序排进正式版 ``version``，同时写下这一版的批次头。"""
-    conn.execute("UPDATE BatchOperations SET setup_hours = 0 WHERE id = ?", (op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us = 0 WHERE id = ?", (op_id,))
     insert_schedule_row(conn, version, op_id, "2026-09-10T08:00:00", "2026-09-10T09:00:00")
     conn.commit()
 
@@ -101,7 +101,7 @@ def test_whole_batch_deferred_in_the_latest_version_is_in_plan_until_withdrawn(b
     """最新正式版只把 FREE-001 记作整批待料（有批次头、没有排程行）：它仍在当前计划里，删除先撤出；撤出后删除放行。"""
     client, conn = batch_client, batch_client.batch_conn
     ref = ref_for(client)
-    conn.execute("UPDATE BatchOperations SET setup_hours = 0 WHERE batch_id = 'FREE-001'")
+    conn.execute("UPDATE BatchOperations SET setup_us = 0 WHERE batch_id = 'FREE-001'")
     ensure_history_head(conn, 8, schedule_time="2026-09-10T08:00:00", deferred_op_ids=[_free_op(conn)])
     conn.commit()
     assert detail(client, ref)["data"]["plan_membership"] == {"state": "in_plan", "version": 8}
@@ -145,7 +145,7 @@ def test_blocker_order_is_shared_by_commands_and_capabilities(batch_client, top)
     client, conn = batch_client, batch_client.batch_conn
     ref = ref_for(client)
     op_id = _free_op(conn)
-    conn.execute("UPDATE BatchOperations SET setup_hours=0, unit_hours=1, machine_id='M1', operator_id='O1' WHERE id=?", (op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000, machine_id='M1', operator_id='O1' WHERE id=?", (op_id,))
     conn.commit()
     # 第 2 道由 S1 外协：外协登记那一层登记在它上面。
     external_ref = add_external_operation(conn)
@@ -182,7 +182,7 @@ def test_sync_confirm_needs_the_structure_gate_and_a_settled_template(batch_clie
     entity = detail(client, ref)["data"]
     assert entity["write_context"]["capabilities"]["batch.sync_confirm"] is False
     assert _reasons(entity)["batch.sync_confirm"] == "工艺资料还有缺项，请先补齐下列内容。"
-    conn.execute("UPDATE PartOperations SET source='internal',supplier_id=NULL,ext_group_id=NULL,setup_hours=0,unit_hours=1 "
+    conn.execute("UPDATE PartOperations SET source='internal',supplier_id=NULL,ext_group_id=NULL,setup_us=0,unit_us=3600000000 "
                  "WHERE part_no='P1'")
     with TransactionManager(conn).transaction(begin_immediate=True):
         conn.execute("UPDATE Parts SET route_parsed='yes' WHERE part_no='P1'")

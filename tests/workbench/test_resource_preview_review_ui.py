@@ -233,12 +233,48 @@ def test_shared_file_preview_shows_the_rows_final_outcome_and_only_asks_review_w
     assert report["ok"] is True
 
 
+def test_supplier_file_preview_shows_default_days_as_stored_so_a_sub_display_change_still_reads_as_changed():
+    """供应商文件把默认周期 0.3333 天改成 0.333333 天：这一行要额外核对，修改前后两格按原值显示，读得出确实改了
+    （截到 4 位小数时两格同为“0.3333 天”，却要求用户核对改动）。用真实的格式化模块渲染。"""
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        const sb = createSandbox({});
+        const R = sb.ctx.React;
+        sb.ctx.__wbStubs = {
+          'shared/network/transport.js': { types: { csv: 'text/csv', xlsx: 'application/xlsx' } },
+          'ResourceControls.jsx': controlsStub(R),
+          'WorkbenchTerms.js': { skill_levels: {}, primary_machine: {} },
+        };
+        const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'WorkbenchFormat.js', 'ResourceMaterialContract.js',
+          'ResourceFileContract.js', 'ResourceMaterialPreview.jsx']);
+        const { ResourceMaterialPreview } = getMod('ResourceMaterialPreview.jsx');
+        const contract = getMod('ResourceFileContract.js').default.create('supplier');
+        const host = sb.mount(R.createElement(ResourceMaterialPreview, { mode: 'import', contract, label: '供应商', data: {
+          preview_ref: tok('p'), summary: { new: 0, update: 1, unchanged: 0, delete: 0, rejected: 0 },
+          columns: [{ key: 'business_code', label: '供应商编号' }, { key: 'default_days', label: '默认周期（天）' }],
+          rows: [{ row: 2, entity_ref: ref(1), business_code: 'SUP-A', action: 'update', result: 'update', requires_confirmation: true,
+            before: { business_code: 'SUP-A', default_days: 0.3333 }, after: { business_code: 'SUP-A', default_days: 0.333333 },
+            changes: { default_days: { before: 0.3333, after: 0.333333 } }, errors: [], notes: [], reference_count: 0, reference_fields: [] }],
+        } }));
+        const row = sb.document.find(n => n.tagName === 'TR' && n.attributes['data-resource-row'] === '2');
+        const changed = cell => cell.querySelectorAll('dd.rm-changed').map(n => n.textContent);
+        const [before, after] = [row.childNodes[2], row.childNodes[3]].map(changed);
+        sameJson([before, after], [['0.3333 天'], ['0.333333 天']], '修改前后的默认周期按原值显示，两格不同');
+        host.unmount();
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
 def test_shift_profile_pattern_keeps_a_cleared_work_day_empty_and_save_points_at_that_day():
     report = _run_node(
         _SANDBOX_PREAMBLE
         + r"""
-        // 真实的目录维护窗、班次档编辑器、工作时段控件与保存校验，只替换资源读写。
+        // 真实的目录维护窗、班次档编辑器、工作时段控件与命令会话，只替换资源读写；保存由后端准入逐日时段。
         let keySeq = 0;
+        const emptyWorkDay = '工作日请至少填写一个工作时段，或明确改为休息日。';
         const commands = [];
         const shiftRef = ref(2101);
         const entity = { ref: shiftRef, kind: 'shift_profile', business_code: 'S1', label: '轮班', status: 'active', issues: [],
@@ -252,7 +288,12 @@ def test_shift_profile_pattern_keeps_a_cleared_work_day_empty_and_save_points_at
             create_context: { write_token: tok('c'), capabilities: { 'shift_profile.create': true }, blocked_reasons: [] } } }),
           detail: async () => sb.arrive({ meta: { snapshot_ref: tok('d') }, warnings: [], data: entity }),
           calendarDefaults: async () => ({ data: { periods: [{ start: '08:30', end: '11:50', day_offset: 0 }, { start: '13:30', end: '17:30', day_offset: 0 }] } }),
-          command: async (kind, action, entityRef, body) => { commands.push(body.input); return { ok: true, result: 'committed', receipt_ref: tok('r'), data: { entity_ref: shiftRef, business_code: 'S1' } }; },
+          // 后端班次档准入（core/models/workbench_resource_input.py）把工作日空时段指在那一天的 fields.pattern.<i>.periods。
+          command: async (kind, action, entityRef, body) => {
+            commands.push(body.input);
+            throw getMod('shared/contract/kit.js').failure(emptyWorkDay, { status: 422, code: 'invalid_input', confirmedUncommitted: true,
+              fields: [{ path: 'fields.pattern.0.periods', message: emptyWorkDay }] });
+          },
         };
         const sb = createSandbox({});
         const R = sb.ctx.React;
@@ -268,7 +309,7 @@ def test_shift_profile_pattern_keeps_a_cleared_work_day_empty_and_save_points_at
         };
         const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/session/command-session.js', 'shared/session/query.js',
           'shared/session/preview-session.js', 'shared/session/write-basis.js', 'shared/session/subject-lifecycle.js',
-          'WorkPeriods.js', 'WorkPeriodFields.jsx', 'ResourceCatalogModel.js', 'ResourceCatalogEditor.jsx', 'ResourceCatalog.jsx']);
+          'WorkbenchFormat.js', 'CalendarContract.js', 'WorkPeriodFields.jsx', 'ResourceCatalogModel.js', 'ResourceCatalogEditor.jsx', 'ResourceCatalog.jsx']);
         const { ResourceCatalog } = getMod('ResourceCatalog.jsx');
         const host = sb.mount(R.createElement(ResourceCatalog, { kind: 'shift_profile', onClose() {}, onCommitted() {} }));
         await sb.turns(4);
@@ -293,12 +334,15 @@ def test_shift_profile_pattern_keeps_a_cleared_work_day_empty_and_save_points_at
         arrange(2, 'work');
         sameJson(segments(2), ['08:30', '11:50'], '第 2 天：往返保留用户改过的时段');
 
-        // 直接保存：现有保存校验指出第 1 天没有工作时段，不发出保存。
+        // 直接保存：本机不判时段规则，逐日时段原样提交（第 1 天仍是空时段，不补成默认时段）；后端 422 指在第 1 天的时段，
+        // 由第 1 天的时段控件认领，第 2 天不受牵连，草稿原样保留可继续改。
         sb.submitForm(sb.document.find(n => n.tagName === 'FORM'));
         await sb.turns(4);
-        assert.equal(commands.length, 0, '工作日空时段不保存成默认时段');
-        assert(day(1).textContent.includes('工作日请至少填写一个工作时段，或明确改为休息日。'), '错误显示在第 1 天');
-        assert(!day(2).textContent.includes('工作日请至少填写一个工作时段'), '第 2 天不受牵连');
+        assert.equal(commands.length, 1, '逐日时段交后端准入');
+        sameJson(commands[0].fields.pattern.map(row => [row.is_rest, row.periods.length]), [[false, 0], [false, 1]], '提交的就是用户填写的逐日时段');
+        assert(day(1).textContent.includes(emptyWorkDay), '错误显示在第 1 天');
+        assert(!day(2).textContent.includes(emptyWorkDay), '第 2 天不受牵连');
+        sameJson([segments(1), segments(2)], [[], ['08:30', '11:50']], '被拒后逐日草稿原样保留');
         host.unmount();
         console.log(JSON.stringify({ ok: true }));
         """

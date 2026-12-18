@@ -1,6 +1,7 @@
-"""锁定 Win7 绿色便携构建与验收契约：构建预检负责 networkx 离线轮子与 JSON1 SQLite 校验，
+"""锁定 Win7 绿色便携构建与验收契约：构建预检在清理旧产物前负责 JSON1 SQLite 校验，
 离线材料把 JSON1 SQLite 装配进隔离构建环境，打包脚本只认仓库构建 venv、仅保留便携唯一流水线并拒绝多余参数，
-validate_dist_exe 隔离环境、保护用户数据并实读值班台，prepare 统一投放便携启动器、带 BOM 中文说明与标记，
+validate_dist_exe 隔离环境、保护用户数据、实读值班台并核验计算内核的 Win7 x64 PE 头，
+构建脚本把计算内核编到冻结态运行时查找的位置，prepare 拒绝缺内核的包并统一投放便携启动器、带 BOM 中文说明与标记，
 入口脚本在 PowerShell 版本不足时返回非零。"""
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import os
 import re
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import zipfile
@@ -23,8 +25,14 @@ import pytest
 import scripts.check_win7_build as check_win7_build
 from core.infrastructure import sqlite_udf
 from core.infrastructure.database import get_connection
+from core.infrastructure.kernel_session import (
+    PORTABLE_SOLVER_REL_PATH,
+    go_command_env,
+    resolve_go_binary,
+    solver_binary_path,
+)
 from core.infrastructure.snapshot_connection import open_readonly_immutable
-from scripts.check_win7_build import REPO_ROOT, dependency_errors, sqlite_runtime_errors, vendor_wheel_errors
+from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
 from tools.quality_gate_shared import resolve_powershell_executable
 
@@ -38,18 +46,9 @@ def _function_block(source: str, signature: str) -> str:
     return source[start:end]
 
 
-def test_win7_build_preflight_owns_networkx_and_vendor_wheel_verification(tmp_path: Path) -> None:
+def test_win7_build_runs_preflight_before_cleaning_build_outputs() -> None:
     bat = (REPO_ROOT / "build_win7_onedir.bat").read_text(encoding="utf-8")
-    assert '"%APS_BUILD_PYTHON%" scripts\\check_win7_build.py' in bat
-
-    manifest = json.loads((REPO_ROOT / "packaging" / "win7" / "offline-manifest.json").read_text(encoding="utf-8"))
-    nx_entries = [entry for entry in manifest["files"] if entry.get("name") == "networkx"]
-    assert len(nx_entries) == 1
-    assert nx_entries[0]["version"] == "3.1"
-    assert dependency_errors(nx_entries) == []
-
-    assert vendor_wheel_errors(REPO_ROOT) == []
-    assert vendor_wheel_errors(tmp_path) == ["vendor/wheels/networkx-3.1-*.whl: missing offline wheel"]
+    assert bat.index('"%APS_BUILD_PYTHON%" scripts\\check_win7_build.py') < bat.index("rmdir /s /q build")
 
 
 def _powershell_runtime() -> Tuple[str, Tuple[int, int]]:
@@ -145,7 +144,6 @@ def test_validate_dist_exe_isolates_non_portable_env_and_protects_existing_porta
     monkeypatch.setenv("APS_DB_PATH", str(host_db))
     monkeypatch.setenv("APS_PORT", "5999")
     monkeypatch.setattr(sys, "argv", ["validate_dist_exe.py", str(exe_file)])
-    monkeypatch.setattr(validate_dist_exe, "_assert_networkx_bundled", lambda _exe: None)
     monkeypatch.setattr(validate_dist_exe, "_assert_static_bundled", lambda _cwd: None)
     monkeypatch.setattr(validate_dist_exe, "_wait_port_open", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(validate_dist_exe, "_assert_health", lambda *_args, **_kwargs: {"app": "aps", "status": "ok", "contract_version": 1})
@@ -265,7 +263,6 @@ def test_validate_dist_exe_fails_and_preserves_isolated_data_when_child_cannot_b
     exe_file.write_bytes(b"fake-exe")
 
     monkeypatch.setattr(sys, "argv", ["validate_dist_exe.py", str(exe_file)])
-    monkeypatch.setattr(validate_dist_exe, "_assert_networkx_bundled", lambda _exe: None)
     monkeypatch.setattr(validate_dist_exe, "_assert_static_bundled", lambda _cwd: None)
     monkeypatch.setattr(validate_dist_exe, "_wait_port_open", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -535,6 +532,95 @@ def test_build_preflight_requires_isolated_venv_loading_staged_sqlite(tmp_path: 
     ]
 
 
+def _build_win7_solver(exe_dir: Path) -> Path:
+    """用 Win7 兼容 Go 1.27 工具链、按构建脚本同一组目标平台变量编出真实内核，放到便携包里的位置。"""
+    target = exe_dir.joinpath(*PORTABLE_SOLVER_REL_PATH.split("/"))
+    built = subprocess.run(
+        [resolve_go_binary(), "-C", str(REPO_ROOT / "solver_go"), "build", "-o", str(target), "./cmd/aps-solver"],
+        env=dict(go_command_env(), GOOS="windows", GOARCH="amd64", GOAMD64="v1"),
+        capture_output=True,
+        timeout=600,
+    )
+    assert built.returncode == 0, built.stdout + built.stderr
+    return target
+
+
+def test_validate_dist_exe_admits_real_win7_solver_and_names_each_bad_pe_field(tmp_path: Path) -> None:
+    import validate_dist_exe
+
+    for rel in validate_dist_exe._STATIC_BUNDLE_ANCHORS:
+        anchor = tmp_path.joinpath(*rel.split("/"))
+        anchor.parent.mkdir(parents=True, exist_ok=True)
+        anchor.write_bytes(b"payload")
+    solver = _build_win7_solver(tmp_path)
+    validate_dist_exe._assert_static_bundled(str(tmp_path))
+
+    # 真实编译产物的 PE 头通过后，逐个字段改坏：每次只坏一项，报错精确点名这一项。
+    original = solver.read_bytes()
+    (pe_offset,) = struct.unpack_from("<I", original, 0x3C)
+    optional_header = pe_offset + 24
+    prefix = "计算内核不能在 Win7 x64 上运行：" + PORTABLE_SOLVER_REL_PATH + "："
+    suffix = "。请用 Win7 兼容 Go 1.27 工具链按 GOOS=windows GOARCH=amd64 重新运行 build_win7_onedir.bat。"
+    for offset, layout, value, problem in (
+        (pe_offset + 4, "<H", (0xAA64,), "Machine=0xaa64，应为 0x8664（x64）"),
+        (optional_header + 40, "<HH", (6, 2), "操作系统版本 6.2 高于 6.1（Win7）"),
+        (optional_header + 48, "<HH", (10, 0), "子系统版本 10.0 高于 6.1（Win7）"),
+        (optional_header + 68, "<H", (2,), "Subsystem=2，应为 3（控制台）"),
+    ):
+        broken = bytearray(original)
+        struct.pack_into(layout, broken, offset, *value)
+        solver.write_bytes(bytes(broken))
+        with pytest.raises(RuntimeError) as excinfo:
+            validate_dist_exe._assert_solver_bundled(str(tmp_path))
+        assert str(excinfo.value) == prefix + problem + suffix
+
+    # static 载荷齐全也拦得住空内核与缺内核。
+    for remove in (False, True):
+        solver.write_bytes(b"")
+        if remove:
+            solver.unlink()
+        with pytest.raises(RuntimeError) as excinfo:
+            validate_dist_exe._assert_static_bundled(str(tmp_path))
+        assert str(excinfo.value) == "离线包缺少计算内核或为空文件：" + PORTABLE_SOLVER_REL_PATH
+
+
+def test_onedir_builds_solver_where_frozen_runtime_runs_it_and_prepare_refuses_package_without_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from scripts import portable_release
+
+    # 构建脚本在 SQLite 核验之后，用校验过版本的 Win7 兼容工具链按 Win7 x64 目标编到 exe 同级的 tools/solver。
+    onedir = (REPO_ROOT / "build_win7_onedir.bat").read_text(encoding="utf-8")
+    build = '"%APS_GO%" -C solver_go build -o "%CD%\\dist\\排产系统\\' + PORTABLE_SOLVER_REL_PATH.replace("/", "\\") + '" ./cmd/aps-solver'
+    resolve = onedir.index('set "APS_GO=%APS_GO_WIN7_BIN%"')
+    assert (
+        onedir.index('scripts\\portable_release.py check-sqlite "dist\\排产系统"')
+        < resolve
+        < onedir.index('"%APS_GO%" version | findstr /c:"go version go1.27"')
+        < onedir.index(build)
+    )
+    target_env = onedir[resolve:onedir.index(build)]
+    for line in ('set "GOTOOLCHAIN=local"', 'set "GOOS=windows"', 'set "GOARCH=amd64"', 'set "GOAMD64=v1"', 'set "CGO_ENABLED=0"'):
+        assert line in target_env
+
+    # 冻结态运行时找内核的位置就是这个位置。
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "排产系统.exe"))
+    assert Path(solver_binary_path()) == tmp_path.resolve().joinpath(*PORTABLE_SOLVER_REL_PATH.split("/"))
+
+    # onedir 产物缺内核时 prepare 拒绝出包。
+    schema_bytes = (REPO_ROOT / "schema.sql").read_bytes()
+    for name in portable_release.ONEDIR_REQUIRED_FILES:
+        if name == PORTABLE_SOLVER_REL_PATH:
+            continue
+        target = tmp_path / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(schema_bytes if name == "schema.sql" else b"payload")
+    with pytest.raises(ValueError) as excinfo:
+        portable_release.prepare_portable_directory(tmp_path)
+    assert str(excinfo.value) == "Missing or empty portable payload: " + PORTABLE_SOLVER_REL_PATH
+
+
 def test_dashboard_cold_start_read_accepts_real_empty_database_contract(app_client, monkeypatch, capsys) -> None:
     import validate_dist_exe
 
@@ -594,7 +680,6 @@ def test_frozen_startup_failure_preserves_first_error_before_portable_cleanup(tm
             return 14
 
     monkeypatch.setattr(sys, "argv", ["validate_dist_exe.py", str(exe)])
-    monkeypatch.setattr(validate_dist_exe, "_assert_networkx_bundled", lambda _path: None)
     monkeypatch.setattr(validate_dist_exe, "_assert_static_bundled", lambda _path: None)
     monkeypatch.setattr(validate_dist_exe.subprocess, "Popen", ExitedProcess)
     monkeypatch.setattr(validate_dist_exe.tempfile, "tempdir", str(tmp_path))

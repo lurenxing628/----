@@ -34,13 +34,13 @@ def test_machine_spans_and_utilization_basis_leave_point_events_and_external_out
 ):
     """停机对照与利用率查询都只读占资源时长的正时长本厂段：窗口里的零时长点工序与外协工序不读出，也不占 ``limit``。"""
     case = ledger_case
-    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','Supplier 1',2)")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','Supplier 1',172800000000)")
     spans = {case.op("SPAN1", seq=11): ("2026-09-10T08:00:00", "2026-09-10T10:00:00"),
              case.op("SPAN2", seq=12): ("2026-09-11T08:00:00", "2026-09-11T10:00:00")}
     points = {case.op("POINT" + str(index), seq=20 + index): ("2026-09-10T09:00:00",) * 2 for index in range(3)}
     ext_op = case.conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES ('EXT1','B1',30,'T1','Turning','external','S1',2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES ('EXT1','B1',30,'T1','Turning','external','S1',172800000000)"
     ).lastrowid
     plan_rows = [{"op_id": op_id, "machine_id": "M1", "operator_id": "O1", "start_time": start, "end_time": end}
                  for op_id, (start, end) in {**points, **spans}.items()]

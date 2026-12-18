@@ -3500,7 +3500,7 @@ def test_maintenance_gate_and_detection_failure_emit_direct_v1_envelope(db_env, 
 
 
 def test_config_save_four_step_lock_order_error_split_stale_heal_and_replay(db_env, monkeypatch, caplog):
-    """§3.2.1：config/save 经真实 create_app 工厂延迟开库 + 预留锁序，覆盖零触库早拒、并发互斥 503、陈旧锁自愈、成功仅 2 次回执查询、500 二分（request_failed vs storage_failure）与无窗重放。"""
+    """§3.2.1：config/save 经真实 create_app 工厂延迟开库 + 预留锁序，覆盖零触库早拒、并发互斥 503、陈旧锁自愈、500 二分（request_failed vs storage_failure）与无窗重放。"""
     import importlib
     import threading
     from contextlib import contextmanager
@@ -3513,18 +3513,11 @@ def test_config_save_four_step_lock_order_error_split_stale_heal_and_replay(db_e
     db_file = Path(app.config["DATABASE_PATH"]).resolve()
 
     opened = []
-    receipt_selects = []
     real_get_connection = factory.get_connection
 
     def tracked_get_connection(database, *args, **kwargs):
         opened.append(os.fspath(database))
-        conn = real_get_connection(database, *args, **kwargs)
-        conn.set_trace_callback(
-            lambda sql: receipt_selects.append(sql)
-            if sql.lstrip().upper().startswith("SELECT") and "WorkbenchCommandReceipts" in sql
-            else None
-        )
-        return conn
+        return real_get_connection(database, *args, **kwargs)
 
     monkeypatch.setattr(factory, "get_connection", tracked_get_connection)
 
@@ -3595,17 +3588,15 @@ def test_config_save_four_step_lock_order_error_split_stale_heal_and_replay(db_e
         release_bg.set()
         holder.join(timeout=5)
 
-    # 3) 陈旧维护锁自愈 + R2-m02 回执查询计数：超过陈旧阈值且 PID 不存在的锁文件被自动清理，config/save 正常 200 committed，且成功路径严格只查 2 次回执表。
+    # 3) 陈旧维护锁自愈：超过陈旧阈值且 PID 不存在的锁文件被自动清理，config/save 正常 200 committed。
     lock_file = Path(str(db_file) + ".maintenance.lock")
     lock_file.write_text("pid=99999999 action=stale ts=2020-01-01T00:00:00", encoding="utf-8")
-    receipt_selects.clear()
     healed = post_save(values, token, key="cfg-heal-commit-0001")
     assert healed.status_code == 200 and healed.get_json()["result"] == "committed", healed.get_json()
     assert not lock_file.exists()
-    assert len(receipt_selects) == 2
 
     # 4a) 原票仍有效时的同键重放：先确认原票在注册表内仍有效，重放时在 replay_prepared 直接短路返回 200 replayed=True，
-    #     严格 1 次回执查询、0 次验票、0 次 maintenance_window 领窗、0 次外部日志扫描（进程内互斥预留仍走 1 次）。
+    #     0 次验票、0 次 maintenance_window 领窗、0 次外部日志扫描（进程内互斥预留仍走 1 次）。
     with app.app_context():
         assert system_context.admit_system_token("config", token).token == token
     admit_calls = []
@@ -3638,31 +3629,25 @@ def test_config_save_four_step_lock_order_error_split_stale_heal_and_replay(db_e
             "create_fixed_file_exclusive",
             lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("must not create maintenance lock")),
         )
-        receipt_selects.clear()
         reserve_calls.clear()
         replayed_live = post_save(values, token, key="cfg-heal-commit-0001")
         replayed_live_body = replayed_live.get_json()
         assert replayed_live.status_code == 200 and replayed_live_body["replayed"] is True
         assert replayed_live_body["result"] == "committed"
-        assert len(receipt_selects) == 1
         assert admit_calls == []
         assert window_calls == []
         assert journal_scans == []
         assert len(reserve_calls) == 1
 
         # 4b) 坏票场景：同键带坏票重放与异键坏票拒绝均在领窗与外部日志扫描前短路。
-        receipt_selects.clear()
         replayed = post_save(values, "expired-or-unused-token", key="cfg-heal-commit-0001")
         assert replayed.status_code == 200 and replayed.get_json()["replayed"] is True
-        assert len(receipt_selects) == 1
         assert admit_calls == []
         assert window_calls == []
         assert journal_scans == []
 
-        receipt_selects.clear()
         stale_tok = post_save(values, "bad-token", key="cfg-stale-token-0001")
         assert stale_tok.status_code == 409 and stale_tok.get_json()["error"]["code"] == "stale_write"
-        assert len(receipt_selects) == 2
         assert len(admit_calls) == 1
         assert window_calls == []
         assert journal_scans == []

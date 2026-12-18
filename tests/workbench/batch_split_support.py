@@ -79,10 +79,10 @@ def add_external_operation(conn):
     """给夹具批次 FREE-001 补第 2 道由供应商 S1 单独承接的外协工序：零件 P1 先有这一道现用模板工序，再经建批与差异同步
     用的同一模板复制原语复制进批次（冻结外协上下文与出生血缘一并写下）。返回这道批次工序的永久编号。"""
     with TransactionManager(conn).transaction():
-        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+        conn.execute("INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
                      "VALUES ('EG2','P1',2,2,'separate',NULL,'S1')")
-        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id,"
-                     "status) VALUES ('P1',2,'OT1','outsourced-op','external','S1',1,'EG2','active')")
+        conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id,"
+                     "status) VALUES ('P1',2,'OT1','outsourced-op','external','S1',86400000000,'EG2','active')")
         template = WorkbenchBatchEntryRepository(conn).template_tables(["P1"])
         row = next(row for row in template["PartOperations"] if row["seq"] == 2)
         writer = TemplateLineageWriter(conn)

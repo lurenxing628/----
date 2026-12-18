@@ -2337,11 +2337,11 @@ async function contract(h, assert, sourceData) {
         machine_ref: m1, operator_ref: o1, machine_label: '合格车床', operator_label: '合格员工', start: '2026-10-10T08:00:00', end: '2026-10-10T11:00:00',
         original: { row_ref: sourceRowOf(ref), machine_ref: m1, operator_ref: o1, machine_label: '合格车床', operator_label: '合格员工', start: '2026-10-10T08:00:00', end: '2026-10-10T11:00:00' },
         hours: { setup_hours: 1, unit_hours: 1, total_hours: 3, basis: 'effective_processing_hours' },
-        predecessor_refs: [], predecessor_operation_refs: [], issues, data_gaps: [], locked: false, changed: true,
+        predecessor_refs: [], predecessor_operation_refs: [], issues, data_gaps: [], locked: false, changed: false, change_kind: 'unchanged', machine_change_pending: false,
         edit_context: { can_change: true, blocked_reasons: [] }, execution_anchor: null, execution_at_creation: defaultExec, execution: defaultExec,
         operation_effort: { before: effortSide, after: effortSide, counted_in_after: true, frozen_reason: null }, ...overrides,
       });
-      const warnTask = mkTask(tWarn, op1, 10, [{ code: 'hold_window_override', severity: 'warning', task_ref: tWarn, message: '调动了不重排时段。' }], { machine_ref: m2, operator_ref: o2, machine_label: '不合资格车床', operator_label: '无授权员工' });
+      const warnTask = mkTask(tWarn, op1, 10, [{ code: 'hold_window_override', severity: 'warning', task_ref: tWarn, message: '调动了不重排时段。' }], { machine_ref: m2, operator_ref: o2, machine_label: '不合资格车床', operator_label: '无授权员工', changed: true, change_kind: 'trial_edit' });
       const blockTask = mkTask(tBlock, op2, 20, [{ code: 'machine_overlap', severity: 'blocker', task_ref: tBlock, message: '设备冲突。' }]);
       const resources = {
         machines: [{ ref: m1, business_code: 'M1', label: '合格车床', status: 'active' }, { ref: m2, business_code: 'M2', label: '不合资格车床', status: 'active' }],
@@ -2364,6 +2364,7 @@ async function contract(h, assert, sourceData) {
       //     打印对照稿时工序标签写出原侧执行主体（原安排条只有悬浮提示，打印稿上看不到）。搜索词经来源范围 scope.query 进入搜索框。
       const supplierRef = h.reference(7101), supplierTask = mkTask(supplierRef, h.reference(7102), 30, [], {
         source: 'external', machine_ref: null, operator_ref: null, machine_label: null, operator_label: null, supplier_label: '新外协厂',
+        changed: true, change_kind: 'trial_edit',
         original: { row_ref: sourceRowOf(supplierRef), machine_ref: null, operator_ref: null, machine_label: null, operator_label: null,
           supplier_label: '旧外协厂', start: '2026-10-10T08:00:00', end: '2026-10-10T11:00:00' } });
       const supplierData = { ...ganttData, draft_ref: h.reference(7103), scope: { query: '旧外协厂', resource_type: 'batch' }, task_count: 1, tasks: [supplierTask] };
@@ -3314,7 +3315,7 @@ async function contract(h, assert, sourceData) {
 
       // 10) R1 A12：TrialDetails 编辑工序时当前设备合格人员池为空（[]）且原派人员不合格（operatorIneligible），两条提示并存互不吞没。
       {
-        const emptyPoolTask = mkTask(h.reference(121), op1, 10, [], { machine_ref: m1, operator_ref: o2, operator_label: '无授权员工' });
+        const emptyPoolTask = mkTask(h.reference(121), op1, 10, [], { machine_ref: m1, operator_ref: o2, operator_label: '无授权员工', changed: true, change_kind: 'trial_edit' });
         const emptyPoolData = {
           ...ganttData,
           tasks: [emptyPoolTask],
@@ -3596,7 +3597,7 @@ async function contract(h, assert, sourceData) {
           'GET /api/workbench/v1/trial/drafts/*': () => {
             const taskBlock = a05DraftVersion === 1
               ? blockTask
-              : { ...blockTask, start: '2026-10-10T09:15:00', end: '2026-10-10T11:15:00' };
+              : { ...blockTask, start: '2026-10-10T09:15:00', end: '2026-10-10T11:15:00', changed: true, change_kind: 'trial_edit' };
             return h.route.envelope({
               ...wsDraft,
               revision: a05DraftVersion,
@@ -3742,16 +3743,24 @@ async function contract(h, assert, sourceData) {
         } finally {
           cleanClosedMount.unmount();
         }
-        // ③ 带真实 task.issues（1 条 blocker + 1 条 warning）的已保存方案：只读提示仍中性，真实 issues 正常渲染 blocker/warning
-        const mixedIssuesTask = mkTask(h.reference(143), op1, 10, [
-          { severity: 'blocker', code: 'machine_overlap', task_ref: h.reference(143), message: '设备时间重叠冲突' },
-          { severity: 'warning', code: 'hold_window_override', task_ref: h.reference(143), message: '这道工序被调进了来源排产的不重排时段，请确认现场能接上。' },
-        ], {
-          edit_context: { can_change: false, blocked_reasons: [{ code: 'scenario_readonly', message: '已保存的试调方案不能调整工序。' }] },
-        });
+        // ③ 带真实 task.issues（1 条 blocker + 1 条 warning）的已保存方案：只读提示仍中性，真实 issues 正常渲染 blocker/warning。
+        //    这道工序原排在不重排时段（08:00 至 12:00）之后，试调里提前进时段，与时段内原样保留的另一批工序同台设备重叠；那道工序由另一位已授权员工做，人员不重叠。
+        const mixedRef = h.reference(143), partnerRef = h.reference(144), partnerBatch = h.reference(145), o3 = h.reference(146);
+        const readonlyEdit = { edit_context: { can_change: false, blocked_reasons: [{ code: 'scenario_readonly', message: '已保存的试调方案不能调整工序。' }] } };
+        const overlapIssue = { severity: 'blocker', code: 'machine_overlap', task_ref: mixedRef, related_task_ref: partnerRef, message: '设备安排重叠。' };
+        const mixedIssuesTask = mkTask(mixedRef, op1, 10, [
+          overlapIssue,
+          { severity: 'warning', code: 'hold_window_override', task_ref: mixedRef, message: '这道工序被调进了本次试调的不重排时段（2026-10-10 08:00 至 2026-10-10 12:00），请确认现场能接上。' },
+        ], { ...readonlyEdit, start: '2026-10-10T09:00:00', end: '2026-10-10T12:00:00', changed: true, change_kind: 'trial_edit',
+          original: { row_ref: sourceRowOf(mixedRef), machine_ref: m1, operator_ref: o1, machine_label: '合格车床', operator_label: '合格员工', start: '2026-10-10T12:00:00', end: '2026-10-10T15:00:00' } });
+        const overlapPartner = mkTask(partnerRef, h.reference(147), 10, [overlapIssue], { ...readonlyEdit,
+          batch_ref: partnerBatch, batch_id: 'B-7', part_no: 'P-7', part_name: '零件七', operator_ref: o3, operator_label: '合格员工乙',
+          original: { row_ref: sourceRowOf(partnerRef), machine_ref: m1, operator_ref: o3, machine_label: '合格车床', operator_label: '合格员工乙', start: '2026-10-10T08:00:00', end: '2026-10-10T11:00:00' } });
         const mixedMount = await mountDetailFor(mkSavedScenario({
           name: '含约束方案',
-          validation: { constraints_status: 'blocked', issues: mixedIssuesTask.issues }, tasks: [mixedIssuesTask],
+          resources: { ...readonlyResources, operators: [...readonlyResources.operators, { ref: o3, business_code: 'O3', label: '合格员工乙', status: 'active' }],
+            authorizations: [...readonlyResources.authorizations, { machine_ref: m1, operator_ref: o3 }] },
+          validation: { constraints_status: 'blocked', issues: mixedIssuesTask.issues }, tasks: [mixedIssuesTask, overlapPartner],
         }), mixedIssuesTask.task_ref);
         try {
           const blockers = h.walk(mixedMount.tree).filter(n => n.props && n.props['data-issue-severity'] === 'blocker');
@@ -5568,7 +5577,7 @@ async function contract(h, assert, sourceData) {
           execution_state: 'partial', data_quality: 'complete', target_basis: 'batch',
         };
         const bgTask = {
-          ...warnTask, task_ref: h.reference(1961), row_ref: h.reference(1961),
+          ...warnTask, task_ref: h.reference(1961), row_ref: h.reference(1961), changed: false, change_kind: 'unchanged',
           execution_at_creation: execSample, execution: execSample,
           edit_context: { can_change: false, blocked_reasons: [{ code: 'batch_withdrawn', message: '该批次已撤出正式计划，只作背景参考。' }] },
           operation_effort: { ...warnTask.operation_effort, counted_in_after: false, frozen_reason: { code: 'batch_withdrawn', message: '所在批次已撤出，当前侧显示建草稿时冻结记录，不计入当前汇总。' } },
@@ -5620,9 +5629,9 @@ async function contract(h, assert, sourceData) {
         const taskGap = { code: 'due_date_bytes', field: 'due_date', message: '批次交期原值类型异常。' };
         // 两道工序在同一台设备上相邻：前一道 09:00:30 完工、后一道 09:00:10 开工，只差几十秒的重叠要按秒写清（A11）。
         const gapTask = mkTask(h.reference(1972), h.reference(1973), 20, blockTask.issues,
-          { data_gaps: [taskGap], start: '2026-10-10T08:30:00', end: '2026-10-10T09:00:30' });
+          { data_gaps: [taskGap], start: '2026-10-10T08:30:00', end: '2026-10-10T09:00:30', changed: true, change_kind: 'trial_edit' });
         const overlapTask2 = mkTask(h.reference(1974), h.reference(1975), 30, blockTask.issues,
-          { piece_id: 'A', start: '2026-10-10T09:00:10', end: '2026-10-10T10:00:00' });
+          { piece_id: 'A', start: '2026-10-10T09:00:10', end: '2026-10-10T10:00:00', changed: true, change_kind: 'trial_edit' });
         const chgConflict = {
           code: 'arrangement_conflict',
           message: '设备上的不同工序安排重叠，工种切换统计附冲突状态。',
@@ -6157,7 +6166,7 @@ async function contract(h, assert, sourceData) {
         const TrialContractMod = h.module('TrialContract.js').TrialContract;
         const frozenMsg = '所在批次已撤出，当前侧显示建草稿时冻结记录，不计入当前汇总。';
         const frozenAnchorTask = mkTask(h.reference(2001), h.reference(2002), 10, [], {
-          batch_id: 'B-R9A4', process_label: '车削',
+          batch_id: 'B-R9A4', process_label: '车削', changed: false, change_kind: 'unchanged',
           start: '2026-10-10T10:00:00', end: '2026-10-10T10:00:00',
           original: { machine_ref: m1, operator_ref: o1, start: '2026-10-10T08:00:00', end: '2026-10-10T10:00:00' },
           locked: true,
@@ -7305,21 +7314,21 @@ async function contract(h, assert, sourceData) {
         const TrialAdoptionActionMod = h.module('TrialAdoptionAction.jsx').TrialAdoptionAction;
         const TrialExportMod = h.module('TrialExport.js').TrialExport;
         const closedOpRef = h.reference(2901);
-        const closedOutRow = { operation_ref: closedOpRef, batch_ref: b1, batch_id: 'B2', sequence: 30, process_label: '热处理', piece_id: 'A' };
-        const closedIssue = { code: 'closed_out_issue', severity: 'blocker', operation_ref: closedOpRef, batch_id: 'B2', message: '已结案无槽工序约束提醒。' };
+        const closedOutRow = { operation_ref: closedOpRef, batch_ref: b1, batch_id: 'B-6', sequence: 30, process_label: '热处理', piece_id: 'A' };
+        const closedIssue = { code: 'closed_out_issue', severity: 'blocker', operation_ref: closedOpRef, batch_id: 'B-6', message: '已结案无槽工序约束提醒。' };
         const a10ScenarioRef = h.reference(2902);
         const mkDeliverySide = () => ({
           completion_state: 'complete', planned_finish: '2026-10-10T10:00:00', partial_planned_finish: null,
           ordinary_unscheduled_operation_count: 0, deferred_operation_count: 0, risk: 'on_time', delay_hours: 0, delivery_source: 'plan',
         });
-        const mkImpactRow = (refNum, batchId, opState, machineChanges) => ({
+        const mkImpactRow = (refNum, batchId, overrides = {}) => ({
           batch_ref: h.reference(refNum), batch_id: batchId, part_name: '零件' + batchId, part_label: 'P · ' + batchId,
           quantity: 10, priority: 'normal', due_date: '2026-10-12', due_state: 'specified', due_issue: null,
-          color_tier: 'yellow', is_pinned: false, still_overdue: false, due_date_changed: false,
-          attribution_kind: 'plan_difference', reason_code: null,
+          color_tier: 'green', is_pinned: false, still_overdue: false, due_date_changed: false,
+          attribution_kind: 'plan_difference', reason_code: null, membership_state: 'both',
           comparable: true, old_finish_at: '2026-10-10T10:00:00', new_finish_at: '2026-10-10T10:00:00', shift_hours: 0,
-          op_changes_state: opState, op_changed: 0, op_total: 1, machine_change_count: machineChanges,
-          before: mkDeliverySide(), after: mkDeliverySide(),
+          op_changes_state: 'complete', op_changed: 0, op_total: 1, machine_change_count: 0,
+          before: mkDeliverySide(), after: mkDeliverySide(), ...overrides,
         });
         const a10Scenario = mkSavedScenario({
           scenario_ref: a10ScenarioRef,
@@ -7327,11 +7336,14 @@ async function contract(h, assert, sourceData) {
           unplanned_operations: [],
           validation: { constraints_status: 'blocked', issues: [closedIssue] },
           impacts: [
-            mkImpactRow(2911, 'B-MC-POS', 'unavailable', 2),
-            mkImpactRow(2912, 'B-MC-ZERO', 'complete', 0),
-            mkImpactRow(2913, 'B-MC-NULL', 'unavailable', null),
+            mkImpactRow(2911, 'B-MC-POS', { color_tier: 'yellow', op_changed: 2, op_total: 2, machine_change_count: 2 }),
+            mkImpactRow(2912, 'B-MC-ZERO'),
+            mkImpactRow(2913, 'B-MC-NULL', {
+              color_tier: 'neutral', op_changes_state: 'unavailable', op_changed: 0, op_total: 0, machine_change_count: null,
+              after: null, comparable: false, new_finish_at: null, shift_hours: null, membership_state: 'reference_only',
+            }),
           ],
-          impact_summary: { red: 1, orange: 1, yellow: 1, green: 2, neutral: 0 },
+          impact_summary: { red: 0, orange: 0, yellow: 1, green: 1, neutral: 1 },
           comparison: {
             ...wsDraft.comparison,
             preparation_common: { ...wsDraft.comparison.preparation_common, closed_out_operations: [closedOutRow] },
@@ -7351,7 +7363,7 @@ async function contract(h, assert, sourceData) {
           await a10ResMount.settle();
           const issuesTable = h.walk(a10ResMount.tree).find(n => n.type === 'table' && n.props['aria-label'] === '约束问题');
           const issuesText = visible(issuesTable);
-          assert(issuesText.includes('B2 · 30 热处理（分件 A）') && !issuesText.includes('批次 B2'), 'A10: TrialResults 约束问题页签应解析 closed_out_operations 工序标题: ' + issuesText);
+          assert(issuesText.includes('B-6 · 30 热处理（分件 A）') && !issuesText.includes('批次 B-6'), 'A10: TrialResults 约束问题页签应解析 closed_out_operations 工序标题: ' + issuesText);
           assert.strictEqual(h.walk(issuesTable).filter(n => n.type === 'button').length, 0, 'A10: 无槽已结案工序不生成假定位按钮');
           const TrialContractMod = h.module('TrialContract.js').default;
           const origTaskIndexes = TrialContractMod.taskIndexes;
@@ -7372,7 +7384,8 @@ async function contract(h, assert, sourceData) {
         // 批次对比里可定位到甘特的批次按钮写的是批次号，打印时随表保留。
         const batchFocusMark = w.localStorage.writes.length;
         const batchFocusMount = h.mount(TrialResults.Results, {
-          data: { ...a10Scenario, scenario_ref: h.reference(2903), impacts: [{ ...mkImpactRow(2911, 'B-6', 'complete', 0), batch_ref: b1 }] },
+          data: { ...a10Scenario, scenario_ref: h.reference(2903), impacts: [mkImpactRow(2911, 'B-6', { batch_ref: b1 })],
+            impact_summary: { red: 0, orange: 0, yellow: 0, green: 1, neutral: 0 } },
           adoptions: 0, onSelect() {}, onFocusGantt() {}, onNavigate() {},
         });
         try {
@@ -7391,6 +7404,10 @@ async function contract(h, assert, sourceData) {
         assert.strictEqual(csvLines[1][mcCol], '是', 'A5 CSV: machine_change_count=2 导出「是」');
         assert.strictEqual(csvLines[2][mcCol], '否', 'A5 CSV: machine_change_count=0 导出「否」');
         assert.strictEqual(csvLines[3][mcCol], '', 'A5 CSV: machine_change_count=null 导出空串');
+        // 计数两列：换设备工序数直写 machine_change_count（null 留空、0 写 0）；调整工序数只在工序比较完整时写 op_changed，其余留空。
+        const countsOf = name => csvLines.slice(1).map(cells => cells[csvLines[0].indexOf(name)]);
+        assert.deepStrictEqual(countsOf('换设备工序数'), ['2', '0', ''], 'P8-B5 CSV: 换设备工序数保留 2 / 0 / 空三态');
+        assert.deepStrictEqual(countsOf('调整工序数'), ['2', '0', ''], 'P8-B5 CSV: 调整工序数只在 op_changes_state=complete 时写数');
 
         // (a) + (b) 真实 TrialAdoptionAction（已存方案）：阻断预检展示 closed_out_operations 标题，通过预检展示 impact_summary 五档汇总条
         let previewMode = 'blocked';
@@ -7407,7 +7424,7 @@ async function contract(h, assert, sourceData) {
               : {
                 scenario_ref: a10ScenarioRef, draft_ref: d1, baseline: { plan_ref: p1, version: 1 },
                 task_count: 2, scenario_task_count: 2,
-                impact_summary: { red: 1, orange: 1, yellow: 0, green: 2, neutral: 1 },
+                impact_summary: a10Scenario.impact_summary,
                 validation: { status: 'valid', can_adopt: true, issues: [] },
                 write_context: { write_token: 'V'.repeat(32), expires_at: previewExpiry, capabilities: { 'trial.scenario.adopt': true }, blocked_reasons: [] },
               },
@@ -7420,14 +7437,14 @@ async function contract(h, assert, sourceData) {
           click(button(a10AdoptMount.tree, '采用方案'));
           await a10AdoptMount.settle();
           const blockedModalText = visible(a10AdoptMount.tree);
-          assert(blockedModalText.includes('B2 · 30 热处理（分件 A）') && !blockedModalText.includes('批次 B2'), 'A10: TrialAdoptionAction 弹窗应解析 closed_out_operations 工序标题: ' + blockedModalText);
+          assert(blockedModalText.includes('B-6 · 30 热处理（分件 A）') && !blockedModalText.includes('批次 B-6'), 'A10: TrialAdoptionAction 弹窗应解析 closed_out_operations 工序标题: ' + blockedModalText);
           assert(blockedModalText.includes('建草稿时的正式计划') && !blockedModalText.includes('批次影响对比来源'), 'R2-A2: 阻断预检态保留建草稿时的正式计划标签且不显示对比来源: ' + blockedModalText);
           previewMode = 'valid';
           click(button(a10AdoptMount.tree, '重新预检'));
           await a10AdoptMount.settle();
           const validModalText = visible(a10AdoptMount.tree);
           assert(validModalText.includes('这次预检核对的正式计划') && validModalText.includes('批次影响对比来源') && validModalText.includes('正式采用方案 · v1'), 'R2-A2: 正式计划根已存方案采用预检标明对比来源并独立保留核对正式计划: ' + validModalText);
-          assert(validModalText.includes('新增超期 1 批') && validModalText.includes('超期加剧 1 批') && validModalText.includes('无变化或提前 2 批') && validModalText.includes('不可比或待排齐 1 批'), 'A6: 已存方案采用预检返回 impact_summary 时弹窗展示五档汇总条: ' + validModalText);
+          assert(['新增超期 0 批', '超期加剧 0 批', '顺延或换设备 1 批', '无变化或提前 1 批', '不可比或待排齐 1 批'].every(tier => validModalText.includes(tier)), 'A6: 已存方案采用预检带回与方案详情同一份落盘 impact_summary，弹窗五档汇总条与方案详情一致: ' + validModalText);
         } finally {
           a10AdoptMount.unmount();
         }
@@ -7504,7 +7521,7 @@ async function contract(h, assert, sourceData) {
             revision: p5Version,
             tasks: [
               warnTask,
-              p5Version === 1 ? blockTask : { ...blockTask, start: '2026-10-10T10:30:00', end: '2026-10-10T12:30:00' },
+              p5Version === 1 ? blockTask : { ...blockTask, start: '2026-10-10T10:30:00', end: '2026-10-10T12:30:00', changed: true, change_kind: 'trial_edit' },
             ],
             write_context: { write_token: (p5Version === 1 ? 'P' : 'Q').repeat(32), expires_at: p5Expiry(), capabilities: { 'trial.save': true, 'trial.discard': true, 'trial.change': true }, blocked_reasons: [] },
           }, { snapshot_ref: 'P'.repeat(32), as_of: '2026-10-10T09:00:00' }),
@@ -7585,7 +7602,7 @@ async function contract(h, assert, sourceData) {
               const taskCur = {
                 ...blockTask,
                 start: startByVer,
-                end: '2026-10-10T12:30:00',
+                end: '2026-10-10T12:30:00', changed: true, change_kind: 'trial_edit',
                 edit_context: cCanChange
                   ? blockTask.edit_context
                   : { can_change: false, blocked_reasons: [{ code: 'execution_protected', message: '现场已报工，当前工序改为只读。' }], pause_constraint: null },

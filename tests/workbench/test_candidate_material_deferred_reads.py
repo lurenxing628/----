@@ -22,7 +22,7 @@ def _staged(case):
     _, refs = compute(case, case.settings(material_strategy="stage"))
     waiting_ref = case.conn.execute(
         "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(second),)).fetchone()[0]
-    client, _ = api(case)
+    client = api(case)
     return client, refs[0], waiting_ref
 
 
@@ -77,7 +77,7 @@ def test_adoption_check_judges_the_material_deferral_once_from_the_archive(candi
         return judged[-1]
 
     monkeypatch.setattr(candidate_archive, "material_deferred_reasons", judge_once)
-    evidence = validate_adoption(candidate_case.conn, candidate_ref, evaluated_at=datetime.now())
+    evidence = validate_adoption(candidate_case.conn, candidate_ref, clock=datetime.now)
     assert judged == [{waiting_id: "material_not_ready"}]
     _, task_snapshots = adoption_provenance_and_snapshots(evidence)
     assert evidence.deferred_reasons is judged[0] and waiting_id in task_snapshots

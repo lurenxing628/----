@@ -180,17 +180,18 @@ async function queryAndResponse() {
   assert.throws(() => A.scope({ metric_keys: keys, state: 'success' }), error => error.code === 'invalid_response', '已删除的历史状态值不再被接受');
   assert.equal(A.metricText(metric(0, '小时'), { precision: 2 }), '0 小时'); assert.equal(A.metricText(metric(null, '小时'), { precision: 2 }), '未知'); assert.equal(A.metricText(metric(0.125, '%'), { precision: 1 }), '12.5%');
   const savedOptions = { primary_objective: 'min_weighted_tardiness',
-    target_objectives: ['min_weighted_tardiness', 'min_overdue', 'min_changeover'], time_budget_seconds: 10, algo_mode: 'improve', graph_analysis_mode: 'report' };
+    target_objectives: ['min_weighted_tardiness', 'min_overdue', 'min_changeover'], search_depth_tier: 'standard', algo_mode: 'improve', graph_analysis_mode: 'report' };
   const scope = { start_date: '2026-10-01', end_date: '2026-10-02', ready_check: true, missing_resource_policy: 'auto_assign',
     completed_policy: 'preserve_actuals', batch_count: 1, selection: 'explicit_batches', basis: 'captured_at_run_admission' };
   const run = { run_ref: ref(1), state: 'complete', error: null, accepted_at: '2026-10-01T08:00:00',
     started_at: '2026-10-01T08:00:01', finished_at: '2026-10-01T08:00:11', candidate_count: 2, task_count: 1, counts_final: true, scope_summary: scope };
-  for (const seconds of [10, 30]) {
-    const options = { ...savedOptions, time_budget_seconds: seconds }, current = { ...run, scope_summary: { ...scope, run_options: options } }, saved = JSON.stringify(current);
+  for (const [tier, tierLabel] of [['standard', '常规'], ['deep', '深入']]) {
+    const options = { ...savedOptions, search_depth_tier: tier }, current = { ...run, scope_summary: { ...scope, run_options: options } }, saved = JSON.stringify(current);
     const shown = text(expand(h(historyControls.Table, { runs: [current], busy: false, onOpen() {} }))).replace(/\s+/g, ' ');
     assert(shown.includes('主目标： 加权拖期更轻') && shown.includes('同时探索： 加权拖期更轻 · 交期优先 · 切换更少'));
-    // 算法模式与图分析沿用设置页的说法（后端 config_field_spec.py 的 choice_labels）。
-    assert(shown.includes('总计算预算： ' + seconds + ' 秒 · 精细计算') && shown.includes('只看分析报告'));
+    // 算法模式与工序图分析的取值经 WorkbenchTerms 的条件取值词表显示（算法模式取值域同后端 core/models/workbench_terms.py 的
+    // ALGO_MODE_LABELS）：report 与关闭等效，界面只写中文。
+    assert(shown.includes('搜索深度： ' + tierLabel + ' · 精细计算') && shown.includes('工序图分析： 关闭图搜索（不生成报告）') && !shown.includes('report'));
     assert.equal(JSON.stringify(current), saved, '范围展示使用实际保存选项，不改变原记录');
   }
   const quick = { ...run, scope_summary: { ...scope, run_options: { ...savedOptions, algo_mode: 'greedy' } } };
@@ -415,10 +416,10 @@ async function chartAndDetails() {
   const strategyFields = [
     ['primary_objective', 'min_overdue', 'min_weighted_tardiness', '主目标'],
     ['target_objectives', ['min_overdue', 'min_tardiness', 'min_changeover'], ['min_weighted_tardiness', 'min_overdue', 'min_changeover'], '同时探索方向'],
-    ['time_budget_seconds', 10, 30, '总计算预算（秒）']
+    ['search_depth_tier', 'standard', 'deep', '搜索深度']
   ];
-  const oldFields = [['objective', 'min_overdue', '优化目标'], ['time_budget_seconds', 10, '候选计算预算（秒）']];
-  const optionRows = strategyFields.map(([field, before, after]) => ({ category: 'algorithm', entity: { key: 'run_options', label: '本次保存的优化策略和预算' }, field, state: 'different',
+  const oldFields = [['objective', 'min_overdue', '优化目标'], ['search_depth_tier', 'standard', '搜索深度']];
+  const optionRows = strategyFields.map(([field, before, after]) => ({ category: 'algorithm', entity: { key: 'run_options', label: '本次保存的优化策略和搜索深度' }, field, state: 'different',
     before: side(before), after: side(after) }));
   const historicalRows = oldFields.map(([field, value]) => ({ category: 'algorithm', entity: { key: 'archived_settings', label: '原保存算法设置' }, field, state: 'equal', before: side(value), after: side(value) }));
   const optionsData = clone(selectedData), summary = { equal: historicalRows.length, different: optionRows.length, unknown: 0 };
@@ -427,17 +428,17 @@ async function chartAndDetails() {
   const optionDetail = expand(h(DecisionHistoryDetails.Details, { data: optionsData, onOpen() {}, onQuery() {} }));
   const changedTable = nodes(optionDetail).find(node => node.type === 'table' && node.props['aria-label'] === '算法设置变化');
   const changedRows = nodes(changedTable).filter(node => node.props['data-history-condition-state']);
-  assert.deepEqual(changedRows.map(row => text(row.children[1])), strategyFields.map(row => row[3]), '主目标、目标集合和总预算各自保留独立条件项');
+  assert.deepEqual(changedRows.map(row => text(row.children[1])), strategyFields.map(row => row[3]), '主目标、目标集合和搜索深度各自保留独立条件项');
   assert(text(changedRows[0]).includes('交期优先') && text(changedRows[0]).includes('加权拖期更轻'));
   assert(text(changedRows[1]).includes('交期优先 · 拖期更轻 · 切换更少') && text(changedRows[1]).includes('加权拖期更轻 · 交期优先 · 切换更少'));
-  assert.equal(text(changedRows[2].children[2]), '10'); assert.equal(text(changedRows[2].children[3]), '30'); assert.equal(text(changedRows[2].children[4]), '有变化');
+  assert.equal(text(changedRows[2].children[2]), '常规'); assert.equal(text(changedRows[2].children[3]), '深入'); assert.equal(text(changedRows[2].children[4]), '有变化');
   const sameTable = nodes(optionDetail).find(node => node.type === 'table' && node.props['aria-label'] === '相同设置');
   const sameRows = nodes(sameTable).filter(node => node.props['data-history-condition-state']);
-  assert.deepEqual(sameRows.map(row => text(row.children[1])), oldFields.map(row => row[2]), '目标和候选预算保留原标签');
+  assert.deepEqual(sameRows.map(row => text(row.children[1])), oldFields.map(row => row[2]), '目标和搜索深度保留原标签');
   assert.equal(text(sameRows[0].children[3]), '交期优先', '保存的目标名经目标词表显示中文，不显示内部码');
 
   // R6-A7 / R7-A9 / R8-A9 / #37：Python 包装（test_ui_refinement_node_contracts.py）跑一段真实排产与试调采用，把真实历史详情里
-  // 生产条件与算法设置两组出现的全部字段、两个目标的生产评分顺序（best_score_schema）经环境变量传进来；经条件明细的真实渲染核对：
+  // 生产条件与算法设置两组出现的全部字段、两个目标的生产评分顺序（best_score_schema_for_spec）经环境变量传进来；经条件明细的真实渲染核对：
   // 后端会写出的每个条件字段都显示中文条件名，目标评分顺序逐项显示后端登记的分量中文名。
   const backendMeta = JSON.parse(process.env.WORKBENCH_HISTORY_CONDITION_FIELDS);
   const unsaved = { present: false, state: 'unknown', value: null, source: { kind: 'empty', ref: null, path: null }, reason: null };
@@ -449,7 +450,7 @@ async function chartAndDetails() {
   assert.equal(renderedFieldLabels.length, backendMeta.fields.length);
   const unlabeledFields = backendMeta.fields.filter((_field, index) => !/[\u4e00-\u9fff]/.test(renderedFieldLabels[index]));
   assert.deepEqual(unlabeledFields, [], '真实历史响应里有未登记中文标签的字段');
-  // 两个目标的真实评分顺序与分量中文名都取自 core/models/objective.py 的 best_score_schema：首项同为未安排工序，其后顺序不同。
+  // 两个目标的真实评分顺序与分量中文名都取自 core/models/objective.py 的 best_score_schema_for_spec：首项同为未安排工序，其后顺序不同。
   const scoreSchemas = backendMeta.score_schemas;
   const scoreSide = name => side({ name, field_order: scoreSchemas[name].map(([key]) => key) });
   const scoreText = (label, name) => label + '（评分顺序：' + scoreSchemas[name].map(([, part]) => part).join(' → ') + '）';

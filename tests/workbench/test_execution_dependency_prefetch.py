@@ -81,9 +81,10 @@ def test_batch_preparation_computes_execution_change_once_per_operation(ledger_c
     }
 
     with case.writer.ledger.read_snapshot() as ledger_scope:
-        prepared = case.writer.prepare_batch_in_scope(
+        read = case.writer.read_file_batch(
             ledger_scope,
-            [{"action": "create", "ref": case.task(2, op), "payload": case.values(1)} for op in (case.op_id, second)],
+            [{"action": "create", "ref": case.task(2, op),
+              "payload": case.values(1, source="excel", report_no=f"BG-T-ONCE-{op:04d}")} for op in (case.op_id, second)],
             task_operation_refs=task_op_refs,
             preloaded_by_number={},
             supplement_targets=[None, None],
@@ -91,6 +92,7 @@ def test_batch_preparation_computes_execution_change_once_per_operation(ledger_c
             parsed_times={},
             before_projections={},
         )
+    prepared = case.writer.prepare_file_batch(read)
     assert len(prepared.appended) == len(calls) == len(set(calls)) == 2
 
 
@@ -117,17 +119,22 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
     monkeypatch.setattr(OperatorMachineRepository, "list_simple_rows_for_operators", tracked_list)
     m1, m2 = case.ref("machine", "M1"), case.ref("machine", "M2")
     o1, o2 = case.ref("operator", "O1"), case.ref("operator", "O2")
+
+    def file_values(report_no, machine_ref, operator_ref):
+        return case.values(1, actual_machine_ref=machine_ref, actual_operator_ref=operator_ref,
+                           source="excel", report_no=report_no)
+
     task_op_refs = {
         row[0]: row[1]
         for row in case.conn.execute("SELECT task_ref, operation_ref FROM Schedule WHERE version=2").fetchall()
     }
     with case.writer.ledger.read_snapshot() as ledger_scope:
-        prepared = case.writer.prepare_batch_in_scope(
+        read = case.writer.read_file_batch(
             ledger_scope,
             [
-                {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
-                {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o1)},
-                {"action": "create", "ref": case.task(2, third), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o2)},
+                {"action": "create", "ref": case.task(2, case.op_id), "payload": file_values("BG-T-AUTH-0001", m1, o1)},
+                {"action": "create", "ref": case.task(2, second), "payload": file_values("BG-T-AUTH-0002", m2, o1)},
+                {"action": "create", "ref": case.task(2, third), "payload": file_values("BG-T-AUTH-0003", m1, o2)},
             ],
             task_operation_refs=task_op_refs,
             preloaded_by_number={},
@@ -136,16 +143,19 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
             parsed_times={},
             before_projections={},
         )
+    # 授权在读快照里一次读齐，读快照结束后的准备不再查库。
+    assert batch_calls == [["O1", "O2"]]
+    prepared = case.writer.prepare_file_batch(read)
     assert len(prepared.appended) == 3
     assert batch_calls == [["O1", "O2"]]
 
     batch_calls.clear()
-    with pytest.raises(WorkbenchCommandRejected) as rejected, case.writer.ledger.read_snapshot() as ledger_scope:
-        case.writer.prepare_batch_in_scope(
+    with case.writer.ledger.read_snapshot() as ledger_scope:
+        read = case.writer.read_file_batch(
             ledger_scope,
             [
-                {"action": "create", "ref": case.task(2, case.op_id), "payload": case.values(1, actual_machine_ref=m1, actual_operator_ref=o1)},
-                {"action": "create", "ref": case.task(2, second), "payload": case.values(1, actual_machine_ref=m2, actual_operator_ref=o2)},
+                {"action": "create", "ref": case.task(2, case.op_id), "payload": file_values("BG-T-AUTH-0004", m1, o1)},
+                {"action": "create", "ref": case.task(2, second), "payload": file_values("BG-T-AUTH-0005", m2, o2)},
             ],
             task_operation_refs=task_op_refs,
             preloaded_by_number={},
@@ -154,5 +164,7 @@ def test_batch_preparation_prefetches_operator_machine_authorizations_once(ledge
             parsed_times={},
             before_projections={},
         )
+    with pytest.raises(WorkbenchCommandRejected) as rejected:
+        case.writer.prepare_file_batch(read)
     assert rejected.value.code == "constraint_conflict" and rejected.value.row_number == 2
     assert batch_calls == [["O1", "O2"]]

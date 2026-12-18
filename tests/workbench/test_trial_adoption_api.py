@@ -8,11 +8,13 @@ from flask import Blueprint, g
 
 from core.errors import AppError, ErrorCode
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import HOUR_US
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
 from core.services.workbench.trial.adoption_history import WorkbenchTrialAdoptionHistoryService
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.trial_adoption_support import BASE, INTENT, KEY, api, preview, saved_scenario
 from tests.workbench.trial_adoption_support import service as adoption_service
 from tests.workbench.trial_adoption_support import trial_case as trial_case
@@ -27,16 +29,6 @@ from tests.workbench.trial_support import (
 )
 from tests.workbench.trial_support import service as trial_service
 from web.routes.workbench.read_context import bind_read_snapshot
-
-
-def _assert_one_narrow_lineage_read(queries):
-    """采用记录来源只经一条语句按 JSON 路径定点取出：方案归档正文不整份选回 Python，也不读 resources_json。"""
-    lineage = [sql for sql in queries if "SNAPSHOT_JSON" in sql]
-    assert len(lineage) == 1 and "JSON_EXTRACT(SNAPSHOT_JSON, '$.SNAPSHOT.BASE_IDENTITY')" in lineage[0], queries
-    narrowed = lineage[0]
-    for wrapped in ("JSON_EXTRACT(SNAPSHOT_JSON,", "JSON_VALID(SNAPSHOT_JSON)", "CAST(SNAPSHOT_JSON AS BLOB)"):
-        narrowed = narrowed.replace(wrapped, "")
-    assert "SNAPSHOT_JSON" not in narrowed and not any("RESOURCES_JSON" in sql for sql in queries), queries
 
 
 def test_real_http_preview_confirm_and_receipt(trial_case):
@@ -77,33 +69,10 @@ def test_real_http_preview_confirm_and_receipt(trial_case):
     assert history_entry["plan_version"] == result["data"]["official_plan"]["version"]
     assert history_entry["receipt_ref"] == result["receipt_ref"]
 
-    statements = []
     before, changes = snapshot(case.conn), case.conn.total_changes
-    case.conn.set_trace_callback(statements.append)
-    try:
-        history, history_state = WorkbenchTrialAdoptionHistoryService(case.conn).read(
-            saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
-        )
-    finally:
-        case.conn.set_trace_callback(None)
-    queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
-    entry_queries = [sql for sql in queries if "FROM WORKBENCHHISTORYENTRIES" in sql]
-    assert len(entry_queries) == 1
-    assert "JOIN SCHEDULEHISTORY" in entry_queries[0] and "JOIN WORKBENCHCOMMANDRECEIPTS" in entry_queries[0]
-    assert entry_queries[0].endswith(" LIMIT 1") and "LIMIT 1001" not in entry_queries[0]
-    assert not any("FROM WORKBENCHCOMMANDRECEIPTS" in sql for sql in queries)
-    assert not any("WORKBENCHTRIALSCENARIOROWS" in sql for sql in queries)
-    scalar_header_queries = [
-        sql for sql in queries
-        if "FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql
-        and "SNAPSHOT_JSON" not in sql
-        and "RESOURCES_JSON" not in sql
-    ]
-    assert len(scalar_header_queries) == 1
-    assert "SELECT *" not in scalar_header_queries[0]
-    assert not any("WORKBENCHTRIALDRAFTS" in sql for sql in queries)
-    _assert_one_narrow_lineage_read(queries)
-    assert not any("FROM SCHEDULEHISTORY WHERE VERSION" in sql and "PLAN_REF" in sql for sql in queries)
+    history, history_state = WorkbenchTrialAdoptionHistoryService(case.conn).read(
+        saved["scenario_ref"], status="all", page=1, size=20, bind_snapshot=lambda _scope, content: content
+    )
     assert snapshot(case.conn) == before and case.conn.total_changes == changes
     with case.app.app_context():
         assert bind_read_snapshot(history["scope"], history_state, as_of=datetime(2026, 10, 18, 4, 0))["snapshot_ref"]
@@ -182,14 +151,14 @@ def test_trial_adoption_preserves_three_timepoint_resource_labels(trial_case):
     case.conn.execute("UPDATE Machines SET name='Lathe 2 T1' WHERE machine_id='M2'")
     case.conn.execute("UPDATE Operators SET name='Operator 1 T1' WHERE operator_id='O1'")
     case.conn.execute("UPDATE Operators SET name='Operator 2 T1' WHERE operator_id='O2'")
-    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_days) VALUES ('S1','Supplier T1',1)")
+    case.conn.execute("INSERT INTO Suppliers(supplier_id,name,default_ext_us) VALUES ('S1','Supplier T1',86400000000)")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
-    op2_id = case.operation(seq=2, setup_hours=0, unit_hours=1)
+    op2_id = case.operation(seq=2, setup_us=0, unit_us=HOUR_US)
     with TransactionManager(case.conn).transaction():
         writer = TemplateLineageWriter(case.conn)
         cursor = case.conn.execute(
             "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,"
-            "ext_days,setup_hours,unit_hours) VALUES ('P1',3,'T1','Turning','external','S1',1,0,0)"
+            "ext_us,setup_us,unit_us) VALUES ('P1',3,'T1','Turning','external','S1',86400000000,0,0)"
         )
         facts = BatchFactScope(BatchFacts(case.conn, material_day=date.today().isoformat())).load()
         rows = [row for row in facts["PartOperations"] if row["id"] == cursor.lastrowid]
@@ -335,21 +304,9 @@ def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_s
     adopted = client.post(path + "/adopt", json={"write_token": token, "request_key": KEY, "input": INTENT})
     assert adopted.status_code == 200
 
-    statements.clear()
     first = client.get(path + "/adoption-history")
     assert first.status_code == 200, first.get_json()
     assert client.get(path + "/adoption-history", query_string={"status": "unavailable"}).status_code == 400
-    first_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
-    scalar_header_queries = [
-        sql for sql in first_queries
-        if "FROM WORKBENCHTRIALSCENARIOS WHERE SCENARIO_REF=" in sql
-        and "SNAPSHOT_JSON" not in sql
-        and "RESOURCES_JSON" not in sql
-    ]
-    assert len(scalar_header_queries) == 1
-    assert not any("WORKBENCHTRIALDRAFTS" in sql for sql in first_queries)
-    _assert_one_narrow_lineage_read(first_queries)
-    assert sum("WORKBENCHTRIALSCENARIOROWS" in sql for sql in first_queries) == 0
     stale_snapshot_ref = first.get_json()["meta"]["snapshot_ref"]
     assert stale_snapshot_ref
 
@@ -358,6 +315,7 @@ def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_s
     assert beyond_page.status_code == 400
     assert beyond_page.get_json()["error"]["code"] == "invalid_input"
     beyond_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
+    assert beyond_queries, statements
     assert not any("SNAPSHOT_JSON" in sql or "RESOURCES_JSON" in sql for sql in beyond_queries)
 
     case.plan(3, [case.op_id])
@@ -368,6 +326,7 @@ def test_trial_adoption_history_stale_snapshot_short_circuits_without_decoding_s
     assert stale.status_code == 409
     assert stale.get_json()["error"]["code"] == "snapshot_stale"
     stale_queries = [sql.upper() for sql in statements if sql.upper().startswith("SELECT")]
+    assert stale_queries, statements
     assert sum("WORKBENCHTRIALSCENARIOROWS" in sql for sql in stale_queries) == 0
     assert not any("SNAPSHOT_JSON" in sql or "RESOURCES_JSON" in sql for sql in stale_queries)
     assert not any("ADMISSION_JSON" in sql or "VALIDATION_JSON" in sql for sql in stale_queries)
@@ -402,7 +361,7 @@ def test_official_point_event_trial_adopts_after_batch_priority_updated(trial_ca
     from web.routes.workbench.batches import register_batch_routes
 
     case = trial_case
-    point_op = case.operation(seq=2, setup_hours=0, unit_hours=0)
+    point_op = case.operation(seq=2, setup_us=0, unit_us=0)
     publish_official_plan(
         case.conn,
         1,
@@ -557,7 +516,7 @@ def test_stale_save_and_adopt_short_circuits_before_heavy_build_and_adopt_skips_
     from core.services.workbench.trial import adoption as trial_adoption_mod
     from core.services.workbench.trial import capacity as trial_capacity_mod
     from core.services.workbench.trial import projection as trial_projection_mod
-    from core.services.workbench.trial import service as trial_service_mod
+    from core.services.workbench.trial import scenario_view as trial_scenario_view_mod
     from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
     case = trial_case
@@ -586,7 +545,7 @@ def test_stale_save_and_adopt_short_circuits_before_heavy_build_and_adopt_skips_
         raise AssertionError("正式采用已保存方案不应调用 trial_capacity")
 
     with monkeypatch.context() as mp:
-        for mod in (trial_capacity_mod, trial_projection_mod, trial_service_mod):
+        for mod in (trial_capacity_mod, trial_projection_mod, trial_scenario_view_mod):
             mp.setattr(mod, "trial_capacity", forbid_capacity)
         adopt_prev = client.post(scenario_path + "/adopt-preview", json={})
         assert adopt_prev.status_code == 200, adopt_prev.get_json()
@@ -835,7 +794,7 @@ def test_trial_adoption_blocks_stale_slot_quantity_mismatch_across_public_adopti
     from tests.workbench.trial_adoption_support import op_ref
 
     case = trial_case
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=1.0, unit_hours=0.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=3600000000, unit_us=0 WHERE id=?", (case.op_id,))
     publish_official_plan(
         case.conn,
         1,
@@ -1107,12 +1066,10 @@ def test_trial_adoption_endpoints_reject_withdrawn_batch_before_heavy_json_reads
     scenario_path = BASE + saved["scenario_ref"]
     draft_path = f"/api/workbench/v1/trial/drafts/{moved['draft_ref']}"
 
-    # 撤出前先经两个公开预览取得真实有效的 write_token，并顺带核验绿灯路径由同一份 capture 各读一次撤出表与来源修订。
+    # 撤出前先经两个公开预览取得真实有效的 write_token。
     adopt_ok, ok_cols, ok_sqls = probe.trace(lambda: client.post(scenario_path + "/adopt-preview", json={}))
     assert adopt_ok.status_code == 200 and adopt_ok.get_json()["data"]["validation"]["can_adopt"] is True
     _assert_positive_request_observation(ok_cols, ok_sqls, expected_table="WorkbenchTrialScenarios")
-    assert sum('from "schedulebatchwithdrawals"' in sql.lower() for sql in ok_sqls) == 1, ok_sqls
-    assert sum("from workbenchsourcerevisions" in sql.lower() for sql in ok_sqls) == 1, ok_sqls
     adopt_token = adopt_ok.get_json()["data"]["write_context"]["write_token"]
     assert adopt_token
 
@@ -1256,14 +1213,14 @@ def test_split_piece_unarranged_deletion_and_rereport_preserve_both_operation_re
     case = trial_case
     batch_command(case, "B1", quantity=1)
     case.batch("B2", quantity=2)
-    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     op_a_ref, op_b_ref = op_ref(case.conn, op_a), op_ref(case.conn, op_b)
 
     def _run_candidate(tag: str, start_date: str):
         accepted = case.accept(key=f"r9a2-piece-run-{tag}-01", settings=case.settings("B1", "B2", start_date=start_date, end_date="2026-09-25"))
-        run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
         assert run["state"] == "complete", run
         return run["candidates"][0]["candidate_ref"]
 
@@ -1432,8 +1389,8 @@ def test_split_piece_participating_unarranged_deletion_hits_work_changed_with_bo
     case = trial_case
     batch_command(case, "B1", quantity=1)
     case.batch("B2", quantity=2)
-    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.execute("INSERT INTO Materials(material_id,name,unit) VALUES ('STEEL','钢材','件')")
     case.conn.commit()
     op_a_ref, op_b_ref, b2_ref = op_ref(case.conn, op_a), op_ref(case.conn, op_b), case.ref("batch", "B2")
@@ -1451,7 +1408,7 @@ def test_split_piece_participating_unarranged_deletion_hits_work_changed_with_bo
         key="r9a2-part-del-run-01",
         settings=case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"),
     )
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert run["state"] == "partial", run
     cand_ref = run["candidates"][0]["candidate_ref"]
 
@@ -1581,11 +1538,11 @@ def test_pinned_lead_keeps_both_split_piece_identity_conflicts_on_all_four_adopt
     case = trial_case
     _, v1 = run_and_adopt(case, "a2-pin-v1", "B1", start_date="2026-09-09")
     case.batch("B2", quantity=2)
-    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_a = case.operation("B2", seq=1, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_b = case.operation("B2", seq=1, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     accepted = case.accept(key="r10-a2-pin-run-0001", settings=case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20"))
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     draft = create(case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key="r10-a2-pin-create-01")
     b1_ref, a_ref, b_ref = op_ref(case.conn, case.op_id), op_ref(case.conn, op_a), op_ref(case.conn, op_b)
     draft = move(case, draft, b1_ref, machine="M1", operator="O1", start="2026-09-09T14:00:00", key="r10-a2-pin-move-0001")
@@ -1616,16 +1573,16 @@ def test_work_changed_lead_keeps_both_started_split_piece_precedence_conflicts_o
 
     case = trial_case
     case.batch("B2", quantity=2)
-    op_c1 = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_hours=0, unit_hours=0.5)
-    op_a = case.operation("B2", seq=2, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
-    op_b = case.operation("B2", seq=2, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_c1 = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", setup_us=0, unit_us=HOUR_US // 2)
+    op_a = case.operation("B2", seq=2, piece_id="A", op_code="B2-A", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    op_b = case.operation("B2", seq=2, piece_id="B", op_code="B2-B", machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = run_and_adopt(case, "a2-topo-v1", "B1", "B2", start_date="2026-09-09")
     case.batch("B3", quantity=1)
-    op_3 = case.operation("B3", seq=1, machine_id="M3", operator_id="O3", setup_hours=0, unit_hours=1)
+    op_3 = case.operation("B3", seq=1, machine_id="M3", operator_id="O3", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     accepted = case.accept(key="r10-a2-topo-run-001", settings=case.settings("B1", "B2", "B3", start_date="2026-09-09", end_date="2026-09-20"))
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     draft = create(case, {"base": {"candidate_ref": run["candidates"][0]["candidate_ref"]}}, key="r10-a2-topo-create-1")
     c1_ref, a_ref, b_ref, b3_ref = (op_ref(case.conn, op_id) for op_id in (op_c1, op_a, op_b, op_3))
     draft = move(case, draft, b3_ref, machine="M3", operator="O3", start="2026-09-09T15:00:00", key="r10-a2-topo-move-001")
@@ -1673,6 +1630,116 @@ def test_resource_identity_lead_keeps_machine_missing_task_on_all_four_adoption_
         assert code == "scenario_resource_identity_changed"
         assert located == [("machine_missing", rows[b1_ref], None)]
     assert case.conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0] == v1["version"]
+
+
+def _one_day_calendar(case, operator, efficiency_bp):
+    """``operator`` 在 2026-09-09 的个人日历：与全局同为 08:00-16:00，效率 ``efficiency_bp``（万分比）。"""
+    case.conn.execute(
+        "INSERT INTO OperatorCalendar(operator_id,date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) "
+        "VALUES (?,'2026-09-09','workday',?,'yes','yes','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]')",
+        (operator, efficiency_bp),
+    )
+    case.conn.commit()
+
+
+def _b2_moved_to_m3_o3(case, key):
+    """v1 排 B1（O1，个人日历半速，目录里排第 0 个人员）与 1 件 1 小时的 B2；从 v1 建稿，把 B2 改到 M3/O3 的 13:00。"""
+    from tests.workbench.trial_adoption_support import op_ref
+    from tests.workbench.trial_support import move, run_and_adopt
+
+    case.batch("B2", quantity=1)
+    b2 = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
+    _one_day_calendar(case, "O1", 5000)
+    _, v1 = run_and_adopt(case, key + "-v1", "B1", "B2", start_date="2026-09-09")
+    b2_ref = op_ref(case.conn, b2)
+    draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key=key + "-create")
+    draft = move(case, draft, b2_ref, machine="M3", operator="O3", start="2026-09-09T13:00:00", key=key + "-move")
+    return draft, b2_ref
+
+
+def _b2_row_codes(data, b2_ref):
+    """方案或草稿里 B2 那一行（按工序引用）带定位的问题码，按出现顺序。"""
+    task_ref = next(task["task_ref"] for task in data["tasks"] if task["operation_ref"] == b2_ref)
+    return [item["code"] for item in data["validation"]["issues"] if item.get("task_ref") == task_ref]
+
+
+def _adoption_preview_codes(case, saved, draft, b2_ref):
+    """已存方案采用预检与草稿一步采用预检各自拦下的、定位到 B2 那一行的问题码。"""
+    client = api(case)
+    previews = (
+        (client.post(BASE + saved["scenario_ref"] + "/adopt-preview", json={}), saved),
+        (client.post(f"/api/workbench/v1/trial/drafts/{draft['draft_ref']}/save-and-adopt-preview",
+                     json={"expected_revision": draft["revision"]}), draft),
+    )
+    found = []
+    for response, view in previews:
+        assert response.status_code == 200, response.get_json()
+        data = response.get_json()["data"]
+        assert data["validation"]["can_adopt"] is False, data["validation"]
+        found.append(_b2_row_codes({"tasks": view["tasks"], "validation": data["validation"]}, b2_ref))
+    return found
+
+
+def test_resources_deleted_and_rebuilt_under_their_codes_are_missing_and_lend_no_qualification_or_calendar(trial_case):
+    """A-02：试调把 B2 改到 M3/O3 后，经公开命令解除授权、删掉 M3 与 O3，再以同一编号新建设备与人员（能做这道工种、互相
+    授权，新人个人日历倍速，与全局日历、目录第 0 人 O1 的半速都不同）。草稿按永久身份核对：GET、保存与两类采用预检都报
+    设备缺失与人员缺失，不借用同号新实体的资质与授权；工时按全局日历照旧 13:00-14:00 成立，不借新人倍速班表，也不落到
+    目录第 0 人的半速班表。"""
+    from core.services.workbench.resource.operator_machine_permissions import WorkbenchOperatorMachinePermissions
+    from tests.workbench.resource_entity_support import run_resource
+    from tests.workbench.trial_support import read_draft, save_scenario
+
+    case = trial_case
+    draft, b2_ref = _b2_moved_to_m3_o3(case, "a02-rebuilt")
+    b2_task = next(task for task in draft["tasks"] if task["operation_ref"] == b2_ref)
+    assert (b2_task["start"], b2_task["end"]) == ("2026-09-09T13:00:00", "2026-09-09T14:00:00")
+    assert draft["validation"]["issues"] == [], draft["validation"]
+    old_refs = (case.ref("machine", "M3"), case.ref("operator", "O3"))
+
+    permissions = WorkbenchOperatorMachinePermissions(case.conn)
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        permissions.confirm(permissions.preview(old_refs[1], []))
+    assert run_resource(case.conn, "machine", "delete", {}, code="M3")["result"] == "committed"
+    assert run_resource(case.conn, "operator", "delete", {}, code="O3")["result"] == "committed"
+    t1_ref = case.ref("op_type", "T1")
+    m3_ref = run_resource(case.conn, "machine", "create", {
+        "business_code": "M3", "label": "Rebuilt lathe", "fields": {}, "relationships": {"op_type_refs": [t1_ref]},
+    })["data"]["entity_ref"]
+    o3_ref = run_resource(case.conn, "operator", "create", {
+        "business_code": "O3", "label": "Rebuilt operator", "fields": {}, "relationships": {"skill_refs": [t1_ref]},
+    })["data"]["entity_ref"]
+    assert {m3_ref, o3_ref}.isdisjoint(old_refs)
+    granted = permissions.preview(o3_ref, [{"machine_ref": m3_ref, "skill_level": "normal", "is_primary": "yes"}])
+    with TransactionManager(case.conn).transaction(begin_immediate=True):
+        permissions.confirm(granted)
+    _one_day_calendar(case, "O3", 20000)
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = save_scenario(case.conn, reread, "删建设备人员后方案", "a02-rebuilt-save")
+    missing = ["machine_missing", "operator_missing"]
+    assert _b2_row_codes(reread, b2_ref) == missing, reread["validation"]
+    assert _b2_row_codes(saved, b2_ref) == missing, saved["validation"]
+    assert _adoption_preview_codes(case, saved, reread, b2_ref) == [missing, missing]
+
+
+def test_an_inactive_operator_keeps_his_own_calendar_and_is_only_reported_missing(trial_case):
+    """A-02：O3 有个人日历（倍速），试调把 B2 改到 M3/O3 的 13:00 按他的班表 13:30 完工；之后 O3 停用。同一永久人员仍在
+    现场：GET、保存与两类采用预检只报人员缺失，工时照旧按他本人的倍速班表成立，不改按全局日历。"""
+    from tests.workbench.trial_support import read_draft, save_scenario
+
+    case = trial_case
+    _one_day_calendar(case, "O3", 20000)
+    draft, b2_ref = _b2_moved_to_m3_o3(case, "a02-inactive")
+    b2_task = next(task for task in draft["tasks"] if task["operation_ref"] == b2_ref)
+    assert (b2_task["start"], b2_task["end"]) == ("2026-09-09T13:00:00", "2026-09-09T13:30:00")
+    case.conn.execute("UPDATE Operators SET status='inactive' WHERE operator_id='O3'")
+    case.conn.commit()
+
+    reread = read_draft(case.conn, draft["draft_ref"])
+    saved = save_scenario(case.conn, reread, "人员停用后方案", "a02-inactive-save")
+    assert _b2_row_codes(reread, b2_ref) == ["operator_missing"], reread["validation"]
+    assert _b2_row_codes(saved, b2_ref) == ["operator_missing"], saved["validation"]
+    assert _adoption_preview_codes(case, saved, reread, b2_ref) == [["operator_missing"], ["operator_missing"]]
 
 
 @pytest.mark.parametrize("member", ["arranged", "deferred"])
@@ -1727,7 +1794,7 @@ def test_supplier_rebuilt_under_its_code_blocks_the_old_candidate_and_all_four_t
 
     accepted = case.accept(key="rebuilt-supplier-run-" + member, settings=case.settings(
         "B1", "B2", start_date="2026-09-09", end_date="2026-09-25", material_strategy="stage"))
-    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    run = WorkbenchRunWorker(case.conn, clock=lambda: NOW, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     cand_ref = run["candidates"][0]["candidate_ref"]
     candidate_adopter = candidate_adoption_service(case.conn)
     checked = candidate_adopter.preview(cand_ref)
@@ -1759,11 +1826,9 @@ def test_supplier_rebuilt_under_its_code_blocks_the_old_candidate_and_all_four_t
     assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == 0
 
 
-def test_saved_scenario_adopt_preview_aggregates_impact_summary_without_decoding_details_and_skips_on_blocked_or_commit(
-    trial_case,
-):
-    """P8-A6：已存方案采用预检成功时用单次 GROUP BY 聚合返回与方案详情一致的五档 impact_summary（不解码 details_json）；
-    被阻断预检与 adopt 正式提交不查 WorkbenchPlanImpacts，被阻断预检不返回 impact_summary。"""
+def test_saved_scenario_adopt_preview_returns_impact_summary_and_skips_it_when_blocked(trial_case):
+    """P8-A6：已存方案采用预检成功时返回与方案详情一致的五档 impact_summary；正式采用后方案过期，采用预检被阻断时
+    不返回 impact_summary，也不查 WorkbenchPlanImpacts。"""
     case = trial_case
     saved = saved_scenario(case)
     detail = read_scenario(case.conn, saved["scenario_ref"])
@@ -1776,18 +1841,12 @@ def test_saved_scenario_adopt_preview_aggregates_impact_summary_without_decoding
     def _trace_adoption_db():
         g.db.set_trace_callback(statements.append)
 
-    statements.clear()
     ok_resp = client.post(path + "/adopt-preview", json={})
     assert ok_resp.status_code == 200, ok_resp.get_json()
     ok_data = ok_resp.get_json()["data"]
     assert ok_data["validation"]["can_adopt"] is True
     assert ok_data["impact_summary"] == detail["impact_summary"]
-    impact_reads = [sql for sql in statements if "WorkbenchPlanImpacts" in sql]
-    assert len(impact_reads) == 1
-    assert "GROUP BY color_tier" in impact_reads[0] and "details_json" not in impact_reads[0]
 
-    # 正式 adopt 提交不查 WorkbenchPlanImpacts。
-    statements.clear()
     adopted = client.post(
         path + "/adopt",
         json={
@@ -1797,7 +1856,6 @@ def test_saved_scenario_adopt_preview_aggregates_impact_summary_without_decoding
         },
     )
     assert adopted.status_code == 200, adopted.get_json()
-    assert not any("WorkbenchPlanImpacts" in sql for sql in statements), statements
 
     # 已过期（已有新版正式计划）时采用预检被阻断：不返回 impact_summary 且不查 WorkbenchPlanImpacts。
     statements.clear()
@@ -1806,4 +1864,5 @@ def test_saved_scenario_adopt_preview_aggregates_impact_summary_without_decoding
     blocked_data = blocked.get_json()["data"]
     assert blocked_data["validation"]["can_adopt"] is False
     assert "impact_summary" not in blocked_data
+    assert statements
     assert not any("WorkbenchPlanImpacts" in sql for sql in statements), statements

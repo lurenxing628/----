@@ -15,16 +15,6 @@ from tests.workbench.process_stage_api_support import BASE, PART, StageAPI, seed
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def not_saved_failure(response):
-    """A write rolled back before its COMMIT: definitely not saved, so the same request may simply be retried."""
-    body = response.get_json()
-    assert response.status_code == 500 and body["ok"] is False, body
-    assert body["committed"] is False and body["error"]["code"] == "storage_failure", body
-    assert body["error"]["retryable"] is True and "result_target" not in body["error"], body
-    assert response.headers["Cache-Control"] == "no-store"
-    return body["error"]
-
-
 @pytest.fixture(name="file_api")
 def file_api_fixture(app_client):
     api = FileAPI(app_client)

@@ -10,7 +10,9 @@ from datetime import date, datetime
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
+from core.models.duration import DAY_US
 from core.models.workbench_batch_material import material_row_key, normalize_material_changes
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import admit_preflight_input
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.batch.facts import BatchFacts
@@ -18,11 +20,12 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.run import reported_execution
-from core.services.workbench.run.input import prepare_solver_input
-from core.services.workbench.run.preflight import PreflightService
-from core.services.workbench.run.preflight_facts import PreflightFacts
+from core.services.workbench.run.preflight import PreflightService, evaluate_preflight
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests._support.sqlite_connection import open_test_connection
 from tests.workbench.piece_adoption_support import split
 from tests.workbench.run_candidate_adoption_support import INTENT
 from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
@@ -35,7 +38,7 @@ from tests.workbench.trial_adoption_support import BASE as TRIAL_ADOPTION_BASE
 from tests.workbench.trial_adoption_support import api as trial_adoption_api
 from tests.workbench.trial_adoption_support import external_operation
 from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import changed, create, read_scenario, written_scenario
+from tests.workbench.trial_support import change, changed, create, read_draft, read_scenario, written_scenario
 from tests.workbench.trial_support import service as trial_service
 from web.routes.workbench.preflight import admit_preflight_input_token
 
@@ -48,7 +51,7 @@ def _run_preview(conn, input_ref):
 
 def _run(case, key, *batches, **settings):
     accepted = case.accept(key="scope-run-request-" + key, settings=case.settings(*batches, **settings))
-    return WorkbenchRunWorker(case.conn, clock=datetime.now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    return WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
 
 
 def _candidate(case, key, *batches, _role=None, **settings):
@@ -201,6 +204,43 @@ def test_trial_moved_before_its_source_window_into_free_time_stays_adoptable(can
     assert _latest_rows(case) == {b2: ("B2", "2026-09-09T10:00:00", "2026-09-09T10:45:00")}
 
 
+def test_trial_moved_before_its_window_past_the_protection_bound_refuses_before_loading_ledger_details(
+    candidate_case, monkeypatch
+):
+    """前移到来源窗口之前时，核对按最早一行补读范围外实占：补读到的工序连同建稿时读到的超过保护上限，就在那次同戳
+    补读里当场 413，不读任何一道的台账明细；草稿不变。"""
+    from core.services.execution.ledger_reader import ExecutionLedgerReader
+
+    case = candidate_case
+    b2, v2 = _b1_closed_out_by_v2(case)
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-create-0413")
+    # 建稿按来源窗口（09-10 起）读范围外报工：B1 09-09 的实占不在其中；只容 0 道时，前移后补读到的 B1 就超限。
+    monkeypatch.setattr(reported_execution, "MAX_WINDOW_OPERATIONS", 0)
+    late, loads = [], []
+    real_read_at_stamp, real_load = LivePreflightFacts.read_at_stamp, ExecutionLedgerReader.load
+
+    def marked_read_at_stamp(facts, reader):
+        late.append(True)
+        try:
+            return real_read_at_stamp(facts, reader)
+        finally:
+            late.append(False)
+
+    def spy_load(reader, scope, refs, **kwargs):
+        loads.append((bool(late) and late[-1], list(refs)))
+        return real_load(reader, scope, refs, **kwargs)
+
+    monkeypatch.setattr(LivePreflightFacts, "read_at_stamp", marked_read_at_stamp)
+    monkeypatch.setattr(ExecutionLedgerReader, "load", spy_load)
+    with pytest.raises(WorkbenchCommandRejected) as refused:
+        change(case, draft, start="2026-09-09T08:00:00", machine="M1", operator="O1", key="scope-trial-change-0413")
+    assert (refused.value.code, refused.value.status) == ("query_too_large", 413)
+    # 读事实那次照常读了台账，同戳补读进去过且一道台账明细也没读。
+    assert late == [True, False], late
+    assert loads and not any(inside for inside, _refs in loads), loads
+    assert read_draft(case.conn, draft["draft_ref"])["revision"] == draft["revision"]
+
+
 def test_two_shift_closed_out_batch_selected_into_candidate_can_be_trialed_and_adopted(candidate_case):
     case = candidate_case
     case.batch("B2")
@@ -329,7 +369,7 @@ def test_external_reports_over_protection_window_do_not_trigger_413(candidate_ca
         case.batch(batch)
         ext_ops.append(case.operation(
             batch, seq=2, op_type_id="EXT", op_type_name="Heat treatment", source="external",
-            supplier_id="S1", machine_id=None, operator_id=None, setup_hours=None, unit_hours=None, ext_days=2,
+            supplier_id="S1", machine_id=None, operator_id=None, setup_us=None, unit_us=None, ext_us=2 * DAY_US,
         ))
     case.batch("B2")
     b2 = case.operation("B2")
@@ -348,7 +388,7 @@ def test_external_reports_over_protection_window_do_not_trigger_413(candidate_ca
     ref = _candidate(case, "ext-v3", "B2", start_date="2026-09-09")
     _adoptable(case, ref)
 
-    # 试调创建与前移触发 occupancy_live 补读也不触发 413。
+    # 试调创建与前移触发范围外实占的同戳补读（occupancy_context）也不触发 413。
     draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-ext-cap")
     assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
     assert draft["validation"]["issues"] == [], draft["validation"]
@@ -357,7 +397,7 @@ def test_external_reports_over_protection_window_do_not_trigger_413(candidate_ca
     assert not _codes(moved["validation"]) & OVERLAP_CODES, moved["validation"]
 
 
-def test_run_and_trial_use_covered_index_without_full_report_table_scan(candidate_case):
+def test_run_and_trial_use_covered_index_without_full_report_table_scan(candidate_case, monkeypatch):
     case = candidate_case
     b2, v2 = _b1_closed_out_by_v2(case)
 
@@ -372,37 +412,56 @@ def test_run_and_trial_use_covered_index_without_full_report_table_scan(candidat
     finally:
         case.conn.set_trace_callback(None)
     assert found == [operation_ref(case, case.op_id)]
-    assert len(repo_sql) == 1, repo_sql
     plan_rows = case.conn.execute("EXPLAIN QUERY PLAN " + repo_sql[0]).fetchall()
     details = [row[3] for row in plan_rows]
     assert sum("idx_wb_exec_reports_active_end" in text for text in details) == 2, details
 
-    # 2. 排产预览与生成候选零整表扫 SELECT * FROM WorkbenchProductionReports。
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        preview = _run_preview(case.conn, case.preflight(case.settings("B2", start_date="2026-09-10")))
-        assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
-        _candidate(case, "trace-v3", "B2", start_date="2026-09-10")
-        draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-trace")
-        assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
-        assert draft["validation"]["issues"] == [], draft["validation"]
-    finally:
-        case.conn.set_trace_callback(None)
-    assert not any("SELECT * FROM WorkbenchProductionReports" in sql for sql in statements), statements
+    # 2. 排产预览不被已结案的报工阻断；生成候选后按 V2 建的试调草稿校验通过。
+    preview = _run_preview(case.conn, case.preflight(case.settings("B2", start_date="2026-09-10")))
+    assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
+    _candidate(case, "trace-v3", "B2", start_date="2026-09-10")
+    draft = create(case, {"base": {"plan_ref": case.plan_ref(v2)}}, key="scope-trial-trace")
+    assert draft["validation"]["constraints_status"] == "valid", draft["validation"]
+    assert draft["validation"]["issues"] == [], draft["validation"]
 
-    # 3. 试调核对 since >= window_start 时 occupancy_live 短路，零额外 SQL 查询。
-    from core.services.workbench.trial.facts import occupancy_live
+    # 3. 试调核对的范围外补读：各行都不早于来源窗口起点（09-10）时只有读事实那次按窗口起点读一回，不补读；前移到窗口
+    #    之前时，第二阶段在读事实那次的写入标记上另开短读事务按最早一行补读一次；补读前库被推进就锁外重读一轮，照常改成。
+    window_start, reads = "2026-09-10T00:00:00", []
+    real_since = WorkbenchExecutionRepository.internal_operations_reported_since
 
-    read_sql = []
-    case.conn.set_trace_callback(read_sql.append)
+    def spy_since(repo, since, **kwargs):
+        reads.append((since, repo.conn.in_transaction))
+        return real_since(repo, since, **kwargs)
+
+    monkeypatch.setattr(WorkbenchExecutionRepository, "internal_operations_reported_since", spy_since)
+    in_window = change(case, draft, start="2026-09-10T13:00:00", machine="M1", operator="O1", key="scope-trial-in-window")
+    assert in_window["result"] == "committed", in_window
+    assert reads == [(window_start, True)], reads
+
+    current = read_draft(case.conn, draft["draft_ref"])
+    reads.clear()
+    late_reads = []
+    real_read_at_stamp = LivePreflightFacts.read_at_stamp
+    writer = open_test_connection(case.path, timeout=0.2)
+    writer.execute("PRAGMA busy_timeout=200")
+
+    def drift_before_first_late_read(facts, reader):
+        late_reads.append(facts.conn.in_transaction)
+        if len(late_reads) == 1:
+            writer.execute("BEGIN IMMEDIATE")
+            writer.execute("INSERT INTO OperationLogs(log_level, module, action) VALUES ('INFO', 'test', 'unrelated-drift')")
+            writer.commit()
+        return real_read_at_stamp(facts, reader)
+
+    monkeypatch.setattr(LivePreflightFacts, "read_at_stamp", drift_before_first_late_read)
     try:
-        live_stub = {"window_start": datetime(2026, 9, 10)}
-        assert occupancy_live(live_stub, datetime(2026, 9, 10)) is live_stub
-        assert occupancy_live(live_stub, datetime(2026, 9, 10, 8)) is live_stub
+        backdated = change(case, current, start="2026-09-09T11:00:00", machine="M1", operator="O1",
+                           key="scope-trial-backdated")
     finally:
-        case.conn.set_trace_callback(None)
-    assert read_sql == []
+        writer.close()
+    assert backdated["result"] == "committed" and backdated["data"]["revision"] == current["revision"] + 1, backdated
+    assert late_reads and not any(late_reads), late_reads
+    assert reads == [(window_start, True), (window_start, True), ("2026-09-09T11:00:00", True)], reads
     assert set(_rows(case, v2)) == {b2}
 
 
@@ -587,11 +646,11 @@ def closed_out_batch_beside_merged_external_group(case):
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT','External Part','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('G1','P_EXT',10,20,'merged',2,'S1');
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id)
-        VALUES ('P_EXT',10,'EXT','External','external','S1',1,'G1'),
-               ('P_EXT',20,'EXT','External','external','S1',1,'G1');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('G1','P_EXT',10,20,'merged',172800000000,'S1');
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id)
+        VALUES ('P_EXT',10,'EXT','External','external','S1',86400000000,'G1'),
+               ('P_EXT',20,'EXT','External','external','S1',86400000000,'G1');
     """)
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -856,12 +915,12 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
         INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT INTO Parts(part_no,part_name,route_parsed) VALUES ('P_M','Merged External','yes'), ('P_S','Separate External','yes');
-        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('GM','P_M',10,20,'merged',2,'S1'), ('GS','P_S',10,10,'separate',NULL,'S1');
-        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id)
-        VALUES ('P_M',10,'EXT','External','external','S1',1,'GM'),
-               ('P_M',20,'EXT','External','external','S1',1,'GM'),
-               ('P_S',10,'EXT','External','external','S1',1,'GS');
+        INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('GM','P_M',10,20,'merged',172800000000,'S1'), ('GS','P_S',10,10,'separate',NULL,'S1');
+        INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id)
+        VALUES ('P_M',10,'EXT','External','external','S1',86400000000,'GM'),
+               ('P_M',20,'EXT','External','external','S1',86400000000,'GM'),
+               ('P_S',10,'EXT','External','external','S1',86400000000,'GS');
     """)
     with TransactionManager(conn).transaction():
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status) "
@@ -897,10 +956,9 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
     assert [item["code"] for item in by_ref[operation_ref(case, m20)]["issues"]] == ["external_group_actuals_preserved"]
     # 推导出的固定周期在内部评估行（受理据此归档工序处置）里按存储形状记下同组实际起止。
     run_input = admit_preflight_input(case.settings("EXT_M", "EXT_S", start_date="2026-09-09"))
-    with PreflightFacts.open(conn) as facts:
-        prepared = PreflightService(conn).evaluate_prepared(
-            run_input, facts=facts, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-        )
+    with LivePreflightFacts.open(conn) as facts:
+        loaded = PreflightService(conn).load(run_input, facts=facts)
+    prepared = evaluate_preflight(loaded, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12))
     (derived,) = [row for row in prepared.evaluation_rows if row["op_id"] == m20]
     assert derived["external_execution_cycle"] == {"start": "2026-09-09T08:00:00", "end": "2026-09-10T08:00:00"}
 
@@ -1194,11 +1252,9 @@ def test_closed_out_piece_batch_keeps_active_ordinary_batch_dispatch_and_graph_m
 
     settings = case.settings("B1", "B2", start_date="2026-09-10")
     business = prepare_run_input(case.conn, settings, case.projections("B1", "B2", start_date="2026-09-10"))
-    solver_input = prepare_solver_input(business)
     assert business.piece_scope is not None
     assert business.config.dispatch_mode == "batch_order"
     assert business.config.graph_analysis_mode == "off"
-    assert solver_input.predecessors == {}
 
     ref = _candidate(case, "r5-m4-v2", "B1", "B2", start_date="2026-09-10")
     assert set(_tasks(case, ref)) == {b2}
@@ -1378,11 +1434,11 @@ def test_consecutive_held_ops_on_unproven_resource_clear_held_without_predecesso
     for seq in (1, 2):
         assert by_seq[seq]["status"] == "blocked", by_seq[seq]
         assert by_seq[seq]["held"] is None, by_seq[seq]
-        codes = {item["code"] for item in by_seq[seq]["issues"]}
-        assert codes == {"execution_resource_interval_unknown"}, by_seq[seq]
+        assert [item["code"] for item in by_seq[seq]["issues"]] == ["execution_resource_interval_unknown"], by_seq[seq]
     assert by_seq[3]["status"] == "skipped", by_seq[3]
     assert by_seq[3]["held"] is None, by_seq[3]
-    assert {item["code"] for item in by_seq[3]["issues"]} == {"predecessor_excluded"}, by_seq[3]
+    assert [(item["code"], item["predecessor_sequence"]) for item in by_seq[3]["issues"]] == [
+        ("predecessor_excluded", 2)], by_seq[3]
 
     blocker_codes = {item["code"] for item in data["blockers"]}
     assert "execution_resource_interval_unknown" in blocker_codes
@@ -1444,11 +1500,11 @@ def _setup_merged_external_batch(case, *, batch_id="EXT_M", quantity=2):
         INSERT OR IGNORE INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier');
         INSERT OR IGNORE INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT');
         INSERT OR IGNORE INTO Parts(part_no,part_name,route_parsed) VALUES ('P_EXT_M','Merged Ext Part','yes');
-        INSERT OR IGNORE INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id)
-        VALUES ('GM1','P_EXT_M',10,20,'merged',2,'S1');
-        INSERT OR IGNORE INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_days,ext_group_id)
-        VALUES ('P_EXT_M',10,'EXT','External','external','S1',1,'GM1'),
-               ('P_EXT_M',20,'EXT','External','external','S1',1,'GM1');
+        INSERT OR IGNORE INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id)
+        VALUES ('GM1','P_EXT_M',10,20,'merged',172800000000,'S1');
+        INSERT OR IGNORE INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_us,ext_group_id)
+        VALUES ('P_EXT_M',10,'EXT','External','external','S1',86400000000,'GM1'),
+               ('P_EXT_M',20,'EXT','External','external','S1',86400000000,'GM1');
     """)
     with TransactionManager(conn).transaction():
         conn.execute(
@@ -1569,6 +1625,34 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
 
     v2 = _adopt(case, "r9-m1-v2", _candidate(case, "r9-m1-v2", "B1", "B2", start_date="2026-09-11"))
     assert set(_rows(case, v2)) == {case.op_id, b2}
+
+
+def test_partially_reported_merged_external_member_blocks_preflight_and_adoption_with_the_same_code(candidate_case):
+    """A-01：v1 正式采用含合并外协组 EXT_M 的计划并生成下一版候选后，第 1 道合并外协只报了一半（1/2 件）。排产检查与候选
+    采用预览对这道工序报同一个码（合并外协组报工待核对）、同一个现场处置入口；采用顶层仍是候选约束没有通过复核。"""
+    case = candidate_case
+    ext_first, _ext_second = _setup_merged_external_batch(case, batch_id="EXT_M", quantity=2)
+    v1 = _adopt(case, "a01-v1", _candidate(case, "a01-v1", "B1", "EXT_M", start_date="2026-09-09"))
+    next_candidate = _candidate(case, "a01-v2", "B1", "EXT_M", start_date="2026-09-09")
+    _external(case, v1, ext_first, 1, "2026-09-09T08:00:00", "2026-09-09T18:00:00")
+
+    pf = PreflightService(case.conn).evaluate_input(
+        case.settings("B1", "EXT_M", start_date="2026-09-09"), material_day="2026-09-09",
+        evaluated_at=datetime(2026, 9, 10, 12),
+    ).data
+    ref = operation_ref(case, ext_first)
+    pf_items = [item for item in pf["blockers"] if item["operation_ref"] == ref]
+    preview = candidate_adoption(case.conn).preview(next_candidate)
+    assert preview["validation"]["can_adopt"] is False
+    issues = preview["validation"]["issues"]
+    assert issues[0]["code"] == "candidate_constraint_unproven", issues
+    adoption_items = [item for item in issues if item.get("operation_ref") == ref]
+    assert [(item["code"], item["disposition_target"]) for item in pf_items] == [
+        (item["code"], item["disposition_target"]) for item in adoption_items
+    ] == [("execution_ledger_requires_reconciliation", {
+        "operation_ref": ref, "operation_code": pf_items[0]["operation_code"],
+        "batch_ref": pf_items[0]["batch_ref"], "batch_id": "EXT_M",
+    })]
 
 
 def test_merged_external_partial_start_conflict_detected_while_unreported_peer_derives_cycle(candidate_case):

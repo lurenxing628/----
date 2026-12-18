@@ -74,6 +74,7 @@ def test_risk_navigation_uses_destination_protocols(dashboard_case):
     # The focus identities are the ones the formal plan workspace itself reads for the same plan.
     reader = WorkbenchPlanQueryService(dashboard_case.conn)
     with reader.read_snapshot() as context:
-        plan, _ = reader.workspace(context, PlanReadScope(plan_ref))
+        loaded = reader.workspace(context, PlanReadScope(plan_ref))
+    plan = loaded.project()
     assert delivery["source"]["batch_ref"] in {row["batch_ref"] for row in plan["projections"]["delivery_risks"]["items"]}
     assert downtime["source"]["task_ref"] in {row["task_ref"] for row in plan["tasks"]}

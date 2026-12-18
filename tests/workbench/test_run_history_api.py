@@ -16,12 +16,15 @@ from flask import Blueprint
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_run_history import RunHistoryScope
 from core.models.workbench_run_receipt import FailedReceipt
+from core.services.workbench.facts.candidate_facts import admit_generation_facts
+from core.services.workbench.facts.candidate_store import decode_capture_row
 from core.services.workbench.run.history import WorkbenchRunHistoryQueryService
 from core.services.workbench.run.terminal import prepare_terminal_without_results, record_terminal_without_results
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.refs import new_ref
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.excel_templates import point_env_at_shared
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_history_support import BASE, dump, read
 from tests.workbench.run_history_support import history_case as _history_case  # noqa: F401
 from tests.workbench.run_jobs_support import service
@@ -43,7 +46,7 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
     assert (captured_scope["run_options"]["primary_objective"], captured_scope["objective_label"]) == ("min_overdue", "最少超期")
     times = iter((datetime(2026, 9, 10, 12, 1, 0, 125000),))
     WorkbenchRunWorker(case.conn,
-        clock=lambda: next(times, datetime(2026, 9, 10, 12, 1, 0, 875000))).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+        clock=lambda: next(times, datetime(2026, 9, 10, 12, 1, 0, 875000)), solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     worker_result = service(case.conn).get(accepted["run_ref"])
     assert worker_result["started_at"] == "2026-09-10T12:01:00.125000"
     assert worker_result["finished_at"] == "2026-09-10T12:01:00.875000"
@@ -118,14 +121,14 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
 def test_new_process_reopens_history_without_browser_token_cache(history_case):
     case = history_case
     complete = case.accept(new_ref())
-    complete_result = WorkbenchRunWorker(case.conn, clock=datetime.now).execute(complete["run_ref"], admit_claim=nullcontext(True))
+    complete_result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(complete["run_ref"], admit_claim=nullcontext(True))
     assert complete_result["state"] == "complete"
     refs = [complete["run_ref"]]
     # An operation excluded for its missing machine leaves the real selected candidate short of the admitted scope.
     case.operation(seq=2, machine_id=None)
     case.conn.commit()
     partial = case.accept(new_ref(), case.settings(missing_resource_policy="exclude"))
-    WorkbenchRunWorker(case.conn, clock=datetime.now).execute(partial["run_ref"], admit_claim=nullcontext(True))
+    WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(partial["run_ref"], admit_claim=nullcontext(True))
     partial_result = service(case.conn).get(partial["run_ref"])
     assert partial_result["state"] == "partial"
     assert partial_result["candidates"]
@@ -142,16 +145,16 @@ def test_new_process_reopens_history_without_browser_token_cache(history_case):
         when = datetime.fromisoformat(service(case.conn).get(run_ref)["accepted_at"])
         result = FailedReceipt(state, {"code": "history_fixture_" + state,
                                        "message": "跨进程历史读取测试明确保存的 " + state + " 终态。"}, None)
-        entry_digests = prepare_terminal_without_results(case.conn, run_ref, result)
+        started_at = (when + timedelta(seconds=1)).isoformat(timespec="microseconds")
+        row = repo.get(run_ref)
+        capture = decode_capture_row(run_ref, row)
+        failed = prepare_terminal_without_results(
+            {**row, "started_at": started_at}, capture, admit_generation_facts(capture), result,
+            (when + timedelta(seconds=2)).isoformat(timespec="microseconds"),
+        )
         with TransactionManager(case.conn).transaction(begin_immediate=True):
-            repo.claim(run_ref, new_ref(), (when + timedelta(seconds=1)).isoformat(timespec="microseconds"))
-            record_terminal_without_results(
-                case.conn,
-                repo.get(run_ref),
-                result,
-                (when + timedelta(seconds=2)).isoformat(timespec="microseconds"),
-                entry_digests=entry_digests,
-            )
+            repo.claim(run_ref, new_ref(), started_at)
+            record_terminal_without_results(case.conn, failed)
         assert not case.conn.in_transaction
         refs.append(run_ref)
     expected, fingerprint = WorkbenchRunHistoryQueryService(case.conn).catalog_for_snapshot(

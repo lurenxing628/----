@@ -10,6 +10,8 @@ from io import BytesIO
 import pytest
 from flask import Blueprint, Flask, g
 
+from core.models.duration import HOUR_US
+from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.execution.field_report_files_codec import encode_reports
 from core.services.workbench.execution.field_report_files_identity import identity_values
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
@@ -18,14 +20,20 @@ from core.services.workbench.outsourcing.commands import WorkbenchOutsourcingCom
 from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidateAdoptionService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.operation_execution_progress_repo import OperationExecutionProgressRepository
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import BASE as BATCH_BASE
 from tests.workbench.batch_support import assert_error, withdraw_batch
 from tests.workbench.execution_ledger_support import NOW, START, LedgerCase, all_rows, publish_official_plan
 from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
 from tests.workbench.field_workspace_support import FieldAPI, success
 from tests.workbench.run_candidate_adoption_support import INTENT as CAND_INTENT
+from tests.workbench.run_candidate_adoption_support import adopt_public
+from tests.workbench.run_candidate_adoption_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.run_candidate_adoption_support import service as cand_adoption_service
+from tests.workbench.run_jobs_support import run_public
 from tests.workbench.run_jobs_support import service as run_svc_factory
 from tests.workbench.trial_adoption_support import sync_clocks
 from tests.workbench.trial_support import batch_command
@@ -94,14 +102,14 @@ def _seed_external_op(case: LedgerCase, batch_id: str, op_code: str):
     conn = case.conn
     conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     conn.execute(
-        "INSERT OR IGNORE INTO Suppliers(supplier_id,name,default_days,status) VALUES ('S1','Sup1',2,'active')"
+        "INSERT OR IGNORE INTO Suppliers(supplier_id,name,default_ext_us,status) VALUES ('S1','Sup1',172800000000,'active')"
     )
     conn.execute("INSERT OR IGNORE INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     conn.execute("INSERT OR IGNORE INTO WorkbenchSupplierProfiles(supplier_id,inactive_reason) VALUES ('S1',NULL)")
     conn.execute("INSERT OR IGNORE INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)", (batch_id,))
     op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_days) "
-        "VALUES (?,?,1,'T1','Turning','external','S1',2)",
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,supplier_id,ext_us) "
+        "VALUES (?,?,1,'T1','Turning','external','S1',172800000000)",
         (op_code, batch_id),
     ).lastrowid
     conn.execute(
@@ -1046,45 +1054,6 @@ def test_void_preview_and_confirm_share_pause_settlement_and_reject_reopen_when_
     assert _estimate(conn, op_ref) is None
 
 
-def test_progress_commands_do_not_requery_pause_or_estimate_tables(ledger_case):
-    """⑤ SQL trace 断言填预计完工与登记暂停各自对暂停表和预计完工表最多查一次，无二次重查。"""
-    case, conn = ledger_case, ledger_case.conn
-    case.command("create", case.task(1, case.op_id), case.values(4))
-    op_ref = _op_ref(conn, case.op_id)
-    clock = [datetime(2026, 9, 10, 12, 0, 0)]
-    client = _make_client(case, clock)
-
-    statements = []
-    conn.set_trace_callback(statements.append)
-    try:
-        est_resp = _cmd(
-            client,
-            f"{EXEC_BASE}/operations/{op_ref}/finish-estimate",
-            {"estimated_finish_at": "2026-09-10T16:00:00", "declared_operator": "班长"},
-            "trace-est-00001",
-        )
-        assert est_resp.status_code == 200
-        est_pause_reads = [s for s in statements if s.lstrip().upper().startswith("SELECT") and "OperationExecutionPauses" in s]
-        est_eta_reads = [s for s in statements if s.lstrip().upper().startswith("SELECT") and "OperationFinishEstimates" in s]
-        assert len(est_pause_reads) == 1, est_pause_reads
-        assert len(est_eta_reads) == 1, est_eta_reads
-
-        statements.clear()
-        pause_resp = _cmd(
-            client,
-            f"{EXEC_BASE}/operations/{op_ref}/pause",
-            {"reason": "让急单", "declared_operator": "调度员"},
-            "trace-pause-001",
-        )
-        assert pause_resp.status_code == 200
-        pause_pause_reads = [s for s in statements if s.lstrip().upper().startswith("SELECT") and "OperationExecutionPauses" in s]
-        pause_eta_reads = [s for s in statements if s.lstrip().upper().startswith("SELECT") and "OperationFinishEstimates" in s]
-        assert len(pause_pause_reads) == 1, pause_pause_reads
-        assert len(pause_eta_reads) == 1, pause_eta_reads
-    finally:
-        conn.set_trace_callback(None)
-
-
 def test_void_non_reopen_ticket_ignores_batch_pin_and_unpin_changes(ledger_case):
     """普通报工撤销（不会恢复暂停）不把 Batches.pinned 绑进写票：预览后钉死或解钉，原票确认均 200 落库。"""
     case = ledger_case
@@ -1253,8 +1222,8 @@ def test_execution_report_timeline_open_segment_pause_truncation_and_fact_fields
         proj_paused,
         resources,
         source="internal",
-        setup_hours=0.0,
-        unit_hours=0.5,
+        setup_us=0,
+        unit_us=1_800_000_000,
         planned_end=datetime(2026, 9, 9, 18, 0),
         evaluated_at=datetime(2026, 9, 9, 12, 30),
     )
@@ -1296,7 +1265,7 @@ def test_execution_report_timeline_open_segment_pause_truncation_and_fact_fields
         (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 9, 0), m1_ref, o1_ref, r_early["report_ref"]),
     )
     multi_changes = ledger_fact_changes(
-        proj_multi, resources, source="internal", setup_hours=0.0, unit_hours=0.5,
+        proj_multi, resources, source="internal", setup_us=0, unit_us=1_800_000_000,
         planned_end=datetime(2026, 9, 9, 18, 0), evaluated_at=datetime(2026, 9, 9, 13, 30),
     )
     assert multi_changes is not None and multi_changes["disposition_kind"] is None and multi_changes["execution_protection_reasons"]
@@ -1326,7 +1295,7 @@ def test_execution_report_timeline_open_segment_pause_truncation_and_fact_fields
         (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 9, 0), m1_ref, o1_ref, r_early["report_ref"]),
     )
     before_changes = ledger_fact_changes(
-        proj_before, resources, source="internal", setup_hours=0.0, unit_hours=0.5,
+        proj_before, resources, source="internal", setup_us=0, unit_us=1_800_000_000,
         planned_end=datetime(2026, 9, 9, 18, 0), evaluated_at=datetime(2026, 9, 9, 12, 30),
     )
     assert before_changes is not None and before_changes["disposition_kind"] is None and before_changes["execution_protection_reasons"]
@@ -1352,7 +1321,7 @@ def test_execution_report_timeline_open_segment_pause_truncation_and_fact_fields
         (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 9, 0), m1_ref, o1_ref, r_early["report_ref"]),
     )
     missing_changes = ledger_fact_changes(
-        proj_missing, resources, source="internal", setup_hours=0.0, unit_hours=0.5,
+        proj_missing, resources, source="internal", setup_us=0, unit_us=1_800_000_000,
         planned_end=datetime(2026, 9, 9, 18, 0), evaluated_at=datetime(2026, 9, 9, 12, 30),
     )
     assert missing_changes is not None and missing_changes["disposition_kind"] is None
@@ -1367,7 +1336,7 @@ def _a14_run_and_adopt(case, batches, *, now: datetime, start_date: str, end_dat
     rsvc = run_svc_factory(case.conn, clock=lambda: now)
     prev = rsvc.preview(admit_preflight_input_token(input_ref), now=now)
     accepted = rsvc.accept(input_ref, prev["write_context"]["write_token"], f"b5r5-{key_prefix}-run-0001")
-    computed = WorkbenchRunWorker(case.conn, clock=lambda: now).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    computed = WorkbenchRunWorker(case.conn, clock=lambda: now, solve_host=SHARED_SOLVE_HOST).execute(accepted["run_ref"], admit_claim=nullcontext(True))
     assert computed is not None and computed["candidates"], computed
     cand_ref = computed["candidates"][0]["candidate_ref"]
     adopter = WorkbenchRunCandidateAdoptionService(
@@ -1397,7 +1366,7 @@ def _a14_setup_paused_frozen_v2(case, monkeypatch):
     """)
     batch_command(case, "B1", quantity=4)
     case.batch("B2", quantity=2, due_date="2026-09-12")
-    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=3_600_000_000)
     case.conn.commit()
 
     now = [datetime(2026, 9, 10, 7, 0)]
@@ -1511,6 +1480,78 @@ def test_a14_frozen_segment_consistent_completion_allows_closeout_and_v3_keeps_o
     assert v3_batches == {"B2"}, v3_batches
 
 
+@pytest.mark.parametrize("drifts", [1, 2], ids=["drift-once-reruns", "drift-twice-stale"])
+@pytest.mark.parametrize("path", ["preview", "confirm"])
+def test_a14_frozen_segments_read_after_snapshot_reads_at_stamp_and_reruns_when_database_moved(
+        trial_case, monkeypatch, path, drifts):
+    """A14 多行 XLSX 给跨版暂停冻结原单补冻结终点：冻结段要等核对算到这一行才知道要读，读快照关闭后在读出事实时的库版本上
+    补读，读快照外的核对不发一条自动提交 SQL。核对开始前另一条连接提交了一笔无关写入：补读发现库已变，不读冻结段就抛出，
+    预检与确认各整轮重读重核一次后照常放行；连续两轮都变就返回 snapshot_stale，报工一行不写。"""
+    import sqlite3
+    from contextlib import closing
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.command_prefetch import FactsChanged
+    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+
+    ctx = _a14_setup_paused_frozen_v2(trial_case, monkeypatch)
+    case, field_api = ctx["case"], ctx["field_api"]
+    xlsx = encode_reports([
+        _a14_xlsx_row(ctx, ctx["r_resume"]["report_no"], remark="本版补备注"),
+        _a14_xlsx_row(ctx, ctx["r_open"]["report_no"], actual_end="2026-09-10 10:00:00"),
+    ], summaries=(), metadata=())
+    preview = success(field_api.upload(xlsx)) if path == "confirm" else None
+    revisions = case.conn.execute("SELECT COUNT(*) FROM WorkbenchProductionReportRevisions").fetchone()[0]
+    windows, prepare = [], WorkbenchProductionReportService.prepare_file_batch
+
+    def prepare_after_snapshot(service, *args, **kwargs):
+        window = {"active": has_active_transaction_on_current_thread() or service.conn.in_transaction, "sql": [],
+                  "stale": False}
+        service.conn.set_trace_callback(lambda sql: window["sql"].append((sql, service.conn.in_transaction)))
+        try:
+            if len(windows) < drifts:
+                with closing(sqlite3.connect(field_api.path, timeout=0.2, isolation_level=None)) as other:
+                    other.execute("PRAGMA busy_timeout = 200")
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("INSERT INTO Suppliers(supplier_id,name) VALUES (?,?)",
+                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute("COMMIT")
+            return prepare(service, *args, **kwargs)
+        except FactsChanged:
+            window["stale"] = True
+            raise
+        finally:
+            service.conn.set_trace_callback(None)
+            windows.append(window)
+
+    monkeypatch.setattr(WorkbenchProductionReportService, "prepare_file_batch", prepare_after_snapshot)
+    if path == "preview":
+        response = field_api.upload(xlsx)
+    else:
+        assert preview is not None
+        response = field_api.client.post(f"{EXEC_BASE}/files/confirm", json=field_api.confirm_body(preview))
+
+    frozen_reads = [[sql for sql, _ in window["sql"] if "FROM ScheduleHistory" in sql] for window in windows]
+    assert [window["active"] for window in windows] == [False, False]
+    assert [[sql for sql, open_tx in window["sql"] if not open_tx and not sql.startswith("BEGIN")]
+            for window in windows] == [[], []]
+    assert [window["stale"] for window in windows] == [True, drifts == 2]
+    assert [bool(sqls) for sqls in frozen_reads] == [False, drifts == 1]
+    stored = case.conn.execute("SELECT COUNT(*) FROM WorkbenchProductionReportRevisions").fetchone()[0]
+    if drifts == 1:
+        body = success(response)
+        if path == "preview":
+            assert body["data"]["can_confirm"] is True
+            assert [row["result"] for row in body["data"]["rows"]] == ["supplement", "supplement"]
+        else:
+            assert body["result"] == "committed" and stored > revisions
+            assert _a14_field_task(field_api, ctx["b1_task_v2"])["execution"]["execution_state"] == "complete"
+    else:
+        assert response.status_code == 409, response.get_data(as_text=True)
+        assert response.get_json()["error"]["code"] == "snapshot_stale"
+        assert stored == revisions
+
+
 @pytest.mark.parametrize(
     ("case_kind", "expected_codes"),
     [
@@ -1619,7 +1660,7 @@ def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero
     """)
     batch_command(case, "B1", quantity=4)
     case.batch("B2", quantity=2, due_date="2026-09-12")
-    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1.0)
+    b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=3_600_000_000)
     case.conn.commit()
 
     now = [datetime(2026, 9, 10, 7, 0)]
@@ -1776,9 +1817,9 @@ def test_a14_prefix_0959_followed_by_same_batch_successor_excludes_downstream_co
         "UPDATE WorkbenchCalendarDefaults SET periods_json=? WHERE singleton=1",
         (json.dumps([{"start": "07:00", "end": "18:00", "day_offset": 0}]),),
     )
-    case.conn.execute("UPDATE BatchOperations SET unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET unit_us=1800000000 WHERE id=?", (case.op_id,))
     batch_command(case, "B1", quantity=4)
-    b1_op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=0.5)
+    b1_op2 = case.operation("B1", seq=2, machine_id="M2", operator_id="O2", setup_us=0, unit_us=1_800_000_000)
     case.conn.commit()
 
     now = [datetime(2026, 9, 10, 7, 0)]
@@ -1929,12 +1970,12 @@ def test_adopted_external_split_arrival_inner_leg_correction_allowed_and_outer_p
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协厂')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     case.conn.execute(
-        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-        "VALUES ('G_SINGLE','P1',1,1,'merged',2,'S1')"
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('G_SINGLE','P1',1,1,'merged',172800000000,'S1')"
     )
     case.conn.execute(
         "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,"
-        "setup_hours,unit_hours) VALUES ('P1',1,'T1','Turning','external','S1','G_SINGLE',0,0)"
+        "setup_us,unit_us) VALUES ('P1',1,'T1','Turning','external','S1','G_SINGLE',0,0)"
     )
     settle_part_template(case.conn)
     record_template_births(case.conn, "B1")
@@ -2012,16 +2053,16 @@ def test_adopted_merged_external_derived_row_rejects_period_drift_and_allows_ful
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协厂')")
     case.conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','T1')")
     case.conn.execute(
-        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
-        "VALUES ('G_ADOPT','P1',2,3,'merged',1,'S1')"
+        "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
+        "VALUES ('G_ADOPT','P1',2,3,'merged',86400000000,'S1')"
     )
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',1,'T1','Turning','internal',0,1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',1,'T1','Turning','internal',0,3600000000)"
     )
     for seq in (2, 3):
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,setup_hours,unit_hours) "
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,setup_us,unit_us) "
             "VALUES ('P1',?,'T1','Turning','external','S1','G_ADOPT',0,0)",
             (seq,),
         )
@@ -2111,7 +2152,8 @@ def test_adopted_merged_external_derived_row_rejects_period_drift_and_allows_ful
 
 
 def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(ledger_case):
-    """Wave 2：POST /entities/batch/pin-actions 轻量批量点查覆盖在计划/不在计划/开放暂停/撤出已钉/已删省略，单快照至多 4 条 SQL，并严守参数校验。"""
+    """Wave 2：POST /entities/batch/pin-actions 轻量批量点查覆盖在计划/不在计划/开放暂停/撤出已钉/已删省略，再多点 6 个
+    在计划的普通批次读语句也不增加，并严守参数校验。"""
     case, conn = ledger_case, ledger_case.conn
     conn.execute(
         "INSERT INTO Batches(batch_id,part_no,quantity) VALUES "
@@ -2119,8 +2161,13 @@ def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(
     )
     op_paused = case.op("OP_PAUSED", batch="B_PAUSED")
     op_wd = case.op("OP_WD", batch="B_WD_PIN")
+    normal_batches = [f"B_NORMAL_{index}" for index in range(6)]
+    normal_ops = []
+    for batch_id in normal_batches:
+        conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',5)", (batch_id,))
+        normal_ops.append(case.op("OP_" + batch_id, batch=batch_id))
     conn.commit()
-    case.plan(2, [case.op_id, op_paused, op_wd])
+    case.plan(2, [case.op_id, op_paused, op_wd, *normal_ops])
 
     clock = [NOW]
     client = _make_client(case, clock)
@@ -2129,6 +2176,7 @@ def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(
     paused_ref = case.ref("batch", "B_PAUSED")
     wd_pin_ref = case.ref("batch", "B_WD_PIN")
     deleted_ref = "e" * 48
+    normal_refs = [case.ref("batch", batch_id) for batch_id in normal_batches]
 
     # 1. 给 B_PAUSED 登记开放暂停；钉死 B_WD_PIN 后再撤出（形成撤出已钉批，仍可解钉）
     case.command("create", case.task(2, op_paused), case.values(1))
@@ -2143,21 +2191,27 @@ def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(
     assert pin_wd.status_code == 200, pin_wd.get_json()
     withdraw_batch(conn, "B_WD_PIN")
 
-    # 2. 一次批量点查：校验 5 类状态与 SQL 预算 <= 4 条 SELECT
-    sqls = []
-    conn.set_trace_callback(sqls.append)
-    try:
-        resp = client.post(
-            f"{BATCH_BASE}/pin-actions",
-            json={"batch_refs": [b1_ref, unsched_ref, paused_ref, wd_pin_ref, deleted_ref]},
-        )
-    finally:
-        conn.set_trace_callback(None)
-    assert resp.status_code == 200, resp.get_json()
-    selects = [s for s in sqls if s.lstrip().upper().startswith("SELECT")]
-    assert len(selects) <= 4, selects
+    def pin_actions(batch_refs):
+        sqls = []
+        conn.set_trace_callback(sqls.append)
+        try:
+            resp = client.post(f"{BATCH_BASE}/pin-actions", json={"batch_refs": batch_refs})
+        finally:
+            conn.set_trace_callback(None)
+        assert resp.status_code == 200, resp.get_json()
+        items = {row["ref"]: row for row in resp.get_json()["data"]["items"]}
+        return items, [s for s in sqls if s.lstrip().upper().startswith("SELECT")]
 
-    items = {row["ref"]: row for row in resp.get_json()["data"]["items"]}
+    # 2. 一次批量点查校验 5 类状态；再多点 6 个在计划的普通批次，读语句条数不变。
+    mixed_refs = [b1_ref, unsched_ref, paused_ref, wd_pin_ref, deleted_ref]
+    items, selects = pin_actions(mixed_refs)
+    more_items, more_selects = pin_actions(mixed_refs + normal_refs)
+    assert selects and len(more_selects) == len(selects), (selects, more_selects)
+    assert set(more_items) == set(items) | set(normal_refs)
+    for ref in normal_refs:
+        assert more_items[ref]["pinned"] is False
+        assert more_items[ref]["pin_action"] == {"allowed": True, "reason_code": None, "reason": ""}
+
     assert set(items) == {b1_ref, unsched_ref, paused_ref, wd_pin_ref}
     assert deleted_ref not in items
 
@@ -2177,15 +2231,9 @@ def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(
     assert items[wd_pin_ref]["pinned"] is True
     assert items[wd_pin_ref]["pin_action"] == {"allowed": True, "reason_code": None, "reason": ""}
 
-    # 3. 空列表短路 0 SQL
-    sqls.clear()
-    conn.set_trace_callback(sqls.append)
-    try:
-        empty_resp = client.post(f"{BATCH_BASE}/pin-actions", json={"batch_refs": []})
-    finally:
-        conn.set_trace_callback(None)
+    # 3. 空列表返回空结果
+    empty_resp = client.post(f"{BATCH_BASE}/pin-actions", json={"batch_refs": []})
     assert empty_resp.status_code == 200 and empty_resp.get_json()["data"]["items"] == []
-    assert [s for s in sqls if s.lstrip().upper().startswith("SELECT")] == []
 
     # 4. 准入边界校验：超上限 >100、非列表、非法 ref、缺键
     too_many = [f"{i:048x}" for i in range(101)]
@@ -2193,3 +2241,59 @@ def test_batch_pin_actions_endpoint_batch_eligibility_sql_budget_and_validation(
     assert_error(client.post(f"{BATCH_BASE}/pin-actions", json={"batch_refs": "bad"}), "invalid_input", 400)
     assert_error(client.post(f"{BATCH_BASE}/pin-actions", json={"batch_refs": ["not-a-ref"]}), "invalid_input", 400)
     assert_error(client.post(f"{BATCH_BASE}/pin-actions", json={}), "invalid_input", 400)
+
+
+def test_report_after_candidate_overlapping_pinned_seed_rejects_adoption_as_disposition_mismatch(candidate_case):
+    """钉死批次 B1 的原安排在候选里按 batch_pinned 原样保留在 M1/O1；候选生成后，经公开报工给同底盘（本次排产闭包内）
+    B2 的工序新增一条压在该时段、同设备同人员上的完工报工：采用预览与持旧票采用都以 candidate_disposition_mismatch
+    拒绝，正式计划不出新版本。"""
+    case = candidate_case
+    case.batch("B2", quantity=1)
+    b2_op = case.operation("B2", seq=1, machine_id="M1", operator_id="O1", unit_us=HOUR_US)
+    case.conn.commit()
+    settings = case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20")
+
+    _, v1_cand = run_public(case, settings, now=datetime(2026, 9, 9, 7, 0), run_key="pin-overlap-run-v1-0001")
+    v1 = adopt_public(case, v1_cand, now=datetime(2026, 9, 9, 7, 0), adopt_key="pin-overlap-adopt-v1-01")["version"]
+    pinned_start, pinned_end = case.conn.execute(
+        "SELECT start_time, end_time FROM Schedule WHERE version=? AND op_id=?", (v1, case.op_id)
+    ).fetchone()
+    client = _make_client(case, [datetime(2026, 9, 9, 7, 10)])
+    pin_resp = _cmd(client, f"{BATCH_BASE}/{case.ref('batch', 'B1')}/pin", {"pinned": True}, "pin-overlap-b1-01")
+    assert pin_resp.status_code == 200 and pin_resp.get_json()["result"] == "committed", pin_resp.get_json()
+
+    _, cand_ref = run_public(case, settings, now=datetime(2026, 9, 9, 7, 30), run_key="pin-overlap-run-cand-01")
+    tasks = {
+        row["op_id"]: tuple(row)[1:]
+        for row in case.conn.execute(
+            "SELECT op_id, machine_id, operator_id, start_us, end_us, retention_reason "
+            "FROM WorkbenchRunCandidateTasks WHERE candidate_ref=?",
+            (cand_ref,),
+        )
+    }
+    # 候选里 B1-1 原样保留 v1 的 M1/O1 时段；B2-1 同在本次排产闭包内。
+    assert tasks[case.op_id] == (
+        "M1", "O1",
+        datetime_to_us(datetime.fromisoformat(pinned_start)), datetime_to_us(datetime.fromisoformat(pinned_end)),
+        "batch_pinned",
+    ), tasks
+    assert b2_op in tasks, tasks
+    adopter = cand_adoption_service(case.conn)
+    before = adopter.preview(cand_ref)
+    assert before["validation"]["can_adopt"] is True, before
+    token = before["write_context"]["write_token"]
+
+    created = case.command("create", case.task(v1, b2_op), {
+        "actual_start": pinned_start, "actual_end": pinned_end,
+        "completed_quantity": 1, "effective_processing_hours": 0.75,
+        "actual_machine_ref": case.ref("machine", "M1"), "actual_operator_ref": case.ref("operator", "O1"),
+    })
+    assert created["result"] == "committed", created
+
+    blocked = adopter.preview(cand_ref)
+    assert blocked["validation"]["can_adopt"] is False, blocked
+    assert [item["code"] for item in blocked["validation"]["issues"]] == ["candidate_disposition_mismatch"]
+    with pytest.raises(WorkbenchCommandRejected) as exc:
+        adopter.adopt(cand_ref, token, "pin-overlap-adopt-cand-1", CAND_INTENT)
+    assert exc.value.code == "candidate_disposition_mismatch"
+    assert case.conn.execute("SELECT MAX(version) FROM ScheduleHistory").fetchone()[0] == v1

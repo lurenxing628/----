@@ -56,7 +56,6 @@ def wait_runtime_idle(runtime, timeout):
 @pytest.fixture(name="owned_case")
 def owned_case(job_case, tmp_path):
     case = job_case
-    case.conn.execute("PRAGMA journal_mode=DELETE")
     case.app.config["DATABASE_PATH"] = str(case.path)
     case.runtime_dir = str(tmp_path / "launcher")
     case.lock_payload = acquire_runtime_lock(
@@ -111,17 +110,16 @@ def intent(client, case, key="runtime-request-00000001"):
 
 @contextmanager
 def paused_compute(monkeypatch):
+    """worker 调真实 ``compute_candidate_run`` 之前置位 ``entered`` 并等测试放行，记下调用线程；参数与结果原样经过。"""
     entered, release = threading.Event(), threading.Event()
     calls = []
     original = run_worker.compute_candidate_run
 
-    def compute(settings, projections, *, capture, dispositions, evaluated_at):
+    def compute(*args, **kwargs):
         calls.append(threading.get_ident())
         entered.set()
         assert release.wait(timeout=20), "test did not release compute"
-        return original(
-            settings, projections, capture=capture, dispositions=dispositions, evaluated_at=evaluated_at
-        )
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(run_worker, "compute_candidate_run", compute)
     try:

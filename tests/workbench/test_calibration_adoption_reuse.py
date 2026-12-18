@@ -1,11 +1,13 @@
 """Adoption reuses its canonical evidence and current template transaction facts."""
 
+import re
 from collections import Counter
 
 import pytest
 
 from core.infrastructure.transaction import TransactionManager
 from core.models import workbench_calibration_adoption as evidence_model
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.calibration import adoption_evidence
 from core.services.workbench.calibration.adoption_policy import adopt_checked_quota
@@ -14,7 +16,7 @@ from tests.workbench.calibration_adoption_support import INTENT, KEY, service, t
 from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
 from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
 from tests.workbench.execution_ledger_support import NOW, publish_official_plan
-from tests.workbench.template_lineage_support import calibration, create, instance_for
+from tests.workbench.template_lineage_support import calibration, completed, create, instance_for
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
 
@@ -40,8 +42,9 @@ def test_confirmation_reads_template_and_encodes_audit_once(ready_adoption_case,
     assert calls == {"template": 1, "encode": 1}
     actual = original_template(service(case.conn).repo, case.template_ref)
     assert actual is not None
-    assert actual["unit_hours"] == result["data"]["new_unit_hours"] == 3.0
-    assert type(actual["unit_hours"]) is type(result["data"]["new_unit_hours"]) is float
+    assert actual["unit_us"] == 3 * HOUR_US
+    assert result["data"]["new_unit_hours"] == 3.0
+    assert type(result["data"]["new_unit_hours"]) is float
     assert actual["template_revision"] == result["data"]["template_revision_after"]
 
 
@@ -52,7 +55,7 @@ def test_same_quota_keeps_template_revision_and_all_current_facts(ready_adoption
         template = repo.template(case.template_ref)
         assert template is not None
         before = case.conn.total_changes
-        after = adopt_checked_quota(repo, template, template["unit_hours"], now=NOW)
+        after = adopt_checked_quota(repo, template, template["unit_us"], now=NOW)
         assert after == template
         assert case.conn.total_changes == before
         stored = repo.template(case.template_ref)
@@ -76,24 +79,40 @@ def test_evidence_limit_still_uses_the_complete_utf8_document(ready_adoption_cas
     assert service(case.conn).preview(case.template_ref)["validation"]["can_adopt"]
 
 
-def test_calibration_reads_reports_and_complete_history_in_one_join(ready_adoption_case):
-    case = ready_adoption_case
-    original = case.report_projection(case.reports[0]["report_ref"])
-    case.command("correct", original.report_ref,
-                 {"remark": "Checked the complete history", "original_revision_ref": original.revision_ref,
-                  "reason": "Verified the production record", "declared_operator": "Reviewer"})
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        preview = service(case.conn).preview(case.template_ref)
-    finally:
-        case.conn.set_trace_callback(None)
-    reads = [sql for sql in statements if "FROM WorkbenchProductionReports" in sql]
-    assert len(reads) == 1
-    assert "JOIN WorkbenchProductionReportRevisions" in reads[0]
-    assert "LEFT JOIN WorkbenchProductionReportRevisions" not in reads[0]
-    sample = next(row for row in preview["samples"] if original.report_ref in row["report_refs"])
-    assert len(sample["reports"][0]["correction_history"]) == 2
+def test_calibration_report_and_history_reads_do_not_grow_with_samples(adoption_case):
+    case = adoption_case
+
+    def correct(report):
+        original = case.report_projection(report["report_ref"])
+        case.command("correct", original.report_ref,
+                     {"remark": "Checked the complete history", "original_revision_ref": original.revision_ref,
+                      "reason": "Verified the production record", "declared_operator": "Reviewer"})
+        return original.report_ref
+
+    def preview_reads():
+        statements = []
+        case.conn.set_trace_callback(statements.append)
+        try:
+            preview = service(case.conn).preview(case.template_ref)
+        finally:
+            case.conn.set_trace_callback(None)
+        selects = [sql for sql in statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
+        return preview, [sum(1 for sql in selects if re.search(rf"\b{table}\b", sql, re.IGNORECASE))
+                         for table in ("WorkbenchProductionReports", "WorkbenchProductionReportRevisions")]
+
+    _, reports = completed(case, [1, 2])
+    corrected = [correct(reports[0])]
+    small_preview, (small_reports, small_revisions) = preview_reads()
+    _, more = completed(case, [3, 4, 5, 6], prefix="MORE", version=3)
+    corrected += [correct(report) for report in more[:2]]
+    preview, (large_reports, large_revisions) = preview_reads()
+    # 2 份样本与 6 份样本（两档都有更正）读报工与更正历史的 SELECT 条数各自相同，不随样本数增长。
+    assert (len(small_preview["samples"]), len(preview["samples"])) == (2, 6)
+    assert small_reports > 0 and small_revisions > 0
+    assert (large_reports, large_revisions) == (small_reports, small_revisions)
+    for report_ref in corrected:
+        sample = next(row for row in preview["samples"] if report_ref in row["report_refs"])
+        assert len(sample["reports"][0]["correction_history"]) == 2
     assert preview["validation"]["can_adopt"]
 
 
@@ -223,6 +242,9 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
         )
     detail_data = suggestion_detail(detail, CalibrationQuery(part_ref=part_ref), as_of=NOW)
     assert calls["template_rows"] == 0 and calls["template_row"] == 2
+    # 明细样本对外按小时给单件工时，不带内部的整数微秒。
+    assert sorted(sample["unit_hours"] for sample in detail_data["samples"] if sample["eligible"]) == [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert not any("unit_us" in sample for sample in detail_data["samples"])
     assert {"sample_refs", "sample_revisions", "exclusion_reasons", "template_snapshot"}.issubset(
         detail_data["suggestion"]
     )
@@ -265,8 +287,8 @@ def test_calibration_list_check_suggestion_ref_reports_scope_membership_without_
     未知编号只是不在界；它不进筛选范围、不改快照票，详情与导出不接受它。"""
     case = ready_adoption_case
     case.conn.execute(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',2,'T1','Turning','internal',0,1)"
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',2,'T1','Turning','internal',0,3600000000)"
     )
     case.conn.commit()
     client, _ = _calibration_client(case)
@@ -412,12 +434,12 @@ def test_external_completed_report_emits_processing_basis_unconfirmed_once(linea
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
             "VALUES ('EG1','P1',2,2,'separate',NULL,'S1')"
         )
         ext_template_id = conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-            "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',2)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','Heat treatment','external','S1','EG1',172800000000)"
         ).lastrowid
     create(case, "EXT-DONE-001", quantity=10)
     ext_op_id = conn.execute(
@@ -476,8 +498,8 @@ def test_calibration_first_read_failures_issue_no_orphan_tokens_and_deduplicate_
 
     case = lineage_case
     case.conn.executemany(
-        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('P1',?,'T1','Turning','internal',0,1)",
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',?,'T1','Turning','internal',0,3600000000)",
         [(seq,) for seq in range(2, 11)],
     )
     case.conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P-DEL','TempPart')")
@@ -566,13 +588,13 @@ def test_calibration_base_set_summary_and_status_filters_with_method_params(read
         case.conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T2', 'Milling')")
         case.conn.execute("INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M1', 'T2')")
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
-            "VALUES ('P1', 2, 'T2', 'Milling', 'internal', 0, 1.5)"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+            "VALUES ('P1', 2, 'T2', 'Milling', 'internal', 0, 5400000000)"
         )
         case.conn.execute("INSERT INTO OpTypes(op_type_id, name) VALUES ('T3', 'Drilling')")
         case.conn.execute(
-            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_hours, unit_hours) "
-            "VALUES ('P1', 3, 'T3', 'Drilling', 'internal', 0, 1.0)"
+            "INSERT INTO PartOperations(part_no, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+            "VALUES ('P1', 3, 'T3', 'Drilling', 'internal', 0, 3600000000)"
         )
         settle_part_workflows(case.conn, ["P1"], now=NOW)
     tpl2_id = case.conn.execute("SELECT id FROM PartOperations WHERE part_no='P1' AND seq=2").fetchone()["id"]
@@ -695,20 +717,20 @@ def test_calibration_qualification_single_source_for_external_unknown_and_intern
         conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','外协厂')")
         conn.execute("INSERT INTO WorkbenchSupplierOpTypes(supplier_id,op_type_id) VALUES ('S1','EXT')")
         conn.execute(
-            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_days,supplier_id) "
+            "INSERT INTO ExternalGroups(group_id,part_no,start_seq,end_seq,merge_mode,total_us,supplier_id) "
             "VALUES ('EG-QUAL','P1',2,2,'separate',NULL,'S1')"
         )
         ext_tpl_id = conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_days) "
-            "VALUES ('P1',2,'EXT','电镀','external','S1','EG-QUAL',2)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,supplier_id,ext_group_id,ext_us) "
+            "VALUES ('P1',2,'EXT','电镀','external','S1','EG-QUAL',172800000000)"
         ).lastrowid
         unk_tpl_id = conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',3,'T1','未确认工序',NULL,0,1.0)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',3,'T1','未确认工序',NULL,0,3600000000)"
         ).lastrowid
         short_tpl_id = conn.execute(
-            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES ('P1',4,'T1','待积累自制','internal',0,1.0)"
+            "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES ('P1',4,'T1','待积累自制','internal',0,3600000000)"
         ).lastrowid
     ext_ref = case.ref("template_operation", str(ext_tpl_id))
     unk_ref = case.ref("template_operation", str(unk_tpl_id))

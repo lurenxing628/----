@@ -2,9 +2,11 @@
 
 from datetime import datetime
 
+from core.models.duration import HOUR_US
+from core.services.workbench.run.freeze_window import build_freeze_window_seed
 from core.shared.local_datetime import datetime_to_us
 from tests.workbench.plan_catalog_support import update_schedule_rows
-from tests.workbench.run_compute_support import compute_run, unchanged
+from tests.workbench.run_compute_support import compute_run, selected_candidate, unchanged
 from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
 
 
@@ -24,10 +26,10 @@ def test_freeze_window_bounds(run_case):
     case.conn.commit()
     settings = case.settings("B1", "inside", "after", hold_window={"start": "2026-09-09T08:00:00", "end": "2026-09-10T08:00:00"})
     result = unchanged(case, lambda: compute_run(case.conn, settings, case.projections()))
-    selected_input = result.candidate_inputs[result.candidate_comparison.selection.selected_candidate_key]
-    assert selected_input.seeds.frozen_op_ids == {ids["inside"]}
-    for outcome in result.candidate_outcomes.values():
-        held = next(row for row in outcome.validated_payload.schedule_rows if row.op_id == ids["inside"])
+    assert {seed["op_id"] for seed in selected_candidate(result).business.seeds.seed_results} == {ids["inside"]}
+    assert result.candidates
+    for candidate in result.candidates:
+        held = next(row for row in candidate.payload.schedule_rows if row.op_id == ids["inside"])
         assert (held.start_time, held.end_time) == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 11))
 
 
@@ -35,8 +37,6 @@ def test_build_freeze_window_seed_selects_by_stored_instants():
     """不重排时段直接按已保存的微秒筛选基准排程行：与时段重叠的、开工即完工且正落在起点
     的保留，窗口外贴边的不取；只取候选工序与基准排程行的交集，缺槽工序（5）与非候选行（6）都不取。"""
     from types import SimpleNamespace as Op
-
-    from core.services.scheduler.run.freeze_window import build_freeze_window_seed
 
     def row(op_id, start, end):
         return {
@@ -46,8 +46,8 @@ def test_build_freeze_window_seed_selects_by_stored_instants():
             "start_us": datetime_to_us(start),
             "end_us": datetime_to_us(end),
             "is_point_event": int(start == end),
-            "setup_hours": 0,
-            "unit_hours": 0 if start == end else 1.0,
+            "setup_us": 0,
+            "unit_us": 0 if start == end else HOUR_US,
             "quantity": 1,
         }
 
@@ -79,11 +79,8 @@ def test_build_freeze_window_seed_selects_by_stored_instants():
 
 def test_piece_batches_hold_only_the_covered_piece_and_common_work():
     """分件批次里，时段盖住 A 件的工序时，前道只算 A 件和共同工序；B 件排在后面的工序不算，整批不会因此被跳过。
-    有窗口但无匹配预约时保留 hold_window 与明确 disabled_reason。"""
+    有窗口但无匹配预约时不冻任何工序，保留 hold_window。"""
     from types import SimpleNamespace as Op
-
-    from core.services.scheduler.run.freeze_window import build_freeze_window_seed
-    from core.services.scheduler.run.freeze_window_prefixes import prefix_op_ids_for_anchors
 
     def row(op_id, start, end):
         return {
@@ -93,8 +90,8 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
             "start_us": datetime_to_us(start),
             "end_us": datetime_to_us(end),
             "is_point_event": 0,
-            "setup_hours": 0,
-            "unit_hours": 1.0,
+            "setup_us": 0,
+            "unit_us": HOUR_US,
             "quantity": 1,
         }
 
@@ -124,7 +121,7 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
     assert outcome.skipped_batch_ids == ()
     assert [item["op_id"] for item in outcome.seed_results] == [1, 2, 3]
 
-    # 窗口有效但没有任何重叠预约（仅有窗口前的历史可读行 / 或基准无行）：不冻任何工序并保留 hold_window 与原因。
+    # 窗口有效但没有任何重叠预约（仅有窗口前的历史可读行 / 或基准无行）：不冻任何工序并保留 hold_window。
     no_window_match = build_freeze_window_seed(
         start_dt=datetime(2026, 9, 9, 8),
         reschedulable_operations=ops,
@@ -133,7 +130,6 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
     )
     assert no_window_match.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
     assert no_window_match.frozen_op_ids == frozenset()
-    assert no_window_match.disabled_reason == "no_freezable_prefix"
 
     no_rows_outcome = build_freeze_window_seed(
         start_dt=datetime(2026, 9, 9, 8),
@@ -143,20 +139,31 @@ def test_piece_batches_hold_only_the_covered_piece_and_common_work():
     )
     assert no_rows_outcome.hold_window == (datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 12))
     assert no_rows_outcome.frozen_op_ids == frozenset()
-    assert no_rows_outcome.disabled_reason == "no_previous_schedule_rows"
 
-    assert prefix_op_ids_for_anchors(ops, {None: 40}) == [1, 2, 3, 4, 5, 6]
-    plain = [Op(id=index, batch_id="B2", seq=index * 10, piece_id=None) for index in (1, 2, 3)]
-    assert prefix_op_ids_for_anchors(plain, {None: 20}) == [1, 2]
+    # 时段盖住各件汇合后的共同工序时，两件的前道与共同工序都算前缀。
+    common = build_freeze_window_seed(
+        start_dt=datetime(2026, 9, 9, 8),
+        reschedulable_operations=ops,
+        plan_rows=plan_rows,
+        hold_window=(datetime(2026, 9, 10, 10), datetime(2026, 9, 10, 12)),
+    )
+    assert common.frozen_op_ids == frozenset({1, 2, 3, 4, 5, 6})
+    # 普通批次只取到时段里最后一道为止的前缀，排在后面的不算。
+    plain = [Op(id=index, op_code=f"B2-{index * 10}", batch_id="B2", seq=index * 10, piece_id=None, source="internal",
+                op_type_name="Turning", op_type_id="T1") for index in (1, 2, 3)]
+    plain_rows = {index: row(index, datetime(2026, 9, 9, 7 + index), datetime(2026, 9, 9, 8 + index)) for index in (1, 2, 3)}
+    plain_outcome = build_freeze_window_seed(
+        start_dt=datetime(2026, 9, 9, 8),
+        reschedulable_operations=plain,
+        plan_rows=plain_rows,
+        hold_window=(datetime(2026, 9, 9, 9, 30), datetime(2026, 9, 9, 10)),
+    )
+    assert plain_outcome.frozen_op_ids == frozenset({1, 2})
 
 
-def test_point_prefix_carries_its_witness():
-    """零工时点事件的见证在保留种子物化时直接由原排程行构造，随 seed 带出，排产种子合同直接接受。"""
+def test_point_prefix_is_held_as_a_zero_length_seed():
+    """零工时点事件原安排随前缀一起保留，物化成起止相同的保留种子。"""
     from types import SimpleNamespace as Op
-
-    from core.algorithm_contracts.schedule_point_evidence import PointSeedResult, SchedulePointEvidence
-    from core.services.scheduler.run.freeze_window import build_freeze_window_seed
-    from core.services.scheduler.run.schedule_seed_contracts import coerce_seed_result_item
 
     ops = [Op(id=oid, op_code="B1-" + str(oid), batch_id="B1", seq=oid, piece_id=None, source="internal",
               op_type_name="Turning", op_type_id="T1") for oid in (1, 2)]
@@ -168,8 +175,8 @@ def test_point_prefix_carries_its_witness():
             "start_us": datetime_to_us(datetime(2026, 9, 9, 8)),
             "end_us": datetime_to_us(datetime(2026, 9, 9, 10)),
             "is_point_event": 0,
-            "setup_hours": 0,
-            "unit_hours": 0.5,
+            "setup_us": 0,
+            "unit_us": HOUR_US // 2,
             "quantity": 3,
         },
         2: {
@@ -179,8 +186,8 @@ def test_point_prefix_carries_its_witness():
             "start_us": datetime_to_us(datetime(2026, 9, 9, 10)),
             "end_us": datetime_to_us(datetime(2026, 9, 9, 10)),
             "is_point_event": 1,
-            "setup_hours": 0,
-            "unit_hours": 0,
+            "setup_us": 0,
+            "unit_us": 0,
             "quantity": 3,
         },
     }
@@ -191,159 +198,65 @@ def test_point_prefix_carries_its_witness():
         plan_rows=plan_rows,
         hold_window=(datetime(2026, 9, 9, 9), datetime(2026, 9, 9, 11)),
     )
-    assert outcome.frozen_op_ids == frozenset({1, 2}) and outcome.applied is True
+    assert outcome.frozen_op_ids == frozenset({1, 2})
     interval, point = outcome.seed_results
-    assert "_point_evidence" not in interval
-    assert point["_point_evidence"] == SchedulePointEvidence(
-        op_id=2,
-        machine_id="M1",
-        operator_id="O1",
-        at=datetime(2026, 9, 9, 10),
-        setup_hours=0,
-        unit_hours=0,
-        quantity=3,
+    assert (interval["op_id"], interval["start_time"], interval["end_time"]) == (
+        1, datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 10)
     )
-    assert type(coerce_seed_result_item(point)) is PointSeedResult
+    assert (point["op_id"], point["start_time"], point["end_time"]) == (
+        2, datetime(2026, 9, 9, 10), datetime(2026, 9, 9, 10)
+    )
 
 
-def test_merged_external_derived_seed_does_not_inflate_freeze_window_summary(schema_conn):
-    """无不重排时段时，合并外协实际派生的兄弟工序种子由求解器固定，但不计入 algo.freeze_window 的冻结计数。
+def test_merged_external_derived_seed_is_fixed_but_not_a_hold_window_member(schema_conn):
+    """无不重排时段时，合并外协实际派生的兄弟工序种子由求解器固定，但不算不重排时段保留的工序。
     时段由负责关闭它的保留安排入口（``retained_arrangements``）在有上一版、不设时段时关掉。"""
-    import time
-    from datetime import date
     from types import SimpleNamespace as Op
 
-    from core.algorithm_contracts.types import ScheduleResult, ScheduleSummary
-    from core.algorithms.evaluation import compute_metrics
-    from core.algorithms.evaluation_completion import prepare_evaluation_context
-    from core.models.batch import Batch
-    from core.models.enums import SortStrategy
-    from core.models.schedule_config_runtime_fields import default_snapshot_values
-    from core.models.schedule_config_runtime_snapshot import snapshot_from_values
-    from core.services.scheduler.contracts.schedule_summary_types import SummaryBuildContext
-    from core.services.scheduler.run.schedule_input_runtime_support import prepare_runtime_seeds
-    from core.services.scheduler.run.schedule_input_seed_metadata import merged_external_group_identity
-    from core.services.scheduler.summary.schedule_summary import build_result_summary
+    from core.services.workbench.facts.retention import RetentionSource
+    from core.services.workbench.run.input_external import merged_group_identity
     from core.services.workbench.run.input_runtime import retained_arrangements
-    from core.services.workbench.run.preflight_facts import PreflightFacts
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
+    from core.services.workbench.run.seed_preparation import prepare_seed_preparation
 
     completed_op = Op(
         id=10, op_code="B1-10", batch_id="B1", seq=10, piece_id=None, source="external",
-        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", ext_merge_mode="merged", ext_group_id="G1",
-        external_days=1.0, machine_id=None, operator_id=None,
+        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", machine_id=None, operator_id=None,
     )
     sibling_op = Op(
         id=20, op_code="B1-20", batch_id="B1", seq=20, piece_id=None, source="external",
-        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", ext_merge_mode="merged", ext_group_id="G1",
-        external_days=1.0, machine_id=None, operator_id=None,
+        supplier_id="S1", op_type_id="T-EXT", op_type_name="外协", machine_id=None, operator_id=None,
     )
     ops = [completed_op, sibling_op]
     start, end = datetime(2026, 9, 10, 8), datetime(2026, 9, 11, 8)
-    with PreflightFacts.open(schema_conn) as facts:
-        outcome = retained_arrangements(
+    with LivePreflightFacts.open(schema_conn) as facts:
+        retained = retained_arrangements(
             facts=facts, prev_version=1, start_dt=start, operations=[sibling_op], execution_projections={},
             closed_out_op_ids=frozenset(), pinned_batch_ids=frozenset(), hold_window=None,
-        ).freeze
-    assert outcome.enabled is False and outcome.frozen_op_ids == frozenset()
-    assert outcome.disabled_reason == "config_disabled"
+        )
+    outcome = retained.freeze
+    assert outcome.hold_window is None and outcome.frozen_op_ids == frozenset()
 
     exec_seed = {
-        "op_id": 10, "batch_id": "B1", "seq": 10, "op_code": "B1-10", "source": "external",
-        "start_time": start, "end_time": end, "machine_id": None, "operator_id": None,
-        "supplier_id": "S1", "seed_source": "execution_fact",
+        "op_id": 10, "source": "external", "start_time": start, "end_time": end, "machine_id": None,
+        "operator_id": None, "seed_source": "execution_fact",
     }
-    group_key = merged_external_group_identity(completed_op)
-    assert group_key is not None
-    fixed_ids, seeds, to_schedule, _ = prepare_runtime_seeds(
+    group_key = merged_group_identity("B1", None, merge_mode="merged", group_id="G1")
+    prepared = prepare_seed_preparation(
         operations=ops,
-        algo_ops=ops,
-        frozen_op_ids=outcome.frozen_op_ids,
-        freeze_seed_results=outcome.seed_results,
-        execution_completed_op_ids={10},
-        execution_continuation_op_ids=set(),
-        execution_seed_results=[exec_seed],
+        reschedulable_ops=ops,
+        groups={10: group_key, 20: group_key},
+        completed_ids={10},
+        continuation_ids=set(),
+        execution_seeds=[exec_seed],
+        execution_facts={10: Op(first_actual_start=start)},
         actual_group_intervals={group_key: (start, end)},
-        raise_schedule_empty_result_fn=lambda msg, *, reason: (_ for _ in ()).throw(AssertionError(f"{reason}: {msg}")),
-        validate_fixed_operator_qualifications_fn=lambda rows: None,
-        allow_all_seeded=False,
-        execution_topology_starts={10: start},
+        piece_scope=None,
+        retained=retained,
     )
-    # 求解器仍固定派生的兄弟工序 20
-    assert fixed_ids == {20}
-    assert to_schedule == []
-    assert any(row["op_id"] == 20 for row in seeds)
-    # 经由真实 build_result_summary 端到端验证：algo.freeze_window 只统计不重排时段冻结的工序（0）
-    batch = Batch(batch_id="B1", part_no="P1", due_date="2026-09-20", priority="normal", quantity=1)
-    result_rows = [
-        ScheduleResult(
-            op_id=row["op_id"],
-            op_code=row["op_code"],
-            batch_id=row["batch_id"],
-            seq=row["seq"],
-            machine_id=row["machine_id"],
-            operator_id=row["operator_id"],
-            start_time=row["start_time"],
-            end_time=row["end_time"],
-            source=row["source"],
-            op_type_name="外协",
-        )
-        for row in seeds
-    ]
-    prepared = prepare_evaluation_context(batches={"B1": batch}, expected_operations=[], seed_results=result_rows)
-    metrics = compute_metrics(
-        result_rows, prepared=prepared, seed_occupancies_by_op_id={}, historical_occupancies=(), failure_details=[]
-    )
-    cfg = snapshot_from_values(
-        dict(default_snapshot_values(), freeze_window_enabled="no", auto_assign_enabled="no", freeze_window_days=0)
-    )
-    summary = ScheduleSummary(
-        success=True,
-        total_ops=len(result_rows),
-        scheduled_ops=len(result_rows),
-        failed_ops=0,
-        warnings=[],
-        errors=[],
-        duration_seconds=0.0,
-    )
-    out = build_result_summary(
-        ctx=SummaryBuildContext(
-            cfg=cfg,
-            version=1,
-            normalized_batch_ids=["B1"],
-            start_dt=start,
-            end_date=date(2026, 9, 20),
-            batches={"B1": batch},
-            operations=ops,
-            results=result_rows,
-            summary=summary,
-            used_strategy=SortStrategy.PRIORITY_FIRST,
-            used_params={},
-            algo_mode="greedy",
-            objective_name="min_overdue",
-            time_budget_seconds=5,
-            best_metrics=metrics,
-            scheduled_op_ids={row.op_id for row in result_rows},
-            freeze=outcome,
-            missing_internal_resource_op_ids=set(),
-            t0=time.monotonic(),
-            readiness_gate_enabled=False,
-            fallback_counts={},
-            graph_analysis_public=None,
-            graph_analysis_diagnostics=None,
-            candidate_comparison_public={
-                "primary_objective": "min_overdue",
-                "target_objectives": ["min_overdue"],
-                "selection": {"selected_score": [0.0]},
-            },
-            execution_snapshot_op_ids=[],
-            execution_snapshot_op_count=0,
-        )
-    )
-    assert out["algo"]["freeze_window"] == {
-        "enabled": "no",
-        "days": 0,
-        "frozen_op_count": 0,
-        "frozen_batch_count": 0,
-        "freeze_disabled_reason": "config_disabled",
+    # 求解器仍固定派生的兄弟工序 20（组实际推导种子、不再待排），它不是不重排时段保留的工序。
+    assert prepared.to_schedule == []
+    assert {row["op_id"]: (row["seed_source"], row["start_time"], row["end_time"]) for row in prepared.seed_results} == {
+        10: ("execution_fact", start, end), 20: ("merged_execution_group", start, end),
     }
-    assert "freeze_window" not in out["algo"]["hard_constraints"]
+    assert prepared.retention_source_by_op_id[20] is RetentionSource.NONE

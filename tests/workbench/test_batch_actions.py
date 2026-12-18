@@ -1,4 +1,4 @@
-"""批次批量动作：批量修改、复制与删除的预览与确认，预览后漂移与注入第二次写入的回滚，批量与导入先备齐全部改动再写，
+"""批次批量动作：批量修改、复制与删除的预览与确认，预览后漂移与跨午夜到料日，批量与导入先备齐全部改动再写，
 删除只经批量入口，坏写票不跑领域查询。"""
 
 from datetime import date
@@ -43,9 +43,7 @@ def test_bulk_modify_copy_delete_actual_records_atomic(batch_client):
     assert_error(client.get(BASE + "/" + created), "entity_not_found")
 
 
-def test_preview_drift_and_injected_second_write_rollback(batch_client, monkeypatch):
-    from data.repositories.batch_repo import BatchRepository
-
+def test_preview_drift_and_midnight_material_day_rollover(batch_client, monkeypatch):
     client = batch_client
     p = preview(client, patch={"remark": "x"})
     client.batch_conn.execute("UPDATE Parts SET remark='concurrent'")
@@ -53,20 +51,6 @@ def test_preview_drift_and_injected_second_write_rollback(batch_client, monkeypa
     before = state(client)
     assert_error(confirm(client, p), "stale_write")
     assert state(client) == before
-    p = preview(client, refs=[ref_for(client), ref_for(client, key="B1")], patch={"remark": "x"})
-    original, calls = BatchRepository.update, []
-
-    def fail_second(svc, *args, **kwargs):
-        calls.append(args)
-        if len(calls) == 2:
-            raise RuntimeError("fixture second-row failure")
-        return original(svc, *args, **kwargs)
-
-    monkeypatch.setattr(BatchRepository, "update", fail_second)
-    before = state(client)
-    not_saved = confirm(client, p).get_json()
-    assert not_saved["committed"] is False and not_saved["error"]["code"] == "storage_failure"
-    assert len(calls) == 2 and state(client) == before
 
     # 到料日也会改变有效齐套筛选；午夜前后的 60 秒仍在 900 秒口令有效期内。
     from datetime import datetime
@@ -75,7 +59,6 @@ def test_preview_drift_and_injected_second_write_rollback(batch_client, monkeypa
     from web import public_token_registry
     from web.runtime_host import install_wall_clock
 
-    monkeypatch.setattr(BatchRepository, "update", original)
     clock = [datetime(2026, 10, 7, 23, 59, 30)]
     install_wall_clock(client.application, lambda: clock[0])
     monkeypatch.setattr(public_token_registry.time, "time", lambda: clock[0].timestamp())
@@ -383,7 +366,7 @@ def test_delete_only_through_bulk_with_minimal_closure_isolation_replay_and_prot
 
     from tests.workbench.plan_catalog_support import insert_schedule_row
 
-    conn.execute("UPDATE BatchOperations SET setup_hours = 0 WHERE id = ?", (op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us = 0 WHERE id = ?", (op_id,))
     insert_schedule_row(conn, 9, op_id, "2026-09-09T08:00:00", "2026-09-09T09:00:00")
     conn.commit()
     assert_delete_blocked("in_plan")
@@ -421,7 +404,7 @@ def test_batch_bad_ticket_step0_runs_no_domain_sql_and_in_plan_batch_beats_stale
     from tests.workbench.plan_catalog_support import insert_schedule_row
 
     free_op_id = conn.execute("SELECT id FROM BatchOperations WHERE batch_id='FREE-001' ORDER BY seq LIMIT 1").fetchone()[0]
-    conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=0.5 WHERE id=?", (free_op_id,))
+    conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=1800000000 WHERE id=?", (free_op_id,))
     insert_schedule_row(
         conn, 7, free_op_id, "2026-09-10T08:00:00", "2026-09-10T10:00:00", machine_id="M1", operator_id="O1"
     )

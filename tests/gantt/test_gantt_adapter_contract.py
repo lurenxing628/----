@@ -102,8 +102,8 @@ assert(h.text(zeroDetail).includes('本工序目标量0.00'),'A recorded zero mu
 const minOverdueFields = ['failed_ops', 'overdue_count', 'weighted_tardiness_hours', 'total_tardiness_hours', 'makespan_hours', 'changeover_count'];
 const businessFields={representative_objectives:['min_overdue'],evaluations:{min_overdue:{field_order:minOverdueFields,score:minOverdueFields.map(()=>0),
     scoring_scope:{scheduled_operation_count:0,complete_batch_count:0,objective_scope:'all_batches',components_known:true,is_complete:true}}},
-  origin:{search_objective:'min_overdue',phase:'construct',origin:'greedy',dispatch_mode:null,dispatch_rule:null,strategy:'priority_first',repair_decision:null},
-  first_found_elapsed_ms:1,search_evidence_ref:{run_ref:h.reference(302),source_event_id:null}};
+  origin:{search_objective:'min_overdue',phase:'construct',strategy:'priority_first',dispatch_mode:'batch_order',dispatch_rule:null},
+  first_found_seq:1};
 const candidateAlgorithm={mode:'greedy',mode_label:'快速计算',strategy:'priority_first',strategy_label:'优先级优先',...businessFields,
   primary_objective:'min_overdue',target_objectives:['min_overdue','min_tardiness','min_changeover']};
 const candidateBlocked=[{code:'candidate_adoption_preview_required',message:'正式采用前，请先检查完整候选方案。'},
@@ -115,13 +115,13 @@ const generation=h.render(RunCandidateControls.Generation,{data:{
   generation:{run_ref:h.reference(302),accepted_at:'2026-05-11T07:00:00',finished_at:'2026-05-11T07:01:00',
     metadata_basis:'captured_at_run_admission',execution_basis:'captured_at_run_admission',
     input:{start_date:'2026-05-11',end_date:'2026-05-12',ready_check:false,missing_resource_policy:'exclude',completed_policy:'preserve_actuals',
-      material_strategy:'strict',time_budget_seconds:10},
+      material_strategy:'strict',search_depth_tier:'standard'},
     algorithm:candidateAlgorithm,
     baseline:{baseline_ref:null,version:null,kind:'admission_official',captured_at:'2026-05-11T07:00:00',captured_task_count:0}},
   blocked_reasons:candidateBlocked
 }});
 const generationFacts=h.walk(generation).filter(node=>node.type==='dd').map(node=>h.text(node));
-assert(generationFacts.includes('快速计算 · 优先级优先') && generationFacts.includes('10 秒'),'The saved computing mode and total budget read their admitted values');
+assert(generationFacts.includes('快速计算 · 优先级优先') && generationFacts.includes('常规'),'The saved computing mode and search depth tier read their admitted values');
 assert(generationFacts.some(text=>text.startsWith('保留开工和完工记录')),'The saved completed_policy reads the shared execution-record wording');
 assert(!h.walk(generation).some(node=>node.type==='dt'&&h.text(node)==='实际工时 / 成本'),'Candidate metrics must not invent an unavailable actual-hours/cost metric');
 const candidateLayout=value=>{const M=RunCandidateModel,B=RunBaselineModel,facts=M.prepare(value),candidate=M.selectPrepared(M.groupPrepared(facts,'machine',null),'',null);
@@ -363,7 +363,7 @@ for (const kind of ['machine','operator']) {
       generation:{run_ref:h.reference(302),accepted_at:'2026-05-11T10:00:00',finished_at:'2026-05-11T10:01:00',
         metadata_basis:'captured_at_run_admission',execution_basis:'captured_at_run_admission',
         input:{start_date:'2026-05-11',end_date:'2026-05-12',ready_check:false,missing_resource_policy:'exclude',completed_policy:'preserve_actuals',
-          material_strategy:'strict',time_budget_seconds:10},
+          material_strategy:'strict',search_depth_tier:'standard'},
         algorithm:{...candidateAlgorithm,...compareBusinessFields},
         baseline:{baseline_ref:h.reference(533),version:1,kind:'admission_official',captured_at:'2026-05-11T10:00:00',captured_task_count:1}},
       reference:null,batch_ref:null,tasks:compareTasks,task_count:2,candidate_task_count:2,tasks_complete:true,
@@ -468,7 +468,7 @@ for (const kind of ['machine','operator']) {
     const inspectGeneration={run_ref:h.reference(302),accepted_at:'2026-05-11T07:00:00',finished_at:'2026-05-11T07:01:00',
       metadata_basis:'captured_at_run_admission',execution_basis:'captured_at_run_admission',
       input:{start_date:'2026-05-11',end_date:'2026-05-12',ready_check:false,missing_resource_policy:'exclude',completed_policy:'preserve_actuals',
-        material_strategy:'strict',time_budget_seconds:10},
+        material_strategy:'strict',search_depth_tier:'standard'},
       algorithm:inspectAlgorithm,
       baseline:{baseline_ref:h.reference(539),version:1,kind:'admission_official',captured_at:'2026-05-11T07:00:00',captured_task_count:3}};
     const inspectData={

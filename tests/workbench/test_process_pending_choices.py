@@ -104,7 +104,7 @@ def test_an_existing_blank_supplier_is_never_filled_in_when_one_candidate_is_lef
     assert (left["code"], left["candidate_count"]) == ("supplier_choice_required", 1) and "1 家" in left["message"]
     file_api.confirm("route_confirm", _route(_PENDING_ROUTE), _PENDING_PART)
     [row] = file_api.rows("PartOperations", "part_no=? AND seq=10", (_PENDING_PART,))
-    assert (row["supplier_id"], row["ext_days"]) == (None, None)
+    assert (row["supplier_id"], row["ext_us"]) == (None, None)
 
 
 def test_a_retained_operation_shows_its_chosen_supplier_was_deactivated(file_api):
@@ -144,6 +144,6 @@ def test_source_preview_tells_the_segment_its_save_creates_and_the_save_creates_
             "input": payload}
     assert success(file_api.post("source_confirm", body))["result"] == "committed"
     [group] = file_api.rows("ExternalGroups", "part_no=? AND start_seq=40", (PART,))
-    assert (group["end_seq"], group["merge_mode"], group["total_days"], group["supplier_id"]) == (50, "merged", 4.5, "PROC-S2")
+    assert (group["end_seq"], group["merge_mode"], group["total_us"], group["supplier_id"]) == (50, "merged", 388_800_000_000, "PROC-S2")
     members = file_api.rows("PartOperations", "ext_group_id=? AND status='active'", (group["group_id"],))
     assert [row["seq"] for row in members] == [40, 50]

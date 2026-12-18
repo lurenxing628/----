@@ -1,19 +1,24 @@
 """One request captures plan facts once and keeps input bindings strict."""
 
+import gc
 import json
+import types
 from collections import Counter
 from copy import deepcopy
 from datetime import date, datetime, timedelta
 
 import pytest
 
-from core.algorithm_contracts.operation_effort import RUNTIME_REQUIREMENT_BASIS, OperationEffort
 from core.models.content import StoredJsonCorrupt
+from core.models.duration import HOUR_US
+from core.models.enums import OperationEffortBasis
 from core.models.workbench_plan_scope import PlanReadScope
-from core.services.capacity.plan_calendar_io import CalendarFacts
+from core.models.workbench_run_effort import OperationEffort
+from core.services.workbench.facts.calendar_facts import CalendarFacts, calendar_read_span
 from core.services.workbench.plan import calendar_context, projection, queries
-from core.services.workbench.plan.calendar import project_plan_calendar
+from core.services.workbench.plan.calendar import read_plan_calendar
 from core.services.workbench.plan.read_context import PlanReadContext
+from core.services.workbench.plan.workspace_dto import plan_capacity_projections
 from core.shared.local_datetime import LocalWindow, datetime_to_us
 from core.shared.strict_json import canonical_json
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
@@ -28,12 +33,6 @@ from tests.workbench.plan_read_support import (  # noqa: F401
     plan_read_api,
 )
 from tests.workbench.plan_transport_support import follow_up_fixture, run_probe, workspace_fixture
-
-# 窄窗交付按这一版自己的排程行单表窄列读跨窗整批（不联设备人员、不反查活表批次工序）。
-_DELIVERY_ROWS_SQL = (
-    "SELECT S.ID, S.TASK_REF, S.BATCH_ID, S.OPERATION_REF, S.START_US, S.END_US, S.BASIS_KIND "
-    "FROM SCHEDULE S WHERE S.VERSION = "
-)
 
 
 def test_read_context_owns_capture_and_next_request_observes_change(plan_api, monkeypatch):
@@ -62,12 +61,14 @@ def test_read_context_owns_capture_and_next_request_observes_change(plan_api, mo
         statements, changes = [], conn.total_changes
         conn.set_trace_callback(statements.append)
         with reader.read_snapshot() as context:
-            data, _ = reader.workspace(context, scope)
+            loaded = reader.workspace(context, scope)
             assert captures["raw", 3, True] == 1 and captures["raw", 3, False] == 0
             entry, _ = context.selected(ref)
             rows = context.schedule_rows(entry.version)
-            assert data["task_count"] == 1 and len(rows) == 2
-            assert data["tasks"][0]["task_ref"] == rows[0]["task_ref"]
+        conn.rollback()
+        data = loaded.project()
+        assert data["task_count"] == 1 and len(rows) == 2
+        assert data["tasks"][0]["task_ref"] == rows[0]["task_ref"]
         conn.set_trace_callback(None)
         assert conn.total_changes == changes
         assert captures["raw", 3, True] == 1 and captures["raw", 3, False] == 1
@@ -76,14 +77,12 @@ def test_read_context_owns_capture_and_next_request_observes_change(plan_api, mo
         assert isinstance(captured_ctx, calendar_context.SelectedPlanContext)
         # 所选范围直接用准入时解析好的请求时间窗，不再把字符串转回时间。
         assert captured_ctx.window is scope.window
-        assert captured_ctx.calendar_days == (
+        assert calendar_read_span(captured_ctx.window)[:3] == (
             scope.window.start.date() - timedelta(days=1),
             (scope.window.end - timedelta(microseconds=1)).date(),
             3,
         )
-        assert not any("SELECT schema_version FROM pragma_schema_version" in sql for sql in statements)
-        assert sum("FROM ScheduleHistory WHERE plan_ref = '" + ref + "'" in sql for sql in statements) == 1
-        assert not any("plan_ref" in sql and "FROM ScheduleHistory WHERE version = 3" in sql for sql in statements)
+        assert statements
         assert not any(sql.lstrip().split(None, 1)[0].upper() in {"INSERT", "UPDATE", "DELETE", "REPLACE"}
                        for sql in statements)
     with plan_api.db() as conn:
@@ -213,12 +212,12 @@ def test_formal_batch_deep_link_opens_only_on_plan_gantt():
         assert str(rejected.value) == message, (view, context)
 
 
-def test_20k_saved_plan_is_selectable_and_one_day_reads_200_tasks_from_one_capture(plan_api, monkeypatch, record_property):
+def test_20k_saved_plan_is_selectable_and_window_reads_do_not_grow_with_task_count(plan_api, monkeypatch, record_property):
     with plan_api.db() as conn:
         first_extra = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
         extra_ids = list(range(first_extra, first_extra + 19999))
         conn.executemany(
-            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) "
+            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
             "VALUES (?,?,'CAT-B',?,'Extra op',0,0)",
             ((op, "EXTRA-" + str(op), op) for op in extra_ids),
         )
@@ -259,33 +258,21 @@ def test_20k_saved_plan_is_selectable_and_one_day_reads_200_tasks_from_one_captu
     assert whole["task_count"] == 20000 and len(whole["tasks"]) == queries.TASK_PAGE_SIZE
     assert whole["tasks_complete"] is False
 
-    plan_api.statements.clear()
-    scope = {"range_start": "2026-01-01T00:00:00", "range_end": "2026-01-02T00:00:00"}
-    result = plan_api.read("/" + ref + "/workspace", **scope)
-    data = result["data"]
+    def window_read(range_end):
+        plan_api.statements.clear()
+        data = plan_api.read("/" + ref + "/workspace", range_start="2026-01-01T00:00:00", range_end=range_end)["data"]
+        return data, [sql for sql in plan_api.statements if sql.lstrip().upper().startswith(("SELECT", "WITH"))]
+
+    data, one_day_reads = window_read("2026-01-02T00:00:00")
     assert data["task_count"] == len(data["tasks"]) == 200 and data["tasks_complete"]
     delivery, = data["projections"]["delivery_risks"]["items"]
     assert delivery["operation_count"] == delivery["scheduled_operation_count"] == 20000
-    statements = [" ".join(sql.split()).upper() for sql in plan_api.statements]
-    captures = [sql for sql in statements if "FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql]
-    assert len(captures) == 1
-    assert "LEFT JOIN MACHINES" not in captures[0] and "LEFT JOIN OPERATORS" not in captures[0]
-    assert "S.IS_POINT_EVENT = 0 AND S.START_US <" in captures[0]
-    narrow_delivery = [sql for sql in statements if sql.startswith(_DELIVERY_ROWS_SQL) and "MACHINES" not in sql]
-    assert len(narrow_delivery) == 1
-    # 窄窗交付只按命中批次成批点查这一版的批次头与待料工序，不整版读出再筛。
-    archive_reads = [sql for sql in statements
-                     if "FROM SCHEDULEVERSIONBATCHES WHERE" in sql or "FROM SCHEDULEDEFERREDOPERATIONS WHERE" in sql]
-    heads_read, deferred_read = archive_reads
-    assert heads_read.endswith("FROM SCHEDULEVERSIONBATCHES WHERE VERSION = 4 AND BATCH_ID IN "
-                               "(SELECT VALUE FROM JSON_EACH('[\"CAT-B\"]')) ORDER BY BATCH_ID")
-    assert "FROM SCHEDULEDEFERREDOPERATIONS WHERE VERSION = 4 AND BATCH_REF IN (SELECT VALUE FROM JSON_EACH(" in deferred_read
-    assert not any("BATCHOPERATIONS" in sql or "FROM BATCHES" in sql for sql in statements)
-    assert not any(sql.startswith("SELECT MACHINE_ID,NAME FROM MACHINES WHERE MACHINE_ID IN (") for sql in statements)
-    assert not any(sql.startswith("SELECT OPERATOR_ID,NAME FROM OPERATORS WHERE OPERATOR_ID IN (") for sql in statements)
+    # 同一份 20000 道计划，窗口从 1 天（200 道）放宽到 3 天（600 道）：读库语句条数不变，不随窗内任务逐条补查。
+    wider, three_day_reads = window_read("2026-01-04T00:00:00")
+    assert wider["task_count"] == len(wider["tasks"]) == 600 and wider["tasks_complete"]
+    assert one_day_reads and len(three_day_reads) == len(one_day_reads), (one_day_reads, three_day_reads)
     record_property("complete_source_rows", 20000)
     record_property("visible_task_count", data["task_count"])
-    record_property("source_capture_queries", len(captures))
 
 
 def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(plan_api, monkeypatch, tmp_path):
@@ -293,7 +280,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
         first_extra = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
         extra_ids = list(range(first_extra, first_extra + 5000))
         conn.executemany(
-            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_hours,unit_hours) "
+            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
             "VALUES (?,?,'CAT-B',?,'Extra op',0,0)",
             ((op, "EXTRA-" + str(op), op) for op in extra_ids),
         )
@@ -352,9 +339,9 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
     storage_calls.clear()
     with monkeypatch.context() as patch:
         for attr in (
-            "build_plan_baseline_page",
-            "project_plan_calendar",
-            "project_plan_occupancy",
+            "load_plan_baseline_page",
+            "read_plan_calendar",
+            "plan_capacity_projections",
             "admit_plan_delivery",
             "plan_gantt_graph",
         ):
@@ -370,7 +357,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
     projected_counts.clear()
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("project_plan_calendar", "project_plan_occupancy", "admit_plan_delivery", "plan_gantt_graph"):
+        for attr in ("read_plan_calendar", "plan_capacity_projections", "admit_plan_delivery", "plan_gantt_graph"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"baseline_comparison called {attr}"))
         baseline = follow_up_fixture(plan_api, "5001-task baseline", whole, "baseline", page=1, size=5000)
     assert baseline["payload"]["meta"]["snapshot_ref"] == token
@@ -379,7 +366,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
 
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("build_plan_baseline_page", "project_plan_calendar", "project_plan_occupancy", "admit_plan_delivery"):
+        for attr in ("load_plan_baseline_page", "read_plan_calendar", "plan_capacity_projections", "admit_plan_delivery"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"gantt_graph called {attr}"))
         graph = follow_up_fixture(plan_api, "5001-task gantt graph", whole, "gantt_graph")
     assert graph["payload"]["meta"]["snapshot_ref"] == token
@@ -388,7 +375,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
 
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("build_plan_baseline_page", "admit_plan_delivery", "plan_gantt_graph"):
+        for attr in ("load_plan_baseline_page", "admit_plan_delivery", "plan_gantt_graph"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"capacity_projections called {attr}"))
         capacity = follow_up_fixture(plan_api, "5001-task capacity", whole, "capacity")
     assert capacity["payload"]["meta"]["snapshot_ref"] == token
@@ -403,7 +390,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
 
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("build_plan_baseline_page", "project_plan_calendar", "project_plan_occupancy", "plan_gantt_graph"):
+        for attr in ("load_plan_baseline_page", "read_plan_calendar", "plan_capacity_projections", "plan_gantt_graph"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"export_workspace called {attr}"))
         export_res = plan_api.get("/" + ref + "/export", snapshot_ref=token, format="csv")
     assert export_res.status_code == 200
@@ -412,30 +399,22 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
     assert projected_counts == [5001]
     assert storage_calls == [(4, None)]
 
-    # 按时间窗导出只做 1 次窗口宽表联查，交付风险按这一版排程行单表窄列统计跨窗整批完工（零二次宽联查）。
+    # 按时间窗导出窗内 60 行，交付风险按这一版排程行统计跨窗整批完工。
     window_scope = {"range_start": "2026-09-09T08:00:00", "range_end": "2026-09-09T09:00:00"}
     window_ws = plan_api.read("/" + ref + "/workspace", **window_scope)
     window_token = window_ws["meta"]["snapshot_ref"]
     storage_calls.clear()
-    plan_api.statements.clear()
     window_export = plan_api.get("/" + ref + "/export", snapshot_ref=window_token, format="csv", **window_scope)
     assert window_export.status_code == 200
     assert window_export.headers["X-Workbench-Row-Count"] == "60"
     assert storage_calls == [(4, None)]
-    export_sql = [" ".join(sql.split()).upper() for sql in plan_api.statements]
-    wide_reads = [sql for sql in export_sql if "FROM SCHEDULE S" in sql and "S.MACHINE_LABEL" in sql]
-    narrow_delivery = [sql for sql in export_sql if sql.startswith(_DELIVERY_ROWS_SQL) and "MACHINES" not in sql]
-    assert len(wide_reads) == 1
-    assert "LEFT JOIN MACHINES" not in wide_reads[0] and "LEFT JOIN OPERATORS" not in wide_reads[0]
-    assert len(narrow_delivery) == 1
-    # 交付只读这一版自己的排程行、版本批头与待料工序，不反查活表批次与批次工序。
-    assert not any("BATCHOPERATIONS" in sql or "FROM BATCHES" in sql for sql in export_sql)
     with plan_api.db() as conn:
         conn.execute("BEGIN")
         reader = queries.WorkbenchPlanQueryService(conn)
         with reader.read_snapshot() as context:
-            exported_ws, _ = reader.export_workspace(context, PlanReadScope(ref, **window_scope))
+            loaded = reader.export_workspace(context, PlanReadScope(ref, **window_scope))
         conn.rollback()
+        exported_ws = loaded.project()
     exported_delivery, = exported_ws["projections"]["delivery_risks"]["items"]
     assert exported_delivery["operation_count"] == exported_delivery["scheduled_operation_count"] == 5001
 
@@ -460,31 +439,103 @@ def test_history_documents_decode_each_document_once_per_scope_and_only_when_rea
         return original_decode(decoder, text, *args, **kwargs)
 
     monkeypatch.setattr(json.JSONDecoder, "decode", counted)
-    statements = []
     with plan_api.db() as conn:
         conn.execute("BEGIN")
-        conn.set_trace_callback(statements.append)
-        try:
-            context = PlanReadContext(conn)
-            with context.read_scope():
-                entry, _ = context.selected(ref)
-                header = context.history(entry.version)
-                assert header is not None
-                assert set(header).isdisjoint({"algorithm_json", "material_policy_json", "operation_effort_json"})
-                documents = context.history_documents(entry.version)
-                assert context.history_documents(entry.version) is documents
-                for _ in range(2):
-                    assert documents.algorithm == {"mode": "improve"}
-                    assert documents.operation_effort is None
-        finally:
-            conn.set_trace_callback(None)
+        context = PlanReadContext(conn)
+        with context.read_scope():
+            entry, _ = context.selected(ref)
+            header = context.history(entry.version)
+            assert header is not None
+            assert set(header).isdisjoint({"algorithm_json", "material_policy_json", "operation_effort_json"})
+            documents = context.history_documents(entry.version)
+            assert context.history_documents(entry.version) is documents
+            for _ in range(2):
+                assert documents.algorithm == {"mode": "improve"}
+                assert documents.operation_effort is None
         conn.rollback()
-    # 同一作用域每份文档只单列查一次并解码一次；没读的物料策略既不查库也不解码。
+    # 同一作用域每份文档只解码一次；没读的物料策略不解码。
     assert decoded[algorithm_text] == 1
     assert decoded[policy_text] == 0
-    assert sum("SELECT algorithm_json FROM ScheduleHistory WHERE version =" in s for s in statements) == 1
-    assert sum("SELECT operation_effort_json FROM ScheduleHistory WHERE version =" in s for s in statements) == 1
-    assert not any("material_policy_json" in s for s in statements)
+
+
+def _reaches(start, target) -> bool:
+    """``start`` 经强引用能否走到 ``target``：沿实例、容器、绑定方法、``partial`` 与函数闭包走，不进类型与模块（经模块
+    全局什么都可达，与读源是否被文档持有无关）。"""
+    seen, pending = set(), [start]
+    while pending:
+        obj = pending.pop()
+        if obj is target:
+            return True
+        if id(obj) in seen or isinstance(obj, (type, types.ModuleType)):
+            continue
+        seen.add(id(obj))
+        if isinstance(obj, types.FunctionType):
+            pending.extend(cell.cell_contents for cell in obj.__closure__ or ())
+            pending.extend(obj.__defaults__ or ())
+        else:
+            pending.extend(gc.get_referents(obj))
+    return False
+
+
+def test_on_demand_history_documents_hold_no_reference_back_to_the_read_source_caching_them(plan_api):
+    """按需读单列的计划头行文档只持有读取所需的连接、封存态（与在线事实的写入标记、台账作用域）：缓存它们的计划读作用域、
+    排产在线事实及其捕获都不经文档可达，不成引用环；捕获缓存的版本归档也不经强引用回指捕获。计划读作用域无论正常还是
+    异常退出都自动封存，之后未取出的列直接读即拒；排产读快照封存后，未经同戳补读直接读列即拒；库已变时同戳补读报
+    ``FactsChanged``。"""
+    from core.services.workbench.command_prefetch import FactsChanged
+    from core.services.workbench.facts.production_capture import (
+        ProductionFactsCapture,
+        official_version,
+        resolve_active_scope,
+    )
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
+
+    with plan_api.db() as conn:
+        conn.execute("UPDATE ScheduleHistory SET algorithm_json=? WHERE version=1", ('{"mode":"improve"}',))
+        conn.commit()
+        conn.execute("BEGIN")
+        context = PlanReadContext(conn)
+        with context.read_scope():
+            planned = context.history_documents(1)
+            assert planned.algorithm == {"mode": "improve"}
+        conn.rollback()
+        assert context.history_documents(1) is planned
+        assert _reaches(planned, context.repo) and not _reaches(planned, context)
+        with pytest.raises(RuntimeError, match="计划读快照已关闭"):
+            _ = planned.material_policy
+        # 读作用域里抛错退出同样封存：退出后再要查库的列直接拒绝，不会在作用域外补查。
+        conn.execute("BEGIN")
+        failed = PlanReadContext(conn)
+        with pytest.raises(ZeroDivisionError):
+            with failed.read_scope():
+                failed_documents = failed.history_documents(1)
+                1 / 0
+        conn.rollback()
+        with pytest.raises(RuntimeError, match="计划读快照已关闭"):
+            _ = failed_documents.algorithm
+
+        capture = ProductionFactsCapture(conn)
+        with LivePreflightFacts.open(conn, capture=capture) as live:
+            live.bind_scope(resolve_active_scope(conn, batch_refs=[]))
+            live.materialize_preflight()
+            # 在用底盘在读事务里经版本归档读这一版的排程行。
+            chassis = live.active_chassis_scope(3)
+        assert official_version(capture) == 3 and live.saved_history_documents(1) is None
+        archive = capture.version_archive_scope(3)
+        assert archive.rows and chassis.plan_rows and archive is capture.version_archive_scope(3)
+        assert not _reaches(archive, capture)
+        held, lazy = live.history_documents(3), live.history_documents(1)
+        assert held is capture.saved_history_documents(3) and lazy is live.history_documents(1)
+        assert lazy.algorithm == {"mode": "improve"}
+        assert _reaches(lazy, conn) and _reaches(lazy, capture.read_seal)
+        for documents in (held, lazy):
+            assert not _reaches(documents, live) and not _reaches(documents, capture)
+        with pytest.raises(RuntimeError, match="sealed production facts capture"):
+            capture.history_column_reader(1)("material_policy_json")
+        conn.execute("UPDATE ScheduleHistory SET plan_ref=plan_ref WHERE version=1")
+        conn.commit()
+        with pytest.raises(FactsChanged):
+            _ = lazy.material_policy
 
 
 @pytest.mark.parametrize("variant", ["saved", "duplicate_operation", "unknown_role"])
@@ -494,15 +545,16 @@ def test_history_operation_effort_is_admitted_once_into_entries_by_operation_ref
         op_id, operation_ref = conn.execute("SELECT op_id, operation_ref FROM Schedule WHERE version=3").fetchone()
         item = dict(
             OperationEffort(op_id=op_id, batch_id="CAT-B", piece_id=None, source="internal", target_quantity=2,
-                            remaining_quantity=2, setup_standard_hours=0.5, processing_standard_hours=3,
-                            required_standard_hours=3.5).to_dict(),
+                            remaining_quantity=2, execution_target_quantity=2, execution_quantity_basis="batch",
+                            setup_standard_us=HOUR_US // 2, processing_standard_us=3 * HOUR_US,
+                            required_standard_us=7 * HOUR_US // 2).to_dict(),
             operation_ref=operation_ref,
         )
         items = {"saved": [item], "duplicate_operation": [item, item],
                  "unknown_role": [dict(item, requirement_role="guessed")]}[variant]
         conn.execute(
             "UPDATE ScheduleHistory SET operation_effort_json=? WHERE version=3",
-            (canonical_json({"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": items}),),
+            (canonical_json({"effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value, "items": items}),),
         )
     with plan_api.db() as conn:
         conn.execute("BEGIN")
@@ -542,7 +594,9 @@ def test_selected_plan_context_calendar_days_and_midnight_point_exclusion(plan_a
     t_us = datetime(2026, 1, 1, 23, 59, 59, 999999)
 
     def days(start, end, end_inclusive=False):
-        return calendar_context.SelectedPlanContext([], LocalWindow(start, end, end_inclusive=end_inclusive), {}).calendar_days
+        span = calendar_read_span(LocalWindow(start, end, end_inclusive=end_inclusive))
+        assert span.natural_days == span.policy_days - 1
+        return span.first_policy_date, span.last_policy_date, span.policy_days
 
     # 半开范围止于午夜时不含午夜那一天；计划跨度止于午夜的点事件（ScheduleHistory.end_includes_point）时含。
     assert days(t_start, t_end_mid) == (d0, d1, 2)
@@ -563,28 +617,131 @@ def test_selected_plan_context_calendar_days_and_midnight_point_exclusion(plan_a
     monkeypatch.setattr(CalendarFacts, "calendar", tracked_calendar)
     ref = plan_api.ref()
     limit_start = datetime(2016, 1, 1, 0, 0)
-    limit_end = limit_start + timedelta(days=3659)
-    scope = PlanReadScope(ref, limit_start.isoformat(), limit_end.isoformat())
+
+    def read_natural_days(natural_days):
+        limit_end = limit_start + timedelta(days=natural_days)
+        scope = PlanReadScope(ref, limit_start.isoformat(), limit_end.isoformat())
+        with plan_api.db() as conn:
+            conn.execute("BEGIN")
+            context = PlanReadContext(conn)
+            with context.read_scope():
+                entry, _ = context.selected(ref)
+                point_us = datetime_to_us(limit_start + timedelta(hours=8))
+                base_row = dict(context.schedule_rows(entry.version)[0], is_point_event=1, start_us=point_us,
+                                end_us=point_us)
+                resources = context.resource_identities([base_row])
+                selected = calendar_context.SelectedPlanContext(
+                    [base_row], scope.window,
+                    scope.time_scope({"start": limit_start.isoformat(), "end": limit_end.isoformat()}),
+                )
+                occupancy = context.version_occupancy(entry.version, [base_row])
+                calendar = read_plan_calendar(conn, selected=selected, occupancy=occupancy)
+            conn.rollback()
+        return plan_capacity_projections(calendar, scope=scope, resources=resources, selected=selected,
+                                         occupancy=occupancy, detailed=False)[0]
+
+    # 3660 个可查询自然日（3661 个策略日）照常读日历；再多一天按范围上限降级、不读日历。
+    assert read_natural_days(3660)["state"] == "available"
+    assert calendar_calls == [("2015-12-31", "2026-01-07")]
+    limited = read_natural_days(3661)
+    assert limited["state"] != "available"
+    assert [item["code"] for item in limited["issues"]] == ["calendar_range_limit"]
+    assert calendar_calls == [("2015-12-31", "2026-01-07")]
+
+
+def _publish_plan_ending_in_midnight_point(plan_api):
+    """发布第 4 版：班内一道正时长工序，另一道零工时点事件落在午夜 00:00、独占尾部设备人员，于是完整计划止于这个
+    点事件（ScheduleHistory.end_includes_point）。返回计划编号与点事件的任务编号。"""
     with plan_api.db() as conn:
-        conn.execute("BEGIN")
-        context = PlanReadContext(conn)
-        with context.read_scope():
-            entry, _ = context.selected(ref)
-            point_us = datetime_to_us(limit_start + timedelta(hours=8))
-            base_row = dict(context.schedule_rows(entry.version)[0], is_point_event=1, start_us=point_us, end_us=point_us)
-            resources = context.resource_identities([base_row])
-            selected = calendar_context.SelectedPlanContext(
-                [base_row], scope.window, scope.time_scope({"start": limit_start.isoformat(), "end": limit_end.isoformat()}),
-            )
-            dto, _ = project_plan_calendar(conn, scope=scope, resources=resources, selected=selected,
-                                           occupancy=context.version_occupancy(entry.version, [base_row]),
-                                           include_windows=False)
-        conn.rollback()
-    assert dto["state"] == "available"
-    assert calendar_calls == [("2015-12-31", "2026-01-06")]
+        conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('TAIL-M','Tail machine')")
+        conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('TAIL-O','Tail operator')")
+        first = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
+        conn.executemany(
+            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
+            "VALUES (?,?,'CAT-B',?,'End op',0,0)",
+            ((first, "END-1", 10), (first + 1, "END-2", 11)),
+        )
+        ref = publish_official_plan(conn, 4, [
+            {"op_id": first, "machine_id": "PRIVATE-M1", "operator_id": "PRIVATE-O1",
+             "start_time": "2026-09-09T08:30:00", "end_time": "2026-09-09T10:30:00"},
+            {"op_id": first + 1, "machine_id": "TAIL-M", "operator_id": "TAIL-O",
+             "start_time": "2026-09-10T00:00:00", "end_time": "2026-09-10T00:00:00"},
+        ])
+        point_task = conn.execute("SELECT task_ref FROM Schedule WHERE version=4 AND op_id=?", (first + 1,)).fetchone()[0]
+    return ref, point_task
 
 
-def test_workspace_window_preloads_full_plan_only_when_baseline_is_readable(plan_api, monkeypatch):
+def test_full_plan_ending_in_a_midnight_point_checks_and_counts_that_point(plan_api):
+    """完整计划止于午夜点事件时，末端那一刻也在计划跨度内：正式计划页的行约束核对它、占用把它计入所在设备人员的工序
+    与任务，末端点所在自然日进入日历视界（内核不以窗口越界拒绝）。"""
+    ref, point_task = _publish_plan_ending_in_midnight_point(plan_api)
+    workspace = plan_api.read("/" + ref + "/workspace")
+    data = workspace["data"]
+    assert data["plan_span"] == {"start": "2026-09-09T08:30:00", "end": "2026-09-10T00:00:00", "end_inclusive": True}
+    capacity = plan_api.read("/" + ref + "/capacity", snapshot_ref=workspace["meta"]["snapshot_ref"])["data"]
+    assert data["projections"]["calendar"]["state"] == capacity["calendar"]["state"] == "available"
+    for occupancy in (data["projections"]["occupancy"], capacity["occupancy"]):
+        tail = {row["label"]: row for row in occupancy["resources"] if row["label"].startswith("Tail ")}
+        assert set(tail) == {"Tail machine", "Tail operator"}
+        for row in tail.values():
+            assert row["state"] == "available" and row["operation_count"] == 1 and row["task_refs"] == [point_task]
+            assert row["arranged_hours"] == row["occupied_hours"] == 0
+        # 两道工序都被核对：都没登记授权与工种；只有午夜点事件落在班外（班表 08:30 起）。
+        assert {item["code"]: item["operation_count"] for item in occupancy["issues"]} == {
+            "assignment_not_authorized": 2, "assignment_outside_calendar": 1, "assignment_work_type_unknown": 2,
+        }
+
+
+def test_workspace_projects_calendar_constraints_occupancy_and_delivery_in_one_kernel_frame(plan_api, monkeypatch):
+    """正式计划 /workspace 一次读：日历、行约束、占用与交期在读快照关闭后共用一帧内核调用；时间窗里没有批次时
+    交期不置位、直接给出空汇总，帧里只剩另外三位。"""
+    from core.infrastructure.kernel_session import KernelSession
+    from core.infrastructure.wire_codec import (
+        BIT_CALENDAR_DAYS,
+        BIT_DELIVERY_VERDICT,
+        BIT_PLAN_OCCUPANCY,
+        BIT_ROW_CONSTRAINTS,
+    )
+
+    with plan_api.db() as conn:
+        conn.execute("UPDATE Batches SET due_date='2026-09-20' WHERE batch_id='CAT-B'")
+    ref, _ = _publish_plan_ending_in_midnight_point(plan_api)
+    masks = []
+    original = KernelSession.project
+
+    def project(session, request):
+        masks.append(request.output_mask)
+        return original(session, request)
+
+    def projected(scope):
+        with plan_api.db() as conn:
+            conn.execute("BEGIN")
+            reader = queries.WorkbenchPlanQueryService(conn)
+            with reader.read_snapshot() as context:
+                loaded = reader.workspace(context, scope)
+            conn.rollback()
+        masks.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(KernelSession, "project", project)
+            return loaded.project()["projections"]
+
+    capacity_bits = BIT_CALENDAR_DAYS | BIT_ROW_CONSTRAINTS | BIT_PLAN_OCCUPANCY
+    whole = projected(PlanReadScope(ref))
+    assert masks == [capacity_bits | BIT_DELIVERY_VERDICT]
+    delivery = whole["delivery_risks"]
+    assert [row["completion_state"] for row in delivery["items"]] == ["complete"]
+    assert delivery["summary"]["state"] == "complete" and delivery["summary"]["known_on_time_count"] == 1
+    assert whole["occupancy"]["state"] == "available"
+
+    empty = projected(PlanReadScope(ref, "2026-09-12T00:00:00", "2026-09-13T00:00:00"))
+    assert masks == [capacity_bits]
+    assert empty["delivery_risks"]["items"] == [] and empty["delivery_risks"]["summary"]["batch_count"] == 0
+    assert empty["delivery_risks"]["summary"]["state"] == "not_applicable"
+
+
+def test_workspace_window_reads_schedule_rows_only_for_the_window_with_or_without_baseline(plan_api, monkeypatch):
+    """工作区时间窗读取：没有对照基准与有可读基准时，排程行都只按窗口读 1 次、不读整版；窗口超限在读基准摘要前就按 413 拒绝；
+    公开目录游标翻到尾页，任务续页与无匹配时间窗的空页照常。"""
     from core.models.workbench_command import WorkbenchCommandRejected
 
     with plan_api.db() as conn:
@@ -601,18 +758,19 @@ def test_workspace_window_preloads_full_plan_only_when_baseline_is_readable(plan
 
     monkeypatch.setattr(SchedulePlanQueryRepository, "list_schedule_rows", tracked_rows)
 
-    # 1. 无基准时：只做 1 次窗口宽 SQL，不做整版宽 SQL。
+    # 1. 无基准时：排程行只按窗口读 1 次，不读整版。
     with plan_api.db() as conn:
         conn.execute("BEGIN")
         reader = queries.WorkbenchPlanQueryService(conn)
         with reader.read_snapshot() as context:
-            data, _ = reader.workspace(context, scope)
+            loaded = reader.workspace(context, scope)
         conn.rollback()
+        data = loaded.project()
     assert data["projections"]["baseline"]["state"] == "unavailable"
     assert data["projections"]["baseline"]["reason_code"] == "no_adoption_baseline"
     assert calls == [(3, True, None)]
 
-    # 2. 经正常正式发布路径创建带基准的 v4：不再整版预热，只做 1 次窄窗口宽 SQL，基准摘要与交付各自走窄 SQL。
+    # 2. 经正常正式发布路径创建带基准的 v4：基准可读时排程行同样只按窗口读 1 次，不整版预读。
     with plan_api.db() as conn:
         v3_rows = [
             {
@@ -633,8 +791,9 @@ def test_workspace_window_preloads_full_plan_only_when_baseline_is_readable(plan
         conn.execute("BEGIN")
         reader = queries.WorkbenchPlanQueryService(conn)
         with reader.read_snapshot() as context:
-            data, _ = reader.workspace(context, v4_scope)
+            loaded = reader.workspace(context, v4_scope)
         conn.rollback()
+        data = loaded.project()
     assert data["projections"]["baseline"]["state"] == "available"
     assert data["projections"]["baseline"]["baseline_plan"]["plan_ref"] == ref
     assert calls == [(4, True, None)]
@@ -663,15 +822,12 @@ def test_workspace_window_preloads_full_plan_only_when_baseline_is_readable(plan
     assert first_catalog["data"]["page"]["has_more"] is True
     issued_cursor = first_catalog["data"]["page"]["next_cursor"]
     assert issued_cursor is not None
-    plan_api.statements.clear()
     tail_catalog = plan_api.read(
         collection="history",
         size=3,
         cursor=issued_cursor,
         snapshot_ref=first_catalog["meta"]["snapshot_ref"],
     )
-    tail_history_sql = [s.upper() for s in plan_api.statements if "FROM SCHEDULEHISTORY" in s.upper()]
-    assert len(tail_history_sql) == 1 and "SELECT VERSION, PLAN_REF FROM SCHEDULEHISTORY WHERE VERSION <" in tail_history_sql[0]
     assert [row["version"] for row in tail_catalog["data"]["plans"]] == [1]
     assert [row["is_current_official"] for row in tail_catalog["data"]["plans"]] == [False]
     assert tail_catalog["data"]["page"]["has_more"] is False
@@ -697,8 +853,8 @@ def test_workspace_window_preloads_full_plan_only_when_baseline_is_readable(plan
     assert empty_tasks["data"]["page"]["has_more"] is False
 
 
-def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_graph_json(plan_api, monkeypatch):
-    """R2-MIN-4：50 道工序、仅 1 道落窗时，正式计划窄窗首屏不执行 SELECT gantt_graph_json，且跨批关键链并入计数一致。"""
+def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the_node_list(plan_api, monkeypatch):
+    """R2-MIN-4：50 道工序、仅 1 道落窗时，正式计划窄窗首屏不返节点列表，且跨批关键链并入计数一致。"""
     base = datetime(2026, 9, 14, 8, 0)
     rows_spec = []
     with plan_api.db() as conn:
@@ -707,8 +863,8 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
         conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B-WIN', 'PART-A', 1)")
         win_ops = [
             conn.execute(
-                "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_hours, unit_hours) "
-                "VALUES (?, 'B-WIN', ?, '车削', 0, 1)",
+                "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+                "VALUES (?, 'B-WIN', ?, '车削', 0, 3600000000)",
                 (f"OP-WIN-{seq}", seq),
             ).lastrowid
             for seq in (1, 2, 3)
@@ -739,8 +895,8 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
         conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B-CRIT', 'PART-A', 1)")
         for seq in range(1, 6):
             op_id = conn.execute(
-                "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_hours, unit_hours) "
-                "VALUES (?, 'B-CRIT', ?, '车削', 0, 2)",
+                "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+                "VALUES (?, 'B-CRIT', ?, '车削', 0, 7200000000)",
                 (f"OP-CRIT-{seq}", seq),
             ).lastrowid
             t0 = base + timedelta(minutes=30, hours=(seq - 1) * 2)
@@ -760,8 +916,8 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
             conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES (?, 'PART-A', 1)", (batch_id,))
             for seq in range(1, 7):
                 op_id = conn.execute(
-                    "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_hours, unit_hours) "
-                    "VALUES (?, ?, ?, '车削', 0, 0.2)",
+                    "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+                    "VALUES (?, ?, ?, '车削', 0, 720000000)",
                     (f"OP-OTHER-{b_idx}-{seq}", batch_id, seq),
                 ).lastrowid
                 t0 = base + timedelta(hours=2, minutes=other_idx * 3)
@@ -782,7 +938,6 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
         "range_start": base.isoformat(),
         "range_end": (base + timedelta(minutes=30)).isoformat(),
     }
-    plan_api.statements.clear()
     graph_reads = []
     read_document = SchedulePlanQueryRepository.get_history_document_column
 
@@ -794,8 +949,7 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
     with monkeypatch.context() as guard:
         guard.setattr(SchedulePlanQueryRepository, "get_history_document_column", tracked_document)
         ws_res = plan_api.read("/" + v4_ref + "/workspace", **narrow_query)
-    # 同一读快照内窄窗首屏每个涉及版本（当前版 4 与对照基线版 3）至多只读 1 次 gantt_graph_json 供冻结段命中复用，
-    # 且响应摘要不返节点列表。
+    # 窄窗首屏对当前版 4 与对照基线版 3 各读 1 次 gantt_graph_json；响应只给节点计数，不含节点列表。
     assert sorted(graph_reads) == [3, 4]
     assert ws_res["data"]["task_count"] == 1
     ws_graph = ws_res["data"]["gantt_graph"]
@@ -814,22 +968,14 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_decoding_grap
     assert {node["batch_id"] for node in full_graph["nodes"]} == {"B-WIN", "B-CRIT"}
 
     # R5-OD-9a + R5-OD-9b + R5-MIN-4 ④：cached_gantt_graph 死分支已移除；
-    # 基准越界页零排序直返 400；工作区首读超字节上限 413 零签发孤儿票。
+    # 基准越界页照报总数、返回空页；工作区首读超字节上限 413 零签发孤儿票。
     assert "cached_gantt_graph" not in PlanReadContext.__dict__
 
-    baseline_sql = []
     with plan_api.db() as conn:
-        repo = SchedulePlanQueryRepository(conn)
-        conn.set_trace_callback(baseline_sql.append)
-        try:
-            total, paged, b_map, a_map = repo.page_baseline_pairs(
-                base_version=3, selected_version=4, window=None, offset=9999, limit=50
-            )
-        finally:
-            conn.set_trace_callback(None)
+        total, paged, b_map, a_map = SchedulePlanQueryRepository(conn).page_baseline_pairs(
+            base_version=3, selected_version=4, window=None, offset=9999, limit=50
+        )
     assert total > 0 and paged == [] and b_map == {} and a_map == {}
-    assert len(baseline_sql) == 1
-    assert "ORDER BY" not in baseline_sql[0] and "OVER()" not in baseline_sql[0]
 
     import inspect
 

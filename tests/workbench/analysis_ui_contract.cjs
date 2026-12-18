@@ -508,7 +508,7 @@ assert(actualDeliveryTable.includes('实际按期') && actualDeliveryTable.inclu
 }
 const candBatchesHeader = text(expand(h(P.Batches, { data: { summary: { before: { closed_out_batch_count: 0, completed_actual_batch_count: 0 }, after: { closed_out_batch_count: 1, completed_actual_batch_count: 0 } }, batches: [] }, selected: null, onSelect: noop }))).replace(/\s+/g, ' ');
 assert(candBatchesHeader.includes('原安排 / 预计完工') && candBatchesHeader.includes('候选安排 / 完工时间'), candBatchesHeader);
-// 排产时没有正式计划：原安排一侧是 facts/delivery_projection.py 的 project_unbased_delivery_batch（安排数未知、工序安排待确认），
+// 排产时没有正式计划：原安排一侧是 facts/delivery_projection.py 的 DeliveryRequest.unbased（安排数未知、工序安排待确认），
 // 按 baseline.available 写“比较基准缺失”，不当成工序安排待确认；候选一侧照常显示。
 {
   const before = { completion_state: 'unknown', planned_finish: null, partial_planned_finish: null, scheduled_operation_count: null, unscheduled_operation_count: null,

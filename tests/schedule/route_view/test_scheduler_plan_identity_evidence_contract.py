@@ -37,7 +37,7 @@ def _seed_base(conn) -> None:
         INSERT INTO Batches(batch_id, part_no, part_name, quantity, due_date, priority, ready_status)
         VALUES ('B1', 'P001', '零件一', 1, '2026-05-20', 'normal', 'yes');
 
-        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_hours, unit_hours)
+        INSERT INTO BatchOperations(id, op_code, batch_id, piece_id, seq, op_type_name, source, setup_us, unit_us)
         VALUES (10, 'OP10', 'B1', 'piece-a', 10, '车削', 'internal', 0, 0);
         """
     )

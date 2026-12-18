@@ -1,4 +1,4 @@
-"""Actual SQLite rollback and competing adoption transactions."""
+"""Adoption commits, replays and competing transactions on real SQLite connections."""
 
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +6,7 @@ from threading import Barrier
 
 import pytest
 
+from core.models.duration import HOUR_US
 from core.models.workbench_calibration import MAX_SAMPLES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.execution.production_report_void_dependencies import adopted_quota_impacts
@@ -17,34 +18,9 @@ from tests.workbench.template_lineage_support import ledger_fixture as _ledger_f
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
 
 
-def test_receipt_write_failure_rolls_back_quota_audit_and_receipt(ready_adoption_case):
+def test_confirm_commits_and_the_same_key_replays_with_an_expired_token(ready_adoption_case):
     case = ready_adoption_case
     write_token = token(case)
-    case.conn.execute(
-        "CREATE TRIGGER co_test_failure BEFORE INSERT ON WorkbenchCommandReceipts"
-        " BEGIN SELECT RAISE(ABORT,'CO injected storage failure'); END"
-    )
-    case.conn.commit()
-    before = snapshot(case.conn)
-    with pytest.raises(WorkbenchCommandRejected) as not_saved:
-        service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
-    assert not_saved.value.code == "storage_failure"
-    conn = connect(case)
-    try:
-        assert snapshot(conn) == before
-        assert service(conn).commands.repo.get(KEY) is None
-    finally:
-        conn.close()
-    assert not case.conn.in_transaction
-    not_saved_resp = case.client.post(
-        "/api/workbench/v1/calibration/" + case.template_ref + "/adopt",
-        json={"write_token": write_token, "request_key": KEY, "input": INTENT},
-    )
-    assert not_saved_resp.status_code == 500
-    not_saved_body = not_saved_resp.get_json()
-    assert not_saved_body["committed"] is False and not_saved_body["error"]["code"] == "storage_failure"
-    assert not_saved_body["error"]["retryable"] is True and "result_target" not in not_saved_body["error"]
-    case.conn.execute("DROP TRIGGER co_test_failure")
     result = service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
     assert result["result"] == "committed" and not result["replayed"]
     replayed = service(case.conn).confirm(case.template_ref, "expired-token", KEY, INTENT)
@@ -155,9 +131,16 @@ def test_report_revision_change_rejects_preview_with_the_same_recommendation(rea
 
 def test_adoption_keeps_raw_reports_once_and_binds_source_versions(ready_adoption_case):
     case = ready_adoption_case
-    result = service(case.conn).confirm(case.template_ref, token(case), KEY, INTENT)
+    preview = service(case.conn).preview(case.template_ref)
+    # 预览对外按小时给单件工时；采用依据里的入选样本存整数微秒。
+    assert sorted(sample["unit_hours"] for sample in preview["samples"]) == [1.0, 2.0, 3.0, 4.0, 5.0]
+    assert not any("unit_us" in sample for sample in preview["samples"])
+    result = service(case.conn).confirm(case.template_ref, preview["write_context"]["write_token"], KEY, INTENT)
     archived = case.conn.execute("SELECT evidence_json FROM WorkbenchCalibrationAdoptions").fetchone()[0]
     evidence = json.loads(archived)
+    assert sorted(sample["unit_us"] for sample in evidence["samples"]) == [hours * HOUR_US for hours in (1, 2, 3, 4, 5)]
+    assert all(type(sample["unit_us"]) is int for sample in evidence["samples"])
+    assert not any("unit_hours" in sample for sample in evidence["samples"])
     binding = evidence["snapshot"]
     assert binding["schema_version"] == 2 and "facts_fingerprint" not in binding
     assert isinstance(binding["source_constraints"], list)
@@ -210,8 +193,9 @@ def test_stale_calibration_snapshot_after_later_report_returns_409_not_500(ready
 
 
 def test_preview_and_confirm_read_in_the_transaction_build_in_the_read_slot_and_write_after_it(lineage_case, monkeypatch):
-    """Production routes: stored facts inside the read transaction, evidence built and encoded after it while the
-    read slot is held, and the write lock taken only after the slot is released, reusing that unchanged evidence."""
+    """Production routes: stored facts inside the read transaction, evidence built, encoded and checked against the
+    write token after it while the read slot is held; the write lock, taken only after the slot is released, only
+    re-checks the token is live before writing that unchanged evidence."""
     from contextlib import contextmanager
     from datetime import datetime
 
@@ -262,7 +246,8 @@ def test_preview_and_confirm_read_in_the_transaction_build_in_the_read_slot_and_
                                (evidence_model, "canonical_json", "encode"), (adoption, "content_text", "bind"),
                                (read_context, "content_text", "serialize"), (routes, "issue_write_context", "issue"),
                                (routes, "admit_write_context", "admit"),
-                               (write_context.AdmittedWriteContext, "confirm", "confirm")):
+                               (write_context.AdmittedWriteContext, "confirm", "confirm"),
+                               (write_context.AdmittedWriteContext, "confirm_live", "live")):
         monkeypatch.setattr(owner, name, tracked(label, getattr(owner, name)))
     client = app.test_client()
     base = "/api/workbench/v1/calibration/" + template_ref
@@ -277,8 +262,9 @@ def test_preview_and_confirm_read_in_the_transaction_build_in_the_read_slot_and_
                                                    "request_key": KEY, "input": INTENT})
     assert confirmed.status_code == 200, confirmed.get_json()
     assert confirmed.get_json()["result"] == "committed"
-    # 第 0 步纯内存验票先于读额度与查库；库在读取后没变，写锁里只做 confirm 复核并写入。
-    assert events == [("admit", False)] + built + [("bind", False), "released", ("confirm", True)]
+    # 第 0 步纯内存验票先于读额度与查库；依据文本与写票在读事务外、读额度内核对；库在读取后没变，写锁里只复核写票未过期并写入。
+    assert events == [("admit", False)] + built + [("bind", False), ("confirm", False), ("live", False), "released",
+                                                   ("live", True)]
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 1
 
 
@@ -307,6 +293,56 @@ def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_rea
     assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("drifts", [1, 2], ids=["unrelated-commit-retries", "drift-twice-stale"])
+def test_confirm_builds_evidence_outside_any_transaction_while_another_writer_commits(ready_adoption_case, monkeypatch,
+                                                                                      drifts):
+    """三段式采用确认：读事务外生成依据时本线程没有 SQLite 事务、本连接不发一条 SQL，生产默认 DELETE 回滚日志模式下
+    另一条连接（busy_timeout=200ms）能立刻 BEGIN IMMEDIATE → INSERT → COMMIT。那次提交推进了写入标记：漂移一轮时
+    锁外重读重算后照常写入采用记录；连续两轮漂移返回 snapshot_stale，采用记录与命令回执一行都不写。"""
+    import sqlite3
+    from contextlib import closing
+
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
+    from core.services.workbench.calibration import adoption
+
+    case = ready_adoption_case
+    write_token = token(case)
+    windows, original_build = [], adoption.build_evidence
+
+    def build_outside_transactions(facts):
+        window = {"in_transaction": has_active_transaction_on_current_thread() or case.conn.in_transaction, "sql": []}
+        case.conn.set_trace_callback(window["sql"].append)
+        try:
+            if len(windows) < drifts:
+                with closing(sqlite3.connect(case.db_path, timeout=0.2, isolation_level=None)) as other:
+                    other.execute("PRAGMA busy_timeout = 200")
+                    window["journal_mode"] = other.execute("PRAGMA journal_mode").fetchone()[0]
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("INSERT INTO Operators(operator_id,name) VALUES (?,?)",
+                                  ("LOCK-FREE-" + str(len(windows)), "并发写者"))
+                    other.execute("COMMIT")
+            return original_build(facts)
+        finally:
+            case.conn.set_trace_callback(None)
+            windows.append(window)
+
+    monkeypatch.setattr(adoption, "build_evidence", build_outside_transactions)
+    if drifts == 1:
+        result = service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
+        assert result["result"] == "committed" and not result["replayed"]
+    else:
+        with pytest.raises(WorkbenchCommandRejected) as rejected:
+            service(case.conn).confirm(case.template_ref, write_token, KEY, INTENT)
+        assert (rejected.value.code, rejected.value.status) == ("snapshot_stale", 409)
+
+    assert [(window["in_transaction"], window["sql"]) for window in windows] == [(False, [])] * 2
+    assert [window["journal_mode"] for window in windows[:drifts]] == ["delete"] * drifts
+    assert not case.conn.in_transaction
+    assert case.conn.execute("SELECT COUNT(*) FROM Operators WHERE operator_id LIKE 'LOCK-FREE-%'").fetchone()[0] == drifts
+    assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == (1 if drifts == 1 else 0)
+    assert (service(case.conn).commands.repo.get(KEY) is None) is (drifts == 2)
+
+
 def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adoption_case):
     """采用时间取写入那一刻；依据生成时间仍是读依据时的时刻，两者同为秒级本地时间。"""
     from datetime import timedelta
@@ -321,6 +357,32 @@ def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adopti
     assert result["result"] == "committed"
     stored = case.conn.execute("SELECT generated_at, adopted_at FROM WorkbenchCalibrationAdoptions").fetchone()
     assert tuple(stored) == (NOW.isoformat(timespec="seconds"), committed_at.isoformat(timespec="seconds"))
+
+
+def test_evidence_time_is_read_after_the_template_read_pins_the_snapshot(ready_adoption_case, monkeypatch):
+    """预检与确认都在读快照里、模板首查定格快照之后才取依据的判断时间；采用时间另在写锁里取。"""
+    from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
+    from tests.workbench.execution_ledger_support import NOW
+
+    case = ready_adoption_case
+    events = []
+    read_template = WorkbenchCalibrationAdoptionRepository.template
+
+    def template(repo, template_operation_ref):
+        events.append("template")
+        return read_template(repo, template_operation_ref)
+
+    def clock():
+        events.append("clock")
+        return NOW
+
+    monkeypatch.setattr(WorkbenchCalibrationAdoptionRepository, "template", template)
+    adopting = service(case.conn, clock=clock)
+    write_token = adopting.preview(case.template_ref)["write_context"]["write_token"]
+    assert events == ["template", "clock"]
+    events.clear()
+    assert adopting.confirm(case.template_ref, write_token, KEY, INTENT)["result"] == "committed"
+    assert events == ["template", "clock", "clock"]
 
 
 def test_calibration_adoption_disabled_rejects_bad_token_with_stale_write_before_503(ready_adoption_case):

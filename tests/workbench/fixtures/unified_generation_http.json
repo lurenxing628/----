@@ -82,7 +82,7 @@
             }
           }
         },
-        "first_found_elapsed_ms": 1,
+        "first_found_seq": 1,
         "label": "交期优先 · 拖期更轻 · 切换更少",
         "metrics": {
           "changeover_count": {
@@ -140,16 +140,11 @@
           }
         },
         "origin": {
-          "dispatch_mode": "batch_order",
-          "dispatch_rule": "slack",
-          "execution_kind": "new_decision",
-          "origin": "multi_start",
-          "phase": "multi_start",
-          "repair_decision": null,
-          "request_id": 1,
           "search_objective": "min_overdue",
-          "source_event_ref": 1,
-          "strategy": "priority_first"
+          "phase": "construct",
+          "strategy": "priority_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
         },
         "representative_objectives": [
           "min_overdue",
@@ -157,10 +152,6 @@
           "min_changeover"
         ],
         "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-        "search_evidence_ref": {
-          "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-          "source_event_id": 2
-        },
         "status": "completed",
         "task_count": 1
       }
@@ -272,7 +263,7 @@
           }
         }
       },
-      "first_found_elapsed_ms": 1,
+      "first_found_seq": 1,
       "label": "交期优先 · 拖期更轻 · 切换更少",
       "metrics": {
         "changeover_count": {
@@ -330,16 +321,11 @@
         }
       },
       "origin": {
-        "dispatch_mode": "batch_order",
-        "dispatch_rule": "slack",
-        "execution_kind": "new_decision",
-        "origin": "multi_start",
-        "phase": "multi_start",
-        "repair_decision": null,
-        "request_id": 1,
         "search_objective": "min_overdue",
-        "source_event_ref": 1,
-        "strategy": "priority_first"
+        "phase": "construct",
+        "strategy": "priority_first",
+        "dispatch_mode": "batch_order",
+        "dispatch_rule": null
       },
       "representative_objectives": [
         "min_overdue",
@@ -347,10 +333,6 @@
         "min_changeover"
       ],
       "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-      "search_evidence_ref": {
-        "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-        "source_event_id": 2
-      },
       "status": "completed",
       "task_count": 1
     },
@@ -559,20 +541,15 @@
             }
           }
         },
-        "first_found_elapsed_ms": 1,
+        "first_found_seq": 1,
         "mode": "greedy",
         "mode_label": "快速计算",
         "origin": {
-          "dispatch_mode": "batch_order",
-          "dispatch_rule": "slack",
-          "execution_kind": "new_decision",
-          "origin": "multi_start",
-          "phase": "multi_start",
-          "repair_decision": null,
-          "request_id": 1,
           "search_objective": "min_overdue",
-          "source_event_ref": 1,
-          "strategy": "priority_first"
+          "phase": "construct",
+          "strategy": "priority_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
         },
         "primary_objective": "min_overdue",
         "representative_objectives": [
@@ -580,10 +557,6 @@
           "min_tardiness",
           "min_changeover"
         ],
-        "search_evidence_ref": {
-          "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-          "source_event_id": 2
-        },
         "strategy": "priority_first",
         "strategy_label": "优先级优先",
         "target_objectives": [
@@ -607,7 +580,7 @@
         "missing_resource_policy": "auto_assign",
         "ready_check": true,
         "start_date": "2026-09-09",
-        "time_budget_seconds": 60
+        "search_depth_tier": "deep"
       },
       "metadata_basis": "captured_at_run_admission",
       "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960"
@@ -964,20 +937,15 @@
       "accepted_at": "2026-09-10T12:00:00.000000",
       "adopted_at": "2026-10-15T02:32:12",
       "algorithm": {
-        "first_found_elapsed_ms": 1,
+        "first_found_seq": 1,
         "mode": "greedy",
         "mode_label": "快速计算",
         "origin": {
-          "dispatch_mode": "batch_order",
-          "dispatch_rule": "slack",
-          "execution_kind": "new_decision",
-          "origin": "multi_start",
-          "phase": "multi_start",
-          "repair_decision": null,
-          "request_id": 1,
           "search_objective": "min_overdue",
-          "source_event_ref": 1,
-          "strategy": "priority_first"
+          "phase": "construct",
+          "strategy": "priority_first",
+          "dispatch_mode": "batch_order",
+          "dispatch_rule": null
         },
         "primary_objective": "min_overdue",
         "representative_objectives": [
@@ -985,10 +953,6 @@
           "min_tardiness",
           "min_changeover"
         ],
-        "search_evidence_ref": {
-          "run_ref": "71e7b04ca8550a470041d779f20d3e3cc7b22d9a7a3ea960",
-          "source_event_id": 2
-        },
         "strategy": "priority_first",
         "strategy_label": "优先级优先",
         "target_objectives": [

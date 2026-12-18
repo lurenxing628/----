@@ -33,7 +33,7 @@ def _segment_40_50(api):
     _update_resource(api, "op_type", "PROC-EX", {"fields": {"default_merge_mode": "merged"}})
     api.confirm("route_confirm", _route(_SEGMENTED))
     [group] = api.rows("ExternalGroups", "part_no=? AND start_seq=40", (PART,))
-    assert (group["end_seq"], group["merge_mode"], group["total_days"], group["supplier_id"]) == (50, "merged", 3.25, "PROC-S")
+    assert (group["end_seq"], group["merge_mode"], group["total_us"], group["supplier_id"]) == (50, "merged", 280_800_000_000, "PROC-S")
     return group
 
 
@@ -58,8 +58,8 @@ def test_route_form_text_correction_inside_a_merged_segment_keeps_the_segment(fi
     assert file_api.rows("ExternalGroups", "group_id=?", (group["group_id"],)) == [group]
     after = _operation(file_api, 40)
     assert after["op_type_name"] == "外发热处理"
-    assert {key: after[key] for key in ("op_type_id", "source", "supplier_id", "ext_group_id", "ext_days")} == {
-        key: before[key] for key in ("op_type_id", "source", "supplier_id", "ext_group_id", "ext_days")}
+    assert {key: after[key] for key in ("op_type_id", "source", "supplier_id", "ext_group_id", "ext_us")} == {
+        key: before[key] for key in ("op_type_id", "source", "supplier_id", "ext_group_id", "ext_us")}
     assert after["source_confirmed_at"] == before["source_confirmed_at"]
 
 
@@ -103,7 +103,7 @@ def _segment_40_50_at_seven_days(api):
     api.confirm("groups_confirm", {"groups": [{"ref": segment["ref"], "operation_refs": members,
                                                "supplier_ref": api.ref("supplier", "PROC-S"), "total_days": 7}],
                                    "discard_group_refs": []})
-    assert [row["ext_days"] for row in api.rows("PartOperations", "part_no=? AND seq IN (40,50)", (PART,))] == [3.25, 3.25]
+    assert [row["ext_us"] for row in api.rows("PartOperations", "part_no=? AND seq IN (40,50)", (PART,))] == [280_800_000_000] * 2
     return group
 
 

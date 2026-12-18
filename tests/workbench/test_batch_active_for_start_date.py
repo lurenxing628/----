@@ -30,8 +30,8 @@ def timed_batch_case(tmp_path):
     conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B1','P1',10)")
     case = LedgerCase(conn)
     case.op_id = conn.execute(
-        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-        "VALUES ('OP1','B1',1,'T1','Turning','internal',0,0.2)"
+        "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('OP1','B1',1,'T1','Turning','internal',0,720000000)"
     ).lastrowid
     case.plan(1, [case.op_id], start="2026-09-09T08:00:00", end="2026-09-09T10:00:00")
     yield case
@@ -46,8 +46,8 @@ def _closeout_case(case):
     ops = {"B1": case.op_id}
     for batch in ("B2", "B3", "B4"):
         ops[batch] = conn.execute(
-            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-            "VALUES (?,?,1,'T1','Turning','internal',0,0.2)",
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+            "VALUES (?,?,1,'T1','Turning','internal',0,720000000)",
             ("OP" + batch[1:], batch),
         ).lastrowid
     publish_official_plan(conn, 2, [

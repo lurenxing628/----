@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import nullcontext
 from datetime import datetime
 
 import pytest
 
+from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
@@ -14,8 +16,10 @@ from core.services.workbench.run.candidate_adoption import WorkbenchRunCandidate
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.adoption import WorkbenchTrialAdoptionService
 from core.services.workbench.trial.adoption_validation import validate_trial_adoption
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_candidate_adoption_support import INTENT as CANDIDATE_INTENT
 from tests.workbench.trial_adoption_support import INTENT as TRIAL_INTENT
+from tests.workbench.trial_adoption_support import save_and_adopt_service
 from tests.workbench.trial_support import (
     BASE,
     NOW,
@@ -27,6 +31,8 @@ from tests.workbench.trial_support import (
     official,
     read_draft,
     read_scenario,
+    report_internal,
+    save_scenario,
     service,
     written_scenario,
 )
@@ -54,7 +60,7 @@ def _op_ref(conn, op_id: int) -> str:
 def _run_and_adopt(case, key: str, *batch_ids: str, start_date: str, evaluated_at: datetime = NOW):
     settings = case.settings(*batch_ids, start_date=start_date, end_date="2026-09-20")
     accepted = case.accept(key=f"wip-trial-run-{key}-0001", settings=settings)
-    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at).execute(
+    run = WorkbenchRunWorker(case.conn, clock=lambda: evaluated_at, solve_host=SHARED_SOLVE_HOST).execute(
         accepted["run_ref"], admit_claim=nullcontext(True)
     )
     assert run["state"] == "complete", run
@@ -99,9 +105,9 @@ def test_trial_wip_continuation_and_paused_remainder_lifecycle(trial_case, sourc
       拖到释放时刻前被拒、拖到释放时刻后通过并可保存、重开与再采用。"""
     case = trial_case
     batch_command(case, "B1", quantity=100)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=2.0, unit_hours=0.5 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=7200000000, unit_us=1800000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=3)
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=1.0)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     # v1：2026-09-10 排产并采用
@@ -252,7 +258,7 @@ def test_trial_wip_changeovers_include_history_and_tail_segments(trial_case):
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
     case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T2')")
     case.batch("B2", quantity=1)
-    case.operation("B2", machine_id="M1", operator_id="O1", op_type_id="T2", op_type_name="Milling", setup_hours=0, unit_hours=1)
+    case.operation("B2", machine_id="M1", operator_id="O1", op_type_id="T2", op_type_name="Milling", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     _, v1 = _run_and_adopt(case, "chg-v1", "B1", "B2", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
@@ -297,7 +303,7 @@ def test_trial_save_then_edit_batch_remark_and_report_remark_still_adopts(trial_
     """T5 测试第 1 条（试调部分）：保存方案后改批次备注、改报工备注、改设备展示名，草稿无 trial_facts_changed，方案照常可采用，且改排的新槽按段归属取保存时锁定的名称。"""
     case = trial_case
     case.batch("B2", quantity=2)
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "rem-v1", "B1", "B2", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 0))
     rep = case.command(
@@ -338,7 +344,7 @@ def test_trial_save_then_edit_batch_remark_and_report_remark_still_adopts(trial_
     assert "trial_facts_changed" not in _issue_codes(reread), reread["validation"]
 
     # 2. 方案采用预检与采用照常通过，且改排到 M1 的新槽按段归属保留方案保存时的设备名 'Lathe 1'
-    evidence = validate_trial_adoption(case.conn, saved["scenario_ref"], evaluated_at=NOW)
+    evidence, _stamp = validate_trial_adoption(case.conn, saved["scenario_ref"], clock=lambda: NOW)
     assert evidence.task_snapshots[case.op_id]["machine_label"] == "Lathe 1"
     adopter = _trial_adopter(case.conn, evaluated_at=NOW)
     preview = adopter.preview(saved["scenario_ref"])
@@ -408,11 +414,11 @@ def test_trial_adoption_outside_batch_overlap_blocks_while_outside_remark_passes
     """T5-5 范围外批次执行变化：外批只改报工备注不拦试调采用；外批报工更正撞到试调所用机台同时段时被重叠复核拦下。"""
     case = trial_case
     case.batch("B2", quantity=1)
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     # 先在无正式计划时生成只含 B1（09-10 起日）的候选，再发布含 B1、B2 的正式计划 v1；
     # B2 在 09-09 报完工（落在 09-10 窗口前），基于只含 B1 的候选建试调稿时 B2 为真正的范围外批次且仍在 v1 任务中允许更正。
-    cand_b1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0)).execute(
+    cand_b1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="wip-trial-out-cand-b1-0001", settings=case.settings("B1", start_date="2026-09-10"))["run_ref"],
         admit_claim=nullcontext(True),
     )["candidates"][0]["candidate_ref"]
@@ -475,7 +481,7 @@ def test_trial_pinned_batch_is_readonly_and_changed_scenario_blocks_adoption(tri
     ② 建稿改排后在外部钉死该批 → 草稿与采用预览报 pinned_arrangement_changed 并提示先解除该批次钉死，采用提交拒绝写出新正式版。"""
     case = trial_case
     case.batch("B2", quantity=1)
-    case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.config(freeze_window_enabled="no", freeze_window_days=0)
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "pin-v1", "B1", "B2", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
@@ -583,10 +589,10 @@ def test_trial_outside_wip_continuation_tail_and_paused_release_in_change_and_sa
     ③ 范围外 B2 的暂停余段正式排入 v2（13:00-15:00）后，该余段仍为有效计划预约，撞机继续报重叠。"""
     case = trial_case
     case.batch("B2", quantity=3)
-    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0, unit_hours=1)
+    b2_op = case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
     # 先在无正式计划时生成只含 B1 的候选，再发布含 B1、B2 的正式计划 v1，让 B2 成为真正的范围外在用底盘批次
-    cand_b1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0)).execute(
+    cand_b1 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         case.accept(key="outside-wip-cand-b1-01", settings=case.settings("B1", start_date="2026-09-10"))["run_ref"],
         admit_claim=nullcontext(True),
     )["candidates"][0]["candidate_ref"]
@@ -689,7 +695,7 @@ def test_trial_paused_remainder_from_old_official_plan_reopens_with_2h_matching_
     保存重开后任务工时与工时账一致显示 2 小时（不再回原行重算全单 3 小时）。"""
     case = trial_case
     batch_command(case, "B1", quantity=3)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "reopen-2h-v1", "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
 
@@ -749,7 +755,7 @@ def test_trial_wip_continuation_transitioned_to_paused_allows_dragging_remainder
     （受 pause_release_at 下界约束），不再被旧来源 wip_continuation 误报 scenario_execution_anchor_outdated 锁死。"""
     case = trial_case
     batch_command(case, "B1", quantity=3)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "w2p-v1", "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
 
@@ -838,113 +844,194 @@ def test_trial_wip_continuation_transitioned_to_paused_allows_dragging_remainder
 
 
 def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_change():
-    """A4 + #2：无自由待排工序时，按真实发布业务投影比对正式在用底盘——尾段不变但新增冻结历史/续占工时放行，零变化拦截。"""
+    """A4 + #2：无自由待排工序时，按真实发布业务投影比对正式在用底盘。普通计划行：钉死原样保留零变化拦截，待料变化放行。
+    在制续占：当前底盘与拟发布同为续占（同尾段、同机人、无暂停、同首开、同一份续占需求账）时完全相同拦截，只改尾段、
+    只改冻结历史段、只改首开或只改需求账各自放行。"""
     from types import SimpleNamespace
 
+    from core.models.enums import OperationEffortBasis
+    from core.models.schedule_arrangement import ValidatedSchedulePayload, ValidatedScheduleRow
     from core.models.workbench_trial_adoption import TrialAdoptionBlocked
+    from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
+    from core.services.workbench.facts.history_documents import HistoryDocuments
     from core.services.workbench.facts.retention import RetentionSource
     from core.services.workbench.facts.version_archive import ActiveChassis
+    from core.services.workbench.run.input_effort import continuation_operation_effort
     from core.services.workbench.trial.adoptable_work import check_trial_adoptable_work
     from core.shared.local_datetime import datetime_to_us
+    from core.shared.strict_json import canonical_json
+    from tests._support.algo_operations import make_batch_operation
 
+    op_ref, other_ref, machine_ref, operator_ref, report_ref = (f"{n:048x}" for n in range(1, 6))
+    t0630 = datetime(2026, 9, 10, 6, 30)
     t07 = datetime(2026, 9, 10, 7, 0)
+    t0730 = datetime(2026, 9, 10, 7, 30)
     t08 = datetime(2026, 9, 10, 8, 0)
-    t09 = datetime(2026, 9, 10, 9, 0)
     t11 = datetime(2026, 9, 10, 11, 0)
     t16 = datetime(2026, 9, 10, 16, 0)
 
-    def _prepared(*, retention_source=RetentionSource.BATCH_PINNED, exec_facts=None):
+    def _prepared(retention_source, exec_facts):
         return SimpleNamespace(
             seeds=SimpleNamespace(to_schedule=[], retention_source_by_op_id={1: retention_source}),
             basis_kind_by_op_id={1: "planned"},
-            execution_guard=SimpleNamespace(execution_facts={} if exec_facts is None else exec_facts),
+            execution_guard=SimpleNamespace(execution_facts=exec_facts),
             facts=SimpleNamespace(
-                operation_refs={1: "op-ref-1", 2: "op-ref-2"},
-                refs={("machine", "M1"): "m-ref-1", ("operator", "O1"): "o-ref-1"},
+                operation_refs={1: op_ref, 2: other_ref},
+                refs={("machine", "M1"): machine_ref, ("operator", "O1"): operator_ref},
             ),
         )
 
-    chassis = ActiveChassis(
-        version=1,
-        batch_ids=frozenset({"B1"}),
-        plan_rows={
-            1: {
-                "op_id": 1,
-                "operation_ref": "op-ref-1",
-                "start_us": datetime_to_us(t08),
-                "end_us": datetime_to_us(t11),
-                "machine_id": "M1",
-                "operator_id": "O1",
-                "source": "internal",
-                "basis_kind": "planned",
-                "retention_reason": "none",
-            }
-        },
-    )
-    archive = SimpleNamespace(deferred={})
-    history_docs = SimpleNamespace(parsed_frozen_segments={}, frozen_pause_refs={}, operation_effort=None)
-    capture = SimpleNamespace(
-        version_archive_scope=lambda _v: archive,
-        operation_ids_by_ref={"op-ref-1": 1, "op-ref-2": 2},
-        index=lambda _table, _key: {1: {"version": 1}},
-        history_documents=lambda _row: history_docs,
-    )
-    live = {"baseline": {"version": 1}, "chassis": chassis, "capture": capture}
-
-    # 1. 纯续占将原排 08:00-11:00 变为 09:00-16:00 → 有实质变化，放行
-    changed_outcome = SimpleNamespace(
-        validated_payload=SimpleNamespace(
-            schedule_rows=[
-                SimpleNamespace(
-                    op_id=1, start_time=t09, end_time=t16, machine_id="M1", operator_id="O1", source="internal"
-                )
-            ]
+    def _live(retention_reason, history_row):
+        """第 1 版正式底盘：工序 1 排在 M1/O1 的 08:00-11:00；版本文档只按当前正式版本号取。"""
+        chassis = ActiveChassis(
+            version=1,
+            batch_ids=frozenset({"B1"}),
+            plan_rows={
+                1: {
+                    "op_id": 1,
+                    "operation_ref": op_ref,
+                    "start_us": datetime_to_us(t08),
+                    "end_us": datetime_to_us(t11),
+                    "machine_id": "M1",
+                    "operator_id": "O1",
+                    "source": "internal",
+                    "basis_kind": "planned",
+                    "retention_reason": retention_reason,
+                }
+            },
         )
-    )
-    check_trial_adoptable_work(
-        _prepared(retention_source=RetentionSource.WIP_CONTINUATION),
-        changed_outcome,
-        {},
-        live,
-        adopted_effort=None,
-    )
-
-    # 2. 尾段同为 08:00-11:00，但新增 07:00-08:00 冻结历史段与续占处置 → 有实质变化，放行
-    same_outcome = SimpleNamespace(
-        validated_payload=SimpleNamespace(
-            schedule_rows=[
-                SimpleNamespace(
-                    op_id=1, start_time=t08, end_time=t11, machine_id="M1", operator_id="O1", source="internal"
-                )
-            ]
+        capture = SimpleNamespace(
+            version_archive_scope=lambda _v: SimpleNamespace(deferred={}),
+            operation_ids_by_ref={op_ref: 1, other_ref: 2},
         )
-    )
-    cont_fact = SimpleNamespace(
-        disposition_kind="continuation",
-        open_pause_ref=None,
-        execution_frozen_segments=((t07, t08, "M1", "O1", "rep-1"),),
-    )
-    check_trial_adoptable_work(
-        _prepared(retention_source=RetentionSource.WIP_CONTINUATION, exec_facts={1: cont_fact}),
-        same_outcome,
-        {},
-        live,
-        adopted_effort=None,
-    )
+        documents = {1: HistoryDocuments(history_row.__getitem__)}
+        return {
+            "baseline": {"version": 1},
+            "chassis": chassis,
+            "capture": capture,
+            "preflight_facts": SimpleNamespace(history_documents=documents.__getitem__),
+        }
 
-    # 3. 纯钉死原样保留、执行依据与待料均零变化 → 拦截为 scenario_nothing_to_adopt
+    def _payload(start, end):
+        row = ValidatedScheduleRow(
+            op_id=1, machine_id="M1", operator_id="O1", start_time=start, end_time=end, source="internal"
+        )
+        return ValidatedSchedulePayload(schedule_rows=[row], scheduled_op_ids={1})
+
+    def _continuation(history_start, tail_start, eta, *, first_start):
+        """开工后在 M1/O1 报过一段工、仍在加工的续占：历史段止于尾段起点，尾段续占到预计完工；首开是最早一笔报工的开工
+        时刻（含不占历史段的零时长点报工）。"""
+        return ExecutionFact(
+            op_id=1,
+            execution_frozen_segments=((history_start, tail_start, "M1", "O1", report_ref),),
+            disposition_kind="continuation",
+            continuation_tail_start=tail_start,
+            continuation_eta=eta,
+            first_actual_start=first_start,
+        )
+
+    def _ledger(target_quantity, remaining_quantity):
+        effort = continuation_operation_effort(
+            make_batch_operation(id=1, batch_id="B1"),
+            target_quantity=target_quantity,
+            quantity_basis="batch",
+            remaining_quantity=remaining_quantity,
+        )
+        return {
+            "effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value,
+            "items": [dict(effort.to_dict(), operation_ref=op_ref)],
+        }
+
+    # 普通计划行：第 1 版没有冻结历史段、暂停，来源版本也没有需求账。
+    plain_live = _live("none", {"gantt_graph_json": canonical_json({"nodes": []}), "operation_effort_json": None})
+    pinned = _prepared(RetentionSource.BATCH_PINNED, {})
+
+    # 1. 钉死原样保留：钉死标签只说明保护来源，安排、执行依据与待料都没变 → 拦截为 scenario_nothing_to_adopt
     with pytest.raises(TrialAdoptionBlocked) as blocked:
-        check_trial_adoptable_work(_prepared(), same_outcome, {}, live, adopted_effort=None)
+        check_trial_adoptable_work(pinned, _payload(t08, t11), {}, plain_live, adopted_effort=None)
     assert blocked.value.code == "scenario_nothing_to_adopt"
 
-    # 4. 排入行一致但待料集合变化 → 有实质变化，放行
-    check_trial_adoptable_work(_prepared(), same_outcome, {2: "material_not_ready"}, live, adopted_effort=None)
+    # 2. 排入行一致但待料集合变化 → 放行
+    check_trial_adoptable_work(pinned, _payload(t08, t11), {2: "material_not_ready"}, plain_live, adopted_effort=None)
+
+    # 在制续占基准组：当前底盘冻结了 07:00-08:00 的历史报工段、07:00 首开与续占需求账，拟发布同为续占、同尾段 08:00-11:00。
+    wip_live = _live(
+        "wip_continuation",
+        {
+            "gantt_graph_json": canonical_json(
+                {
+                    "nodes": [
+                        {
+                            "operation_ref": op_ref,
+                            "segments": [
+                                {
+                                    "start": t07.isoformat(),
+                                    "end": t08.isoformat(),
+                                    "machine_ref": machine_ref,
+                                    "machine_label": "Lathe 1",
+                                    "operator_ref": operator_ref,
+                                    "operator_label": "Worker 1",
+                                    "report_ref": report_ref,
+                                }
+                            ],
+                            "first_actual_start": t07.isoformat(),
+                        }
+                    ]
+                }
+            ),
+            "operation_effort_json": canonical_json(_ledger(3, 2)),
+        },
+    )
+    current = wip_live["preflight_facts"].history_documents(1)
+    assert [(seg.start, seg.end, seg.report_ref) for seg in current.parsed_frozen_segments[op_ref]] == [
+        (t07, t08, report_ref)
+    ]
+    assert current.frozen_pause_refs == {}
+    assert current.frozen_node_executions[op_ref].first_actual_start == t07.isoformat()
+    assert current.operation_effort.keys() == {op_ref}
+    assert current.operation_effort[op_ref]["requirement_role"] == "retained"
+    wip = _prepared(RetentionSource.WIP_CONTINUATION, {1: _continuation(t07, t08, t11, first_start=t07)})
+
+    # ① 冻结历史段与需求账都和当前底盘一致 → 拦截为 scenario_nothing_to_adopt
+    with pytest.raises(TrialAdoptionBlocked) as blocked:
+        check_trial_adoptable_work(wip, _payload(t08, t11), {}, wip_live, adopted_effort=_ledger(3, 2))
+    assert blocked.value.code == "scenario_nothing_to_adopt"
+
+    # ② 只改冻结历史段起点 07:00 → 07:30（首开、尾段、需求账不变）→ 放行
+    check_trial_adoptable_work(
+        _prepared(RetentionSource.WIP_CONTINUATION, {1: _continuation(t0730, t08, t11, first_start=t07)}),
+        _payload(t08, t11),
+        {},
+        wip_live,
+        adopted_effort=_ledger(3, 2),
+    )
+
+    # ③ 只改需求账：续占剩余件数 2 → 1（目标 3、尾段、历史段不变）→ 放行
+    check_trial_adoptable_work(wip, _payload(t08, t11), {}, wip_live, adopted_effort=_ledger(3, 1))
+
+    # ④ 只改尾段：预计完工从 11:00 推到 16:00，冻结历史段与需求账不变 → 放行
+    check_trial_adoptable_work(
+        _prepared(RetentionSource.WIP_CONTINUATION, {1: _continuation(t07, t08, t16, first_start=t07)}),
+        _payload(t08, t16),
+        {},
+        wip_live,
+        adopted_effort=_ledger(3, 2),
+    )
+
+    # ⑤ 只改首开 07:00 → 06:30（零时长点报工不占历史段；历史段、尾段、需求账不变）→ 放行
+    check_trial_adoptable_work(
+        _prepared(RetentionSource.WIP_CONTINUATION, {1: _continuation(t07, t08, t11, first_start=t0630)}),
+        _payload(t08, t11),
+        {},
+        wip_live,
+        adopted_effort=_ledger(3, 2),
+    )
 
 
 def test_trial_stale_write_token_short_circuits_before_heavy_archive_and_ledger(trial_case, monkeypatch):
     """R2-A13 / 母题 E：改稿/保存/放弃持旧写票提交时，在标量 confirm_snapshot 阶段即返 409 stale_write，
     0 次读 draft_archives、draft_rows 与现场台账。"""
-    from core.services.workbench.trial import service as trial_service_mod
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
     from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
     case = trial_case
@@ -954,11 +1041,12 @@ def test_trial_stale_write_token_short_circuits_before_heavy_archive_and_ledger(
     change(case, draft, start="2026-09-09T12:00:00", machine="M1", operator="O1", key="light-token-advance-01")
 
     def forbid(*args, **kwargs):
-        raise AssertionError("stale write_token must fail before loading draft_archives, draft_rows or ledger_read_snapshot")
+        raise AssertionError("stale write_token must fail before loading draft_archives, draft_rows or the live read")
 
     monkeypatch.setattr(WorkbenchTrialRepository, "draft_archives", forbid)
     monkeypatch.setattr(WorkbenchTrialRepository, "draft_rows", forbid)
-    monkeypatch.setattr(trial_service_mod, "ledger_read_snapshot", forbid)
+    # 现场事实与台账只经受管现场读作用域打开：旧写票在打开它之前就被拒。
+    monkeypatch.setattr(LivePreflightFacts, "open", forbid)
 
     svc = service(case.conn)
     with pytest.raises(WorkbenchCommandRejected) as ch_err:
@@ -989,7 +1077,7 @@ def test_revoked_only_report_leaves_open_pause_without_pause_constraint(trial_ca
     """撤销唯一报工后工序回到 unreported（即使仍有未结 open_pause），活草稿不输出有效 pause_constraint。"""
     case = trial_case
     batch_command(case, "B1", quantity=5)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.conn.commit()
     _, v1 = _run_and_adopt(case, "void-pause-v1", "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
 
@@ -1033,15 +1121,15 @@ def test_unadmitted_pause_releases_old_reservation_in_and_out_of_trial_scope(tri
     试调范围内外统一按 WIP_UNPROVEN 仅占已证实历史段（M2/O2）、释放旧计划预约（M1/O1），且普通保存回包与重开精确等值。"""
     case = trial_case
     batch_command(case, "B1", quantity=3)
-    case.conn.execute("UPDATE BatchOperations SET setup_hours=0.0, unit_hours=1.0 WHERE id=?", (case.op_id,))
+    case.conn.execute("UPDATE BatchOperations SET setup_us=0, unit_us=3600000000 WHERE id=?", (case.op_id,))
     case.batch("B2", quantity=2)
-    case.operation("B2", machine_id="M2", operator_id="O2", setup_hours=0.0, unit_hours=1.0)
+    case.operation("B2", machine_id="M2", operator_id="O2", setup_us=0, unit_us=HOUR_US)
     case.conn.commit()
 
     # 预先在尚无正式计划时生成仅含 B2 的候选，确保 B1 完全处于该候选试调范围之外。
     settings_b2 = case.settings("B2", start_date="2026-09-10", end_date="2026-09-20")
     accepted_b2 = case.accept(key="unadmitted-pause-b2-run-0001", settings=settings_b2)
-    run_b2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0)).execute(
+    run_b2 = WorkbenchRunWorker(case.conn, clock=lambda: datetime(2026, 9, 10, 7, 0), solve_host=SHARED_SOLVE_HOST).execute(
         accepted_b2["run_ref"], admit_claim=nullcontext(True)
     )
     assert run_b2["state"] == "complete", run_b2
@@ -1129,3 +1217,114 @@ def test_unadmitted_pause_releases_old_reservation_in_and_out_of_trial_scope(tri
     )
     assert moved_cand["validation"]["constraints_status"] == "valid", moved_cand["validation"]
     assert _issue_codes(moved_cand) == set()
+
+
+def _frozen_node(conn, version: int, operation_ref: str):
+    """正式版 ``version`` 发布时冻结在甘特关系图（``ScheduleHistory.gantt_graph_json``）里工序 ``operation_ref`` 的节点。"""
+    graph = json.loads(conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (version,)).fetchone()[0])
+    node, = (node for node in graph["nodes"] if node["operation_ref"] == operation_ref)
+    return node
+
+
+def _schedule_row(conn, version: int, op_id: int):
+    return tuple(conn.execute(
+        "SELECT machine_id,start_time,end_time,retention_reason FROM Schedule WHERE version=? AND op_id=?", (version, op_id),
+    ).fetchone())
+
+
+def _only_task_change(draft):
+    """草稿唯一一道工序的变更判定 ``(changed, change_kind)`` 与对比汇总 ``(changed_operations, moved_operations)``。"""
+    task, = draft["tasks"]
+    comparison = draft["comparison"]
+    return (task["changed"], task["change_kind"]), (comparison["changed_operations"], comparison["moved_operations"])
+
+
+def _both_adoption_previews(case, draft, *, name: str, key: str):
+    """同一份草稿在两个采用入口各自的采用预检：一步保存并采用直接预检草稿，已保存方案采用先把草稿保存成方案再预检。"""
+    one_step = save_and_adopt_service(case.conn, clock=lambda: NOW).preview_save_and_adopt(
+        draft["draft_ref"], expected_revision=draft["revision"]
+    )
+    saved = save_scenario(case.conn, draft, name, key)
+    return saved, (one_step, _trial_adopter(case.conn).preview(saved["scenario_ref"]))
+
+
+def test_backfilled_earlier_point_report_moves_continuation_first_start_and_unblocks_both_adoptions(trial_case):
+    """在制续占只改首开：B2 只有一道真零工时工序（排在 M2），v1 采用后现场 09:00 开工未完工、预计完工 14:00，12:00 重排
+    采用成 v2：续占尾段 09:00–14:00、节点冻结首开 09:00，没有冻结历史段。批次再无自由待排工序，两个采用入口都按真实
+    发布投影比对正式在用底盘：
+    ① 补录前从 v2 建稿判未变、计 0，一步保存并采用与已保存方案采用都拦为 scenario_nothing_to_adopt；
+    ② 现场补录一笔更早的 08:00 零时长、完成 0 件点报工：它开了工却不占历史段，只把首开 09:00 提前到 08:00。从 v2 重新
+       建稿判实绩变化、计 1 道、换设备 0，两个入口都放行，采用写出的新正式版冻结首开 08:00、续占尾段与冻结历史段不变；
+    ③ 按新正式版再建稿判未变、计 0，两个入口恢复拦截。"""
+    case = trial_case
+    case.batch("B2")
+    point = case.operation("B2", setup_us=0, unit_us=0, machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    point_ref = _op_ref(case.conn, point)
+
+    _, v1 = _run_and_adopt(case, "first-start-v1", "B2", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 7, 0))
+    assert _schedule_row(case.conn, v1["version"], point) == ("M2", "2026-09-10T08:00:00", "2026-09-10T08:00:00", "none")
+    opened = case.command(
+        "create",
+        case.task(v1["version"], point),
+        {
+            "actual_start": "2026-09-10T09:00:00",
+            "actual_machine_ref": case.ref("machine", "M2"),
+            "actual_operator_ref": case.ref("operator", "O2"),
+            "declared_operator": "班长",
+        },
+    )
+    assert opened["result"] == "committed", opened
+    est = WorkbenchExecutionProgressService(case.conn, clock=lambda: NOW).set_finish_estimate(
+        point_ref,
+        {"estimated_finish_at": "2026-09-10T14:00:00", "declared_operator": "班长"},
+        request_key="first-start-eta-b2-0001",
+    )
+    assert est["result"] == "committed", est
+
+    # v2：12:00 重排采用，续占尾段 09:00–14:00，节点冻结首开 09:00，开放段不冻结历史段
+    _, v2 = _run_and_adopt(case, "first-start-v2", "B2", start_date="2026-09-10", evaluated_at=NOW)
+    continuation = ("M2", "2026-09-10T09:00:00", "2026-09-10T14:00:00", "wip_continuation")
+    assert _schedule_row(case.conn, v2["version"], point) == continuation
+    v2_node = _frozen_node(case.conn, v2["version"], point_ref)
+    assert v2_node["first_actual_start"] == "2026-09-10T09:00:00"
+    assert "segments" not in v2_node, v2_node
+    unchanged = ((False, "unchanged"), (0, 0))
+
+    # 1. 补录前：从 v2 建稿判未变，两个采用入口都拦为 scenario_nothing_to_adopt
+    same_draft = create(case, {"base": {"plan_ref": v2["plan_ref"]}}, key="first-start-create-v2-01")
+    assert _only_task_change(same_draft) == unchanged
+    _, previews = _both_adoption_previews(case, same_draft, name="续占原样", key="first-start-save-v2-0001")
+    for checked in previews:
+        assert checked["validation"]["can_adopt"] is False, checked["validation"]
+        assert [item["code"] for item in checked["validation"]["issues"]] == ["scenario_nothing_to_adopt"], checked["validation"]
+
+    # 2. 现场补录一笔更早的 08:00 零时长、完成 0 件点报工
+    report_internal(case, v2["version"], point, 0, start="2026-09-10T08:00:00", end="2026-09-10T08:00:00", hours=0,
+                    machine="M2", operator="O2")
+
+    # 3. 补录后：从 v2 重新建稿判实绩变化、计 1 道、换设备 0，两个采用入口都放行；经已保存方案采用写出新正式版
+    first_start_draft = create(case, {"base": {"plan_ref": v2["plan_ref"]}}, key="first-start-create-v2-02")
+    assert _only_task_change(first_start_draft) == ((True, "execution_change"), (1, 0))
+    saved, previews = _both_adoption_previews(case, first_start_draft, name="补录首开", key="first-start-save-v2-0002")
+    for checked in previews:
+        assert checked["validation"]["can_adopt"] is True, checked["validation"]
+        assert "scenario_nothing_to_adopt" not in _issue_codes(checked), checked["validation"]
+    adopted = _trial_adopter(case.conn).adopt(
+        saved["scenario_ref"], previews[1]["write_context"]["write_token"], "first-start-adopt-v3-0001", TRIAL_INTENT
+    )
+    assert adopted["result"] == "committed", adopted
+    v3 = adopted["data"]["official_plan"]
+    assert v3["version"] == v2["version"] + 1
+    assert _schedule_row(case.conn, v3["version"], point) == continuation
+    v3_node = _frozen_node(case.conn, v3["version"], point_ref)
+    assert v3_node["first_actual_start"] == "2026-09-10T08:00:00"
+    assert "segments" not in v3_node, v3_node
+
+    # 4. 按新正式版再建稿判未变，两个采用入口恢复拦截
+    reopened = create(case, {"base": {"plan_ref": v3["plan_ref"]}}, key="first-start-create-v3-01")
+    assert _only_task_change(reopened) == unchanged
+    _, previews = _both_adoption_previews(case, reopened, name="新正式版原样", key="first-start-save-v3-0001")
+    for checked in previews:
+        assert checked["validation"]["can_adopt"] is False, checked["validation"]
+        assert [item["code"] for item in checked["validation"]["issues"]] == ["scenario_nothing_to_adopt"], checked["validation"]

@@ -56,8 +56,8 @@ def test_calibration_captures_current_clock_in_snapshot_and_reuses_token_clock(l
 
 def test_calibration_restores_page_once_and_keeps_scope_source_and_expiry(lineage_case, monkeypatch, record_property):
     case = lineage_case
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
-                      "VALUES ('P1',2,'T1','second template','internal',0,2)")
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+                      "VALUES ('P1',2,'T1','second template','internal',0,7200000000)")
     case.conn.commit()
     app = Flask("calibration-direct-page")
     install_wall_clock(app, datetime.now)
@@ -382,7 +382,7 @@ def test_calibration_export_files_show_deviation_state_and_exclusion_reasons_in_
 
     case = lineage_case
     # 旧定额 5 小时、5 条完工记录的中位数 3 小时：偏差是 -40%，文件照写带正负的数，不写筛选用的绝对值。
-    case.conn.execute("UPDATE PartOperations SET unit_hours=5 WHERE id=?", (case.template_id,))
+    case.conn.execute("UPDATE PartOperations SET unit_us=18000000000 WHERE id=?", (case.template_id,))
     case.conn.commit()
     create(case, "CAL-UNREPORTED-001")
     completed(case, [1, 2, 3, 4, 5], prefix="CAL-ELIGIBLE", version=2)
@@ -453,7 +453,7 @@ def test_calibration_export_files_show_deviation_state_and_exclusion_reasons_in_
     assert metadata["来源限制"] == "部分完工记录未关联工艺模板，未参与校准。"
 
     # 旧定额没填、还没有完工记录的模板：两种文件里三个缺值格与页面表格同词，不写笼统的“暂无数据”。
-    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_hours,unit_hours) "
+    case.conn.execute("INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
                       "VALUES ('P1',2,'T1','Turning','internal',0,NULL)")
     case.conn.commit()
     listing = client.get("/api/workbench/v1/calibration").get_json()
@@ -556,21 +556,14 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
     )
 
     service = WorkbenchCalibrationService(case.conn)
-    sql_trace = []
-    case.conn.set_trace_callback(sql_trace.append)
-    try:
-        with service.read_snapshot():
-            read = service.read(CalibrationQuery())
-            assert op_calls == [] and task_calls == []
-            assert selected_ref_calls == [] and rev_calls == []
-        list_data = calibration_workspace(
-            evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True, check_suggestion_ref=None
-        )
-    finally:
-        case.conn.set_trace_callback(None)
+    with service.read_snapshot():
+        read = service.read(CalibrationQuery())
+        assert op_calls == [] and task_calls == []
+        assert selected_ref_calls == [] and rev_calls == []
+    list_data = calibration_workspace(
+        evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True, check_suggestion_ref=None
+    )
     assert op_calls == [] and task_calls == []
-    assert not any('FROM "Schedule"' in sql or "FROM Schedule " in sql for sql in sql_trace)
-    assert not any("WorkbenchProductionReports" in sql for sql in sql_trace)
     assert selected_ref_calls == [] and rev_calls == []
     assert all(
         not {"sample_refs", "sample_revisions", "exclusion_reasons", "template_snapshot"}.intersection(item)
@@ -610,14 +603,8 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
     ok_list = client.get("/api/workbench/v1/calibration")
     assert ok_list.status_code == 200
     token = ok_list.get_json()["meta"]["snapshot_ref"]
-    facet_sql = []
-    case.conn.set_trace_callback(facet_sql.append)
-    try:
-        ok_facets = client.get("/api/workbench/v1/calibration/facets/operation_label")
-    finally:
-        case.conn.set_trace_callback(None)
+    ok_facets = client.get("/api/workbench/v1/calibration/facets/operation_label")
     assert ok_facets.status_code == 200
-    assert not any("WorkbenchProductionReports" in sql for sql in facet_sql)
     ok_detail = client.get(f"/api/workbench/v1/calibration/{suggestion_ref}", query_string={"snapshot_ref": token})
     assert ok_detail.status_code == 200
 

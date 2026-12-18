@@ -250,7 +250,7 @@ async function identities() {
   assert.equal(text(nodes(eventTree).find(node => node.props['data-decision-changeover']).children[1]), WorkbenchFormat.dateTime(event.items[0].next_start), '切换主时间取后序开始，前序完整时间留详情');
   nodes(eventTree).find(node => node.props['data-changeover-operation'] === ref(90)).props.onClick();
   assert.strictEqual(clicks[1], event.items[0].drill.previous, '前序工序名保留正式基准身份和定位');
-  // 前序是所选候选没有排程行的归档完工实绩：facts/changeovers.py 的 unarranged_actual_arrangements 只进候选侧，按工序与实占段
+  // 前序是所选候选没有排程行的归档完工实绩：facts/changeovers.py 的 encode_actual_background 只进候选侧，按工序与实占段
   // 排（row_ref 为 null、segment_index 从 0 起）；decision_changeovers.py 按前序工序命名事件（changeover_event_ref），drill.previous
   // 为 null，后序按所选候选的排程行定位。两处前序定位都禁用并提示当前方案无该前序排程行，后序照常定位。
   const actual = fixture({ comparison_mode: 'candidates' }, 'changeovers').data, actualClicks = [], [arranged] = actual.items;
@@ -372,8 +372,8 @@ async function identities() {
   const generation = { representative_objectives: ['min_overdue'],
     evaluations: { min_overdue: { field_order: ['failed_ops', 'overdue_count', 'weighted_tardiness_hours', 'total_tardiness_hours', 'makespan_hours', 'changeover_count'],
       score: [0, 2, 2, 2, 2, 2], scoring_scope: { scheduled_operation_count: 0, complete_batch_count: 1, objective_scope: 'all_batches', components_known: true, is_complete: true } } },
-    origin: { search_objective: 'min_overdue', phase: 'construct', origin: 'seed', dispatch_mode: null, dispatch_rule: null, strategy: 'greedy', repair_decision: null },
-    first_found_elapsed_ms: 12, search_evidence_ref: { run_ref: run, source_event_id: null } };
+    origin: { search_objective: 'min_overdue', phase: 'construct', strategy: 'priority_first', dispatch_mode: 'batch_order', dispatch_rule: null },
+    first_found_seq: 12 };
   const candidate = { candidate_ref: chosen, label: '所选候选', status: 'completed', completeness: 'complete', task_count: 23, ...generation,
     selection_role: [], metrics: {}, deltas: {},
     coverage: { schedulable: { state: 'complete', expected_count: 23, scheduled_count: 23, missing_count: 0, deferred_count: 0 },
@@ -404,7 +404,7 @@ async function identities() {
   candidate.metrics = Object.fromEntries(coreDefinitions.map(definition => [definition.key, { ...metric(2, unitFor(definition.key)), scope: definition.scope, metric_version: definition.metric_version }]));
   candidate.deltas = Object.fromEntries(coreDefinitions.map(definition => [definition.key, sideDelta(metric(2), metric(2))]));
   const runOptions = { primary_objective: 'min_overdue', target_objectives: ['min_overdue', 'min_tardiness', 'min_changeover'],
-    time_budget_seconds: 10, algo_mode: 'improve', graph_analysis_mode: 'off' };
+    search_depth_tier: 'standard', algo_mode: 'improve', graph_analysis_mode: 'off' };
   // 推荐方案是所选候选：完成范围与工序安排各自带回跳位置，指标对比逐项覆盖指标目录。
   const completionScope = { scope: 'full_admission', state: 'complete', source_available: true, complete_batch_count: 1, closed_out_batch_count: 0, incomplete_batch_count: 0, ordinary_incomplete_batch_count: 0,
     deferred_batch_count: 0, unknown_batch_count: 0, unplanned_operation_count: 0, deferred_operation_count: 0,
