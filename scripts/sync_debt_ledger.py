@@ -29,10 +29,6 @@ from tools.quality_gate_shared import (
     QualityGateError,
     now_shanghai_iso,
 )
-from tools.test_debt_registry import (
-    mark_test_debt_fixed,
-    retire_test_debt,
-)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -73,20 +69,6 @@ def _build_parser() -> argparse.ArgumentParser:
     delete_risk_parser = subparsers.add_parser("delete-risk", help="删除 accepted_risks 条目")
     delete_risk_parser.add_argument("--id", required=True, help="风险 id")
     delete_risk_parser.set_defaults(handler=_handle_delete_risk)
-
-    mark_test_debt_fixed_parser = subparsers.add_parser(
-        "mark-test-debt-fixed",
-        help="把一条已修好的 full pytest 测试债务标记为 fixed 并同步下调 ratchet",
-    )
-    mark_test_debt_fixed_parser.add_argument("--debt-id", required=True, help="要关闭的测试债务 debt_id")
-    mark_test_debt_fixed_parser.set_defaults(handler=_handle_mark_test_debt_fixed)
-
-    retire_test_debt_parser = subparsers.add_parser(
-        "retire-test-debt", help="将职责已退出的 fixed 测试债务标为 retired 并保留历史",
-    )
-    retire_test_debt_parser.add_argument("--debt-id", required=True, help="要退役的测试债务 debt_id")
-    retire_test_debt_parser.add_argument("--reason", required=True, help="测试职责退出的实际原因")
-    retire_test_debt_parser.set_defaults(handler=_handle_retire_test_debt)
     return parser
 
 
@@ -182,28 +164,6 @@ def _handle_delete_risk(ctx: GateContext, args: argparse.Namespace) -> int:
         "accepted_risks 已删除",
         {"id": args.id, "updated_at": next_ledger["updated_at"]},
     )
-    return 0
-
-
-def _handle_mark_test_debt_fixed(ctx: GateContext, args: argparse.Namespace) -> int:
-    ledger = load_ledger(ctx.ledger_path)
-    next_ledger, summary = mark_test_debt_fixed(
-        ledger,
-        str(args.debt_id),
-        fixed_at=now_shanghai_iso(),
-    )
-    save_ledger(ctx.ledger_path, next_ledger)
-    _print_summary("测试债务已标记为 fixed", summary)
-    return 0
-
-
-def _handle_retire_test_debt(ctx: GateContext, args: argparse.Namespace) -> int:
-    ledger = load_ledger(ctx.ledger_path)
-    next_ledger, summary = retire_test_debt(
-        ledger, str(args.debt_id), reason=str(args.reason), retired_at=now_shanghai_iso(),
-    )
-    save_ledger(ctx.ledger_path, next_ledger)
-    _print_summary("测试债务职责已退役，历史记录已保留", summary)
     return 0
 
 

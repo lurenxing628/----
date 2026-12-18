@@ -21,6 +21,7 @@ if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools import quality_gate_shared
+from tools.daily_gate_scope import LocalChangedPathsError, local_changed_paths
 from tools.long_gate_cache import (
     PreparedSuccessWrite,
     cache_log_rel_paths,
@@ -120,7 +121,7 @@ PYRIGHT_TOOLS_CONFIG = QUALITY_GATE_PYRIGHT_TOOLS_CONFIG
 # long-gate 专题证明（随成功缓存作为输出文件保存，供人查看）的形状版本。
 REQUIRED_REGRESSIONS_PROOF_SCHEMA_VERSION = 6
 STATIC_CHECK_PROOF_SCHEMA_VERSION = 3
-DEBT_LEDGER_SYNC_PROOF_SCHEMA_VERSION = 3
+DEBT_LEDGER_SYNC_PROOF_SCHEMA_VERSION = 4
 GENERATED_CLEAN_WORKTREE_EXCLUDED_PATHS = [
     QUALITY_GATE_MANIFEST_REL.replace("\\", "/"),
     QUALITY_GATE_RECEIPTS_DIR_REL.replace("\\", "/") + "/",
@@ -137,8 +138,8 @@ GENERATED_CLEAN_WORKTREE_EXCLUDED_PATHS = [
     QUALITY_GATE_PYRIGHT_TOOLS_FULL_REL.replace("\\", "/"),
     QUALITY_GATE_QUICKREF_VS_ROUTES_REL.replace("\\", "/"),
 ]
-HIGH_RISK_UNTRACKED_SOURCE_PREFIXES = ("core/", "web/", "data/", "tools/", "scripts/")
-HIGH_RISK_UNTRACKED_SOURCE_SUFFIXES = (".py", ".js", ".ts", ".html", ".css", ".sql")
+HIGH_RISK_UNTRACKED_SOURCE_PREFIXES = ("core/", "web/", "data/", "tools/", "scripts/", "solver_go/")
+HIGH_RISK_UNTRACKED_SOURCE_SUFFIXES = (".py", ".js", ".ts", ".html", ".css", ".sql", ".go")
 # 这两类条目的输入含本次前序步骤的产物（collect 收集结果、full_test_debt payload）：
 # 上游依赖本轮实际重跑时，执行前按当前输入重新判定复用，成功后按命令完成时的输入写成功缓存。
 _UPSTREAM_PROOF_KIND: Dict[str, str] = {
@@ -1638,7 +1639,7 @@ def _parse_debt_ledger_check_stdout(stdout: str) -> Dict[str, Any]:
         raise QualityGateError("debt_ledger_sync stdout summary JSON 无法解析") from exc
     if not isinstance(payload, dict):
         raise QualityGateError("debt_ledger_sync stdout summary JSON 必须是 object")
-    return dict(payload)
+    return payload
 
 
 def _write_debt_ledger_sync_proof(
@@ -1661,11 +1662,11 @@ def _write_debt_ledger_sync_proof(
     )
     payload.update(
         ledger_path=LEDGER_REL,
-        ledger_schema_version=int(summary.get("schema_version") or 0),
-        ledger_checked_at=str(summary.get("checked_at") or ""),
-        ledger_counts={key: int(summary.get(key) or 0) for key in (
-            "oversize_count", "complexity_count", "silent_fallback_count", "test_debt_count", "accepted_risk_count")},
-        samples=dict(summary.get("samples") or {}),
+        ledger_schema_version=summary["schema_version"],
+        ledger_checked_at=summary["checked_at"],
+        ledger_counts={key: summary[key] for key in (
+            "oversize_count", "complexity_count", "silent_fallback_count", "accepted_risk_count")},
+        samples=summary["samples"],
     )
     return _write_long_gate_topic_proof(ctx, entry.spec.output_result_files[0], payload)
 
@@ -2269,30 +2270,11 @@ def _dedupe_impact_paths(paths: Sequence[str]) -> List[str]:
     return rows
 
 
-def _git_impact_paths(ctx: GateContext, args: Sequence[str]) -> List[str]:
-    completed = subprocess.run(
-        ["git", *list(args)],
-        cwd=ctx.repo_root,
-        capture_output=True,
-        check=False,
-    )
-    if int(completed.returncode) != 0:
-        stderr = bytes(completed.stderr or b"").decode("utf-8", errors="replace").strip()
-        stdout = bytes(completed.stdout or b"").decode("utf-8", errors="replace").strip()
-        detail = stderr or stdout or "git command failed"
-        raise QualityGateError("long-gate impact explain 无法读取 git 变更路径：git " + " ".join(args) + "：" + detail)
-    return _dedupe_impact_paths(decode_nul_paths(bytes(completed.stdout or b"")))
-
-
 def _current_impact_paths(ctx: GateContext) -> List[str]:
-    paths: List[str] = []
-    for args in (
-        ["diff", "--name-only", "-z"],
-        ["diff", "--cached", "--name-only", "-z"],
-        ["ls-files", "--others", "--exclude-standard", "-z"],
-    ):
-        paths.extend(_git_impact_paths(ctx, args))
-    return _dedupe_impact_paths(paths)
+    try:
+        return local_changed_paths(ctx.repo_root)
+    except LocalChangedPathsError as exc:
+        raise QualityGateError("long-gate impact explain 无法读取 git 变更路径：" + str(exc)) from exc
 
 
 def _print_long_gate_impact_explain(ctx: GateContext, command_specs: Sequence[GateCheckSpec], paths: Sequence[str]) -> None:

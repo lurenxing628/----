@@ -421,8 +421,8 @@ def test_assert_isolated_empty_demo_db_accepts_empty_and_rejects_business_rows(t
             "VALUES ('B1', 'P1', 5, '2026-12-01', 'normal', 'yes')"
         )
         conn.execute(
-            "INSERT INTO BatchOperations (op_code, batch_id, seq, op_type_name, source, setup_hours, unit_hours) "
-            "VALUES ('B1_10', 'B1', 10, '车削', 'internal', 0.5, 1.0)"
+            "INSERT INTO BatchOperations (op_code, batch_id, seq, op_type_name, source, setup_us, unit_us) "
+            "VALUES ('B1_10', 'B1', 10, '车削', 'internal', 1800000000, 3600000000)"
         )
         conn.execute("DELETE FROM Batches")
         conn.execute("DELETE FROM Parts")

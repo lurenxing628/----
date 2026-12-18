@@ -15,7 +15,7 @@ from scripts.workbench import vendor_react
 from tools import benchmark_full_test_debt_shards as shard_tool
 from tools import quality_gate_shared as shared
 from tools import report_full_test_debt_durations as report_tool
-from tools.long_gate_fingerprint import fingerprint_environment
+from tools.long_gate_fingerprint import diff_fingerprints, fingerprint_entry, fingerprint_environment
 from tools.long_gate_manifest import explain_long_gate_impact
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.long_gate_records import (
@@ -30,7 +30,12 @@ from tools.long_gate_records import (
 from tools.long_gate_schema import canonical_content, repo_identity
 from tools.path_roles import PRODUCTION, ROLES, TEST, TOOL, iter_files, iter_role_files, role_of, role_roots
 from tools.scan_import_cycles import PRODUCTION_SCOPE_ROLES, WITH_TESTS_SCOPE_ROLES
-from tools.test_registry import iter_required_regression_groups, scope_matches_path, validate_test_registry
+from tools.test_registry import (
+    collect_production_source_files,
+    iter_required_regression_groups,
+    scope_matches_path,
+    validate_test_registry,
+)
 
 REPO_ROOT = resolve_repo_root()
 
@@ -303,6 +308,84 @@ def test_gate_check_specs_and_registry_cover_all_production_sources(tmp_path, mo
         shared.build_quality_gate_check_specs(str(tmp_path))
     with pytest.raises(RuntimeError, match="git rev-parse"):
         repo_identity(str(tmp_path))
+
+
+def test_solver_go_gate_is_one_full_gate_step_invalidated_only_by_go_kernel_inputs():
+    # Go 内核的源码归生产角色，全部被 scheduler（解码差分）、workbench 与 runtime 三个回归组覆盖；完整门禁只登记一步 solver_go_gate，
+    # 改 Go 源码、go.mod、Go 测试语料、同表 Python 编解码器、工具链解析入口或门禁脚本才让它的成功缓存失效。
+    specs = shared.build_quality_gate_check_specs(REPO_ROOT)
+    assert [spec.check_id for spec in specs].count(shared.ENTRY_SOLVER_GO_GATE) == 1
+    go_sources = [path for path in collect_production_source_files(REPO_ROOT) if path.endswith(".go")]
+    assert {"solver_go/cmd/gatecheck/main.go", "solver_go/internal/wire/wire_gen.go"} <= set(go_sources)
+    assert {role_of(path) for path in go_sources} == {PRODUCTION}
+    groups = iter_required_regression_groups()
+    # 汇编与 .syso 目标文件、go.sum 同样进 Go 构建；仓内编出的内核二进制不进任何一组。
+    go_build_inputs = ("solver_go/go.sum", "solver_go/internal/project/kernel_amd64.s", "solver_go/cmd/aps-solver/rsrc_windows_amd64.syso")
+    for path in (*go_sources, *go_build_inputs):
+        covering = [group["group_id"] for group in groups if any(scope_matches_path(path, scope) for scope in group["input_file_scopes"])]
+        assert covering == ["scheduler", "workbench", "runtime"], path
+    for path in ("solver_go/aps-solver", "solver_go/aps-solver.exe"):
+        assert not any(scope_matches_path(path, scope) for group in groups for scope in group["input_file_scopes"]), path
+
+    def go_gate_impact(paths):
+        impact = explain_long_gate_impact(specs, paths, repo_root=REPO_ROOT)
+        return next(entry for entry in impact["entries"] if entry["entry_id"] == shared.ENTRY_SOLVER_GO_GATE)
+
+    for path, category in (
+        ("solver_go/internal/wire/wire_gen.go", "input"),
+        ("solver_go/go.mod", "input"),
+        *((path, "input") for path in go_build_inputs),
+        ("solver_go/internal/project/testdata/fuzz/FuzzDowntimeOverlap/seed", "input"),
+        ("core/infrastructure/wire_codec.py", "input"),
+        ("core/infrastructure/kernel_session.py", "tool"),
+        ("tools/run_solver_go_gate.py", "tool"),
+    ):
+        entry = go_gate_impact([path])
+        assert entry["affected"], (path, entry)
+        assert [match["path"] for match in entry["matches_by_category"][category]] == [path], (path, entry)
+    unrelated = go_gate_impact(
+        ["core/models/batch.py", "frontend/workbench/app/ActualGanttModel.js", "README.md", "solver_go/aps-solver", "solver_go/aps-solver.exe"]
+    )
+    assert not unrelated["affected"], unrelated
+
+
+def test_solver_go_gate_success_cache_is_invalidated_by_switching_the_go_toolchain(monkeypatch):
+    # 工具链由 APS_GO_WIN7_BIN 选定：同一份源码换一个工具链，solver_go_gate 的指纹只在环境这一项变化，成功缓存失效。
+    spec = next(
+        spec for spec in shared.build_quality_gate_check_specs(REPO_ROOT) if spec.check_id == shared.ENTRY_SOLVER_GO_GATE
+    )
+    entry = gate_entries([spec])[0]
+    fingerprints = []
+    for go in ("/opt/go-legacy-win7-a/bin/go", "/opt/go-legacy-win7-b/bin/go"):
+        monkeypatch.setenv("APS_GO_WIN7_BIN", go)
+        fingerprints.append(fingerprint_entry(entry, REPO_ROOT))
+    diff = diff_fingerprints(*fingerprints)
+    assert diff["reasons"] == ["fingerprint component changed: environment"]
+    assert [row["current"]["values"]["APS_GO_WIN7_BIN"] for row in diff["components"]] == ["/opt/go-legacy-win7-b/bin/go"]
+
+
+def test_kernel_and_toolchain_selection_invalidate_the_regression_groups_that_start_the_kernel(monkeypatch):
+    # 解码进程差分、值班台与报表的停机测试、内核会话测试都经 solver_binary_path() 选内核（APS_SOLVER_BIN 优先，否则用
+    # APS_GO_WIN7_BIN 选定的工具链现编）：scheduler、workbench 与 runtime 三组都声明这两个键，换内核或工具链即让必跑回归
+    # 重跑；solver_go_gate 只编译并测试源码，不读 APS_SOLVER_BIN。
+    kernel_keys = {"APS_GO_WIN7_BIN", "APS_SOLVER_BIN"}
+    groups = iter_required_regression_groups()
+    assert [group["group_id"] for group in groups if kernel_keys <= set(group["env_keys"])] == [
+        "scheduler", "workbench", "runtime",
+    ]
+    specs = {spec.check_id: spec for spec in shared.build_quality_gate_check_specs(REPO_ROOT)}
+
+    def environments(check_id):
+        values = []
+        for solver in ("/opt/aps-solver-a", "/opt/aps-solver-b"):
+            monkeypatch.setenv("APS_SOLVER_BIN", solver)
+            values.append(fingerprint_environment(specs[check_id].env_keys, repo_root=REPO_ROOT)["values"])
+        return values
+
+    before, after = environments(shared.ENTRY_REQUIRED_REGRESSIONS)
+    assert (before["APS_SOLVER_BIN"], after["APS_SOLVER_BIN"]) == ("/opt/aps-solver-a", "/opt/aps-solver-b")
+    before, after = environments(shared.ENTRY_SOLVER_GO_GATE)
+    assert before == after and "APS_SOLVER_BIN" not in after
 
 
 FRESH_NODEID = "tests/new/test_fresh.py::test_fresh"

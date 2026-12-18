@@ -9,3 +9,5 @@ pre-commit
 ruff>=0.15,<0.16
 pyright==1.1.406
 PyYAML>=6,<7
+# Host static call-graph tools (tools/callgraph_extract.py, tools.symbol_locator); not shipped offline.
+networkx==3.1

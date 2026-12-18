@@ -1,7 +1,7 @@
 """反过度防御棘轮扫描器（over_defense 规则）。
 
-口径沿用 evidence/2026-10-25-over-defense-residual-scan/scan.py 中精度高的 6 类信号
-（第 20 轮交接 Q4，用户裁决只覆盖这 6 类，不收宽泛 except、`or` 兜底、伪可选参数等低精度信号）：
+前 6 类沿用 evidence/2026-10-25-over-defense-residual-scan/scan.py 中精度高的信号
+（第 20 轮交接 Q4，用户裁决不收宽泛 except、`or` 兜底、伪可选参数等低精度信号），后 3 类是确定形态的注释与测试规则：
 
 - internal_reflect_literal：生产代码 `getattr/hasattr/setattr/delattr(对象, "字面量", ...)`，
   对象不是本文件 import 进来的名字（对已导入模块/符号的反射豁免）。
@@ -15,6 +15,12 @@
   （含增量赋值、带值注解赋值、元组/列表解包目标）。obj 是本函数里刚构造出的新对象时豁免：`X.__new__(...)`、
   本类构造（`本类名(...)`、`cls(...)`、`type(...)(...)`、`self.__class__(...)`）、`copy(...)` 克隆。
 - js_typeof_command_reset：frontend/workbench/app 下 `typeof command.reset === 'function'`（文本匹配）。
+- excuse_comment / suppression_or_todo_comment：生产 Python 与 frontend/workbench/app 的真实注释含开脱说法，
+  或含屏蔽指令与待办标记（词表与注释提取见 tools/over_defense_comments.py）。
+- test_vacuous_assertion：测试角色 Python 里断言可能一次都不执行的 3 种确定形态（见 tools/over_defense_tests.py）。
+
+每条命中都附四段处方 `[规则码] 位置｜事实：…｜源头修法：…｜禁止修法：…`（处方表见 tools/over_defense_findings.py），
+文字输出与 --fail-on-new 的新增/增加条目下都打印，--json 结果放在顶层 prescriptions。
 
 引用计数（与 scan.py 一致）：按名字计 Load 的 Name、Attribute 属性名、标识符形态的字符串常量和
 import 别名；同名多处定义的函数不判定。每个文件按 kind 计数；基线只减不增，刷新走 --refresh。
@@ -33,45 +39,32 @@ import sys
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
-from tools.boundary_baseline import add_ratchet_arguments, run_ratchet_cli
+from tools.boundary_baseline import EntryKey, add_ratchet_arguments, run_ratchet_cli
+from tools.over_defense_comments import frontend_comment_hits, python_comment_hits
+from tools.over_defense_findings import FUNC_TYPES, PRESCRIPTIONS, FuncNode, Hit, qualname, render_prescription
+from tools.over_defense_tests import vacuous_hits
 from tools.path_roles import PRODUCTION, TEST, TOOL, iter_files, iter_role_files, role_roots
 
 RULE = "over_defense"
 FRONTEND_ROOT = "frontend/workbench/app"
 FRONTEND_SUFFIXES = (".js", ".jsx")
-SCAN_ROOTS = role_roots((PRODUCTION,)) + (FRONTEND_ROOT,)
+SCAN_ROOTS = role_roots((PRODUCTION, TEST)) + (FRONTEND_ROOT,)
 XLANG_ROOTS = ("frontend", "tests", "templates", "static", "scripts", "packaging")
 XLANG_SUFFIXES = (".js", ".jsx", ".cjs", ".mjs", ".html", ".json", ".bat", ".ps1", ".spec", ".txt")
 ROOT_XLANG_SUFFIXES = (".bat", ".spec", ".toml", ".json")
-KINDS = (
-    "internal_reflect_literal",
-    "param_overwritten",
-    "zero_ref_func",
-    "test_only_func",
-    "foreign_private_attr_assign",
-    "js_typeof_command_reset",
-)
+KINDS = tuple(PRESCRIPTIONS)
 REFLECT_CALLS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 JS_RESET_RE = re.compile(r"typeof\s+command\.reset\s*[!=]==?\s*['\"]function['\"]")
 WORD_RE = re.compile(r"\w+")
 MIN_DEF_NAME_LEN = 4
-FUNC_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef)
 DEF_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 ASSIGN_TYPES = (ast.Assign, ast.AugAssign, ast.AnnAssign)
-FuncNode = Union[ast.FunctionDef, ast.AsyncFunctionDef]
 AssignNode = Union[ast.Assign, ast.AugAssign, ast.AnnAssign]
 Scoped = Tuple[ast.AST, Optional[FuncNode], Optional[ast.ClassDef]]
 BASELINE_NOTE = (
     "反过度防御棘轮基线（内部反射字面量/参数进门覆盖/零引用与只被测试引用的函数/往外部对象写私有属性/"
-    "前端 typeof command.reset）：条目只减不增，刷新走 --refresh。"
+    "前端 typeof command.reset/开脱注释/屏蔽指令与待办注释/测试空跑断言）：条目只减不增，刷新走 --refresh。"
 )
-
-
-class Hit(NamedTuple):
-    path: str
-    kind: str
-    line: int
-    symbol: str
 
 
 class DefSite(NamedTuple):
@@ -82,9 +75,9 @@ class DefSite(NamedTuple):
     decorated: bool
 
 
-def _parse(repo_root: str, rel_path: str) -> ast.Module:
+def _read(repo_root: str, rel_path: str) -> str:
     with open(os.path.join(repo_root, rel_path), encoding="utf-8") as handle:
-        return ast.parse(handle.read(), filename=rel_path)
+        return handle.read()
 
 
 def _walk_scoped(tree: ast.AST) -> Iterator[Scoped]:
@@ -125,10 +118,6 @@ def _is_dunder(name: str) -> bool:
 
 def _is_private_attr(name: str) -> bool:
     return name.startswith("_") and not name.startswith("__")
-
-
-def _qualname(fn: FuncNode, cls: Optional[ast.ClassDef]) -> str:
-    return f"{cls.name}.{fn.name}" if cls is not None else fn.name
 
 
 def _names_in(node: ast.AST) -> Set[str]:
@@ -184,7 +173,7 @@ def _param_overwritten(rel_path: str, fn: FuncNode, cls: Optional[ast.ClassDef])
                 continue
             if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None \
                     and param in _assigned_names(stmt) and param not in _names_in(stmt.value):
-                hits.append(Hit(rel_path, "param_overwritten", stmt.lineno, f"{_qualname(fn, cls)}({param})"))
+                hits.append(Hit(rel_path, "param_overwritten", stmt.lineno, f"{qualname(fn, cls)}({param})"))
             break
     return hits
 
@@ -304,13 +293,19 @@ def _reference_hits(
     return hits
 
 
-def _frontend_hits(repo_root: str, rel_path: str) -> List[Hit]:
-    with open(os.path.join(repo_root, rel_path), encoding="utf-8") as handle:
-        text = handle.read()
-    return [
+def _frontend_hits(rel_path: str, text: str) -> List[Hit]:
+    hits = [
         Hit(rel_path, "js_typeof_command_reset", text.count("\n", 0, match.start()) + 1, "command.reset")
         for match in JS_RESET_RE.finditer(text)
     ]
+    return hits + frontend_comment_hits(rel_path, text)
+
+
+def prescriptions_by_entry(result: Dict[str, Any]) -> Dict[EntryKey, List[str]]:
+    grouped: Dict[EntryKey, List[str]] = defaultdict(list)
+    for item in result["prescriptions"]:
+        grouped[(item["path"], item["kind"])].append(item["text"])
+    return dict(grouped)
 
 
 def _entries(hits: Iterable[Hit]) -> List[Dict[str, Any]]:
@@ -337,17 +332,23 @@ def scan(repo_root: str) -> Dict[str, Any]:
     refs_tool: Counter = Counter()
     prod_files = iter_role_files(repo_root, (PRODUCTION,), (".py",))
     for rel_path in prod_files:
-        _scan_prod_tree(rel_path, _parse(repo_root, rel_path), hits, defs, refs_prod)
-    reference_files = 0
-    for role, counter in ((TEST, refs_test), (TOOL, refs_tool)):
-        for rel_path in iter_role_files(repo_root, (role,), (".py",)):
-            reference_files += 1
-            for node in ast.walk(_parse(repo_root, rel_path)):
-                _count_reference(node, counter)
+        text = _read(repo_root, rel_path)
+        _scan_prod_tree(rel_path, ast.parse(text, filename=rel_path), hits, defs, refs_prod)
+        hits.extend(python_comment_hits(rel_path, text))
+    test_files = iter_role_files(repo_root, (TEST,), (".py",))
+    for rel_path in test_files:
+        tree = ast.parse(_read(repo_root, rel_path), filename=rel_path)
+        for node in ast.walk(tree):
+            _count_reference(node, refs_test)
+        hits.extend(vacuous_hits(rel_path, tree))
+    tool_files = iter_role_files(repo_root, (TOOL,), (".py",))
+    for rel_path in tool_files:
+        for node in ast.walk(ast.parse(_read(repo_root, rel_path), filename=rel_path)):
+            _count_reference(node, refs_tool)
     hits.extend(_reference_hits(repo_root, defs, refs_prod, refs_test, refs_tool))
     frontend_files = iter_files(repo_root, (FRONTEND_ROOT,), FRONTEND_SUFFIXES)
     for rel_path in frontend_files:
-        hits.extend(_frontend_hits(repo_root, rel_path))
+        hits.extend(_frontend_hits(rel_path, _read(repo_root, rel_path)))
     entries = _entries(hits)
     kind_totals = {kind: 0 for kind in KINDS}
     for entry in entries:
@@ -355,11 +356,15 @@ def scan(repo_root: str) -> Dict[str, Any]:
     return {
         "rule": RULE,
         "scan_roots": list(SCAN_ROOTS),
-        "file_count": len(prod_files) + len(frontend_files),
-        "reference_file_count": reference_files,
+        "file_count": len(prod_files) + len(test_files) + len(frontend_files),
+        "reference_file_count": len(test_files) + len(tool_files),
         "kind_totals": kind_totals,
         "entries": entries,
         "total": sum(kind_totals.values()),
+        "prescriptions": [
+            {"path": hit.path, "kind": hit.kind, "line": hit.line, "text": render_prescription(hit)}
+            for hit in sorted(hits, key=lambda item: (item.path, item.line, item.kind, item.symbol))
+        ],
     }
 
 
@@ -370,6 +375,7 @@ def render_text(result: Dict[str, Any]) -> str:
         lines.append(f"  {kind:28s} {count:4d}")
     for entry in sorted(entries, key=lambda item: (-int(item["count"]), str(item["path"]), str(item["kind"])))[:15]:
         lines.append(f"  {entry['count']:3d}  {entry['path']}  [{entry['kind']}]  ({', '.join(entry['symbols'][:5])})")
+    lines.extend(item["text"] for item in result["prescriptions"])
     return "\n".join(lines)
 
 
@@ -397,6 +403,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         note=BASELINE_NOTE,
         render_text=render_text,
         error_fn=_error,
+        prescriptions=prescriptions_by_entry(result),
     )
 
 

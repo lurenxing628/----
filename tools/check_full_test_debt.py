@@ -6,27 +6,25 @@ import os
 import subprocess
 import sys
 import threading
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Tuple, cast
 
 if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools 包可导入
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from tools.long_gate_paths import GateContext, resolve_repo_root
-from tools.quality_gate_ledger import load_ledger
-from tools.quality_gate_shared import (
-    FORMAL_FULL_TEST_PYTEST_ARGS,
-    FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS,
-    QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL,
-    QualityGateError,
-    is_xfail_signal_report,
-)
-from tools.test_debt_registry import (
+from tools.full_test_debt_proof import (
     _format_nodeid_list,
     validate_clean_worktree_proof,
     validate_full_test_proof,
 )
+from tools.long_gate_paths import GateContext, resolve_repo_root
+from tools.quality_gate_shared import (
+    FORMAL_FULL_TEST_PYTEST_ARGS,
+    QUALITY_GATE_FULL_TEST_DEBT_SUMMARY_REL,
+    QualityGateError,
+    is_xfail_signal_report,
+)
 
-CHECK_SCHEMA_VERSION = 1
+CHECK_SCHEMA_VERSION = 2
 COLLECTOR_DISPLAY = "python tools/collect_full_test_debt.py --baseline-kind after_main_style_isolation -- tests -q --tb=short -ra -p no:cacheprovider"
 COLLECTOR_ARGS = [
     "tools/collect_full_test_debt.py",
@@ -67,179 +65,27 @@ def parse_collector_payload(stdout: str, stderr: str) -> Dict[str, Any]:
     return cast(Dict[str, Any], payload)
 
 
-def _unique_values(values: Sequence[Any]) -> List[Any]:
-    out: List[Any] = []
-    for value in values:
-        if value not in out:
-            out.append(value)
-    return out
-
-
-def _collect_report_maps(
-    reports: Sequence[Dict[str, Any]],
-) -> Tuple[
-    Dict[str, List[str]],
-    Dict[str, List[bool]],
-    Dict[str, List[bool]],
-    Dict[str, List[str]],
-]:
-    marker_reasons_by_nodeid: Dict[str, List[str]] = {}
-    marker_strict_by_nodeid: Dict[str, List[bool]] = {}
-    marker_run_by_nodeid: Dict[str, List[bool]] = {}
-    wasxfail_reasons_by_nodeid: Dict[str, List[str]] = {}
-    for report in reports:
-        nodeid = report["nodeid"]
-        if report["xfail_marker_present"]:
-            marker_run_by_nodeid.setdefault(nodeid, []).append(report["xfail_marker_run"])
-        if report["xfail_marker_reason"]:
-            marker_reasons_by_nodeid.setdefault(nodeid, []).append(report["xfail_marker_reason"])
-            marker_strict_by_nodeid.setdefault(nodeid, []).append(report["xfail_marker_strict"])
-        if report["wasxfail_reason"]:
-            wasxfail_reasons_by_nodeid.setdefault(nodeid, []).append(report["wasxfail_reason"])
-    return (
-        marker_reasons_by_nodeid,
-        marker_strict_by_nodeid,
-        marker_run_by_nodeid,
-        wasxfail_reasons_by_nodeid,
-    )
-
-
-def _validate_active_entries(
-    active_entries: Sequence[Dict[str, Any]],
-    *,
-    collected: Set[str],
-    marker_reasons_by_nodeid: Dict[str, List[str]],
-    marker_strict_by_nodeid: Dict[str, List[bool]],
-    marker_run_by_nodeid: Dict[str, List[bool]],
-    wasxfail_reasons_by_nodeid: Dict[str, List[str]],
-) -> List[str]:
-    errors: List[str] = []
-    for entry in active_entries:
-        nodeid = entry["nodeid"]
-        if nodeid not in collected:
-            errors.append(f"active xfail nodeid 未被 collect：{nodeid}")
-        expected_reason = f"{entry['debt_id']}: {entry['reason']}"
-        if _unique_values(marker_reasons_by_nodeid.get(nodeid, [])) != [expected_reason]:
-            errors.append(f"xfail marker reason 不一致：{nodeid}")
-        if _unique_values(marker_strict_by_nodeid.get(nodeid, [])) != [True]:
-            errors.append(f"xfail marker strict 不为 true：{nodeid}")
-        if _unique_values(marker_run_by_nodeid.get(nodeid, [])) != [True]:
-            errors.append(f"xfail marker run 不为 true：{nodeid}")
-        if nodeid not in wasxfail_reasons_by_nodeid:
-            errors.append(f"xfail reason 缺失：{nodeid}")
-            continue
-        if _unique_values(wasxfail_reasons_by_nodeid[nodeid]) != [expected_reason]:
-            errors.append(f"xfail reason 不一致：{nodeid}")
-    return errors
-
-
-def _validate_fixed_entries(
-    fixed_entries: Sequence[Dict[str, Any]],
-    *,
-    collected: Set[str],
-    reports: Sequence[Dict[str, Any]],
-    xfail_signal_nodeids: Sequence[str],
-) -> List[str]:
-    passed_call_nodeids = {
-        report["nodeid"] for report in reports if report["when"] == "call" and report["outcome"] == "passed"
-    }
-    errors: List[str] = []
-    for entry in fixed_entries:
-        nodeid = entry["nodeid"]
-        if nodeid not in collected:
-            errors.append(f"fixed 测试债务未被 collect：{nodeid}")
-        if nodeid not in passed_call_nodeids:
-            errors.append(f"fixed 测试债务没有普通通过报告：{nodeid}")
-        if nodeid in xfail_signal_nodeids:
-            errors.append(f"fixed 测试债务仍被 xfail 标记：{nodeid}")
-    return errors
-
-
-def _validate_no_unregistered_xfails(
-    xfail_signal_nodeids: Sequence[str],
-    *,
-    active_entries: Sequence[Dict[str, Any]],
-) -> List[str]:
-    registered_active_nodeids = {entry["nodeid"] for entry in active_entries}
-    return [
-        f"未登记 xfail 出现在 proof 报告：{nodeid}"
-        for nodeid in xfail_signal_nodeids
-        if nodeid not in registered_active_nodeids
-    ]
-
-
-def _validate_historical_debt_entries_present(entries: Sequence[Dict[str, Any]]) -> List[str]:
-    missing = sorted(set(FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS) - {entry["nodeid"] for entry in entries})
-    if not missing:
-        return []
-    return ["历史 full pytest 测试债务缺少 xfail/fixed/retired 登记：" + _format_nodeid_list(missing)]
-
-
 def build_full_test_debt_summary(
     payload: Dict[str, Any],
     *,
-    ledger: Dict[str, Any],
     require_clean_worktree_proof: bool,
 ) -> Dict[str, Any]:
-    """payload 由 validate_full_test_proof 一次准入；ledger 必须来自 load_ledger（已排序、已校验）。"""
+    """payload 由 validate_full_test_proof 一次准入；全量 pytest 不允许任何 xfail 信号，出现即拒绝。"""
     validate_full_test_proof(payload)
     if require_clean_worktree_proof:
         validate_clean_worktree_proof(payload)
-    collected_nodeids = payload["collected_nodeids"]
-    collected = set(collected_nodeids)
-
-    test_debt = ledger["test_debt"]
-    entries = test_debt["entries"]
-    active_entries = [entry for entry in entries if entry["mode"] == "xfail"]
-    fixed_entries = [entry for entry in entries if entry["mode"] == "fixed"]
-    retired_count = sum(1 for entry in entries if entry["mode"] == "retired")
-    reports = payload["reports"]
-    xfail_signal_nodeids = list(dict.fromkeys(report["nodeid"] for report in reports if is_xfail_signal_report(report)))
-    (
-        marker_reasons_by_nodeid,
-        marker_strict_by_nodeid,
-        marker_run_by_nodeid,
-        wasxfail_reasons_by_nodeid,
-    ) = _collect_report_maps(reports)
-    errors = []
-    errors.extend(_validate_no_unregistered_xfails(xfail_signal_nodeids, active_entries=active_entries))
-    errors.extend(_validate_historical_debt_entries_present(entries))
-    errors.extend(
-        _validate_active_entries(
-            active_entries,
-            collected=collected,
-            marker_reasons_by_nodeid=marker_reasons_by_nodeid,
-            marker_strict_by_nodeid=marker_strict_by_nodeid,
-            marker_run_by_nodeid=marker_run_by_nodeid,
-            wasxfail_reasons_by_nodeid=wasxfail_reasons_by_nodeid,
-        )
+    xfail_nodeids = list(
+        dict.fromkeys(report["nodeid"] for report in payload["reports"] if is_xfail_signal_report(report))
     )
-    errors.extend(
-        _validate_fixed_entries(
-            fixed_entries,
-            collected=collected,
-            reports=reports,
-            xfail_signal_nodeids=xfail_signal_nodeids,
+    if xfail_nodeids:
+        raise QualityGateError(
+            "full-test-debt proof 失败：全量 pytest 不允许 xfail，请修好测试或删除 xfail 标记："
+            + _format_nodeid_list(xfail_nodeids)
         )
-    )
-    if errors:
-        raise QualityGateError("full-test-debt proof 失败：" + "; ".join(errors))
-
-    active_summary = [
-        {"debt_id": entry["debt_id"], "nodeid": entry["nodeid"], "reason": entry["reason"]}
-        for entry in active_entries
-    ]
     return {
         "schema_version": CHECK_SCHEMA_VERSION,
         "status": "passed",
-        "active_xfail_count": len(active_entries),
-        "collected_count": len(collected_nodeids),
-        "collection_error_count": 0,
-        "fixed_count": len(fixed_entries),
-        "retired_count": retired_count,
-        "max_registered_xfail": test_debt["ratchet"]["max_registered_xfail"],
-        "unexpected_failure_count": 0,
-        "active_xfail_entries": active_summary,
+        "collected_count": len(payload["collected_nodeids"]),
     }
 
 
@@ -317,7 +163,7 @@ def collect_current_payload(
             f"stdout 摘要：{_short_text_summary(stdout)}；"
             f"stderr 摘要：{_short_text_summary(stderr)}"
         )
-    _progress("collector payload 已解析，开始校验测试债务台账")
+    _progress("collector payload 已解析，开始校验 full pytest 证明")
     return payload
 
 
@@ -328,15 +174,8 @@ def run_check(
     sharded: Optional[bool],
     shard_count: Optional[int],
 ) -> Dict[str, Any]:
-    _progress("开始加载治理台账")
-    ledger = load_ledger(ctx.ledger_path)
-    _progress("治理台账已加载")
     payload = collect_current_payload(ctx.repo_root, sharded=sharded, shard_count=shard_count)
-    summary = build_full_test_debt_summary(
-        payload,
-        ledger=ledger,
-        require_clean_worktree_proof=require_clean_worktree_proof,
-    )
+    summary = build_full_test_debt_summary(payload, require_clean_worktree_proof=require_clean_worktree_proof)
     _progress("full-test-debt proof 校验完成")
     return summary
 

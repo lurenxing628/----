@@ -35,14 +35,6 @@
       "source": "https://pypi.org/pypi/python-dateutil/2.8.2/json"
     },
     {
-      "name": "networkx",
-      "version": "3.1",
-      "path": "wheels/networkx-3.1-py3-none-any.whl",
-      "url": "https://files.pythonhosted.org/packages/a8/05/9d4f9b78ead6b2661d6e8ea772e111fc4a9fbd866ad0c81906c11206b55e/networkx-3.1-py3-none-any.whl",
-      "size": 2072251,
-      "source": "https://pypi.org/pypi/networkx/3.1/json"
-    },
-    {
       "name": "Jinja2",
       "version": "3.1.6",
       "path": "wheels/jinja2-3.1.6-py3-none-any.whl",

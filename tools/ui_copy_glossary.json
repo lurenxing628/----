@@ -17,6 +17,7 @@
       "core/services/scheduler/execution/execution_ledger_adapter.py",
       "web/routes/workbench",
       "core/models/workbench_*.py",
+      "core/shared/app_error_messages.py",
       "web/error_boundary.py",
       "web/error_handlers.py",
       "web/bootstrap/workbench_*.py",

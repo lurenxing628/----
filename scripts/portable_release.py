@@ -12,10 +12,11 @@ from typing import Dict, Iterable, List, Set, Tuple, Union
 if __name__ == "__main__":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH
+from core.infrastructure.runtime_paths import PORTABLE_MARKER_FILE as MARKER
 from core.infrastructure.safe_files import open_fixed_file_for_write_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-MARKER = "aps-portable.txt"
 LAUNCHER = "启动_排产系统_Chrome.bat"
 LAUNCHER_SCRIPT = "aps-launcher.ps1"
 README = "README_PORTABLE.txt"
@@ -23,11 +24,12 @@ ACCEPTANCE = "WIN7_ACCEPTANCE.txt"
 ARCHIVE_ROOT = "APS_Portable"
 DELIVERY_MAX_BYTES = 80_000_000
 SQLITE_BINARIES = ("_sqlite3.pyd", "sqlite3.dll")
+# The Go computation kernel is built into the onedir by build_win7_onedir.bat, at the path the frozen app runs it from.
 ONEDIR_REQUIRED_FILES = (
     "排产系统.exe", "python38.dll", *SQLITE_BINARIES, "base_library.zip", "schema.sql",
     "static/workbench/app/workbench.css", "static/workbench/app/main.js",
     "tools/chrome109/chrome.exe", "tools/chrome109/locales/zh-CN.pak",
-    "tools/chrome109/locales/en-US.pak",
+    "tools/chrome109/locales/en-US.pak", PORTABLE_SOLVER_REL_PATH,
 )
 REQUIRED_FILES = (
     *ONEDIR_REQUIRED_FILES,

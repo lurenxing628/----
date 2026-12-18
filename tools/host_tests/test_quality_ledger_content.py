@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 
 import pytest
 
@@ -12,9 +13,12 @@ from tools import quality_gate_scan as scan
 from tools import quality_gate_scan_primitives as primitives
 from tools.long_gate_paths import GateContext
 from tools.quality_gate_entries import build_complexity_entry, build_oversize_entry, build_silent_entry
+from tools.quality_gate_ledger import silent_entry_key
 from tools.quality_gate_shared import QualityGateError
 
 PATH = "web/bootstrap/content_sample.py"
+# 静默回退漂移报错的四段处方行：规则码、位置、事实、源头修法、禁止修法。
+SF_DRIFT_LINE = re.compile(r"\[SF-DRIFT\] (?P<place>[^｜]+)｜事实：(?P<fact>[^｜]+)｜源头修法：[^｜]+｜禁止修法：[^｜]+")
 
 
 def _write(root, rel_path, source):
@@ -61,6 +65,23 @@ def _stub_startup_samples(monkeypatch, count):
     """启动链样本期望写的是本仓库真实文件；临时仓库里只断言样本校验收到的条目。"""
     monkeypatch.setattr(operations, "validate_startup_samples", lambda _entries: {"count": count})
     monkeypatch.setattr(scan, "validate_startup_samples", lambda _entries: {"count": count})
+
+
+def _drift_facts(message):
+    """把漂移报错逐行解析成 (位置, 事实)；每一行都必须是完整的四段处方。"""
+    matches = [SF_DRIFT_LINE.fullmatch(line) for line in message.splitlines()]
+    assert matches and all(match is not None for match in matches), message
+    return [(match["place"], match["fact"]) for match in matches]
+
+
+def _drift_from_both_entries(ctx, ledger):
+    """台账 check 与 `quality_gate_scan --strict` 对同一份台账报出逐字相同的漂移处方。"""
+    with pytest.raises(QualityGateError) as check_error:
+        operations.validate_ledger_against_current_scan(ctx.repo_root, ledger)
+    with pytest.raises(QualityGateError) as strict_error:
+        scan.run_strict_silent_fallback_gate(ctx, emit_json=False)
+    assert str(check_error.value) == str(strict_error.value)
+    return _drift_facts(str(check_error.value))
 
 
 def _ledger(entry):
@@ -171,15 +192,67 @@ def test_current_content_comparison_preserves_old_id_and_detects_literal_change(
     assert scan.run_strict_silent_fallback_gate(ctx, emit_json=False) == 0
 
     _write(tmp_path, PATH, _handler_source("after"))
-    with pytest.raises(QualityGateError, match="与当前扫描不一致"):
-        operations.validate_ledger_against_current_scan(ctx.repo_root, stored)
+    stored_id = stored["silent_fallback"]["entries"][0]["id"]
+    assert _drift_from_both_entries(ctx, stored) == [
+        (f"{PATH}:4", f"handler content drift：{stored_id} 的处理器内容与台账登记不一致"),
+    ]
     with pytest.raises(QualityGateError, match="handler_signature / handler_context changed"):
         operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))
-    with pytest.raises(QualityGateError, match="handler content drift"):
-        scan.run_strict_silent_fallback_gate(ctx, emit_json=False)
     _write(tmp_path, PATH, "def sample():\n    work()\n")
     with pytest.raises(QualityGateError, match="请先显式复核风险"):
         operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))
+    # 处理器已删、台账仍登记：位置取台账条目登记的 path / line_start；登记文件整个删掉时照样按 missing_in_scan 报。
+    missing = [(f"{PATH}:4", f"missing_in_scan：治理台账登记的静默回退 {stored_id} 在当前扫描里已不存在")]
+    assert _drift_from_both_entries(ctx, stored) == missing
+    (tmp_path / PATH).unlink()
+    assert _drift_from_both_entries(ctx, stored) == missing
+
+
+_NEW_STARTUP_SWALLOW = "def other():\n    try:\n        work()\n    except Exception:\n        pass\n"
+
+
+def _scan_new_startup_swallow(root):
+    current = sorted(_scan(root, _handler_source("first") + "\n\n" + _NEW_STARTUP_SWALLOW), key=silent_entry_key)
+    assert [(entry["symbol"], entry["fallback_kind"]) for entry in current] == [
+        ("other", "silent_swallow"), ("sample", "observable_degrade"),
+    ]
+    return current
+
+
+def test_new_unregistered_startup_swallow_is_reported_before_sample_check_by_both_entries(tmp_path):
+    """启动链新增未登记的 `except Exception: pass`：两个入口都先报 [SF-DRIFT] 处方，不被启动样本校验截胡。
+
+    临时仓库不含真实启动样本，样本校验一旦先跑就会以“未命中样本”失败。
+    """
+    ctx = GateContext(str(tmp_path))
+    current = _scan_new_startup_swallow(tmp_path)
+    stored = ledger_tools.default_ledger()
+    ledger_tools.save_ledger(ctx.ledger_path, stored)
+
+    assert _drift_from_both_entries(ctx, stored) == [
+        (f"{PATH}:{entry['line_start']}", f"missing_in_ledger：当前扫描出的静默回退 {entry['id']} 没有登记在治理台账")
+        for entry in current
+    ]
+
+
+def test_fixed_entry_whose_function_still_swallows_is_reported_by_both_entries(tmp_path):
+    """标成 fixed 的条目所在函数仍被扫描命中：fixed 复活与未登记同键并列，fixed 复活排在前面。"""
+    ctx = GateContext(str(tmp_path))
+    current = _scan_new_startup_swallow(tmp_path)
+    stored = ledger_tools.default_ledger()
+    stored["silent_fallback"]["entries"] = [
+        dict(build_silent_entry(entry, source="baseline_scan"), status="fixed") for entry in current
+    ]
+    ledger_tools.save_ledger(ctx.ledger_path, stored)
+
+    assert _drift_from_both_entries(ctx, stored) == [
+        (f"{PATH}:{entry['line_start']}", fact)
+        for entry in current
+        for fact in (
+            f"fixed still in scan：治理台账把 {entry['id']} 标为 fixed，但函数 {entry['symbol']} 里仍有静默回退被当前扫描命中",
+            f"missing_in_ledger：当前扫描出的静默回退 {entry['id']} 没有登记在治理台账",
+        )
+    ]
 
 
 def test_ledger_check_scans_each_file_once_for_samples_and_silent_entries(tmp_path, monkeypatch):
@@ -214,8 +287,11 @@ def test_ledger_check_scans_each_file_once_for_samples_and_silent_entries(tmp_pa
 
     unregistered = copy.deepcopy(stored)
     unregistered["silent_fallback"]["entries"] = [unregistered["silent_fallback"]["entries"][0]]
-    with pytest.raises(QualityGateError, match="启动链静默回退未在治理台账登记"):
+    with pytest.raises(QualityGateError) as unregistered_drift:
         operations.validate_ledger_against_current_scan(root, unregistered)
+    assert _drift_facts(str(unregistered_drift.value)) == [
+        (f"{other_path}:4", f"missing_in_ledger：当前扫描出的静默回退 {other_scan['id']} 没有登记在治理台账"),
+    ]
 
     retired_non_startup_path = "/".join(("core", "services", "retired_sample.py"))
     _write(tmp_path, retired_non_startup_path, "def clean():\n    return 1\n")
@@ -306,10 +382,10 @@ def test_kind_change_with_unchanged_handler_is_not_auto_aligned_and_needs_explic
     stored = _ledger(dict(build_silent_entry(current, source="baseline_scan"), fallback_kind="silent_default_fallback"))
     ledger_tools.save_ledger(ctx.ledger_path, stored)
 
-    with pytest.raises(QualityGateError, match="fallback_kind 与当前扫描不一致"):
-        operations.validate_ledger_against_current_scan(ctx.repo_root, stored)
-    with pytest.raises(QualityGateError, match="fallback_kind drift"):
-        scan.run_strict_silent_fallback_gate(ctx, emit_json=False)
+    assert _drift_from_both_entries(ctx, stored) == [(
+        f"{PATH}:{current['line_start']}",
+        f"fallback_kind drift：{current['id']} 当前分类为 observable_degrade，台账登记为 silent_default_fallback",
+    )]
     with pytest.raises(QualityGateError, match="自动对齐被拒绝.*silent_default_fallback->observable_degrade"):
         operations.refresh_auto_fields(ctx.repo_root, copy.deepcopy(stored))
 
@@ -398,6 +474,26 @@ def test_deleted_handler_retires_its_entry_and_shifts_survivor_ordinals(tmp_path
         ("fallback:sample-1", 1), ("fallback:sample-2", 2),
     ]
     assert [entry["handler_context"] for entry in entries] == [item["handler_context"] for item in current]
+
+
+def test_whole_file_deletion_lets_refresh_retire_entries_and_marking_fixed_proceed(tmp_path):
+    """登记文件整个删掉后，missing_in_scan 处方给的 refresh-auto-fields 真能走通，set-entry-fields 标 fixed 也不再崩。
+
+    按 scripts/sync_debt_ledger.py 两个子命令的读法读台账：标 fixed 走 load_ledger，刷新走 load_ledger_unvalidated。
+    """
+    ctx = GateContext(str(tmp_path))
+    ledger_tools.save_ledger(ctx.ledger_path, _group_ledger(_scan_group(tmp_path, ["a", "b"])))
+    (tmp_path / PATH).unlink()
+
+    marked = operations.set_entry_fields(
+        ctx.repo_root, ledger_tools.load_ledger(ctx.ledger_path), "fallback:sample-0", {"status": "fixed"},
+    )
+    assert [(entry["id"], entry["status"]) for entry in marked["silent_fallback"]["entries"]] == [
+        ("fallback:sample-0", "fixed"), ("fallback:sample-1", "open"),
+    ]
+    ledger_tools.save_ledger(ctx.ledger_path, marked)
+    refreshed = operations.refresh_auto_fields(ctx.repo_root, ledger_tools.load_ledger_unvalidated(ctx.ledger_path, required=True))
+    assert refreshed["silent_fallback"]["entries"] == []
 
 
 def test_deletion_alignment_rejects_changed_survivor_ambiguous_group_and_accepted_risk(tmp_path):

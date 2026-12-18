@@ -13,7 +13,7 @@ from tools.test_registry_data import (
     RegistryGroup,
 )
 
-# 生产源文件 = 生产角色的 Python 根（取自 tools/path_roles.py）+ 随包交付的前端应用、模板、静态资源与 schema.sql。
+# 生产源文件 = 生产角色的根（取自 tools/path_roles.py，含 solver_go 的 Go 源码）+ 随包交付的前端应用、模板、静态资源与 schema.sql。
 # 各根下所有源码后缀的文件都要被 required 作用域覆盖；随包交付的第三方 vendor 资源同样计入
 # （路径角色为 Python 引用分析跳过 vendor 目录，这里不跳过）。
 PRODUCTION_SOURCE_ROOTS = (
@@ -23,7 +23,7 @@ PRODUCTION_SOURCE_ROOTS = (
     "static",
     "schema.sql",
 )
-PRODUCTION_SOURCE_EXTENSIONS = (".py", ".js", ".jsx", ".cjs", ".css", ".html", ".sql")
+PRODUCTION_SOURCE_EXTENSIONS = (".py", ".js", ".jsx", ".cjs", ".css", ".html", ".sql", ".go")
 _SCOPE_KEYS = ("input_file_scopes", "config_file_scopes", "tool_file_scopes", "dependency_file_scopes")
 _SKIP_DIR_NAMES = frozenset({"__pycache__", "node_modules", ".git"})
 

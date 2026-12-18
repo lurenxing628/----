@@ -34,7 +34,11 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 from tools.boundary_baseline import add_ratchet_arguments, run_ratchet_cli
-from tools.git_hook_blocked_paths import LOCAL_PANORAMA_FILES
+from tools.git_hook_blocked_paths import (
+    LOCAL_PANORAMA_FILES,
+    LOCAL_PRIVATE_DATA_FILES,
+    LOCAL_PRIVATE_DATA_PREFIXES,
+)
 from tools.path_roles import iter_files
 
 RULE = "dead_path_literal"
@@ -47,7 +51,7 @@ BASELINE_NOTE = "失效仓库路径字面量棘轮基线：删文件必须同步
 REPO_TOP_DIRS = frozenset({
     "core", "web", "data", "tools", "scripts", "tests", "static", "templates",
     "frontend", "assets", "docs", "开发文档",
-    "templates_excel", ".github",
+    "templates_excel", ".github", "solver_go",
 })
 
 #: 运行时才生成的目录，源码里写它们的路径是正常的，不算失效。
@@ -59,7 +63,7 @@ RUNTIME_PREFIXES = (
 #: 当成仓库路径的字符串必须带的扩展名。
 PATH_LITERAL_EXTENSIONS = (
     "py", "js", "jsx", "cjs", "json", "html", "css", "md", "xlsx", "txt", "bat", "yaml", "yml", "cfg",
-    "toml", "ini",
+    "toml", "ini", "go", "mod",
 )
 _EXTENSION = re.compile(r"\.(" + "|".join(PATH_LITERAL_EXTENSIONS) + r")$")
 #: 判定结果取决于哪些路径存在：顶层目录 × 扩展名。门禁规格把它登记为只看存在性的输入
@@ -79,7 +83,12 @@ def is_repo_path_literal(value: str) -> bool:
         return False
     if _NOT_A_PLAIN_PATH.search(value):
         return False
-    if value.startswith(RUNTIME_PREFIXES) or value in LOCAL_PANORAMA_FILES:
+    if (
+        value.startswith(RUNTIME_PREFIXES)
+        or value.startswith(LOCAL_PRIVATE_DATA_PREFIXES)
+        or value in LOCAL_PANORAMA_FILES
+        or value in LOCAL_PRIVATE_DATA_FILES
+    ):
         return False
     return value.split("/", 1)[0] in REPO_TOP_DIRS and bool(_EXTENSION.search(value))
 

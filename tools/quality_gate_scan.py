@@ -9,8 +9,8 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .architecture_scan_cache import scan_files_with_cache
 from .long_gate_paths import GateContext, resolve_repo_root
-from .quality_gate_ledger import load_ledger, silent_entry_content_equal, silent_entry_key
-from .quality_gate_operations import architecture_silent_scan_entries
+from .quality_gate_ledger import load_ledger, silent_entry_key
+from .quality_gate_operations import architecture_silent_scan_entries, reconcile_silent_entries
 from .quality_gate_scan_primitives import validate_startup_samples
 from .quality_gate_shared import (
     QualityGateError,
@@ -49,32 +49,17 @@ def run_strict_silent_fallback_gate(ctx: GateContext, *, emit_json: bool) -> int
     ``QualityGateError`` (the CLI maps it to ``2``). Success is silent unless ``emit_json`` asks for the
     reproducible count summary.
 
-    The strict gate covers every quality-rule file through the same scope view that
-    ``sync_debt_ledger.py check`` and ``refresh-auto-fields`` compare against.
+    The strict gate covers every quality-rule file through the same scope view and the same
+    ``reconcile_silent_entries`` drift report as ``sync_debt_ledger.py check``; here every scanned entry
+    must be registered. Startup samples are validated only after the ledger is aligned.
     """
     ledger = load_ledger(ctx.ledger_path)
     scan_entries = architecture_silent_scan_entries(ctx.repo_root, collect_quality_rule_files(ctx.repo_root))
-    # The strict scan already holds every startup-scope entry unchanged; validate samples on them.
-    validate_startup_samples([entry for entry in scan_entries if is_startup_scope_path(entry["path"])])
     ledger_entries = ledger["silent_fallback"]["entries"]
-
-    scan_by_key = {silent_entry_key(entry): entry for entry in scan_entries}
-    active_ledger_entries = [entry for entry in ledger_entries if entry["status"] != "fixed"]
-    ledger_by_key = {silent_entry_key(entry): entry for entry in active_ledger_entries}
-    missing_in_ledger = sorted(set(scan_by_key) - set(ledger_by_key))
-    missing_in_scan = sorted(set(ledger_by_key) - set(scan_by_key))
-    if missing_in_ledger or missing_in_scan:
-        raise QualityGateError(
-            "strict silent-fallback gate drift: "
-            f"missing_in_ledger={missing_in_ledger[:10]} "
-            f"missing_in_scan={missing_in_scan[:10]}"
-        )
-    for key, current in scan_by_key.items():
-        stored = ledger_by_key[key]
-        if not silent_entry_content_equal(current, stored):
-            raise QualityGateError("strict silent-fallback gate handler content drift: {}".format(stored["id"]))
-        if current["fallback_kind"] != stored["fallback_kind"]:
-            raise QualityGateError("strict silent-fallback gate fallback_kind drift: {}".format(stored["id"]))
+    reconcile_silent_entries(
+        scan_entries, ledger_entries, required_scan_keys={silent_entry_key(entry) for entry in scan_entries},
+    )
+    validate_startup_samples([entry for entry in scan_entries if is_startup_scope_path(entry["path"])])
 
     if emit_json:
         print(json.dumps(_strict_silent_fallback_summary(scan_entries, ledger_entries), ensure_ascii=False, indent=2, sort_keys=True))

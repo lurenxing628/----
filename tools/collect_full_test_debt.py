@@ -18,6 +18,7 @@ import pytest
 if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools 包可导入
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from tools.full_test_debt_proof import BASELINE_SCHEMA_VERSION
 from tools.full_test_debt_shards import split_nodeids
 from tools.quality_gate_shared import (
     FORMAL_FULL_TEST_PYTEST_ARGS,
@@ -28,7 +29,6 @@ from tools.quality_gate_shared import (
     powershell_runtime_available,
     quality_gate_required_test_nodeid_matches,
 )
-from tools.test_debt_registry import BASELINE_SCHEMA_VERSION
 
 CURRENT_PAYLOAD_REL = QUALITY_GATE_CURRENT_FULL_TEST_DEBT_REL.replace("\\", "/")
 FORMAL_FULL_TEST_PYTEST_OPTIONS = ["-q", "--tb=short", "-ra", "-p", "no:cacheprovider"]

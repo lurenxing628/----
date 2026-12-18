@@ -34,7 +34,6 @@ exclude = [
     "*.egg-info",
     "backups",
     "evidence",
-    ".codestable/checkup/scripts/v5_audit",
 ]
 
 [tool.ruff.lint]
@@ -59,4 +58,4 @@ ignore = [
 "tests/**/*.py" = ["E", "W", "B", "UP015"]   # 子目录测试文件宽松
 
 [tool.ruff.lint.isort]
-known-first-party = ["core", "data", "web"]
+known-first-party = ["core", "data", "web", "tools"]

@@ -8,11 +8,6 @@ from tools.test_registry import iter_startup_regressions
 
 ShardKind = Literal["serial", "parallel"]
 
-SERIAL_FILE_PATTERNS: Tuple[str, ...] = (
-    "tests/scheduler_graph/test_*.py",
-    "tests/algorithm/test_optimizer_end_to_end*.py",
-)
-
 SERIAL_EXACT_PATHS = frozenset(iter_startup_regressions())
 
 SERIAL_NODEID_PATTERNS: Tuple[str, ...] = (
@@ -35,8 +30,6 @@ def classify_nodeid(nodeid: str) -> ShardKind:
     path = nodeid_file(nodeid)
     name = os.path.basename(path)
     if path in SERIAL_EXACT_PATHS:
-        return "serial"
-    if any(fnmatch.fnmatch(path, pattern) for pattern in SERIAL_FILE_PATTERNS):
         return "serial"
     if name.startswith("smoke_web_phase") or name.startswith("test_startup"):
         return "serial"

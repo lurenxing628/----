@@ -49,6 +49,8 @@ PUBLIC_ENVIRONMENT_KEYS = frozenset(
         "APS_SHARED_DATA_ROOT",
         "APS_STATIC_VERSION",
         "APS_TEST_POWERSHELL",
+        "APS_GO_WIN7_BIN",
+        "APS_SOLVER_BIN",
         "WERKZEUG_RUN_MAIN",
         "WORKBENCH_NODE",
         "NODE_PATH",

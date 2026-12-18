@@ -11,6 +11,17 @@ LOCAL_PANORAMA_FILES: Tuple[str, ...] = (
     "docs/v2/panorama.js",
 )
 
+#: 仅本机保留的私密样板数据与黄金快照：hook 拦截提交它们；失效路径扫描不按存在与否判定，
+#: 保证干净 worktree（pre-push）与主工作区扫描结果一致。
+LOCAL_PRIVATE_DATA_PREFIXES: Tuple[str, ...] = (
+    "tools/wufenchang_demo/",
+    "模板数据/",
+)
+LOCAL_PRIVATE_DATA_FILES: Tuple[str, ...] = (
+    "模板数据.rar",
+    "tests/workbench/fixtures/solve_wire_wufenchang_greedy.json",
+)
+
 BLOCKED_PATH_RULES: Tuple[Tuple[str, str], ...] = (
     (".DS_Store", "macOS 自动生成文件，提交后只会制造无意义 diff"),
     ("*/.DS_Store", "macOS 自动生成文件，提交后只会制造无意义 diff"),
@@ -57,6 +68,8 @@ BLOCKED_PATH_RULES: Tuple[Tuple[str, str], ...] = (
     ("docs/**/*演进时间线.html", "CodeStable 演进时间线页面是本地生成物，不属于项目源码"),
     ("aps_test.db", "本地测试数据库，不属于项目源码"),
     ("aps_test.db-", "本地测试数据库旁路文件，不属于项目源码"),
+    *((path, "本地私密样板数据仅本机保留，不纳入版本控制") for path in LOCAL_PRIVATE_DATA_PREFIXES),
+    *((path, "本地私密样板数据仅本机保留，不纳入版本控制") for path in LOCAL_PRIVATE_DATA_FILES),
 )
 
 GENERIC_COMMIT_SUBJECTS = {

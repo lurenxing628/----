@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+import os
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .architecture_scan_cache import aggregate_architecture_scan, scan_files_with_cache
 from .quality_gate_entries import (
@@ -26,6 +27,7 @@ from .quality_gate_shared import (
     QualityGateError,
     collect_startup_scope_files,
     is_startup_scope_path,
+    repo_abs,
 )
 
 
@@ -46,18 +48,16 @@ def refresh_scan_startup_baseline(repo_root: str, ledger: Dict[str, Any]) -> Dic
         existing = _find_existing_entry(oversize_existing, oversize_entry_key, item["path"], "超长文件")
         if existing is not None:
             _reject_fixed_entry(existing, "超长文件")
-        entry = build_oversize_entry(item["path"], item["current_value"], existing=existing)
-        startup_oversize.append(entry)
+        startup_oversize.append(build_oversize_entry(item["path"], item["current_value"], existing=existing))
 
     startup_complexity = []
     for key, item in startup_scan["complexity_map"].items():
         existing = _find_existing_entry(complexity_existing, complexity_entry_key, key, "复杂度")
         if existing is not None:
             _reject_fixed_entry(existing, "复杂度")
-        entry = build_complexity_entry(item["path"], item["symbol"], item["current_value"], existing=existing)
-        startup_complexity.append(entry)
+        startup_complexity.append(build_complexity_entry(item["path"], item["symbol"], item["current_value"], existing=existing))
 
-    _reject_fixed_silent_entries_still_in_scan(silent_existing, startup_silent_scan_entries)
+    _raise_silent_drifts(_fixed_silent_drifts(silent_existing, startup_silent_scan_entries))
     startup_silent = []
     for item in startup_silent_scan_entries:
         existing = _find_existing_entry(silent_existing, silent_entry_key, silent_entry_key(item), "静默回退")
@@ -65,8 +65,7 @@ def refresh_scan_startup_baseline(repo_root: str, ledger: Dict[str, Any]) -> Dic
             raise QualityGateError(
                 f"新处理器用宽泛 except 包住外部 I/O，不登记台账，请收窄为实际会抛出的异常类型：{item['id']}"
             )
-        entry = build_silent_entry(item, source="baseline_scan", existing=existing)
-        startup_silent.append(entry)
+        startup_silent.append(build_silent_entry(item, source="baseline_scan", existing=existing))
 
     next_ledger = {
         **ledger,
@@ -109,22 +108,15 @@ def _find_existing_entry(
     return matches[0] if matches else None
 
 
-def _silent_scan_index(entries: Sequence[Dict[str, Any]]) -> Dict[Tuple[str, str, int], Dict[str, Any]]:
-    return {silent_entry_key(entry): entry for entry in entries}
-
-
-def _silent_realign_rejection(
-    old_entry: Dict[str, Any], new_entry: Dict[str, Any], *, allow_ordinal_shift: bool = False,
-) -> Optional[str]:
+def _silent_realign_rejection(old_entry: Dict[str, Any], new_entry: Dict[str, Any]) -> Optional[str]:
     """自动对齐的拒绝原因；处理器内容与分类都没变、可以对齐时返回 None。
 
-    调用方只拿同一 path + symbol 组（`_silent_refresh_group_key`）里的新旧条目来比。
-    分类变化（含分类器口径调整）不自动对齐，一律经 `refresh --mode scan-startup-baseline` 显式重建。
+    调用方只拿同一 path + symbol 组（`_silent_refresh_group_key`）里的新旧条目来比：业务键相同的一对，
+    或删除对齐里允许序号前移的幸存者。分类变化（含分类器口径调整）不自动对齐，一律经
+    `refresh --mode scan-startup-baseline` 显式重建。
     """
     if not silent_entry_has_content(old_entry):
         return "old handler_signature / handler_context missing; explicit content baseline review required"
-    if not allow_ordinal_shift and old_entry["except_ordinal"] != new_entry["except_ordinal"]:
-        return "except ordinal changed"
     if not silent_entry_content_equal(old_entry, new_entry):
         return "handler_signature / handler_context changed"
     if old_entry["fallback_kind"] != new_entry["fallback_kind"]:
@@ -133,33 +125,6 @@ def _silent_realign_rejection(
             "rebuild with refresh --mode scan-startup-baseline"
         )
     return None
-
-
-def _resolve_silent_refresh_entry(
-    entry: Dict[str, Any],
-    silent_scan: Dict[Tuple[str, str, int], Dict[str, Any]],
-) -> Dict[str, Any]:
-    key = silent_entry_key(entry)
-    matched = silent_scan.get(key)
-    if matched is not None:
-        rejection = _silent_realign_rejection(entry, matched)
-        if rejection is not None:
-            raise QualityGateError(f"静默回退条目自动对齐被拒绝：{entry['id']} {rejection}")
-        return matched
-
-    same_handler_candidates = [
-        candidate
-        for candidate in silent_scan.values()
-        if _silent_refresh_group_key(candidate) == _silent_refresh_group_key(entry)
-        and candidate["except_ordinal"] == key[2]
-    ]
-    if len(same_handler_candidates) == 1:
-        rejection = _silent_realign_rejection(entry, same_handler_candidates[0])
-        if rejection is not None:
-            raise QualityGateError(f"静默回退条目自动对齐被拒绝：{entry['id']} {rejection}")
-        return same_handler_candidates[0]
-
-    raise QualityGateError(f"静默回退条目已无法通过当前扫描对齐：{entry['id']}")
 
 
 def _silent_deletion_alignment(
@@ -178,14 +143,11 @@ def _silent_deletion_alignment(
     retired: Set[str] = set()
     position = 0
     for old_item in old_ordered:
-        old_id = old_item["id"]
-        if position < len(new_ordered) and _silent_realign_rejection(
-            old_item, new_ordered[position], allow_ordinal_shift=True,
-        ) is None:
-            aligned[old_id] = new_ordered[position]
+        if position < len(new_ordered) and _silent_realign_rejection(old_item, new_ordered[position]) is None:
+            aligned[old_item["id"]] = new_ordered[position]
             position += 1
         else:
-            retired.add(old_id)
+            retired.add(old_item["id"])
     if position != len(new_ordered):
         return None
     return aligned, retired
@@ -195,55 +157,30 @@ def _silent_group_alignment(
     silent_entries: Sequence[Dict[str, Any]],
     scan_entries: Sequence[Dict[str, Any]],
 ) -> Tuple[Dict[str, Dict[str, Any]], Set[str]]:
+    """只对齐删掉过处理器的组（扫描条数少于登记条数）；其余条目由调用方按业务键对齐。"""
     old_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     new_groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
     for entry in silent_entries:
-        key = _silent_refresh_group_key(entry)
-        old_groups.setdefault(key, []).append(entry)
+        old_groups.setdefault(_silent_refresh_group_key(entry), []).append(entry)
     for entry in scan_entries:
-        key = _silent_refresh_group_key(entry)
-        new_groups.setdefault(key, []).append(entry)
+        new_groups.setdefault(_silent_refresh_group_key(entry), []).append(entry)
 
     aligned: Dict[str, Dict[str, Any]] = {}
     retired: Set[str] = set()
     for key, old_items in old_groups.items():
         new_items = new_groups.get(key) or []
-        old_ordered = sorted(old_items, key=lambda item: (item["except_ordinal"], item.get("line_start", 0)))
-        new_ordered = sorted(new_items, key=lambda item: (item["except_ordinal"], item["line_start"]))
         if 0 < len(new_items) < len(old_items):
+            old_ordered = sorted(old_items, key=lambda item: (item["except_ordinal"], item.get("line_start", 0)))
+            new_ordered = sorted(new_items, key=lambda item: (item["except_ordinal"], item["line_start"]))
             deletion = _silent_deletion_alignment(old_ordered, new_ordered)
             if deletion is not None:
                 aligned.update(deletion[0])
                 retired.update(deletion[1])
-            continue
-        if len(old_items) != len(new_items):
-            continue
-        for old_item, new_item in zip(old_ordered, new_ordered):
-            if _silent_realign_rejection(old_item, new_item) is None:
-                aligned[old_item["id"]] = new_item
     return aligned, retired
 
 
 def _silent_refresh_group_key(entry: Dict[str, Any]) -> Tuple[str, str]:
     return entry["path"], entry["symbol"]
-
-
-def _silent_scan_has_group(entry: Dict[str, Any], scan_entries: Sequence[Dict[str, Any]]) -> bool:
-    key = _silent_refresh_group_key(entry)
-    return any(_silent_refresh_group_key(scan_entry) == key for scan_entry in scan_entries)
-
-
-def _reject_fixed_silent_entries_still_in_scan(
-    silent_entries: Sequence[Dict[str, Any]],
-    scan_entries: Sequence[Dict[str, Any]],
-) -> None:
-    for entry in silent_entries:
-        if entry["status"] != "fixed":
-            continue
-        if _silent_scan_has_group(entry, scan_entries):
-            raise QualityGateError(
-                f"silent_fallback 条目仍被当前扫描命中，不能标记为 fixed：{entry['id']}"
-            )
 
 
 def _reject_fixed_entry(entry: Dict[str, Any], label: str) -> None:
@@ -261,20 +198,13 @@ def _reject_fixed_tracked_entries_still_current(repo_root: str, ledger: Dict[str
         if line_counts[entry["path"]] > FILE_SIZE_LIMIT:
             _reject_fixed_entry(entry, "超长文件")
     complexity_entries = ledger["complexity_allowlist"]
-    if complexity_entries:
-        complexity_scan = _cached_complexity_scan_map(repo_root, sorted({entry["path"] for entry in complexity_entries}))
-        for entry in complexity_entries:
-            if complexity_entry_key(entry) in complexity_scan:
-                _reject_fixed_entry(entry, "复杂度")
+    complexity_scan = _cached_complexity_scan_map(repo_root, sorted({entry["path"] for entry in complexity_entries}))
+    for entry in complexity_entries:
+        if complexity_entry_key(entry) in complexity_scan:
+            _reject_fixed_entry(entry, "复杂度")
     silent_entries = ledger["silent_fallback"]["entries"]
-    fixed_silent_paths = sorted(
-        {entry["path"] for entry in silent_entries if entry["status"] == "fixed"}
-    )
-    if fixed_silent_paths:
-        _reject_fixed_silent_entries_still_in_scan(
-            silent_entries,
-            architecture_silent_scan_entries(repo_root, fixed_silent_paths),
-        )
+    fixed_silent_paths = _existing_ledger_paths(repo_root, [entry for entry in silent_entries if entry["status"] == "fixed"])
+    _raise_silent_drifts(_fixed_silent_drifts(silent_entries, architecture_silent_scan_entries(repo_root, fixed_silent_paths)))
 
 
 def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
@@ -290,17 +220,15 @@ def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any
     line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])
     refreshed_oversize = []
     for entry in oversize_entries:
-        path = entry["path"]
-        current_value = line_counts[path]
+        current_value = line_counts[entry["path"]]
         if current_value <= FILE_SIZE_LIMIT:
             if entry["id"] in accepted_entry_ids:
                 raise QualityGateError(f"超长文件条目已达成退出条件但仍被 accepted_risks 引用：{entry['id']}")
             continue
         _reject_fixed_entry(entry, "超长文件")
-        refreshed_oversize.append(build_oversize_entry(path, current_value, existing=entry))
+        refreshed_oversize.append(build_oversize_entry(entry["path"], current_value, existing=entry))
 
-    complexity_paths = sorted({entry["path"] for entry in complexity_entries})
-    complexity_scan = _cached_complexity_scan_map(repo_root, complexity_paths, include_all=True)
+    complexity_scan = _cached_complexity_scan_map(repo_root, sorted({entry["path"] for entry in complexity_entries}), include_all=True)
     refreshed_complexity = []
     for entry in complexity_entries:
         key = complexity_entry_key(entry)
@@ -316,11 +244,11 @@ def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any
             build_complexity_entry(item["path"], item["symbol"], item["current_value"], existing=entry)
         )
 
-    silent_paths = sorted({entry["path"] for entry in silent_entries})
-    silent_scan_entries = architecture_silent_scan_entries(repo_root, silent_paths)
-    silent_scan = _silent_scan_index(silent_scan_entries)
+    silent_scan_entries = architecture_silent_scan_entries(repo_root, _existing_ledger_paths(repo_root, silent_entries))
+    silent_scan = {silent_entry_key(entry): entry for entry in silent_scan_entries}
+    silent_scan_groups = {_silent_refresh_group_key(entry) for entry in silent_scan_entries}
     silent_group_alignment, retired_silent_ids = _silent_group_alignment(silent_entries, silent_scan_entries)
-    _reject_fixed_silent_entries_still_in_scan(silent_entries, silent_scan_entries)
+    _raise_silent_drifts(_fixed_silent_drifts(silent_entries, silent_scan_entries))
     refreshed_silent = []
     removed_silent_ids: Set[str] = set()
     for entry in silent_entries:
@@ -333,15 +261,16 @@ def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any
             continue
         matched_entry = silent_group_alignment.get(entry_id)
         if matched_entry is None:
-            try:
-                matched_entry = _resolve_silent_refresh_entry(entry, silent_scan)
-            except QualityGateError:
-                if _silent_scan_has_group(entry, silent_scan_entries):
-                    raise
+            matched_entry = silent_scan.get(silent_entry_key(entry))
+            if matched_entry is None:
+                if _silent_refresh_group_key(entry) in silent_scan_groups:
+                    raise QualityGateError(f"静默回退条目已无法通过当前扫描对齐：{entry_id}")
                 removed_silent_ids.add(entry_id)
                 continue
-        refreshed_entry = build_silent_entry(matched_entry, source=entry["source"], existing=entry)
-        refreshed_silent.append(refreshed_entry)
+            rejection = _silent_realign_rejection(entry, matched_entry)
+            if rejection is not None:
+                raise QualityGateError(f"静默回退条目自动对齐被拒绝：{entry_id} {rejection}")
+        refreshed_silent.append(build_silent_entry(matched_entry, source=entry["source"], existing=entry))
 
     removed_accepted_ids = removed_silent_ids & accepted_entry_ids
     if removed_accepted_ids:
@@ -361,31 +290,18 @@ def refresh_auto_fields(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any
 def set_entry_fields(
     repo_root: str, ledger: Dict[str, Any], entry_id: str, updates: Dict[str, Optional[str]]
 ) -> Dict[str, Any]:
-    non_null_updates = {key: value for key, value in updates.items() if value is not None}
-    applied = False
-    next_sections: Dict[str, List[Dict[str, Any]]] = {}
-    for section_name in ("oversize_allowlist", "complexity_allowlist"):
-        updated_section = []
-        for entry in ledger[section_name]:
-            if entry["id"] == entry_id:
-                updated_section.append({**entry, **non_null_updates})
-                applied = True
-            else:
-                updated_section.append(entry)
-        next_sections[section_name] = updated_section
-    updated_silent = []
-    for entry in ledger["silent_fallback"]["entries"]:
-        if entry["id"] == entry_id:
-            updated_silent.append({**entry, **non_null_updates})
-            applied = True
-        else:
-            updated_silent.append(entry)
-    if not applied:
+    if entry_id not in collect_main_entry_ids(ledger):
         raise QualityGateError(f"未找到主条目：{entry_id}")
+    non_null_updates = {key: value for key, value in updates.items() if value is not None}
+
+    def updated(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [{**entry, **non_null_updates} if entry["id"] == entry_id else entry for entry in entries]
+
     next_ledger = {
         **ledger,
-        **next_sections,
-        "silent_fallback": {**ledger["silent_fallback"], "entries": updated_silent},
+        "oversize_allowlist": updated(ledger["oversize_allowlist"]),
+        "complexity_allowlist": updated(ledger["complexity_allowlist"]),
+        "silent_fallback": {**ledger["silent_fallback"], "entries": updated(ledger["silent_fallback"]["entries"])},
     }
     if updates.get("status") == "fixed":
         _reject_fixed_tracked_entries_still_current(repo_root, next_ledger)
@@ -402,10 +318,7 @@ def upsert_risk(
     exit_condition: str,
     notes: Optional[str] = None,
 ) -> Dict[str, Any]:
-    main_ids = collect_main_entry_ids(ledger)
-    for entry_id in entry_ids:
-        if entry_id not in main_ids:
-            raise QualityGateError(f"accepted_risks 引用了不存在的主条目：{entry_id}")
+    """新增或整条覆盖同 id 风险（sort_ledger 按 id 排序）；悬空的 entry_ids 由 finalize_ledger_update 的准入拒绝。"""
     risk: Dict[str, Any] = {
         "id": risk_id,
         "entry_ids": entry_ids,
@@ -416,16 +329,7 @@ def upsert_risk(
     }
     if notes is not None:
         risk["notes"] = notes
-    accepted_risks = []
-    replaced = False
-    for current in ledger["accepted_risks"]:
-        if current["id"] == risk_id:
-            accepted_risks.append(risk)
-            replaced = True
-        else:
-            accepted_risks.append(current)
-    if not replaced:
-        accepted_risks.append(risk)
+    accepted_risks = [current for current in ledger["accepted_risks"] if current["id"] != risk_id] + [risk]
     next_ledger = {**ledger, "accepted_risks": accepted_risks}
     return finalize_ledger_update(next_ledger, current=ledger)
 
@@ -439,61 +343,114 @@ def delete_risk(ledger: Dict[str, Any], risk_id: str) -> Dict[str, Any]:
     return finalize_ledger_update(next_ledger, current=ledger)
 
 
+DRIFT_REPORT_LIMIT = 10
+_UNREVIEWED_HANDLER_PRESCRIPTION = (
+    "删掉宽泛吞错、改捕实际会抛出的精确异常；只有启动链里复核确属受控边界的处理器，"
+    "才用 scripts/sync_debt_ledger.py refresh --mode scan-startup-baseline 登记或重建登记",
+    "禁止把 try/except 拆迁到下层 helper、改成 .get()/or 默认值，或不复核就刷台账、手改台账 JSON 迎合扫描",
+)
+# 静默回退漂移类别 -> (源头修法, 禁止修法)。
+_SILENT_DRIFT_PRESCRIPTIONS: Dict[str, Tuple[str, str]] = {
+    "fixed still in scan": (
+        "删掉该函数里仍被命中的宽泛吞错后再标 fixed；还没修完的用 scripts/sync_debt_ledger.py set-entry-fields 把 status 改回 open",
+        "禁止删台账条目、改 symbol，或把吞错挪进别的函数来保住 fixed",
+    ),
+    "missing_in_ledger": _UNREVIEWED_HANDLER_PRESCRIPTION,
+    "missing_in_scan": (
+        "处理器已删除或已收窄：用 scripts/sync_debt_ledger.py refresh --mode refresh-auto-fields 让条目退出台账，被 accepted_risks 引用的先显式复核风险",
+        "禁止为保住台账条目把吞错写回，或手改条目的 path / symbol / except_ordinal 去对齐别的处理器",
+    ),
+    "handler content drift": _UNREVIEWED_HANDLER_PRESCRIPTION,
+    "fallback_kind drift": _UNREVIEWED_HANDLER_PRESCRIPTION,
+}
+# 一条漂移：(扫描条目或台账条目, 漂移类别, 事实细节)；两种条目都带 path / line_start。
+_SilentDrift = Tuple[Dict[str, Any], str, str]
+
+
+def _raise_silent_drifts(drifts: Sequence[_SilentDrift]) -> None:
+    """按业务键稳定排序（同键保持检查顺序），截前 DRIFT_REPORT_LIMIT 条四段处方行一次报出。"""
+    ordered = sorted(drifts, key=lambda drift: silent_entry_key(drift[0]))[:DRIFT_REPORT_LIMIT]
+    if ordered:
+        raise QualityGateError("\n".join(
+            f"[SF-DRIFT] {entry['path']}:{entry['line_start']}｜事实：{kind}：{detail}"
+            f"｜源头修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][0]}｜禁止修法：{_SILENT_DRIFT_PRESCRIPTIONS[kind][1]}"
+            for entry, kind, detail in ordered
+        ))
+
+
+def _fixed_silent_drifts(ledger_entries: Sequence[Dict[str, Any]], scan_entries: Sequence[Dict[str, Any]]) -> List[_SilentDrift]:
+    """台账标为 fixed 的条目所在函数（path + symbol）仍被当前扫描命中。"""
+    scan_groups = {_silent_refresh_group_key(entry) for entry in scan_entries}
+    return [
+        (entry, "fixed still in scan", f"治理台账把 {entry['id']} 标为 fixed，但函数 {entry['symbol']} 里仍有静默回退被当前扫描命中")
+        for entry in ledger_entries
+        if entry["status"] == "fixed" and _silent_refresh_group_key(entry) in scan_groups
+    ]
+
+
+def reconcile_silent_entries(
+    scan_entries: Sequence[Dict[str, Any]],
+    ledger_entries: Sequence[Dict[str, Any]],
+    *,
+    required_scan_keys: AbstractSet[Tuple[str, str, int]],
+) -> None:
+    """静默回退扫描与治理台账的唯一对账，依次查 fixed 复活、未登记、已消失、处理器内容与分类。
+
+    scan_entries 必须覆盖台账条目所在的全部现存文件；required_scan_keys 是本入口要求必须登记的扫描条目
+    （`quality_gate_scan --strict` 要全部扫描条目，台账 check 只要启动链条目）。
+    """
+    scan_by_key = {silent_entry_key(entry): entry for entry in scan_entries}
+    active_by_key = {silent_entry_key(entry): entry for entry in ledger_entries if entry["status"] != "fixed"}
+    drifts = _fixed_silent_drifts(ledger_entries, scan_entries)
+    for key in required_scan_keys - active_by_key.keys():
+        drifts.append((scan_by_key[key], "missing_in_ledger", f"当前扫描出的静默回退 {scan_by_key[key]['id']} 没有登记在治理台账"))
+    for key, stored in active_by_key.items():
+        current = scan_by_key.get(key)
+        if current is None:
+            drifts.append((stored, "missing_in_scan", f"治理台账登记的静默回退 {stored['id']} 在当前扫描里已不存在"))
+        elif not silent_entry_content_equal(current, stored):
+            drifts.append((current, "handler content drift", f"{stored['id']} 的处理器内容与台账登记不一致"))
+        elif current["fallback_kind"] != stored["fallback_kind"]:
+            drifts.append((
+                current, "fallback_kind drift",
+                f"{stored['id']} 当前分类为 {current['fallback_kind']}，台账登记为 {stored['fallback_kind']}",
+            ))
+    _raise_silent_drifts(drifts)
+
+
 def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
-    """把已准入台账与当前扫描逐条对账。
+    """把已准入台账与当前扫描逐条对账；静默回退与超长/复杂度都对齐后才校验启动链样本。
 
     ledger 必须来自 load_ledger（已经过 validate_ledger 准入）；唯一生产调用者是
     scripts/sync_debt_ledger.py 的 check 子命令。
     """
     silent_entries = ledger["silent_fallback"]["entries"]
-    silent_paths = {entry["path"] for entry in silent_entries}
-    # 启动样本校验与台账静默回退核对共用这一次扫描，各自只取自己负责的文件。
-    shared_silent_scan = architecture_silent_scan_entries(
-        repo_root, collect_startup_scope_files(repo_root) + sorted(silent_paths)
+    scan_paths = collect_startup_scope_files(repo_root) + _existing_ledger_paths(repo_root, silent_entries)
+    silent_scan = architecture_silent_scan_entries(repo_root, scan_paths)
+    startup_scan_entries = [entry for entry in silent_scan if is_startup_scope_path(entry["path"])]
+    reconcile_silent_entries(
+        silent_scan, silent_entries, required_scan_keys={silent_entry_key(entry) for entry in startup_scan_entries},
     )
-    startup_scan_entries = [entry for entry in shared_silent_scan if is_startup_scope_path(entry["path"])]
-    sample_summary = validate_startup_samples(startup_scan_entries)
 
     oversize_entries = ledger["oversize_allowlist"]
-    if oversize_entries:
-        line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])
-        for entry in oversize_entries:
-            current_value = line_counts[entry["path"]]
-            if current_value > FILE_SIZE_LIMIT:
-                _reject_fixed_entry(entry, "超长文件")
-            if current_value != entry["current_value"]:
-                raise QualityGateError(f"oversize 条目 current_value 与当前扫描不一致：{entry['id']}")
+    line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])
+    for entry in oversize_entries:
+        current_value = line_counts[entry["path"]]
+        if current_value > FILE_SIZE_LIMIT:
+            _reject_fixed_entry(entry, "超长文件")
+        if current_value != entry["current_value"]:
+            raise QualityGateError(f"oversize 条目 current_value 与当前扫描不一致：{entry['id']}")
     complexity_entries = ledger["complexity_allowlist"]
-    if complexity_entries:
-        complexity_scan = _cached_complexity_scan_map(repo_root, [entry["path"] for entry in complexity_entries])
-        for entry in complexity_entries:
-            key = complexity_entry_key(entry)
-            if key not in complexity_scan:
-                raise QualityGateError(f"复杂度条目无法通过当前扫描定位：{entry['id']}")
-            current_value = complexity_scan[key]["current_value"]
-            _reject_fixed_entry(entry, "复杂度")
-            if current_value != entry["current_value"]:
-                raise QualityGateError(f"复杂度条目 current_value 与当前扫描不一致：{entry['id']}")
-    _reject_fixed_silent_entries_still_in_scan(silent_entries, shared_silent_scan)
-    active_silent_entries = [entry for entry in silent_entries if entry["status"] != "fixed"]
-    active_by_key = {silent_entry_key(entry): entry for entry in active_silent_entries}
-    for scan_entry in startup_scan_entries:
-        if silent_entry_key(scan_entry) not in active_by_key:
-            raise QualityGateError(f"启动链静默回退未在治理台账登记：{scan_entry['id']}")
-    silent_scan_entries = [entry for entry in shared_silent_scan if entry["path"] in silent_paths]
-    silent_scan = _silent_scan_index(silent_scan_entries)
-    for entry in active_silent_entries:
-        key = silent_entry_key(entry)
-        if key not in silent_scan:
-            raise QualityGateError(f"静默回退条目无法通过当前扫描定位：{entry['id']}")
-        current_entry = silent_scan[key]
-        if not silent_entry_content_equal(entry, current_entry):
-            raise QualityGateError(f"静默回退条目 handler_signature / handler_context 与当前扫描不一致：{entry['id']}")
-        if current_entry["fallback_kind"] != entry["fallback_kind"]:
-            raise QualityGateError(
-                f"静默回退条目 fallback_kind 与当前扫描不一致：{entry['id']}"
-            )
-    return {"samples": sample_summary}
+    complexity_scan = _cached_complexity_scan_map(repo_root, [entry["path"] for entry in complexity_entries])
+    for entry in complexity_entries:
+        key = complexity_entry_key(entry)
+        if key not in complexity_scan:
+            raise QualityGateError(f"复杂度条目无法通过当前扫描定位：{entry['id']}")
+        current_value = complexity_scan[key]["current_value"]
+        _reject_fixed_entry(entry, "复杂度")
+        if current_value != entry["current_value"]:
+            raise QualityGateError(f"复杂度条目 current_value 与当前扫描不一致：{entry['id']}")
+    return {"samples": validate_startup_samples(startup_scan_entries)}
 
 
 def _cached_architecture_aggregate(
@@ -518,6 +475,11 @@ def _cached_complexity_scan_map(
     return _cached_architecture_aggregate(repo_root, paths, ("complexity",), include_all_complexity=include_all)[
         "complexity_map"
     ]
+
+
+def _existing_ledger_paths(repo_root: str, entries: Sequence[Dict[str, Any]]) -> List[str]:
+    """台账条目登记的、仍在磁盘上的文件；整文件删除的条目不送扫描，按“处理器已不在扫描里”对账或退出。"""
+    return sorted(path for path in {entry["path"] for entry in entries} if os.path.isfile(repo_abs(repo_root, path)))
 
 
 def architecture_silent_scan_entries(repo_root: str, paths: Sequence[str]) -> List[Dict[str, Any]]:

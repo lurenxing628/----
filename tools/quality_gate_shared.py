@@ -109,6 +109,7 @@ ENTRY_PRIVATE_IMPORTS = "private_imports"
 ENTRY_DEAD_PATH_LITERALS = "dead_path_literals"
 ENTRY_OVER_DEFENSE = "over_defense"
 ENTRY_DEAD_CODE_ISLANDS = "dead_code_islands"
+ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 # 全仓棘轮扫描器：只要判了 Python 源码就一起跑；它们与循环依赖扫描器的 config_file_scopes 恰好是各自的基线文件。
 BOUNDARY_RATCHET_CHECK_IDS = (
     ENTRY_SQL_BOUNDARY,
@@ -194,7 +195,26 @@ QUALITY_GATE_TOOL_PATHS = [
     "tools/scan_private_imports.py",
     "tools/scan_dead_path_literals.py",
     "tools/scan_over_defense.py",
+    "tools/over_defense_comments.py",
+    "tools/over_defense_findings.py",
+    "tools/over_defense_tests.py",
     "tools/path_roles.py",
+    "tools/run_solver_go_gate.py",
+    "tools/run_solver_go_fuzz.py",
+    "tools/verify_dynamic_site_e2e.py",
+    "tools/dynamic_site_e2e/__init__.py",
+    "tools/dynamic_site_e2e/facts.py",
+    "tools/dynamic_site_e2e/field_changes.py",
+    "tools/dynamic_site_e2e/flow.py",
+    "tools/dynamic_site_e2e/invariants.py",
+    "tools/dynamic_site_e2e/ledger.py",
+    "tools/dynamic_site_e2e/readouts.py",
+    "tools/dynamic_site_e2e/replan.py",
+    "tools/dynamic_site_e2e/report.py",
+    "tools/dynamic_site_e2e/scheduling.py",
+    "tools/dynamic_site_e2e/site.py",
+    "tools/dynamic_site_e2e/site_targets.py",
+    "tools/dynamic_site_e2e/trial_flow.py",
     ".codestable/checkup/scripts/callgraph_call_sites.py",
     ".codestable/checkup/scripts/callgraph_dataflow.py",
     ".codestable/checkup/scripts/callgraph_extract.py",
@@ -220,7 +240,7 @@ QUALITY_GATE_TOOL_PATHS = [
     "tools/dead_code_usage/values.py",
     "tools/dead_code_usage/walker.py",
     "tools/scan_py38plus_syntax.py",
-    "tools/test_debt_registry.py",
+    "tools/full_test_debt_proof.py",
     "tools/test_registry.py",
     "tools/test_registry_data.py",
     "tests/conftest.py",
@@ -262,7 +282,7 @@ QUALITY_GATE_SOURCE_FILES = tuple(
 LEDGER_BEGIN = "<!-- APS-DEBT-LEDGER:BEGIN -->"
 LEDGER_END = "<!-- APS-DEBT-LEDGER:END -->"
 
-LEDGER_SCHEMA_VERSION = 2
+LEDGER_SCHEMA_VERSION = 3
 FILE_SIZE_LIMIT = 500
 COMPLEXITY_THRESHOLD = 15
 
@@ -284,13 +304,6 @@ FALLBACK_KIND_VALUES = {
     "broad_io_boundary",
 }
 ENTRY_STATUS_VALUES = {"open", "in_progress", "blocked", "fixed"}
-TEST_DEBT_MODE_VALUES = {"xfail", "fixed", "retired"}
-FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS = (
-    "tests/excel_data_io/test_operator_machine_exception_paths.py::test_list_by_operator_propagates_unexpected_readside_normalization_errors",
-    "tests/excel_data_io/test_operator_machine_exception_paths.py::test_normalize_skill_level_optional_only_converts_value_error",
-    "tests/excel_data_io/test_operator_machine_exception_paths.py::test_resolve_write_values_only_converts_validation_error",
-    "tests/models_domain/test_query_services.py::test_operator_machine_query_service_lists_with_names_and_linkage_rows",
-)
 # These real Windows socket / process / batch delegation tests require Windows. Their existing
 # skipif permits POSIX collection; the Windows gate must execute them and obtain passed reports.
 REQUIRED_REGRESSION_ALLOWED_SKIPPED_PLATFORMS: Dict[str, Tuple[str, ...]] = {
@@ -662,7 +675,7 @@ def is_teardown_failure_report(when: str, outcome: str) -> bool:
     return when == "teardown" and outcome == "failed"
 
 
-_XFAIL_SIGNAL_REPORT_KEYS = ("strict_xpass", "xfail_marker_present", "xfail_marker_reason", "wasxfail_reason")
+_XFAIL_SIGNAL_REPORT_KEYS = ("xfail_marker_present", "wasxfail_reason")
 
 
 def is_xfail_signal_report(report: Mapping[str, Any]) -> bool:
@@ -719,7 +732,6 @@ _COMMON_DEPENDENCY_SCOPES = (
     "poetry.lock",
     "uv.lock",
     "Pipfile.lock",
-    "vendor/wheels/*.whl",
 )
 #: 产品测试（tests/）导入的宿主工具源码：tools/ 根下模块与 tools/wufenchang_demo/ 子包，测试收集与全量 pytest
 #: 的结果都随它变化；tools/host_tests/ 等其余子目录不被产品测试导入，不在其列。
@@ -870,6 +882,115 @@ def _ratchet_spec(
     )
 
 
+def solver_go_gate_spec() -> GateCheckSpec:
+    """solver_go 门禁：协议生成物核对、gatecheck（静态/链接/PE ABI/金丝雀/单点变异）与全部 Go 测试。
+
+    完整门禁按它执行与复用；日常门禁按它声明的范围判断要不要跑。范围是决定结果的源码输入：Go 源码（含汇编与
+    .syso 目标文件）与 go.mod/go.sum、Go 测试的 testdata（模糊测试语料）、与 Go 同出一张协议表的 Python 编解码器
+    `core/infrastructure/wire_codec.py`，以及解析 Go 工具链的唯一入口 `core/infrastructure/kernel_session.py`；环境指纹
+    带上选定工具链的 `APS_GO_WIN7_BIN`，换工具链即重跑。
+    """
+    return GateCheckSpec(
+        check_id=ENTRY_SOLVER_GO_GATE,
+        entry_type=ENTRY_SOLVER_GO_GATE,
+        display="python tools/run_solver_go_gate.py",
+        args=("python", "tools/run_solver_go_gate.py"),
+        capture_output=True,
+        output_policy="normalized",
+        input_file_scopes=(
+            "solver_go/**/*.go",
+            "solver_go/**/*.s",
+            "solver_go/**/*.syso",
+            "solver_go/go.mod",
+            "solver_go/go.sum",
+            "solver_go/**/testdata/**",
+            "core/infrastructure/wire_codec.py",
+        ),
+        tool_file_scopes=("tools/run_solver_go_gate.py", "core/infrastructure/kernel_session.py"),
+        env_keys=(*_SCANNER_ENV_KEYS, "APS_GO_WIN7_BIN"),
+        reuse_policy="success",
+    )
+
+
+def debt_ledger_sync_spec() -> GateCheckSpec:
+    """治理台账同步检查：台账结构、引用完整性，以及与当前扫描逐条对账。
+
+    完整门禁按它执行与复用；日常门禁按它声明的范围判断要不要跑。
+    """
+    return GateCheckSpec(
+        check_id=ENTRY_DEBT_LEDGER_SYNC,
+        entry_type=ENTRY_DEBT_LEDGER_SYNC,
+        display="python scripts/sync_debt_ledger.py check",
+        args=("python", "scripts/sync_debt_ledger.py", "check"),
+        capture_output=False,
+        output_policy="normalized",
+        # check 只读台账与台账条目、启动链指向的 Python 源码（tools/quality_gate_operations.py
+        # 的 validate_ledger_against_current_scan）。
+        input_file_scopes=(
+            LEDGER_REL,
+            "app.py",
+            "core/**/*.py",
+            "data/**/*.py",
+            "web/**/*.py",
+            "desktop/**/*.py",
+            "scripts/**/*.py",
+            "tools/**/*.py",
+            "tests/**/*.py",
+        ),
+        config_file_scopes=(
+            "pyproject.toml",
+            "setup.cfg",
+            "pytest.ini",
+            "tox.ini",
+            ".pre-commit-config.yaml",
+            ".gitignore",
+            ".github/workflows/quality.yml",
+            QUALITY_GATE_PYRIGHT_GATE_CONFIG,
+            QUALITY_GATE_PYRIGHT_TOOLS_CONFIG,
+            "pyrightconfig.json",
+        ),
+        tool_file_scopes=(
+            "scripts/sync_debt_ledger.py",
+            "tools/quality_gate_ledger.py",
+            "tools/quality_gate_operations.py",
+            "tools/quality_gate_scan.py",
+            "tools/quality_gate_scan_primitives.py",
+            "tools/quality_gate_entries.py",
+            "tools/quality_gate_shared.py",
+            "tools/architecture_scan_cache.py",
+            "tools/test_registry.py",
+            "tools/long_gate_manifest.py",
+            "tools/long_gate_fingerprint.py",
+            "tools/long_gate_cache.py",
+            "tools/long_gate_schema.py",
+            "tools/long_gate_paths.py",
+            "tools/long_gate_records.py",
+            "tools/long_gate_summary.py",
+            "scripts/run_quality_gate.py",
+        ),
+        dependency_file_scopes=_COMMON_DEPENDENCY_SCOPES,
+        env_keys=(
+            "python_executable_realpath",
+            "python_version",
+            "platform",
+            "architecture_scan_cache_metadata",
+            "git_executable_realpath",
+            "git_version",
+            "VIRTUAL_ENV",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "PYTHONDONTWRITEBYTECODE",
+            "PYTHONUTF8",
+            "PYTHONIOENCODING",
+            "LANG",
+            "CI",
+        ),
+        output_result_files=(QUALITY_GATE_DEBT_LEDGER_SYNC_REL.replace("\\", "/"),),
+        proof_kind="debt_ledger_sync",
+        reuse_policy="success",
+    )
+
+
 def _boundary_ratchet_specs() -> List[GateCheckSpec]:
     over_defense_text_scopes = (
         *(
@@ -915,7 +1036,12 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
             ("tools.scan_over_defense",),
             inputs=(*role_python_scopes, *over_defense_text_scopes),
             baselines=(".codestable/checkup/over_defense_baseline.json",),
-            tool_files=("tools/scan_over_defense.py",),
+            tool_files=(
+                "tools/scan_over_defense.py",
+                "tools/over_defense_comments.py",
+                "tools/over_defense_findings.py",
+                "tools/over_defense_tests.py",
+            ),
         ),
         _ratchet_spec(
             ENTRY_DEAD_CODE_ISLANDS,
@@ -1082,6 +1208,7 @@ def build_quality_gate_check_specs(
             runner_handler="import_cycle_with_tests",
         ),
         *_boundary_ratchet_specs(),
+        solver_go_gate_spec(),
         GateCheckSpec(
             check_id=ENTRY_PYTEST_COLLECT_ALL,
             entry_type=ENTRY_PYTEST_COLLECT_ALL,
@@ -1108,10 +1235,8 @@ def build_quality_gate_check_specs(
                 "setup.cfg",
                 "tox.ini",
                 "tools/quality_gate_shared.py",
-                "tools/test_debt_registry.py",
                 "tools/test_registry.py",
                 "scripts/run_quality_gate.py",
-                LEDGER_REL,
             ),
             dependency_file_scopes=_COMMON_DEPENDENCY_SCOPES,
             env_keys=_dedupe_tuple(
@@ -1275,79 +1400,7 @@ def build_quality_gate_check_specs(
             reuse_policy="success",
             runner_handler="pyright_tools",
         ),
-        GateCheckSpec(
-            check_id=ENTRY_DEBT_LEDGER_SYNC,
-            entry_type=ENTRY_DEBT_LEDGER_SYNC,
-            display="python scripts/sync_debt_ledger.py check",
-            args=("python", "scripts/sync_debt_ledger.py", "check"),
-            capture_output=False,
-            output_policy="normalized",
-            # check 只读台账与台账条目、启动链指向的 Python 源码（tools/quality_gate_operations.py
-            # 的 validate_ledger_against_current_scan）。
-            input_file_scopes=(
-                LEDGER_REL,
-                "app.py",
-                "core/**/*.py",
-                "data/**/*.py",
-                "web/**/*.py",
-                "desktop/**/*.py",
-                "scripts/**/*.py",
-                "tools/**/*.py",
-                "tests/**/*.py",
-            ),
-            config_file_scopes=(
-                "pyproject.toml",
-                "setup.cfg",
-                "pytest.ini",
-                "tox.ini",
-                ".pre-commit-config.yaml",
-                ".gitignore",
-                ".github/workflows/quality.yml",
-                QUALITY_GATE_PYRIGHT_GATE_CONFIG,
-                QUALITY_GATE_PYRIGHT_TOOLS_CONFIG,
-                "pyrightconfig.json",
-            ),
-            tool_file_scopes=(
-                "scripts/sync_debt_ledger.py",
-                "tools/quality_gate_ledger.py",
-                "tools/quality_gate_operations.py",
-                "tools/quality_gate_scan.py",
-                "tools/quality_gate_scan_primitives.py",
-                "tools/quality_gate_entries.py",
-                "tools/quality_gate_shared.py",
-                "tools/architecture_scan_cache.py",
-                "tools/test_debt_registry.py",
-                "tools/test_registry.py",
-                "tools/long_gate_manifest.py",
-                "tools/long_gate_fingerprint.py",
-                "tools/long_gate_cache.py",
-                "tools/long_gate_schema.py",
-                "tools/long_gate_paths.py",
-                "tools/long_gate_records.py",
-                "tools/long_gate_summary.py",
-                "scripts/run_quality_gate.py",
-            ),
-            dependency_file_scopes=_COMMON_DEPENDENCY_SCOPES,
-            env_keys=(
-                "python_executable_realpath",
-                "python_version",
-                "platform",
-                "architecture_scan_cache_metadata",
-                "git_executable_realpath",
-                "git_version",
-                "VIRTUAL_ENV",
-                "PYTHONHOME",
-                "PYTHONPATH",
-                "PYTHONDONTWRITEBYTECODE",
-                "PYTHONUTF8",
-                "PYTHONIOENCODING",
-                "LANG",
-                "CI",
-            ),
-            output_result_files=(QUALITY_GATE_DEBT_LEDGER_SYNC_REL.replace("\\", "/"),),
-            proof_kind="debt_ledger_sync",
-            reuse_policy="success",
-        ),
+        debt_ledger_sync_spec(),
         GateCheckSpec(
             check_id=ENTRY_FULL_TEST_DEBT,
             entry_type=ENTRY_FULL_TEST_DEBT,
@@ -1402,11 +1455,10 @@ def build_quality_gate_check_specs(
                 "pyproject.toml",
                 "setup.cfg",
                 "tox.ini",
-                LEDGER_REL,
                 "tools/check_full_test_debt.py",
                 "tools/collect_full_test_debt.py",
                 "tools/full_test_debt_shards.py",
-                "tools/test_debt_registry.py",
+                "tools/full_test_debt_proof.py",
                 "tools/quality_gate_shared.py",
                 *CODESTABLE_TOOL_FILES,
                 "scripts/run_quality_gate.py",

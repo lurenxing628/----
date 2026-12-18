@@ -1,8 +1,8 @@
 """required 回归核销器（P2 已塌缩证明捆绑层）。
 
-真实语义：full gate 的全量 pytest（full_test_debt）容忍 debt ledger 登记的失败，
-本工具从其 payload 核销「required 测试必须全部被收集、全部通过、无 xfail 信号、
-无 collection error、且组覆盖完整（required ⊄ debt）」——这层门禁语义不可丢。
+真实语义：full gate 的全量 pytest（full_test_debt）不允许任何失败与 xfail，
+本工具从同一份 payload 核销「required 测试必须全部被收集、全部通过、无 xfail 信号、
+无 collection error、且组覆盖完整」——这层门禁语义不可丢。
 
 历史上本工具还写「父证明 + 8 组子证明」喂给长门禁缓存跳跑（~400 行证明机器，
 schema v4 + 组级 proof bundle）。P2 治理将缓存复用退化为纯指纹判定（组 scope
@@ -10,7 +10,7 @@ schema v4 + 组级 proof bundle）。P2 治理将缓存复用退化为纯指纹�
 本工具塌缩为纯核销 CLI——读 payload → 核销 → 打印摘要，不再写任何文件；
 required_regressions.json 成功凭证由 run_quality_gate 统一落盘。
 
-payload 由 test_debt_registry.validate_full_test_proof 统一准入：机器契约（终态报告、
+payload 由 full_test_debt_proof.validate_full_test_proof 统一准入：机器契约（终态报告、
 teardown 等）之上要求 exitstatus == 0、collected_nodeids 非空、三类分类与
 collection_errors 全空。本工具只在其上核销 required 回归自身的业务规则（os_name、
 required 文件覆盖、非通过与 xfail 信号拒绝、group 覆盖）。
@@ -28,8 +28,8 @@ if __name__ == "__main__":  # 按文件路径运行时让仓库根下的 tools �
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from tools import quality_gate_shared
+from tools.full_test_debt_proof import validate_full_test_proof
 from tools.long_gate_paths import resolve_repo_root
-from tools.test_debt_registry import validate_full_test_proof
 from tools.test_registry import (
     iter_required_tests,
     validate_test_registry,

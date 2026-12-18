@@ -13,6 +13,7 @@
   - 已下线的旧页面入口返回 404（不再挂载旧路由）
   - static 关键载荷已打进包且可通过 HTTP 取到非空内容
     （static 缺失时运行时只降级警告、页面照常 200，必须在验收层直接断言）
+  - 计算内核 tools/solver/aps-solver.exe 已打进包，PE 头是能在 Win7 运行的 x64 控制台程序
 
 注意：
   - 该脚本会启动 exe 并在验证后结束进程
@@ -25,6 +26,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -36,6 +38,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
+from core.infrastructure.kernel_session import PORTABLE_SOLVER_REL_PATH
+from core.infrastructure.runtime_paths import is_portable_runtime
 from core.infrastructure.safe_files import read_fixed_text, write_fixed_text
 from core.models.workbench_dashboard import CATEGORIES as _DASHBOARD_CATEGORIES
 from web.bootstrap.launcher_network import urlopen_local
@@ -304,62 +308,46 @@ def _assert_health(base_url: str, timeout: float = 3.0) -> dict:
     return payload
 
 
-_NETWORKX_MODULE_ANCHORS = (
-    "networkx",
-    "networkx.classes.graph",
-    "networkx.classes.digraph",
-    "networkx.algorithms.dag",
-    "networkx.algorithms.cycles",
-    "networkx.algorithms.components.weakly_connected",
-    "networkx.algorithms.traversal.breadth_first_search",
-    "networkx.algorithms.bipartite.matching",
-)
+def _assert_solver_bundled(exe_dir: str) -> None:
+    """确认离线包带着能在 Win7 x64 上运行的计算内核：冻结态只在主程序同级的 tools/solver 下找它。
 
-
-def _assert_networkx_bundled(exe_path: str) -> None:
-    """校验目标 EXE 内的 NetworkX 字节码，不依赖构建机安装或磁盘源码。
-
-    当前交付锁定 PyInstaller 4.10；默认 onedir 将纯 Python 模块放在
-    EXE 内的 PYZ。这里只证明关键载荷可解码，实际图运算另由实机验收覆盖。
+    读 PE 头的四项与 gatecheck 对同一编译配置的 ABI 门禁一致：x64、操作系统与子系统版本不高于 6.1（Win7）、控制台子系统。
     """
-    from types import CodeType
-
-    try:
-        from PyInstaller.archive.readers import CArchiveReader
-        from PyInstaller.loader.pyimod02_archive import ZlibArchiveReader
-
-        archive = CArchiveReader(str(exe_path))
-        found = set()
-        for offset, _length, _size, compressed, kind, name in archive.toc:
-            if kind != "z":
-                continue
-            if compressed:
-                raise RuntimeError(f"不支持压缩的内嵌 PYZ：{name}")
-            pyz = ZlibArchiveReader(str(exe_path), offset=archive.pkg_start + offset)
-            for module in _NETWORKX_MODULE_ANCHORS:
-                entry = pyz.extract(module)
-                if entry is None:
-                    continue
-                expected_kind = 1 if module == "networkx" else 0
-                if entry[0] != expected_kind or not isinstance(entry[1], CodeType):
-                    raise RuntimeError(f"NetworkX 模块不是有效字节码：{module}")
-                found.add(module)
-        missing = sorted(set(_NETWORKX_MODULE_ANCHORS) - found)
-        if missing:
-            raise RuntimeError(f"PYZ 缺少 NetworkX 关键模块：{missing}")
-    except Exception as exc:
+    path = Path(exe_dir).joinpath(*PORTABLE_SOLVER_REL_PATH.split("/"))
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(f"离线包缺少计算内核或为空文件：{PORTABLE_SOLVER_REL_PATH}")
+    data = path.read_bytes()
+    (pe_offset,) = struct.unpack_from("<I", data, 0x3C)
+    if data[:2] != b"MZ" or data[pe_offset:pe_offset + 4] != b"PE\0\0":
+        raise RuntimeError(f"计算内核不是 PE 可执行文件：{PORTABLE_SOLVER_REL_PATH}")
+    (machine,) = struct.unpack_from("<H", data, pe_offset + 4)
+    optional_header = pe_offset + 24
+    os_major, os_minor = struct.unpack_from("<HH", data, optional_header + 40)
+    subsystem_major, subsystem_minor = struct.unpack_from("<HH", data, optional_header + 48)
+    (subsystem,) = struct.unpack_from("<H", data, optional_header + 68)
+    problems = []
+    if machine != 0x8664:
+        problems.append(f"Machine=0x{machine:04x}，应为 0x8664（x64）")
+    if (os_major, os_minor) > (6, 1):
+        problems.append(f"操作系统版本 {os_major}.{os_minor} 高于 6.1（Win7）")
+    if (subsystem_major, subsystem_minor) > (6, 1):
+        problems.append(f"子系统版本 {subsystem_major}.{subsystem_minor} 高于 6.1（Win7）")
+    if subsystem != 3:
+        problems.append(f"Subsystem={subsystem}，应为 3（控制台）")
+    if problems:
         raise RuntimeError(
-            "离线包 NetworkX 字节码验收失败；请使用锁定的 PyInstaller 4.10 构建环境检查目标 EXE。"
-            f"详情：{exc}"
-        ) from exc
+            f"计算内核不能在 Win7 x64 上运行：{PORTABLE_SOLVER_REL_PATH}：" + "；".join(problems)
+            + "。请用 Win7 兼容 Go 1.27 工具链按 GOOS=windows GOARCH=amd64 重新运行 build_win7_onedir.bat。"
+        )
 
 
 def _assert_static_bundled(exe_dir: str) -> None:
-    """确认离线包内含 static 关键载荷（B14）。
+    """确认离线包内含 static 关键载荷（B14）与计算内核。
 
     static 缺失/半缺失时，static_versioning 只会 _warn_once 后回退原始 URL，
     页面照常 200，冷启动/健康检查/页面冒烟全部通过——所以必须在文件层直接断言。
     onedir 打包会把 static 收进 exe 同级目录(PyInstaller 4.10)或 _internal 子目录(6+)。
+    计算内核由构建脚本另行编译进 exe 同级的 tools/solver，见 `_assert_solver_bundled`。
     """
     root = Path(exe_dir)
     missing = []
@@ -378,6 +366,7 @@ def _assert_static_bundled(exe_dir: str) -> None:
             f"离线包内 static 关键载荷缺失或为空文件：{missing}；"
             "static 缺失时页面仍会返回 200（静态版本号仅降级警告），必须在验收阶段拦截。"
         )
+    _assert_solver_bundled(exe_dir)
 
 
 def _assert_runtime_db_path(db_path: str) -> None:
@@ -393,9 +382,6 @@ def _build_isolated_env(shared_data_root: Optional[str] = None) -> Dict[str, str
 
 
 def main() -> int:
-    # Runtime path resolution is needed by the CLI only, not its reusable probes.
-    from web.bootstrap.launcher_paths import is_portable_runtime
-
     if len(sys.argv) < 2:
         print("用法：python validate_dist_exe.py \"dist\\\\排产系统\\\\排产系统.exe\"")
         return 2
@@ -414,7 +400,6 @@ def main() -> int:
         return 5
 
     try:
-        _assert_networkx_bundled(exe_path)
         _assert_static_bundled(cwd)
     except Exception as e:
         print(f"[validate] 验收失败：{e}")
@@ -535,7 +520,7 @@ def main() -> int:
                     else:
                         print(f"[validate] 警告：临时隔离目录清理失败：{cleanup_e}")
     if exit_code == 0:
-        print("[validate] 验收通过：exe 冷启动、运行时契约、工作台 HTML 引导、值班台数据读取、旧入口退役与 static 关键载荷均正常。")
+        print("[validate] 验收通过：exe 冷启动、运行时契约、工作台 HTML 引导、值班台数据读取、旧入口退役、static 关键载荷与计算内核均正常。")
     return exit_code
 
 

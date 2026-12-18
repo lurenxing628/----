@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import copy
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, cast
 
-from .quality_gate_ledger import finalize_ledger_update, load_ledger
 from .quality_gate_shared import (
     FORMAL_FULL_TEST_PYTEST_ARGS,
     QualityGateError,
@@ -34,10 +32,7 @@ BASELINE_REQUIRED_REPORT_FIELDS = (
 def _require_text(value: Any, field_name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise QualityGateError(f"{field_name} 必须是非空字符串")
-    text = value.strip()
-    if text.lower() == "untriaged":
-        raise QualityGateError(f"{field_name} 不允许写 untriaged 占位")
-    return text
+    return value.strip()
 
 
 def _require_string(value: Any, field_name: str) -> str:
@@ -294,93 +289,7 @@ def validate_full_test_proof(payload: Dict[str, Any]) -> None:
         raise QualityGateError("full pytest 证明不成立：" + ", ".join(failures))
 
 
-def mark_test_debt_fixed(
-    ledger: Dict[str, Any],
-    debt_id: str,
-    *,
-    fixed_at: str,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """ledger 必须来自 load_ledger：debt_id 唯一、条目字段类型已由 validate_ledger 准入。"""
-    target_debt_id = _require_text(debt_id, "debt_id")
-    matches = [entry for entry in ledger["test_debt"]["entries"] if entry["debt_id"] == target_debt_id]
-    if not matches:
-        raise QualityGateError(f"测试债务 debt_id 不存在：{target_debt_id}")
-    target = matches[0]
-    if target["mode"] == "fixed":
-        raise QualityGateError(f"测试债务已经是 fixed：{target_debt_id}")
-    if target["mode"] != "xfail":
-        raise QualityGateError(f"测试债务不是 active xfail：{target_debt_id}")
-
-    next_ledger = copy.deepcopy(ledger)
-    test_debt = next_ledger["test_debt"]
-    for entry in test_debt["entries"]:
-        if entry["debt_id"] == target_debt_id:
-            entry["mode"] = "fixed"
-            entry["last_verified_at"] = fixed_at
-    active_xfail_count = sum(1 for entry in test_debt["entries"] if entry["mode"] == "xfail")
-    fixed_count = sum(1 for entry in test_debt["entries"] if entry["mode"] == "fixed")
-    previous_max = test_debt["ratchet"]["max_registered_xfail"]
-    test_debt["ratchet"]["max_registered_xfail"] = active_xfail_count
-
-    finalized = finalize_ledger_update(next_ledger, current=ledger, updated_at=fixed_at)
-    summary = {
-        "debt_id": target_debt_id,
-        "nodeid": target["nodeid"],
-        "previous_max_registered_xfail": previous_max,
-        "next_max_registered_xfail": active_xfail_count,
-        "active_xfail_count": active_xfail_count,
-        "fixed_count": fixed_count,
-        "updated_at": finalized["updated_at"],
-    }
-    return finalized, summary
-
-
-def retire_test_debt(
-    ledger: Dict[str, Any],
-    debt_id: str,
-    *,
-    reason: str,
-    retired_at: str,
-) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Retain a fixed debt's history after its actual test responsibility retires.
-
-    ledger 必须来自 load_ledger；retirement_reason 的 untriaged 占位不在 validate_ledger 范围内，故在这里拒绝。
-    """
-    target_debt_id = _require_text(debt_id, "debt_id")
-    retirement_reason = _require_text(reason, "reason")
-    matches = [entry for entry in ledger["test_debt"]["entries"] if entry["debt_id"] == target_debt_id]
-    if not matches:
-        raise QualityGateError(f"测试债务 debt_id 不存在：{target_debt_id}")
-    target = matches[0]
-    if target["mode"] != "fixed":
-        raise QualityGateError(f"只有 fixed 测试债务可以退役：{target_debt_id}")
-
-    next_ledger = copy.deepcopy(ledger)
-    for entry in next_ledger["test_debt"]["entries"]:
-        if entry["debt_id"] == target_debt_id:
-            entry.update(mode="retired", retired_at=retired_at, retirement_reason=retirement_reason)
-    finalized = finalize_ledger_update(next_ledger, current=ledger, updated_at=retired_at)
-    return finalized, {
-        "debt_id": target_debt_id,
-        "nodeid": target["nodeid"],
-        "mode": "retired",
-        "retired_at": retired_at,
-        "retirement_reason": retirement_reason,
-    }
-
-
-def active_xfail_entries_by_nodeid(ledger_path: str) -> Dict[str, Dict[str, Any]]:
-    return {
-        entry["nodeid"]: entry
-        for entry in load_ledger(ledger_path)["test_debt"]["entries"]
-        if entry["mode"] == "xfail"
-    }
-
-
 __all__ = [
-    "active_xfail_entries_by_nodeid",
-    "mark_test_debt_fixed",
-    "retire_test_debt",
     "validate_clean_worktree_proof",
     "validate_full_test_proof",
 ]

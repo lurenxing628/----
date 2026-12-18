@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import re
 import textwrap
 
+from tools import over_defense_comments as comments
+from tools import over_defense_findings as findings
 from tools import scan_over_defense as scanner
 
 PROD_SAMPLE = '''
@@ -195,7 +198,12 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
         "test_only_func": 2,
         "foreign_private_attr_assign": 4,
         "js_typeof_command_reset": 2,
+        "excuse_comment": 0,
+        "suppression_or_todo_comment": 0,
+        "test_vacuous_assertion": 0,
     }
+    # 扫描文件数是生产、测试角色 Python 加前端 app；引用文件数是测试与宿主工具角色 Python。
+    assert (result["file_count"], result["reference_file_count"]) == (7, 4)
     assert _symbols(grouped, "internal_reflect_literal") == ["getattr:zz_attr", "hasattr:flag"]
     assert _symbols(grouped, "param_overwritten") == ["overwrite(value)"]
     assert _symbols(grouped, "zero_ref_func") == ["zz_dead_helper", "zz_unused_method"]
@@ -208,6 +216,435 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
         ("frontend/workbench/app/Comp.jsx", [3, 4]),
     ]
     assert {entry["path"] for entry in grouped["internal_reflect_literal"]} == {"core/sample.py"}
+
+
+PRESCRIPTION_LINE = re.compile(
+    r"\[(?P<code>OD-[A-Z0-9]+)\] (?P<place>[^｜]+)｜事实：(?P<fact>[^｜]+)｜源头修法：[^｜]+｜禁止修法：[^｜]+"
+)
+
+COMMENT_PROD_SAMPLE = """
+\"\"\"模块说明里的兜底与 TODO 不是注释。\"\"\"
+MESSAGE = "# 兜底 workaround TODO noqa"
+
+
+def pick(value):  # 为了兼容旧调用方
+    # Just In Case the caller forgets
+    return value  # noqa: E501
+
+
+def typed():
+    return 1  # type: ignore[return-value]
+
+
+# todo: 以后再改
+# 已做完的 TODOs 与 xxxlarge 不是待办标记
+"""
+
+COMMENT_FRONTEND_SAMPLE = r"""
+const url = 'http://host/path'; // 兜底
+const text = "/* workaround */ // TODO";
+const tpl = `${'// TODO'} ${ { a: `/* 兜底 */` }.a } // HACK`;
+const re = /\/\/ TODO/;
+const ratio = total / count / 2;
+/* eslint-disable no-console */
+export function Comp() {
+  return (
+    <div title="// HACK">
+      {/* @ts-ignore 临时绕过 */}
+    </div>
+  ); // FIXME 防御性
+}
+/**
+ * 说明
+ * workaround：多行注释按命中词所在的行报
+ */
+"""
+
+
+def _comment_repo(root):
+    _write(root, _p("core", "comments.py"), COMMENT_PROD_SAMPLE)
+    _write(root, _p("frontend/workbench/app", "Comments.jsx"), COMMENT_FRONTEND_SAMPLE)
+    # 注释规则只看生产 Python 与前端 app：测试、宿主工具与原型目录不查。
+    _write(root, _p("tests", "test_comments.py"), "def test_ok():\n    assert True  # noqa: S101 兜底\n")
+    _write(root, _p("tools", "gen.py"), "VALUE = 1  # TODO workaround\n")
+    _write(root, _p("frontend/workbench/prototype", "Proto.jsx"), "// TODO 兜底\n")
+
+
+def _hits(result, kind):
+    return sorted(
+        (entry["path"], line)
+        for entry in result["entries"] if entry["kind"] == kind
+        for line in entry["lines"]
+    )
+
+
+def test_comment_rules_hit_real_comments_only(tmp_path):
+    _comment_repo(tmp_path)
+    result = scanner.scan(str(tmp_path))
+    grouped = _by_kind(result)
+    prod, front = _p("core", "comments.py"), _p("frontend/workbench/app", "Comments.jsx")
+
+    assert _hits(result, "excuse_comment") == [
+        (prod, 5), (prod, 6), (front, 1), (front, 10), (front, 12), (front, 16),
+    ]
+    assert _symbols(grouped, "excuse_comment") == sorted(["Just In Case", "workaround", "兜底", "临时绕过", "为了兼容", "防御性"])
+    assert _hits(result, "suppression_or_todo_comment") == [
+        (prod, 7), (prod, 11), (prod, 14), (front, 6), (front, 10), (front, 12),
+    ]
+    assert _symbols(grouped, "suppression_or_todo_comment") == [
+        "@ts-ignore", "FIXME", "eslint-disable", "noqa", "todo", "type: ignore",
+    ]
+
+
+def test_js_comment_lexer_skips_strings_templates_and_regex_literals():
+    text = textwrap.dedent(COMMENT_FRONTEND_SAMPLE).lstrip("\n")
+    assert [(line, comment.split()[1]) for line, comment in comments.js_comments(text)] == [
+        (1, "兜底"), (6, "eslint-disable"), (10, "@ts-ignore"), (12, "FIXME"), (14, "*"),
+    ]
+    # 后缀 ++ 之后的 / 是除号，`</span>` 之后照常识别注释，`${}` 里的对象字面量花括号不提前结束插值。
+    assert comments.js_comments("x = a++ / 2; // c1\nreturn <a>{`${{ k: '}' }.k}`}</a>; // c2\n") == [
+        (1, "// c1"), (2, "// c2"),
+    ]
+
+
+LEXER_BOUNDARY_SAMPLE = """
+export function Note({ ok, name, hours, total }) {
+  const share = hours /* 班内 */ / total; // 兜底
+  const label = <span>Don't</span>; // TODO
+  if (ok) /["']/.test(name); // TODO 'quoted'
+  const link = <code>https://example.org/TODO</code>;
+  const tip = (
+    <abbr
+      title='第一行
+        // TODO 属性值的第二行'
+    />
+  );
+  return [label, share, link, tip];
+}
+"""
+
+
+def test_js_comment_lexer_tracks_jsx_text_division_and_control_parens():
+    text = textwrap.dedent(LEXER_BOUNDARY_SAMPLE).lstrip("\n")
+    # JSX 文本里的撇号与网址、跨行属性值里的 // 都不是注释；块注释之后的 / 仍是除号；if (...) 之后的 / 开始正则。
+    assert comments.js_comments(text) == [(2, "/* 班内 */"), (2, "// 兜底"), (3, "// TODO"), (4, "// TODO 'quoted'")]
+    assert [(hit.line, hit.kind, hit.symbol) for hit in comments.frontend_comment_hits("Note.jsx", text)] == [
+        (2, "excuse_comment", "兜底"),
+        (3, "suppression_or_todo_comment", "TODO"),
+        (4, "suppression_or_todo_comment", "TODO"),
+    ]
+
+
+def test_js_comment_lexer_keeps_context_across_comments_default_and_unpaired_closers():
+    # 控制流关键字与括号之间隔着注释仍是控制流括号，其后的 / 开始正则：`[)]` 不闭合括号，`["']` 不开字符串。
+    assert comments.js_comments("if /* 校验 */ (ok) /[)]/.test(x); // TODO\n") == [(1, "/* 校验 */"), (1, "// TODO")]
+    assert comments.js_comments("if /* 校验 */ (ok) /[\"']/.test(x); // TODO 'q'\n") == [
+        (1, "/* 校验 */"), (1, "// TODO 'q'"),
+    ]
+    # export default 之后的 < 是 JSX 开标签：标签体里的网址与撇号都不是注释。
+    assert comments.frontend_comment_hits("Link.jsx", "export default <code>https://example.org/TODO</code>;\n") == []
+    assert [(hit.line, hit.kind, hit.symbol) for hit in comments.frontend_comment_hits(
+        "Label.jsx", "export default <span>Don't</span>; // TODO 'x'\n")] == [(1, "suppression_or_todo_comment", "TODO")]
+    # 与栈顶对不上的 ) 和 } 不动栈，其后的注释照常检出。
+    assert comments.js_comments(") // TODO\n") == [(1, "// TODO")]
+    assert comments.js_comments("} // TODO\n") == [(1, "// TODO")]
+    assert comments.js_comments("foo(} // TODO\n") == [(1, "// TODO")]
+
+
+def test_python_comment_rule_treats_pyright_ignore_as_suppression():
+    text = 'VALUE = load()  # pyright: ignore[reportUnknownVariableType]\nLABEL = "# pyright: ignore"\n'
+    assert [(hit.line, hit.kind, hit.symbol) for hit in comments.python_comment_hits("note.py", text)] == [
+        (1, "suppression_or_todo_comment", "pyright: ignore"),
+    ]
+
+
+VACUOUS_SAMPLE = """
+import pytest
+
+for _unused in ():  # 命中
+    pass
+
+
+def test_empty_literal_loops():
+    for item in []:  # 命中
+        assert item
+    for key in {}:  # 命中
+        assert key
+    for value in set():  # 命中
+        assert value
+    for value in (1,):
+        assert value
+
+
+def test_swallowing_handlers():
+    try:
+        run()
+    except Exception:  # 命中
+        pass
+    try:
+        run()
+    except:  # 命中
+        ...
+    try:
+        run()
+    except BaseException:  # 命中
+        "ignored"
+
+
+def pytest_sessionfinish():
+    try:
+        cleanup()
+    except Exception:  # 命中
+        pass
+
+
+def test_precise_or_failing_handlers():
+    try:
+        run()
+    except RuntimeError:
+        pass
+    try:
+        run()
+    except Exception:
+        pass
+    else:
+        raise AssertionError("run() must fail")
+    try:
+        run()
+    except Exception:
+        pass
+    else:
+        pytest.fail("run() must fail")
+    try:
+        run()
+    except Exception as exc:
+        assert "boom" in str(exc)
+
+
+def test_filtered_loops(rows, seen):
+    for row in rows:  # 命中
+        if row["kind"] == "target":
+            assert row["value"] == 1
+    with open_rows() as nested:
+        for row in nested:  # 命中
+            if row["kind"] in ("a", "b"):
+                assert row["value"]
+    for row in rows:
+        if row["kind"] != "skip":
+            assert row["value"]
+    for row in rows:
+        if row["kind"] not in ("skip",):
+            assert row["value"]
+    for row in rows:
+        if row["value"] is not None:
+            assert row["value"] > 0
+    assert sum(1 for row in rows if row["kind"] == "counted") == 2
+    for row in rows:
+        if row["kind"] == "counted":
+            assert row["value"]
+    for row in rows:
+        if row["kind"] == "target":
+            assert row["value"]
+        else:
+            assert not row["value"]
+    for row in rows:
+        if row["kind"] == "target":
+            assert row["value"]
+            seen.append(row)
+
+
+def filtered_helper(rows):
+    for row in rows:
+        if row["kind"] == "target":
+            assert row["value"]
+"""
+
+
+def test_vacuous_assertion_rule_hits_only_deterministic_shapes(tmp_path):
+    test_path, host_path = _p("tests", "test_vacuous.py"), _p("tools/host_tests", "test_host_vacuous.py")
+    _write(tmp_path, test_path, VACUOUS_SAMPLE)
+    _write(tmp_path, host_path, "def test_host():\n    for item in []:\n        assert item\n")
+    # 测试空跑规则只看测试角色：生产代码里同样的写法不报。
+    _write(tmp_path, _p("core", "loops.py"), "def run():\n    for item in []:\n        assert item\n")
+    result = scanner.scan(str(tmp_path))
+
+    expected = [
+        index for index, line in enumerate(textwrap.dedent(VACUOUS_SAMPLE).lstrip("\n").splitlines(), 1)
+        if line.endswith("# 命中")
+    ]
+    assert len(expected) == 10
+    assert _hits(result, "test_vacuous_assertion") == [(test_path, line) for line in expected] + [(host_path, 2)]
+    assert _symbols(_by_kind(result), "test_vacuous_assertion") == [
+        "<模块>：for 遍历空字面量",
+        "pytest_sessionfinish：except Exception 只有 pass",
+        "test_empty_literal_loops：for 遍历空字面量",
+        "test_filtered_loops：for 只在过滤命中时断言",
+        "test_host：for 遍历空字面量",
+        "test_swallowing_handlers：except BaseException 只有 pass",
+        "test_swallowing_handlers：except Exception 只有 pass",
+        "test_swallowing_handlers：except 只有 pass",
+    ]
+
+
+PROOF_SAMPLE = """
+def test_proofs_that_do_not_count(rows, expected):
+    assert all(row["value"] for row in rows if row["kind"] == "a")
+    for row in rows:  # 命中
+        if row["kind"] == "a":
+            assert row["value"]
+    assert rows, len([row for row in rows if row["kind"] == "b"]) >= 1
+    for row in rows:  # 命中
+        if row["kind"] == "b":
+            assert row["value"]
+    for row in rows:  # 命中
+        if row["kind"] == "c":
+            assert row["value"]
+    assert sum(1 for row in rows if row["kind"] == "c") == 1
+    assert sum(1 for row in rows if row["kind"] == "d") >= 0
+    for row in rows:  # 命中
+        if row["kind"] == "d":
+            assert row["value"]
+    assert len([row for row in rows if row["kind"] == "e"]) == 0
+    for row in rows:  # 命中
+        if row["kind"] == "e":
+            assert row["value"]
+    assert any(row["kind"] == "f" for row in rows)
+    rows = reload(rows)
+    for row in rows:  # 命中
+        if row["kind"] == "f":
+            assert row["value"]
+    assert rows or any(row["kind"] == "g" for row in rows)
+    for row in rows:  # 命中
+        if row["kind"] == "g":
+            assert row["value"]
+    assert sum(1 for row in rows if row["kind"] == "h") >= True
+    for row in rows:  # 命中
+        if row["kind"] == "h":
+            assert row["value"]
+    assert [row for row in rows if row["kind"] == "i"] == [*expected]
+    for row in rows:  # 命中
+        if row["kind"] == "i":
+            assert row["value"]
+
+
+def test_proofs_that_count(rows, item):
+    assert any(row["kind"] == "a" for row in rows)
+    for row in rows:
+        if row["kind"] == "a":
+            assert row["value"]
+    assert len([row for row in rows if row["kind"] == "b"]) >= 1
+    for row in rows:
+        if row["kind"] == "b":
+            assert row["value"]
+    assert [row for row in rows if row["kind"] == "c"] == [item]
+    for row in rows:
+        if row["kind"] == "c":
+            assert row["value"]
+    assert any(row["id"] for row in rows if row["kind"] == "d")
+    assert rows
+    for row in rows:
+        if row["kind"] == "d":
+            assert row["value"]
+    assert rows and 0 < sum(1 for row in rows if row["kind"] == "e")
+    for row in rows:
+        if row["kind"] == "e":
+            assert row["value"]
+
+
+def test_handler_shapes(rows):
+    try:
+        run()
+    except (ValueError, Exception):  # 命中
+        pass
+    try:
+        run()
+    except (ValueError, KeyError):
+        pass
+    try:
+        run()
+    except RuntimeError:
+        for row in rows:  # 命中
+            if row["kind"] == "z":
+                assert row["value"]
+"""
+
+
+def test_filtered_loop_needs_nonempty_proof_right_before_it_and_tuple_handlers_count(tmp_path):
+    path = _p("tests", "test_proofs.py")
+    _write(tmp_path, path, PROOF_SAMPLE)
+    result = scanner.scan(str(tmp_path))
+
+    expected = [
+        index for index, line in enumerate(textwrap.dedent(PROOF_SAMPLE).lstrip("\n").splitlines(), 1)
+        if line.endswith("# 命中")
+    ]
+    # all(...)、assert 的 msg、循环之后的断言、>= 0 / == 0、中间隔着赋值、or 之下、布尔字面量、只有星号的字面量都不算证明。
+    assert len(expected) == 11
+    assert _hits(result, "test_vacuous_assertion") == [(path, line) for line in expected]
+    assert _symbols(_by_kind(result), "test_vacuous_assertion") == [
+        "test_handler_shapes：except Exception 只有 pass",
+        "test_handler_shapes：for 只在过滤命中时断言",
+        "test_proofs_that_do_not_count：for 只在过滤命中时断言",
+    ]
+
+
+def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
+    assert {kind: rule.code for kind, rule in findings.PRESCRIPTIONS.items()} == {
+        "internal_reflect_literal": "OD-REFLECT",
+        "param_overwritten": "OD-PARAM",
+        "zero_ref_func": "OD-ZEROREF",
+        "test_only_func": "OD-TESTONLY",
+        "foreign_private_attr_assign": "OD-PRIVATTR",
+        "js_typeof_command_reset": "OD-JSRESET",
+        "excuse_comment": "OD-C2",
+        "suppression_or_todo_comment": "OD-C1",
+        "test_vacuous_assertion": "OD-TV1",
+    }
+
+    _mini_repo(tmp_path)
+    _comment_repo(tmp_path)
+    _write(tmp_path, _p("tests", "test_vacuous.py"), VACUOUS_SAMPLE)
+    assert scanner.main(["--repo-root", str(tmp_path)]) == 0
+    out_lines = capsys.readouterr().out.splitlines()
+    result = scanner.scan(str(tmp_path))
+    prescription_lines = [line for line in out_lines if line.startswith("[OD-")]
+    # 文字输出在汇总之后逐条列出全部命中的处方。
+    assert prescription_lines == [item["text"] for item in result["prescriptions"]]
+    assert out_lines[-len(prescription_lines):] == prescription_lines
+    matches = [PRESCRIPTION_LINE.fullmatch(line) for line in prescription_lines]
+    assert all(match is not None for match in matches)
+    assert {match["code"] for match in matches} == {rule.code for rule in findings.PRESCRIPTIONS.values()}
+    assert any(line.startswith("[OD-C2] core/comments.py:5｜事实：注释含开脱说法“为了兼容”｜源头修法：") for line in out_lines)
+    assert any(
+        line.startswith("[OD-TV1] tests/test_vacuous.py:3｜事实：测试断言可能一次都不执行（<模块>：for 遍历空字面量）｜")
+        for line in out_lines
+    )
+
+
+def test_render_comparison_prints_prescriptions_only_under_growth():
+    from tools.boundary_baseline import compare_counts, render_comparison
+
+    comparison = compare_counts(
+        {("a.py", "k"): 2, ("b.py", "k"): 1, ("c.py", "k"): 1},
+        {("a.py", "k"): 1, ("c.py", "k"): 2, ("d.py", "k"): 1},
+    )
+    prescriptions = {
+        ("a.py", "k"): ["[X] a.py:1", "[X] a.py:2"],
+        ("b.py", "k"): ["[X] b.py:3"],
+        ("c.py", "k"): ["[X] c.py:4"],
+    }
+    assert render_comparison("r", comparison, prescriptions) == [
+        "[r] 新增债务：b.py kind=k count=1",
+        "  [X] b.py:3",
+        "[r] 债务增加：a.py kind=k 1 -> 2",
+        "  [X] a.py:1",
+        "  [X] a.py:2",
+        "[r] 基线条目已清理，请从基线移除（--refresh）：d.py kind=k count=1",
+        "[r] 债务减少（建议 --refresh 收紧基线）：c.py kind=k 2 -> 1",
+    ]
+    assert render_comparison("r", comparison) == [
+        line for line in render_comparison("r", comparison, prescriptions) if not line.startswith("  ")
+    ]
 
 
 def test_cli_refresh_then_fail_on_new_ratchet(tmp_path, capsys):
@@ -233,9 +670,17 @@ def test_cli_refresh_then_fail_on_new_ratchet(tmp_path, capsys):
     with (tmp_path / "frontend/workbench/app/Comp.jsx").open("a", encoding="utf-8") as handle:
         handle.write("if (typeof command.reset === 'function') command.reset();\n")
     assert scanner.main(root + ["--fail-on-new"]) == 1
-    out = capsys.readouterr().out
-    assert "新增债务：core/extra.py kind=internal_reflect_literal count=1" in out
-    assert "债务增加：frontend/workbench/app/Comp.jsx kind=js_typeof_command_reset 2 -> 3" in out
+    lines = capsys.readouterr().out.splitlines()
+    # 每条新增/增加的条目下紧跟该条目全部命中的处方行（增加的条目分不出哪一处是新的，全部列出）。
+    new_at = lines.index("[over_defense] 新增债务：core/extra.py kind=internal_reflect_literal count=1")
+    assert lines[new_at + 1] == "  " + findings.render_prescription(
+        findings.Hit(_p("core", "extra.py"), "internal_reflect_literal", 2, "getattr:late")
+    )
+    increased_at = lines.index("[over_defense] 债务增加：frontend/workbench/app/Comp.jsx kind=js_typeof_command_reset 2 -> 3")
+    assert [line.split("｜")[0] for line in lines[increased_at + 1:increased_at + 4]] == [
+        f"  [OD-JSRESET] frontend/workbench/app/Comp.jsx:{line}" for line in (3, 4, 7)
+    ]
+    assert len(lines) == increased_at + 4
 
     assert scanner.main(root + ["--refresh"]) == 1
     assert "刷新被拒绝" in capsys.readouterr().err
@@ -287,6 +732,8 @@ def test_private_import_cli_ratchets_exported_private_names_per_path_and_kind(tm
     out = capsys.readouterr().out
     assert f"债务增加：{_p('core', 'facade.py')} kind=private_name_exported 1 -> 2" in out
     assert "kind=private_symbol" not in out
+    # 不提供处方的扫描器输出不变：比较结果之外没有处方行。
+    assert out.splitlines() == [f"[private_import] 债务增加：{_p('core', 'facade.py')} kind=private_name_exported 1 -> 2"]
     assert scan_private_imports.main(root + ["--refresh"]) == 1
     assert "刷新被拒绝" in capsys.readouterr().err
 
@@ -341,6 +788,16 @@ def test_cli_json_and_parse_failure(tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out)
     assert payload["rule"] == "over_defense"
     assert payload["total"] == 13
+    # 处方只放在新增的顶层键里；entries 条目形状与基线一致。
+    assert {frozenset(entry) for entry in payload["entries"]} == {frozenset({"path", "kind", "count", "lines", "symbols"})}
+    assert len(payload["prescriptions"]) == 13
+    assert {(item["path"], item["kind"]) for item in payload["prescriptions"]} == {
+        (entry["path"], entry["kind"]) for entry in payload["entries"]
+    }
+    assert all(
+        item["text"].startswith(f"[{findings.PRESCRIPTIONS[item['kind']].code}] {item['path']}:{item['line']}｜事实：")
+        for item in payload["prescriptions"]
+    )
 
     _write(tmp_path, "core/broken.py", "def broken(:\n    pass\n")
     assert scanner.main(["--repo-root", str(tmp_path), "--fail-on-new"]) == 2
@@ -545,7 +1002,7 @@ def test_full_test_debt_verifies_shard_nodeids_and_terminal_reports(tmp_path):
     import pytest
 
     from tools import collect_full_test_debt as collector_mod
-    from tools import test_debt_registry as registry
+    from tools import full_test_debt_proof as registry
     from tools.quality_gate_shared import FORMAL_FULL_TEST_PYTEST_ARGS, QualityGateError
 
     assert collector_mod._merge_exitstatus(0, [{"exitstatus": 1}, {"exitstatus": 3}]) == 3
@@ -627,7 +1084,7 @@ def test_full_test_debt_verifies_shard_nodeids_and_terminal_reports(tmp_path):
     )
     assert [item["nodeid"] for item in missing_term] == [n_inc]
 
-    # 3) test_debt_registry.validate_full_test_proof 核验全集终态与 teardown 失败
+    # 3) full_test_debt_proof.validate_full_test_proof 核验全集终态与 teardown 失败
     def _make_report(nodeid: str, when: str, outcome: str):
         return {
             "nodeid": nodeid,
@@ -741,9 +1198,16 @@ def test_full_test_debt_verifies_shard_nodeids_and_terminal_reports(tmp_path):
     with pytest.raises(QualityGateError, match="worktree_clean_before 必须为 true"):
         registry.validate_clean_worktree_proof({"worktree_clean_before": False, "git_status_short_before": [" M x.py"]})
 
-    # xfail 信号统一由 quality_gate_shared.is_xfail_signal_report 判定；verify 的拒绝见 test_long_gate_content
+    # 全量零 xfail 硬禁令：xfail 信号统一由 quality_gate_shared.is_xfail_signal_report 判定；verify 的拒绝见 test_long_gate_content
     from tools import check_full_test_debt as check_mod
-    from tools.quality_gate_ledger import default_ledger, validate_ledger
+
+    assert check_mod.build_full_test_debt_summary(base_payload, require_clean_worktree_proof=False) == {
+        "schema_version": check_mod.CHECK_SCHEMA_VERSION,
+        "status": "passed",
+        "collected_count": 2,
+    }
+    with pytest.raises(QualityGateError, match="worktree_clean_before 必须为 true"):
+        check_mod.build_full_test_debt_summary(base_payload, require_clean_worktree_proof=True)
 
     xfail_fields = {"xfail_marker_present": True, "xfail_marker_reason": "r", "xfail_marker_strict": False, "xfail_marker_run": True}
     xfailed_n1 = [
@@ -752,14 +1216,17 @@ def test_full_test_debt_verifies_shard_nodeids_and_terminal_reports(tmp_path):
         {**_make_report(n1, "teardown", "passed"), **xfail_fields},
     ]
     passing_with_xfail = {**base_payload, "reports": [*xfailed_n1, _make_report(n2, "setup", "skipped")]}
-    ledger = default_ledger()
-    with pytest.raises(QualityGateError, match="未登记 xfail 出现在 proof 报告"):
-        check_mod.build_full_test_debt_summary(passing_with_xfail, ledger=ledger, require_clean_worktree_proof=False)
-    ledger["test_debt"]["entries"].append({
-        "debt_id": "test-debt:sample-fixed", "nodeid": n1, "mode": "fixed", "reason": "样例", "domain": "sample",
-        "style": "sample", "root": {"module": "tests.test_a", "function": "test_1"}, "owner": "sample",
-        "exit_condition": "样例", "last_verified_at": "2026-11-01T00:00:00+08:00", "debt_family": "sample",
-    })
-    validate_ledger(ledger)
-    with pytest.raises(QualityGateError, match="fixed 测试债务仍被 xfail 标记"):
-        check_mod.build_full_test_debt_summary(passing_with_xfail, ledger=ledger, require_clean_worktree_proof=False)
+    # 机器契约本身放行 xfail 报告，拒绝来自 check 的零 xfail 禁令
+    registry.validate_full_test_proof(passing_with_xfail)
+    with pytest.raises(QualityGateError, match="全量 pytest 不允许 xfail") as xfail_error:
+        check_mod.build_full_test_debt_summary(passing_with_xfail, require_clean_worktree_proof=False)
+    assert n1 in str(xfail_error.value) and n2 not in str(xfail_error.value)
+    # 收集器真实产出的两类 xfail 信号各自都足以拒绝：带 xfail marker 却没留下 wasxfail 的报告行（如条件未成立的
+    # marker），与没有 marker、运行时 pytest.xfail() 留下 wasxfail_reason 的报告行
+    for signal_report in (
+        {**_make_report(n1, "call", "passed"), **xfail_fields},
+        {**_make_report(n1, "call", "skipped"), "wasxfail_reason": "r"},
+    ):
+        single_signal = {**base_payload, "reports": [signal_report, _make_report(n2, "setup", "skipped")]}
+        with pytest.raises(QualityGateError, match="全量 pytest 不允许 xfail"):
+            check_mod.build_full_test_debt_summary(single_signal, require_clean_worktree_proof=False)

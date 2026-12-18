@@ -10,17 +10,14 @@ from .quality_gate_shared import (
     ENTRY_COMMON_FIELDS,
     ENTRY_STATUS_VALUES,
     FALLBACK_KIND_VALUES,
-    FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS,
     LEDGER_BEGIN,
     LEDGER_END,
     LEDGER_IDENTITY_STRATEGY,
     LEDGER_SCHEMA_VERSION,
     STARTUP_SCOPE_PATTERNS,
-    TEST_DEBT_MODE_VALUES,
     QualityGateError,
     extract_json_code_block,
     now_shanghai_iso,
-    quality_gate_required_test_nodeid_matches,
     read_text_file,
     render_marked_json_block,
     write_text_file,
@@ -35,7 +32,6 @@ def default_ledger() -> Dict[str, Any]:
         "oversize_allowlist": [],
         "complexity_allowlist": [],
         "silent_fallback": {"scope": list(STARTUP_SCOPE_PATTERNS), "entries": []},
-        "test_debt": {"ratchet": {"max_registered_xfail": 0}, "entries": []},
         "accepted_risks": [],
     }
 
@@ -68,15 +64,12 @@ def ledger_section_counts(ledger: Dict[str, Any]) -> Dict[str, int]:
         "oversize_count": len(ledger["oversize_allowlist"]),
         "complexity_count": len(ledger["complexity_allowlist"]),
         "silent_fallback_count": len(ledger["silent_fallback"]["entries"]),
-        "test_debt_count": len(ledger["test_debt"]["entries"]),
         "accepted_risk_count": len(ledger["accepted_risks"]),
     }
 
 
 def render_ledger_markdown(ledger: Dict[str, Any]) -> str:
     counts = ledger_section_counts(ledger)
-    test_debt_entries = ledger["test_debt"]["entries"]
-    active_test_debt_count = sum(1 for entry in test_debt_entries if entry["mode"] == "xfail")
     payload_block = render_marked_json_block(LEDGER_BEGIN, LEDGER_END, ledger)
     body = textwrap.dedent(
         """
@@ -93,7 +86,6 @@ def render_ledger_markdown(ledger: Dict[str, Any]) -> str:
         - `set-entry-fields` 仅可修改主条目的人工治理字段。
         - `set-entry-fields --status` 当前只接受 `open`、`in_progress`、`blocked`、`fixed` 四个治理状态。
         - `upsert-risk` / `delete-risk` 仅负责维护 `accepted_risks`。
-        - `retire-test-debt` 仅将对应职责已退役的 `fixed` 测试债务标记为 `retired`，保留原节点、原因及退出记录。
         - 结构块解析失败、重复标记、缺字段、非法分类或悬空引用都会直接失败。
 
         ## 分类说明
@@ -117,12 +109,12 @@ def render_ledger_markdown(ledger: Dict[str, Any]) -> str:
         - 超长文件登记：__OVERSIZE_COUNT__
         - 高复杂度登记：__COMPLEXITY_COUNT__
         - 静默回退登记：__FALLBACK_COUNT__
-        - 测试债务历史登记：__TEST_DEBT_COUNT__，当前 active xfail：__ACTIVE_TEST_DEBT_COUNT__
         - 接受风险：__RISK_COUNT__
 
         ## 现行架构与门禁边界说明
 
-        - 本台账仅管辖超长文件（`oversize_allowlist`）、高圈复杂度（`complexity_allowlist`）、静默回退（`silent_fallback`）、全量测试债务（`test_debt`）与已接受风险（`accepted_risks`）五类受控登记。
+        - 本台账仅管辖超长文件（`oversize_allowlist`）、高圈复杂度（`complexity_allowlist`）、静默回退（`silent_fallback`）与已接受风险（`accepted_risks`）四类受控登记。
+        - 全量 pytest 不登记测试债务：`tools/check_full_test_debt.py` 对任何失败或 xfail 直接拒绝。
         - 分层与代码边界棘轮（SQL 边界与仓储策略 `tools/scan_sql_boundary.py`、跨模块私有导入 `tools/scan_private_imports.py`、失效仓库路径字面量 `tools/scan_dead_path_literals.py`、反过度防御信号 `tools/scan_over_defense.py`、循环依赖 `tools/scan_import_cycles.py`、疑似死代码孤岛 `tools/scan_dead_code_islands.py`）各自维护在 `.codestable/checkup/*_baseline.json`，不并入本台账结构块。
         - 经典多页 HTML 路由、`RequestServices` 容器与旧双轨入口已退役；当前生产入口统一为 `app.py`（`create_app()`）与 `web/routes/workbench/`。
         - 本节是人工治理说明，不改变当前静默回退门禁分类口径。
@@ -133,8 +125,6 @@ def render_ledger_markdown(ledger: Dict[str, Any]) -> str:
     body = body.replace("__OVERSIZE_COUNT__", str(counts["oversize_count"]))
     body = body.replace("__COMPLEXITY_COUNT__", str(counts["complexity_count"]))
     body = body.replace("__FALLBACK_COUNT__", str(counts["silent_fallback_count"]))
-    body = body.replace("__TEST_DEBT_COUNT__", str(counts["test_debt_count"]))
-    body = body.replace("__ACTIVE_TEST_DEBT_COUNT__", str(active_test_debt_count))
     body = body.replace("__RISK_COUNT__", str(counts["accepted_risk_count"]))
     return body + "\n\n" + payload_block + "\n"
 
@@ -181,53 +171,9 @@ def _validate_common_entry(entry: Dict[str, Any], field_prefix: str) -> None:
         raise QualityGateError(f"{field_prefix}.notes 必须是字符串或 null")
 
 
-def _require_no_untriaged(value: str, field_name: str) -> None:
-    if value.strip().lower() == "untriaged":
-        raise QualityGateError(f"{field_name} 不允许写 untriaged 占位")
-
-
-def _validate_test_debt_entry(entry: Dict[str, Any], field_prefix: str) -> Tuple[str, str, str]:
-    for field_name in [
-        "debt_id",
-        "nodeid",
-        "mode",
-        "reason",
-        "domain",
-        "style",
-        "root",
-        "owner",
-        "exit_condition",
-        "last_verified_at",
-        "debt_family",
-    ]:
-        if field_name not in entry:
-            raise QualityGateError(f"{field_prefix} 缺少字段 {field_name}")
-    debt_id = _require_string(entry.get("debt_id"), f"{field_prefix}.debt_id")
-    nodeid = _require_string(entry.get("nodeid"), f"{field_prefix}.nodeid")
-    mode = _require_string(entry.get("mode"), f"{field_prefix}.mode")
-    if mode not in TEST_DEBT_MODE_VALUES:
-        raise QualityGateError(f"{field_prefix}.mode 非法：{mode}")
-    if mode == "retired":
-        _require_string(entry.get("retired_at"), f"{field_prefix}.retired_at")
-        _require_string(entry.get("retirement_reason"), f"{field_prefix}.retirement_reason")
-    for field_name in ["reason", "domain", "style", "owner", "exit_condition", "last_verified_at", "debt_family"]:
-        value = _require_string(entry.get(field_name), f"{field_prefix}.{field_name}")
-        _require_no_untriaged(value, f"{field_prefix}.{field_name}")
-    root = entry.get("root")
-    if not isinstance(root, dict):
-        raise QualityGateError(f"{field_prefix}.root 必须是对象")
-    root_module = _require_string(root.get("module"), f"{field_prefix}.root.module")
-    root_function = _require_string(root.get("function"), f"{field_prefix}.root.function")
-    _require_no_untriaged(root_module, f"{field_prefix}.root.module")
-    _require_no_untriaged(root_function, f"{field_prefix}.root.function")
-    if entry.get("notes") is not None and not isinstance(entry.get("notes"), str):
-        raise QualityGateError(f"{field_prefix}.notes 必须是字符串或 null")
-    return debt_id, nodeid, mode
-
-
 def _validate_ledger_sections(
     ledger: Dict[str, Any],
-) -> Tuple[List[Any], List[Any], List[Any], int, List[Any], List[Any]]:
+) -> Tuple[List[Any], List[Any], List[Any], List[Any]]:
     if not isinstance(ledger, dict):
         raise QualityGateError("治理台账顶层必须是对象")
     if ledger.get("schema_version") != LEDGER_SCHEMA_VERSION:
@@ -240,7 +186,6 @@ def _validate_ledger_sections(
     oversize_entries = ledger.get("oversize_allowlist")
     complexity_entries = ledger.get("complexity_allowlist")
     silent_fallback = ledger.get("silent_fallback")
-    test_debt = ledger.get("test_debt")
     accepted_risks = ledger.get("accepted_risks")
 
     if not isinstance(oversize_entries, list):
@@ -249,8 +194,6 @@ def _validate_ledger_sections(
         raise QualityGateError("complexity_allowlist 必须是数组")
     if not isinstance(silent_fallback, dict):
         raise QualityGateError("silent_fallback 必须是对象")
-    if not isinstance(test_debt, dict):
-        raise QualityGateError("test_debt 必须是对象")
     if not isinstance(accepted_risks, list):
         raise QualityGateError("accepted_risks 必须是数组")
 
@@ -261,20 +204,7 @@ def _validate_ledger_sections(
     if not isinstance(entries, list):
         raise QualityGateError("silent_fallback.entries 必须是数组")
 
-    test_debt_ratchet = test_debt.get("ratchet")
-    test_debt_entries = test_debt.get("entries")
-    if not isinstance(test_debt_ratchet, dict):
-        raise QualityGateError("test_debt.ratchet 必须是对象")
-    max_registered_xfail = _require_int(
-        test_debt_ratchet.get("max_registered_xfail"),
-        "test_debt.ratchet.max_registered_xfail",
-    )
-    if max_registered_xfail < 0:
-        raise QualityGateError("test_debt.ratchet.max_registered_xfail 必须大于等于 0")
-    if not isinstance(test_debt_entries, list):
-        raise QualityGateError("test_debt.entries 必须是数组")
-
-    return oversize_entries, complexity_entries, entries, max_registered_xfail, test_debt_entries, accepted_risks
+    return oversize_entries, complexity_entries, entries, accepted_risks
 
 
 def _register_main_entry_id(all_main_ids: Set[str], entry_id: str) -> None:
@@ -362,31 +292,6 @@ def _validate_silent_fallback_entries(silent_entries: List[Any], all_main_ids: S
             _require_string(realignment_reason, f"silent_fallback.entries[{index}].realignment_reason")
 
 
-def _validate_test_debt_entries(test_debt_entries: List[Any], max_registered_xfail: int) -> None:
-    test_debt_ids: Set[str] = set()
-    test_debt_nodeids: Set[str] = set()
-    allowed_active_xfail_nodeids = set(FULL_TEST_DEBT_ALLOWED_ACTIVE_XFAIL_NODEIDS)
-    active_xfail_count = 0
-    for index, entry in enumerate(test_debt_entries):
-        if not isinstance(entry, dict):
-            raise QualityGateError(f"test_debt.entries[{index}] 必须是对象")
-        debt_id, nodeid, mode = _validate_test_debt_entry(entry, f"test_debt.entries[{index}]")
-        if debt_id in test_debt_ids:
-            raise QualityGateError(f"test_debt.entries debt_id 重复：{debt_id}")
-        if nodeid in test_debt_nodeids:
-            raise QualityGateError(f"test_debt.entries nodeid 重复：{nodeid}")
-        test_debt_ids.add(debt_id)
-        test_debt_nodeids.add(nodeid)
-        if mode == "xfail":
-            if quality_gate_required_test_nodeid_matches(nodeid):
-                raise QualityGateError(f"test_debt.entries active xfail 不得登记 required/proof 测试：{nodeid}")
-            if nodeid not in allowed_active_xfail_nodeids:
-                raise QualityGateError(f"test_debt.entries active xfail 不得新增未批准 nodeid：{nodeid}")
-            active_xfail_count += 1
-    if active_xfail_count != max_registered_xfail:
-        raise QualityGateError("test_debt.ratchet.max_registered_xfail 必须等于当前 xfail 登记数量")
-
-
 def _validate_accepted_risks(accepted_risks: List[Any], all_main_ids: Set[str]) -> None:
     risk_ids = set()
     for index, risk in enumerate(accepted_risks):
@@ -417,14 +322,7 @@ def _validate_accepted_risks(accepted_risks: List[Any], all_main_ids: Set[str]) 
 
 def validate_ledger_for_refresh(ledger: Dict[str, Any]) -> None:
     """Refresh 入口准入：校验顶层结构、身份、人工治理字段与 accepted_risks，仅放宽即将由扫描重建的自动统计字段。"""
-    (
-        oversize_entries,
-        complexity_entries,
-        silent_entries,
-        max_registered_xfail,
-        test_debt_entries,
-        accepted_risks,
-    ) = _validate_ledger_sections(ledger)
+    oversize_entries, complexity_entries, silent_entries, accepted_risks = _validate_ledger_sections(ledger)
     all_main_ids: Set[str] = set()
     for index, entry in enumerate(oversize_entries):
         if not isinstance(entry, dict):
@@ -448,24 +346,15 @@ def validate_ledger_for_refresh(ledger: Dict[str, Any]) -> None:
             raise QualityGateError(f"silent_fallback.entries[{index}].fallback_kind 非法：{fallback_kind}")
         _require_string(entry.get("source"), f"silent_fallback.entries[{index}].source")
         _register_main_entry_id(all_main_ids, entry["id"])
-    _validate_test_debt_entries(test_debt_entries, max_registered_xfail)
     _validate_accepted_risks(accepted_risks, all_main_ids)
 
 
 def validate_ledger(ledger: Dict[str, Any]) -> None:
-    (
-        oversize_entries,
-        complexity_entries,
-        silent_entries,
-        max_registered_xfail,
-        test_debt_entries,
-        accepted_risks,
-    ) = _validate_ledger_sections(ledger)
+    oversize_entries, complexity_entries, silent_entries, accepted_risks = _validate_ledger_sections(ledger)
     all_main_ids: Set[str] = set()
     _validate_oversize_entries(oversize_entries, all_main_ids)
     _validate_complexity_entries(complexity_entries, all_main_ids)
     _validate_silent_fallback_entries(silent_entries, all_main_ids)
-    _validate_test_debt_entries(test_debt_entries, max_registered_xfail)
     _validate_accepted_risks(accepted_risks, all_main_ids)
 
 
@@ -526,32 +415,6 @@ def _ordered_common_fields(entry: Dict[str, Any]) -> Dict[str, Any]:
     return data
 
 
-def _ordered_test_debt_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
-    root = entry["root"]
-    data = {
-        "debt_id": entry["debt_id"],
-        "nodeid": entry["nodeid"],
-        "mode": entry["mode"],
-        "reason": entry["reason"],
-        "domain": entry["domain"],
-        "style": entry["style"],
-        "root": {
-            "module": root["module"],
-            "function": root["function"],
-        },
-        "owner": entry["owner"],
-        "exit_condition": entry["exit_condition"],
-        "last_verified_at": entry["last_verified_at"],
-        "debt_family": entry["debt_family"],
-    }
-    if entry["mode"] == "retired":
-        data["retired_at"] = entry["retired_at"]
-        data["retirement_reason"] = entry["retirement_reason"]
-    if "notes" in entry:
-        data["notes"] = entry["notes"]
-    return data
-
-
 def _ordered_oversize_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ordered = []
     for entry in sorted(entries, key=lambda item: (item["path"], item["id"])):
@@ -592,21 +455,6 @@ def _ordered_silent_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any
     return ordered
 
 
-def _ordered_test_debt_section(test_debt: Dict[str, Any]) -> Dict[str, Any]:
-    ratchet = test_debt["ratchet"]
-    entries = [
-        _ordered_test_debt_entry(entry)
-        for entry in sorted(
-            test_debt["entries"],
-            key=lambda item: (item["nodeid"], item["debt_id"]),
-        )
-    ]
-    return {
-        "ratchet": {"max_registered_xfail": ratchet["max_registered_xfail"]},
-        "entries": entries,
-    }
-
-
 def _ordered_accepted_risks(risks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ordered = []
     for risk in sorted(risks, key=lambda item: item["id"]):
@@ -635,7 +483,6 @@ def sort_ledger(ledger: Dict[str, Any]) -> Dict[str, Any]:
             "scope": list(ledger["silent_fallback"]["scope"]),
             "entries": _ordered_silent_entries(ledger["silent_fallback"]["entries"]),
         },
-        "test_debt": _ordered_test_debt_section(ledger["test_debt"]),
         "accepted_risks": _ordered_accepted_risks(ledger["accepted_risks"]),
     }
 

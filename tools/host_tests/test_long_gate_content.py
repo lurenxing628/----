@@ -17,9 +17,10 @@ from unittest.mock import patch
 from tools import long_gate_cache as cache
 from tools import long_gate_fingerprint as fingerprint
 from tools import long_gate_schema as schema
+from tools.full_test_debt_proof import BASELINE_SCHEMA_VERSION
 from tools.long_gate_collect import build_collect_nodeids_payload, write_collect_nodeids
 from tools.long_gate_manifest import group_local_receipts, load_local_quality_gate_receipts
-from tools.long_gate_paths import LONG_GATE_CACHE_DIR_REL, resolve_repo_root
+from tools.long_gate_paths import LEDGER_REL, LONG_GATE_CACHE_DIR_REL, resolve_repo_root
 from tools.long_gate_records import (
     CacheDecision,
     CommandResult,
@@ -52,7 +53,6 @@ from tools.quality_gate_shared import (
     normalize_quality_gate_command,
     parse_pytest_collect_nodeids,
 )
-from tools.test_debt_registry import BASELINE_SCHEMA_VERSION
 from tools.test_registry_data import RegistryGroup
 from tools.verify_required_regressions_from_full_test_debt import (
     RequiredRegressionProofError,
@@ -487,18 +487,20 @@ class LongGateContentTests(unittest.TestCase):
                     "tools/generate_schema_sql.py",
                     ".limcode/skills/aps-package-win7/scripts/package_win7.ps1",
                     "tools/wufenchang_demo/blueprint.py",
+                    "tools/wufenchang_demo/data/scenario.json",
                     "packaging/win7/offline-manifest.json",
                 )
             },
             ".codex/hooks/guard_pre_tool_use.py": b"print('hook')\n",
             "vendor/node_modules/@esbuild/win32-x64/esbuild.exe": b"MZ\x00win32-esbuild\n",
-            "vendor/wheels/networkx-3.1-py3-none-any.whl": b"PK\x03\x04wheel\n",
         }
         collect_sources = {
             relative: (REPO_ROOT / relative).read_bytes()
-            for relative in ("开发文档/技术债务治理台账.md", "tools/quality_gate_ledger.py")
+            for relative in ("tests/conftest.py", "tools/test_registry.py")
         }
-        for relative, original in {**execution_sources, **collect_sources}.items():
+        # 收集阶段不读治理台账：改台账不让 pytest 收集重跑。
+        ledger_source = (REPO_ROOT / LEDGER_REL).read_bytes()
+        for relative, original in {**execution_sources, **collect_sources, LEDGER_REL: ledger_source}.items():
             path = self.root / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(original)
@@ -547,6 +549,9 @@ class LongGateContentTests(unittest.TestCase):
                         finally:
                             path.write_bytes(original)
                         self.assertEqual(self.evaluate(entry).decision.kind, "reuse")
+            (self.root / LEDGER_REL).write_bytes(ledger_source + b"\nchanged\n")
+            self.assertEqual(self.evaluate(collect).decision.kind, "reuse")
+            (self.root / LEDGER_REL).write_bytes(ledger_source)
             for relative in ("tests/workbench/__pycache__/contract.pyc", "scripts/workbench/__pycache__/compile.pyc"):
                 path = self.root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -688,6 +693,7 @@ class LongGateContentTests(unittest.TestCase):
                     "templates/**/*.html",
                     "static/workbench/**/*",
                     "static/**/*",
+                    "solver_go/**/*.go",
                 ],
                 "config_file_scopes": [],
                 "tool_file_scopes": [],

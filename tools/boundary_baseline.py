@@ -7,6 +7,8 @@
 - 刷新只能通过扫描器 --refresh：默认读旧基线，拒绝任何新增或计数增加的条目；
   --allow-growth 表示人工核对后按当前扫描整份重写，不读旧基线（与循环依赖扫描器 --update-baseline --allow-growth 同一语义）。
 - 各扫描器的棘轮命令行参数统一由 add_ratchet_arguments 定义，evaluate_ratchet_rule 只读这些字段。
+- 扫描器能给出逐条命中的处方时，传入 `EntryKey -> 处方行` 映射（prescriptions），--fail-on-new 在每条
+  “新增债务/债务增加”行下紧跟打印该条目的处方行；不传的扫描器输出不变。
 """
 
 from __future__ import annotations
@@ -16,12 +18,13 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from tools.long_gate_paths import resolve_repo_root
 
 SCHEMA_VERSION = 1
 EntryKey = Tuple[str, str]
+Prescriptions = Mapping[EntryKey, Sequence[str]]
 
 
 class BoundaryBaselineError(ValueError):
@@ -150,7 +153,12 @@ def compare_counts(current: Dict[EntryKey, int], baseline: Optional[Dict[EntryKe
     return comparison
 
 
-def render_comparison(rule: str, comparison: BaselineComparison) -> List[str]:
+def render_comparison(
+    rule: str,
+    comparison: BaselineComparison,
+    prescriptions: Optional[Prescriptions] = None,
+) -> List[str]:
+    """prescriptions 由能给出逐条处方的扫描器传入，覆盖本次扫描的全部条目；新增与增加的条目下紧跟它的处方行。"""
     lines: List[str] = []
     prefix = f"[{rule}]"
     if comparison.baseline_missing:
@@ -158,8 +166,12 @@ def render_comparison(rule: str, comparison: BaselineComparison) -> List[str]:
         return lines
     for key, value in sorted(comparison.new.items()):
         lines.append(f"{prefix} 新增债务：{key[0]} kind={key[1]} count={value}")
+        if prescriptions is not None:
+            lines.extend(f"  {line}" for line in prescriptions[key])
     for key, (before, after) in sorted(comparison.increased.items()):
         lines.append(f"{prefix} 债务增加：{key[0]} kind={key[1]} {before} -> {after}")
+        if prescriptions is not None:
+            lines.extend(f"  {line}" for line in prescriptions[key])
     for key, value in sorted(comparison.stale.items()):
         lines.append(f"{prefix} 基线条目已清理，请从基线移除（--refresh）：{key[0]} kind={key[1]} count={value}")
     for key, (before, after) in sorted(comparison.decreased.items()):
@@ -236,6 +248,7 @@ def evaluate_ratchet_rule(
     note: str,
     render_text: Callable[[Dict[str, Any]], str],
     error_fn: Callable[[str], None],
+    prescriptions: Optional[Prescriptions] = None,
 ) -> Tuple[int, List[str]]:
     if not args.refresh and not args.fail_on_new:
         return 0, ([] if args.json else [render_text(result)])
@@ -285,7 +298,7 @@ def evaluate_ratchet_rule(
         return exit_code, []
     if comparison.clean and args.quiet_when_clean:
         return 0, []
-    return exit_code, render_comparison(rule, comparison)
+    return exit_code, render_comparison(rule, comparison, prescriptions)
 
 
 def run_ratchet_cli(
@@ -296,6 +309,7 @@ def run_ratchet_cli(
     note: str,
     render_text: Callable[[Dict[str, Any]], str],
     error_fn: Callable[[str], None],
+    prescriptions: Optional[Prescriptions] = None,
 ) -> int:
     exit_code, lines = evaluate_ratchet_rule(
         args,
@@ -304,6 +318,7 @@ def run_ratchet_cli(
         note=note,
         render_text=render_text,
         error_fn=error_fn,
+        prescriptions=prescriptions,
     )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

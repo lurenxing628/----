@@ -1,7 +1,8 @@
-"""仓库 Python 源码的路径角色：生产、测试、宿主工具三种，全仓只在这里定义一次。
+"""仓库源码的路径角色：生产、测试、宿主工具三种，全仓只在这里定义一次。
 
 扫描器按角色判断“谁的引用算数”：生产与宿主工具代码里的引用说明函数在用，
 测试代码（含 `tools/host_tests/` 宿主测试）里的引用只说明它被测试使用。
+`solver_go/` 是随包交付的 Go 计算内核，归生产；其中没有 Python 源码，Python 扫描器按后缀自然跳过它。
 
 根的写法有三种：目录（匹配其下全部文件）、根目录下的单个文件、根目录下的通配（只匹配仓库根下的文件）。
 通配判定见 `matches_root_file`，门禁范围的 `./` 写法共用它，并允许带目录（如 `./tools/*.py`）锚定到某一层。
@@ -27,6 +28,7 @@ _ROLE_ROOTS: Tuple[Tuple[str, str], ...] = (
     ("data", PRODUCTION),
     ("web", PRODUCTION),
     ("desktop", PRODUCTION),
+    ("solver_go", PRODUCTION),
     ("app.py", PRODUCTION),
     ("tools", TOOL),
     ("scripts", TOOL),

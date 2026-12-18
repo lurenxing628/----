@@ -23,14 +23,19 @@ from scripts.workbench.node_runtime import anchor_node_env
 from tools.daily_gate_scope import (
     ChangedPathSet,
     DailyGateScope,
-    RuffPlan,
     plan_daily_gate_scope,
     pre_push_diff_paths,
     scanner_specs,
     with_local_changes,
 )
 from tools.long_gate_paths import GateContext, resolve_repo_root
-from tools.quality_gate_shared import ENTRY_IMPORT_CYCLES_PRODUCTION, IMPORT_CYCLE_CHECK_IDS, GateCheckSpec
+from tools.quality_gate_shared import (
+    ENTRY_IMPORT_CYCLES_PRODUCTION,
+    IMPORT_CYCLE_CHECK_IDS,
+    GateCheckSpec,
+    debt_ledger_sync_spec,
+    solver_go_gate_spec,
+)
 
 # Every daily run includes these two real application contracts. If an impact
 # target already includes their files, that execution also supplies the smoke proof.
@@ -52,9 +57,8 @@ def _gate_env() -> Dict[str, str]:
     return env
 
 
-def _commands(
-    required_targets: Sequence[str], ruff_plan: RuffPlan, specs: Sequence[GateCheckSpec]
-) -> List[Tuple[str, List[str]]]:
+def _commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tuple[str, List[str]]]:
+    required_targets, ruff_plan = scope.impact_plan.target_paths, scope.ruff_plan
     commands: List[Tuple[str, List[str]]] = [
         (
             "block staged runtime artifacts",
@@ -81,6 +85,12 @@ def _commands(
         # 循环依赖两档登记在扫描器规格末尾，合成的这一步照样排在棘轮之后。
         production = next(spec for spec in specs if spec.check_id == ENTRY_IMPORT_CYCLES_PRODUCTION)
         commands.append((IMPORT_CYCLES_ALL_SCOPES_LABEL, [sys.executable, *production.args[1:], "--all-scopes"]))
+    if scope.debt_ledger_sync:
+        ledger_check = debt_ledger_sync_spec()
+        commands.append((ledger_check.check_id, [sys.executable, *ledger_check.args[1:]]))
+    if scope.solver_go_gate:
+        go_gate = solver_go_gate_spec()
+        commands.append((go_gate.check_id, [sys.executable, *go_gate.args[1:]]))
 
     covered_files = {target for target in required_targets if "::" not in target}
     pytest_targets = list(required_targets)
@@ -275,6 +285,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     else:
         print("[daily-fast-gate] ruff: skipped; reason=" + ruff_plan.reason, flush=True)
+    print("[daily-fast-gate] solver_go gate: " + ("run" if scope.solver_go_gate else "skipped"), flush=True)
+    print("[daily-fast-gate] debt ledger sync: " + ("run" if scope.debt_ledger_sync else "skipped"), flush=True)
 
     failure_log = _failure_log_path(ctx.repo_root)
     run_log: List[str] = []
@@ -284,7 +296,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if saved:
             print(f"[daily-fast-gate] 完整输出已留存：{saved}", file=sys.stderr, flush=True)
 
-    commands = _commands(impact_plan.target_paths, ruff_plan, specs)
+    commands = _commands(scope, specs)
     for index, (label, command) in enumerate(commands, start=1):
         print(f"[daily-fast-gate] {index}/{len(commands)} {label}", flush=True)
         returncode, step_output = _run_step_streaming(ctx.repo_root, command, env)

@@ -22,6 +22,7 @@ from tools import git_hook_checks as checks
 from tools import long_gate_fingerprint as lg_fp
 from tools import long_gate_schema as lg_schema
 from tools import quality_gate_shared as shared
+from tools.full_test_debt_proof import BASELINE_CLASSIFICATION_KEYS, BASELINE_SCHEMA_VERSION
 from tools.long_gate_paths import LEDGER_REL, LONG_GATE_CACHE_DIR_REL, GateContext, resolve_repo_root
 from tools.long_gate_records import (
     CacheDecision,
@@ -34,7 +35,6 @@ from tools.long_gate_records import (
 )
 from tools.long_gate_schema import SensitiveSourceError, content_equal
 from tools.long_gate_summary import summary_entry
-from tools.test_debt_registry import BASELINE_CLASSIFICATION_KEYS, BASELINE_SCHEMA_VERSION
 from tools.verify_required_regressions_from_full_test_debt import (
     RequiredRegressionProofError,
     verify_required_regressions_from_payload,
@@ -234,14 +234,26 @@ def test_debt_ledger_sync_proof_records_repo_relative_ledger_path_under_injected
         if spec.check_id == shared.ENTRY_DEBT_LEDGER_SYNC
     )
     entry = gate_entries([spec])[0]
-    summary = {"schema_version": 2, "checked_at": "2026-11-16T00:00:00+08:00", "oversize_count": 1}
+    summary = {
+        "accepted_risk_count": 4,
+        "checked_at": "2026-11-16T00:00:00+08:00",
+        "complexity_count": 2,
+        "oversize_count": 1,
+        "samples": {"fallback_kinds": ["cleanup_best_effort", "observable_degrade"], "sample_count": 4},
+        "schema_version": 3,
+        "silent_fallback_count": 20,
+    }
     result = _command_result("治理台账校验通过\n" + json.dumps(summary))
     rel_path = runner._write_debt_ledger_sync_proof(
         ctx, entry, result, run_id="ledger-run", fingerprint={}, cache_dir=LONG_GATE_CACHE_DIR_REL
     )
     proof = json.loads((tmp_path / rel_path).read_text(encoding="utf-8"))
     assert proof["ledger_path"] == LEDGER_REL
-    assert (proof["ledger_schema_version"], proof["ledger_counts"]["oversize_count"]) == (2, 1)
+    assert (proof["ledger_schema_version"], proof["ledger_checked_at"]) == (3, summary["checked_at"])
+    assert proof["ledger_counts"] == {
+        "oversize_count": 1, "complexity_count": 2, "silent_fallback_count": 20, "accepted_risk_count": 4,
+    }
+    assert proof["samples"] == summary["samples"]
 
 
 def _use_repo_root(monkeypatch, repo):
@@ -465,6 +477,7 @@ _REQUIRED_GROUPS = [
             "scripts/workbench/**/*",
             "templates/**/*.html",
             "static/**/*",
+            "solver_go/**/*.go",
         ],
         "config_file_scopes": [],
         "tool_file_scopes": [],
@@ -739,6 +752,8 @@ def test_hook_cache_and_daily_scope_compare_full_content_and_preserve_old_record
         scope_tools.ChangedPathSet(["core/a.py"], True, "actual paths"),
         scope_tools.ImpactPlan(["tests/test_a.py"], ["domain"], False, "actual targets"),
         scope_tools.RuffPlan(["core/a.py"], False, "actual ruff targets"),
+        False,
+        False,
     )
     content = scope_tools.daily_gate_scope_payload(scope)
     extra = hooks._daily_scope_cache_extra(content)
@@ -803,6 +818,8 @@ def test_daily_gate_cache_key_tracks_symlink_venv_pytest_plugin_versions(tmp_pat
         scope_tools.ChangedPathSet(["app.py"], True, "actual paths"),
         scope_tools.ImpactPlan(["tools/host_tests/test_gate_runner_and_hooks_content.py"], ["domain"], False, "actual targets"),
         scope_tools.RuffPlan(["app.py"], False, "actual ruff targets"),
+        False,
+        False,
     )
     content = scope_tools.daily_gate_scope_payload(scope)
     local_ref = "/".join(("refs", "heads", "main"))
@@ -839,11 +856,11 @@ def test_daily_gate_runs_all_scanners_after_ruff_whenever_ruff_runs():
         "sql_boundary", "private_imports", "dead_path_literals", "over_defense", "dead_code_islands",
         "import_cycles_production", "import_cycles_with_tests",
     )
-    for changed_paths, scope_known in ((["core/models/machine.py"], True), ([], False)):
+    for changed_paths, scope_known in ((["core/models/batch.py"], True), ([], False)):
         scope = _plan(changed_paths, scope_known=scope_known)
         assert scope.ruff_plan.all_files or scope.ruff_plan.target_paths
         assert scope.ruff_plan.boundary_scanners == scanners
-        commands = daily._commands([], scope.ruff_plan, specs)
+        commands = daily._commands(scope, specs)
         labels = [label for label, _command in commands]
         ruff_index = next(index for index, label in enumerate(labels) if label.startswith("ruff check"))
         scanner_indexes = [index for index, label in enumerate(labels) if label in _DAILY_SCANNER_STEPS]
@@ -853,7 +870,7 @@ def test_daily_gate_runs_all_scanners_after_ruff_whenever_ruff_runs():
             sys.executable, "-m", "tools.scan_import_cycles", "--fail-on-new-cycle", "--quiet-when-clean", "--all-scopes",
         ]
     skipped = _plan(["README.md"])
-    assert not set(_DAILY_SCANNER_STEPS) & {label for label, _command in daily._commands([], skipped.ruff_plan, specs)}
+    assert not set(_DAILY_SCANNER_STEPS) & {label for label, _command in daily._commands(skipped, specs)}
 
 
 def test_daily_gate_scans_deleted_python_files_and_lints_only_existing_ones(tmp_path):
@@ -871,13 +888,13 @@ def test_daily_gate_scans_deleted_python_files_and_lints_only_existing_ones(tmp_
     assert deleted_only.ruff_plan == scope_tools.RuffPlan(
         [], False, "changed Python files are all deleted: scanners only, ruff skipped", scanners,
     )
-    assert [label for label, _command in daily._commands([], deleted_only.ruff_plan, specs)] == [
-        "block staged runtime artifacts", *_DAILY_SCANNER_STEPS, "focused pytest",
+    assert [label for label, _command in daily._commands(deleted_only, specs)] == [
+        "block staged runtime artifacts", *_DAILY_SCANNER_STEPS, shared.ENTRY_DEBT_LEDGER_SYNC, "impact and focused pytest",
     ]
 
     mixed = _plan([deleted, modified], repo_root=str(tmp_path))
     assert mixed.ruff_plan == scope_tools.RuffPlan([modified], False, "changed Python files", scanners)
-    mixed_commands = dict(daily._commands([], mixed.ruff_plan, specs))
+    mixed_commands = dict(daily._commands(mixed, specs))
     assert mixed_commands["ruff check changed files"][-2:] == ["--", modified]
     assert set(_DAILY_SCANNER_STEPS) <= set(mixed_commands)
 
@@ -902,7 +919,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
             "reason": "scanner scopes changed: " + changed_path,
             "boundary_scanners": ["dead_path_literals", "over_defense"],
         }
-        commands = daily._commands(scope.impact_plan.target_paths, scope.ruff_plan, specs)
+        commands = daily._commands(scope, specs)
         assert [label for label, _cmd in commands] == [
             "block staged runtime artifacts",
             "dead_path_literals",
@@ -919,7 +936,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
     assert doc_scope.ruff_plan == scope_tools.RuffPlan(
         [], False, "scanner scopes changed: " + doc_path, ("dead_path_literals",),
     )
-    assert daily._commands(doc_scope.impact_plan.target_paths, doc_scope.ruff_plan, specs) == [
+    assert daily._commands(doc_scope, specs) == [
         ("block staged runtime artifacts", [sys.executable, "tools/git_hook_checks.py", "check-staged-artifacts"]),
         ("dead_path_literals", dead_path_cmd),
         ("focused pytest", [sys.executable, "-m", "pytest", "-q", "-rfE", *daily.FOCUSED_PYTEST_NODEIDS]),
@@ -979,7 +996,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
         assert not scope.ruff_plan.all_files
         assert expected_scanner in scope.ruff_plan.boundary_scanners
         assert set(scope.ruff_plan.boundary_scanners) <= {expected_scanner, "over_defense"}
-        assert (expected_scanner, expected_cmd) in daily._commands(scope.impact_plan.target_paths, scope.ruff_plan, specs)
+        assert (expected_scanner, expected_cmd) in daily._commands(scope, specs)
 
     # 前端、两份 SQL 基线与普通文档混合：取各自命中扫描器的并集，按登记顺序各跑一次，pytest 只跑受影响的组。
     mixed_scope = _plan([
@@ -991,7 +1008,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
     assert mixed_scope.impact_plan.selected_group_ids == ["workbench"]
     assert mixed_scope.ruff_plan.boundary_scanners == ("sql_boundary", "dead_path_literals", "over_defense")
     assert [
-        label for label, _cmd in daily._commands(mixed_scope.impact_plan.target_paths, mixed_scope.ruff_plan, specs)
+        label for label, _cmd in daily._commands(mixed_scope, specs)
     ] == [
         "block staged runtime artifacts",
         "sql_boundary",
@@ -1002,17 +1019,133 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
 
     # Python 文件 + 循环依赖基线混合改动：跑 ruff 就七个扫描器全跑，命中的基线不收窄范围；两档循环依赖合成一步
     py_and_cycle_scope = _plan([
-        "core/models/machine.py",
+        "core/models/batch.py",
         ".codestable/checkup/import_cycles_with_tests_baseline.json",
     ])
-    assert py_and_cycle_scope.ruff_plan.target_paths == ["core/models/machine.py"]
+    assert py_and_cycle_scope.ruff_plan.target_paths == ["core/models/batch.py"]
     expected_py_scanners = (*shared.BOUNDARY_RATCHET_CHECK_IDS, *shared.IMPORT_CYCLE_CHECK_IDS)
     assert py_and_cycle_scope.ruff_plan.boundary_scanners == expected_py_scanners
-    py_and_cycle_cmds = daily._commands(
-        py_and_cycle_scope.impact_plan.target_paths, py_and_cycle_scope.ruff_plan, specs
-    )
+    py_and_cycle_cmds = daily._commands(py_and_cycle_scope, specs)
     scanner_steps = {*(spec.check_id for spec in specs), daily.IMPORT_CYCLES_ALL_SCOPES_LABEL}
     assert tuple(label for label, _cmd in py_and_cycle_cmds if label in scanner_steps) == _DAILY_SCANNER_STEPS
+
+
+def test_daily_gate_runs_debt_ledger_sync_when_its_declared_scopes_change():
+    # 台账同步检查与 solver_go 门禁、无 Python 改动时的扫描器同一条规则：改动落在它规格声明的范围（台账本身与它对账时
+    # 读取的 Python 源码）里，或范围未知时跑，排在扫描器之后。只改台账时 pytest 按文档改动跳过、不跑 ruff；台账与其他
+    # `开发文档/` 文档一样落在 dead_path_literals 只看存在性的范围里。阶段留痕与其他文档没有门禁读取，按纯文档处理。
+    specs = _daily_specs()
+    staged_artifacts = ("block staged runtime artifacts", [sys.executable, "tools/git_hook_checks.py", "check-staged-artifacts"])
+    dead_path = ("dead_path_literals", [sys.executable, "-m", "tools.scan_dead_path_literals", "--fail-on-new", "--quiet-when-clean"])
+    ledger_check = (shared.ENTRY_DEBT_LEDGER_SYNC, [sys.executable, "scripts/sync_debt_ledger.py", "check"])
+    focused = ("focused pytest", [sys.executable, "-m", "pytest", "-q", "-rfE", *daily.FOCUSED_PYTEST_NODEIDS])
+
+    ledger_scope = _plan([LEDGER_REL])
+    assert LEDGER_REL == "开发文档/技术债务治理台账.md"
+    assert ledger_scope.impact_plan == scope_tools.ImpactPlan([], [], False, "documentation-only changed paths")
+    assert ledger_scope.ruff_plan == scope_tools.RuffPlan(
+        [], False, "scanner scopes changed: " + LEDGER_REL, ("dead_path_literals",),
+    )
+    assert daily._commands(ledger_scope, specs) == [staged_artifacts, dead_path, ledger_check, focused]
+
+    stage_record = "开发文档/阶段留痕与验收记录.md"
+    stage_scope = _plan([stage_record])
+    assert stage_scope.impact_plan == scope_tools.ImpactPlan([], [], False, "documentation-only changed paths")
+    assert stage_scope.ruff_plan == scope_tools.RuffPlan(
+        [], False, "scanner scopes changed: " + stage_record, ("dead_path_literals",),
+    )
+    assert daily._commands(stage_scope, specs) == [staged_artifacts, dead_path, focused]
+    assert not _plan(["README.md"]).debt_ledger_sync
+
+    # 规格内的 Python 源码（启动链 web/bootstrap 与工具）：七个扫描器步骤不变，台账同步检查紧随其后。
+    for python_path in ("web/bootstrap/factory.py", "tools/quality_gate_operations.py"):
+        labels = [label for label, _cmd in daily._commands(_plan([python_path]), specs)]
+        assert tuple(label for label in labels if label in _DAILY_SCANNER_STEPS) == _DAILY_SCANNER_STEPS, python_path
+        assert labels.index(shared.ENTRY_DEBT_LEDGER_SYNC) == labels.index(_DAILY_SCANNER_STEPS[-1]) + 1, python_path
+    # 规格外的 Python 文件照样跑七个扫描器，但不跑台账同步检查。
+    outside_labels = [label for label, _cmd in daily._commands(_plan([".codex/hooks/authorization.py"]), specs)]
+    assert tuple(label for label in outside_labels if label in _DAILY_SCANNER_STEPS) == _DAILY_SCANNER_STEPS
+    assert shared.ENTRY_DEBT_LEDGER_SYNC not in outside_labels
+    assert _plan([], scope_known=False).debt_ledger_sync
+
+
+def test_daily_gate_runs_solver_go_gate_only_for_go_kernel_changes():
+    # solver_go 门禁的触发范围就是完整门禁同一份规格声明的范围：Go 源码、go.mod、Go 测试语料、
+    # 同表 Python 编解码器、工具链解析入口与门禁脚本；它排在扫描器之后、pytest 之前，其余改动不跑它。
+    specs = _daily_specs()
+    go_gate_cmd = [sys.executable, "tools/run_solver_go_gate.py"]
+
+    def labels_of(scope):
+        return [label for label, _cmd in daily._commands(scope, specs)]
+
+    for go_path in ("solver_go/internal/wire/wire_gen.go", "solver_go/go.mod"):
+        scope = _plan([go_path])
+        assert scope.solver_go_gate
+        assert scope.impact_plan.selected_group_ids == ["scheduler", "workbench", "runtime"]
+        assert not scope.impact_plan.all_required_groups
+        assert scope.ruff_plan == scope_tools.RuffPlan(
+            [], False, "scanner scopes changed: " + go_path, ("dead_path_literals",),
+        )
+        commands = daily._commands(scope, specs)
+        assert [label for label, _cmd in commands] == [
+            "block staged runtime artifacts",
+            "dead_path_literals",
+            shared.ENTRY_SOLVER_GO_GATE,
+            "impact and focused pytest",
+        ]
+        assert commands[2] == (shared.ENTRY_SOLVER_GO_GATE, go_gate_cmd)
+
+    for build_input in (
+        "solver_go/go.sum",
+        "solver_go/internal/project/kernel_amd64.s",
+        "solver_go/cmd/aps-solver/rsrc_windows_amd64.syso",
+    ):
+        scope = _plan([build_input])
+        assert scope.solver_go_gate, build_input
+        assert scope.impact_plan.selected_group_ids == ["scheduler", "workbench", "runtime"], build_input
+        assert labels_of(scope).count(shared.ENTRY_SOLVER_GO_GATE) == 1, build_input
+
+    for python_path in (
+        "core/infrastructure/wire_codec.py",
+        "core/infrastructure/kernel_session.py",
+        "tools/run_solver_go_gate.py",
+    ):
+        labels = labels_of(_plan([python_path]))
+        assert labels[-2:] == [shared.ENTRY_SOLVER_GO_GATE, "impact and focused pytest"], (python_path, labels)
+        assert labels.count(shared.ENTRY_SOLVER_GO_GATE) == 1
+
+    for unrelated_path in (
+        "core/models/batch.py",
+        "frontend/workbench/app/ActualGanttModel.js",
+        "README.md",
+        "solver_go/aps-solver",
+        "solver_go/aps-solver.exe",
+    ):
+        scope = _plan([unrelated_path])
+        assert not scope.solver_go_gate, unrelated_path
+        assert shared.ENTRY_SOLVER_GO_GATE not in labels_of(scope)
+
+    unknown = _plan([], scope_known=False)
+    assert unknown.solver_go_gate
+    assert labels_of(unknown)[-2:] == [shared.ENTRY_SOLVER_GO_GATE, "impact and focused pytest"]
+
+
+def test_daily_gate_runs_the_groups_that_read_wufenchang_data_and_workbench_run_inputs():
+    # 五分厂建库数据由 workbench 组（CMD_SOLVE 黄金快照建样板库）与 data_io 组读；工作台运行输入模块产出排产求解输入，
+    # 日历输入、纪元日与分件准入模块是运行输入装配直接读的事实，scheduler 组的排产输入测试经它们准备，
+    # workbench 与 domain 组原本就按目录覆盖它们。
+    data_scope = _plan(["tools/wufenchang_demo/data/scenario.json"])
+    assert data_scope.impact_plan.selected_group_ids == ["workbench", "data_io"]
+    assert not data_scope.impact_plan.all_required_groups
+    for input_path in (
+        "core/services/workbench/run/input_runtime.py",
+        "core/services/workbench/facts/calendar_inputs.py",
+        "core/services/workbench/facts/calendar_days.py",
+        "core/services/workbench/facts/piece_scope.py",
+    ):
+        input_scope = _plan([input_path])
+        assert input_scope.impact_plan.selected_group_ids == ["scheduler", "workbench", "domain"], input_path
+        assert not input_scope.impact_plan.all_required_groups, input_path
 
 
 def test_daily_cli_and_pre_push_hook_plan_the_same_scope_from_the_same_changes(tmp_path):
@@ -1030,7 +1163,7 @@ def test_daily_cli_and_pre_push_hook_plan_the_same_scope_from_the_same_changes(t
     base = git("rev-parse", "HEAD")
     git("branch", "base")
     git("branch", "--set-upstream-to=base")
-    code = repo / "core" / "models" / "machine.py"
+    code = repo / "core" / "models" / "batch.py"
     code.parent.mkdir(parents=True)
     code.write_text("VALUE = 1\n", encoding="utf-8")
     git("add", ".")
@@ -1047,13 +1180,13 @@ def test_daily_cli_and_pre_push_hook_plan_the_same_scope_from_the_same_changes(t
 
     # 没有推送 ref：两边都取本地变更并上相对上游的已提交变更。
     local_payload = cli_payload()
-    assert local_payload["changed_paths"] == ["frontend/workbench/app/ActualGanttModel.js", "core/models/machine.py"]
+    assert local_payload["changed_paths"] == ["frontend/workbench/app/ActualGanttModel.js", "core/models/batch.py"]
     assert checks._daily_scope_for_refs(repo, [], remote_name="") == local_payload
 
     # 有推送 ref：hook 只取目标提交的差异；目标 worktree 里的日常门禁读它写的范围文件或自己按 ref 计算，计划一致。
     ref = checks.PrePushRef("refs/heads/main", head, "refs/heads/main", base)
     hook_payload = checks._daily_scope_for_refs(repo, [ref], remote_name="origin")
-    assert hook_payload["changed_paths"] == ["core/models/machine.py"]
+    assert hook_payload["changed_paths"] == ["core/models/batch.py"]
     local_js.unlink()
     scope_file = tmp_path / "scope.json"
     scope_file.write_text(json.dumps(hook_payload, ensure_ascii=False), encoding="utf-8")
@@ -1061,6 +1194,95 @@ def test_daily_cli_and_pre_push_hook_plan_the_same_scope_from_the_same_changes(t
     assert cli_payload(
         "--pre-push-from-ref", base, "--pre-push-to-ref", head, "--pre-push-remote-name", "origin"
     ) == hook_payload
+
+
+def test_daily_gate_plans_cross_scope_renames_from_both_old_and_new_paths(tmp_path):
+    # 重命名按“删除旧路径 + 新增新路径”取变更：旧路径所在规格的扫描器、台账同步检查与 pytest 组照样触发；
+    # 旧路径已不在工作区，不进局部 ruff 目标。本地暂存、推送 ref 与上游分支三处取路径用同一种 diff 写法。
+    repo = _init_fixture_repo(tmp_path, "rename_scope_repo")
+
+    def git(*args):
+        completed = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, check=True)
+        return completed.stdout.strip()
+
+    # 固定 Git 默认的重命名检测，结果不随本机全局配置变化。
+    git("config", "diff.renames", "true")
+    for name in (shared.QUALITY_GATE_PYRIGHT_GATE_CONFIG, shared.QUALITY_GATE_PYRIGHT_TOOLS_CONFIG):
+        shutil.copyfile(Path(REPO_ROOT) / name, repo / name)
+    ledger_old, ledger_new = LEDGER_REL, ".codestable/audits/技术债务治理台账.md"
+    module_old, module_new = "core/models/batch.py", ".codex/hooks/batch.py"
+    for rel_path, text in ((ledger_old, "# 治理台账\n"), (module_old, "VALUE = 1\n")):
+        (repo / rel_path).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel_path).write_text(text, encoding="utf-8")
+    for rel_path in (ledger_new, module_new):
+        (repo / rel_path).parent.mkdir(parents=True)
+    git("add", ".")
+    git("commit", "-m", "ledger and module")
+    git("branch", "base")
+    git("branch", "--set-upstream-to=base")
+    specs = scope_tools.scanner_specs(str(repo))
+
+    def cli_scope(*argv):
+        return daily.daily_gate_scope_for_args(str(repo), daily._parse_args(list(argv)), specs)
+
+    # 暂存的台账搬家：旧路径是台账同步检查读取的台账，也在 dead_path_literals 只看存在性的范围里；新路径两者都不在。
+    git("mv", ledger_old, ledger_new)
+    staged = cli_scope()
+    assert staged.changed.paths == [ledger_new, ledger_old]
+    # 完整门禁的 impact explain 取同一份本地变更路径。
+    assert runner._current_impact_paths(GateContext(str(repo))) == [ledger_new, ledger_old]
+    assert staged.impact_plan == scope_tools.ImpactPlan([], [], False, "documentation-only changed paths")
+    assert staged.ruff_plan == scope_tools.RuffPlan(
+        [], False, "scanner scopes changed: " + ledger_old, ("dead_path_literals",),
+    )
+    assert (staged.debt_ledger_sync, staged.solver_go_gate) == (True, False)
+    assert [label for label, _cmd in daily._commands(staged, specs)] == [
+        "block staged runtime artifacts", "dead_path_literals", shared.ENTRY_DEBT_LEDGER_SYNC, "focused pytest",
+    ]
+    git("commit", "-m", "move ledger")
+    ledger_moved = git("rev-parse", "HEAD")
+
+    # 推送 ref 里的模块搬家：旧路径在台账同步检查读取的 Python 源码与 domain 组里，新路径在 runtime 组里；
+    # 七个扫描器照常全跑，ruff 只查还存在的新路径。
+    git("mv", module_old, module_new)
+    git("commit", "-m", "move module")
+    pushed = cli_scope(
+        "--pre-push-from-ref", ledger_moved, "--pre-push-to-ref", git("rev-parse", "HEAD"),
+        "--pre-push-remote-name", "origin",
+    )
+    assert pushed.changed.paths == [module_new, module_old]
+    assert pushed.impact_plan.selected_group_ids == ["runtime", "domain"]
+    assert not pushed.impact_plan.all_required_groups
+    assert pushed.ruff_plan == scope_tools.RuffPlan(
+        [module_new], False, "changed Python files", (*shared.BOUNDARY_RATCHET_CHECK_IDS, *shared.IMPORT_CYCLE_CHECK_IDS),
+    )
+    assert (pushed.debt_ledger_sync, pushed.solver_go_gate) == (True, False)
+    commands = daily._commands(pushed, specs)
+    assert [label for label, _cmd in commands] == [
+        "block staged runtime artifacts",
+        "ruff check changed files",
+        *_DAILY_SCANNER_STEPS,
+        shared.ENTRY_DEBT_LEDGER_SYNC,
+        "impact and focused pytest",
+    ]
+    assert dict(commands)["ruff check changed files"][-2:] == ["--", module_new]
+
+    # 相对上游分支的已提交差异同样带回两次搬家的旧路径与新路径。
+    assert cli_scope().changed.paths == [ledger_new, module_new, module_old, ledger_old]
+
+
+def test_local_changed_path_failure_keeps_each_consumer_contract(tmp_path, monkeypatch):
+    # 不在 git 工作区里（例如只拿到源码压缩包）时取不到本地变更：日常门禁按范围未知全跑，
+    # 完整门禁的 impact explain 报出失败的 git 命令与 git 输出。
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    target = scope_tools.ChangedPathSet(["README.md"], True, "")
+    assert scope_tools.with_local_changes(str(tmp_path), target) == scope_tools.ChangedPathSet(
+        [], False, "git changed path detection failed"
+    )
+    with pytest.raises(
+        runner.QualityGateError, match=r"^long-gate impact explain 无法读取 git 变更路径：git diff --no-renames --name-only -z：\S"
+    ):
+        runner._current_impact_paths(GateContext(str(tmp_path)))
 
 
 def test_git_hook_cli_help_imports_from_outside_repository(tmp_path):
@@ -1101,6 +1323,7 @@ def _native_hook_fixture(tmp_path):
         # 门禁规格从扫描器自己的扫描根与路径角色推导输入范围。
         "tools/boundary_baseline.py", "tools/path_roles.py", "tools/scan_sql_boundary.py",
         "tools/scan_private_imports.py", "tools/scan_dead_path_literals.py", "tools/scan_over_defense.py",
+        "tools/over_defense_comments.py", "tools/over_defense_findings.py", "tools/over_defense_tests.py",
         "tools/scan_import_cycles.py", "tools/import_cycle_analysis.py", "tools/import_cycle_baseline.py",
         "tools/import_cycle_graph.py",
         "scripts/workbench/node_runtime.py",
@@ -1423,6 +1646,8 @@ def test_optional_caches_degrade_when_secret_key_present_while_mandatory_proofs_
         scope_tools.ChangedPathSet(["core/errors.py"], True, "actual paths"),
         scope_tools.ImpactPlan(["tests/conftest.py"], ["domain"], False, "actual targets"),
         scope_tools.RuffPlan(["core/errors.py"], False, "actual ruff targets"),
+        False,
+        False,
     )
     scope_payload = scope_tools.daily_gate_scope_payload(scope)
     ref_contexts = [{"local_ref": "refs/heads/main", "local_sha": "a" * 40, "remote_ref": "refs/heads/main", "remote_sha": "b" * 40}]
@@ -1596,14 +1821,14 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     assert pre_push_doc_scope.impact_plan.target_paths == []
     assert pre_push_doc_scope.impact_plan.reason == "documentation-only changed paths"
 
-    code_file = repo / "core" / "algorithms" / "greedy" / "scheduler.py"
+    code_file = repo / "core" / "services" / "scheduler" / "schedule_lock.py"
     code_file.parent.mkdir(parents=True, exist_ok=True)
     code_file.write_text("VALUE = 1\n", encoding="utf-8")
-    git("add", "core/algorithms/greedy/scheduler.py")
-    assert precheck.collect_changed_python_files(str(repo)).paths == ("core/algorithms/greedy/scheduler.py",)
-    assert runner._current_impact_paths(ctx) == ["core/algorithms/greedy/scheduler.py"]
+    git("add", "core/services/scheduler/schedule_lock.py")
+    assert precheck.collect_changed_python_files(str(repo)).paths == ("core/services/scheduler/schedule_lock.py",)
+    assert runner._current_impact_paths(ctx) == ["core/services/scheduler/schedule_lock.py"]
     code_impact = runner.explain_long_gate_impact(specs, runner._current_impact_paths(ctx), repo_root=ctx.repo_root)
-    assert code_impact["changed_paths"] == ["core/algorithms/greedy/scheduler.py"]
+    assert code_impact["changed_paths"] == ["core/services/scheduler/schedule_lock.py"]
     code_entries = {row["entry_id"]: row for row in code_impact["entries"]}
     assert code_entries["ruff_check_full"]["affected"] is True
     assert code_entries["pyright_gate_full"]["affected"] is True
@@ -1613,10 +1838,10 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     pre_push_code_scope = daily_scope(
         "--pre-push-from-ref", doc_sha, "--pre-push-to-ref", code_sha, "--pre-push-remote-name", "origin"
     )
-    assert pre_push_code_scope.changed.paths == ["core/algorithms/greedy/scheduler.py"]
-    assert pre_push_code_scope.impact_plan.selected_group_ids == ["scheduler"]
+    assert pre_push_code_scope.changed.paths == ["core/services/scheduler/schedule_lock.py"]
+    assert pre_push_code_scope.impact_plan.selected_group_ids == ["scheduler", "workbench", "domain"]
     assert not pre_push_code_scope.impact_plan.all_required_groups
-    assert pre_push_code_scope.ruff_plan.target_paths == ["core/algorithms/greedy/scheduler.py"]
+    assert pre_push_code_scope.ruff_plan.target_paths == ["core/services/scheduler/schedule_lock.py"]
     assert not pre_push_code_scope.ruff_plan.all_files
 
     if os.name != "nt":
@@ -2157,6 +2382,8 @@ def test_daily_gate_cache_invalidates_when_host_esbuild_vendor_tampered_or_remov
         scope_tools.ChangedPathSet(["app.py"], True, "actual paths"),
         scope_tools.ImpactPlan(["tests/conftest.py"], ["domain"], False, "actual targets"),
         scope_tools.RuffPlan(["app.py"], False, "actual ruff targets"),
+        False,
+        False,
     )
     content = scope_tools.daily_gate_scope_payload(scope)
     ref_contexts = [

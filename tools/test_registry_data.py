@@ -13,27 +13,6 @@ QUALITY_GATE_STARTUP_REGRESSION_ARGS = (
 )
 
 _SCHEDULER_TESTS = (
-    'tests/algorithm/test_auto_assign_fixed_operator_respects_op_type.py',
-    'tests/algorithm/test_decode_checkpoint_content_evidence.py',
-    'tests/algorithm/test_dispatch_blocking_consistency.py',
-    'tests/algorithm/test_due_exclusive_consistency.py',
-    'tests/algorithm/test_efficiency_greater_than_one_shortens_hours.py',
-    'tests/algorithm/test_graph_repair_real_decode.py',
-    'tests/algorithm/test_greedy_scheduler_base_date.py',
-    'tests/algorithm/test_incomplete_batch_objective_completed_subset_contract.py',
-    'tests/algorithm/test_optimizer_end_to_end_matrix_contract.py',
-    'tests/algorithm/test_optional_ready_constraint.py',
-    'tests/algorithm/test_operation_effort.py',
-    'tests/algorithm/test_schedule_persistence_auto_assign_contract.py',
-    'tests/algorithm/test_sgs_internal_scoring_matches_execution.py',
-    'tests/algorithm/test_sgs_priority_pruning.py',
-    'tests/algorithm/test_sgs_working_hour_slack_dispatch.py',
-    'tests/algorithm/test_weighted_tardiness_objective.py',
-    'tests/candidate/test_graph_ready_capacity_facts.py',
-    'tests/candidate/test_optimizer_process_evidence.py',
-    'tests/candidate/test_scheduler_candidate_rule_pool_end_to_end.py',
-    'tests/candidate/test_scheduler_selection_evidence.py',
-    'tests/candidate/test_shared_schedule_archive.py',
     'tests/gantt/test_gantt_adapter_contract.py',
     'tests/gantt/test_gantt_explicit_dependencies.py',
     'tests/gantt/test_gantt_graph_rendering.py',
@@ -42,8 +21,6 @@ _SCHEDULER_TESTS = (
     'tests/schedule/service/test_operation_effort_input.py',
     'tests/scheduler_analysis/test_plan_vs_actual_review.py',
     'tests/scheduler_analysis/test_scheduler_delay_diagnosis_contract.py',
-    'tests/scheduler_graph/test_scheduler_graph_preparation_contract.py',
-    'tests/scheduler_graph/test_scheduler_graph_report_mode_service_contract.py',
 )
 
 _WORKBENCH_TESTS = (
@@ -82,6 +59,9 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_candidate_workspace_gantt_quantity.py',
     'tests/workbench/test_changeover_projection.py',
     'tests/workbench/test_closed_out_execution_scope.py',
+    'tests/workbench/test_compute_business_pieces.py',
+    'tests/workbench/test_compute_business_publication.py',
+    'tests/workbench/test_compute_business_strategy_cards.py',
     'tests/workbench/test_calibration_adoption_transactions.py',
     'tests/workbench/test_calibration_adoption_reuse.py',
     'tests/workbench/test_file_code_cells.py',
@@ -94,6 +74,7 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_dashboard_api.py',
     'tests/workbench/test_dashboard_external_handling_atomic.py',
     'tests/workbench/test_dashboard_four_state_and_external.py',
+    'tests/workbench/test_dashboard_read_reuse.py',
     'tests/workbench/test_decision_baseline.py',
     'tests/workbench/test_decision_delivery_storage.py',
     'tests/workbench/test_decision_export_budget.py',
@@ -101,6 +82,7 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_decision_history_api.py',
     'tests/workbench/test_decision_read_models.py',
     'tests/workbench/test_delivery_projection.py',
+    'tests/workbench/test_delivery_kernel_contract.py',
     'tests/workbench/test_display_keys.py',
     'tests/workbench/test_delivery_trial_projection.py',
     'tests/workbench/test_direct_page_snapshot.py',
@@ -109,6 +91,7 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_execution_plan_read_scope.py',
     'tests/workbench/test_execution_progress_and_batch_pinning.py',
     'tests/workbench/test_execution_wip_disposition.py',
+    'tests/workbench/test_facts_kernel_import_allowlist.py',
     'tests/workbench/test_field_report_void_api.py',
     'tests/workbench/test_field_report_cover_choice_contract.py',
     'tests/workbench/test_field_workspace_api.py',
@@ -161,6 +144,8 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_request_lifecycle_http.py',
     'tests/workbench/test_report_downtime_index.py',
     'tests/workbench/test_report_interval_overlap.py',
+    'tests/workbench/test_report_planned_basis.py',
+    'tests/workbench/test_report_read_order_and_point_lookups.py',
     'tests/workbench/test_report_temporary_cover.py',
     'tests/workbench/test_resource_api.py',
     'tests/workbench/test_resource_file_api.py',
@@ -183,9 +168,13 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_run_decision_recommendation.py',
     'tests/workbench/test_run_history_api.py',
     'tests/workbench/test_run_jobs_atomic.py',
+    'tests/workbench/test_run_operation_changes.py',
+    'tests/workbench/test_run_real_compute_lifecycle.py',
     'tests/workbench/test_run_runtime.py',
+    'tests/workbench/test_run_solve_host_lifecycle.py',
     'tests/workbench/test_sched_ux_perfection.py',
     'tests/workbench/test_scheduler_execution_ledger_guards.py',
+    'tests/workbench/test_solve_wire_contract.py',
     'tests/workbench/test_source_revision_read_coverage.py',
     'tests/workbench/test_strategy_cards.py',
     'tests/workbench/test_strategy_cards_r3.py',
@@ -233,6 +222,8 @@ _WORKBENCH_TESTS = (
 _RUNTIME_TESTS = (
     *QUALITY_GATE_STARTUP_REGRESSION_ARGS,
     'tests/app_runtime/test_codex_hook_authorization.py',
+    'tests/app_runtime/test_kernel_session_and_solver_go.py',
+    'tests/app_runtime/test_solve_host.py',
     'tests/app_runtime/test_win7_portable_build_contracts.py',
     'tests/web_pages/test_system_health_route.py',
     'tests/web_pages/test_system_runtime_logs_page.py',
@@ -243,6 +234,7 @@ _DATA_IO_TESTS = (
     'tests/config/test_config_snapshot_strict_numeric.py',
     'tests/config/test_schedule_config_startup.py',
     'tests/excel_data_io/test_excel_import_hardening.py',
+    'tests/sample/test_sample_injection.py',
 )
 
 _DOMAIN_TESTS = (
@@ -254,10 +246,10 @@ _DOMAIN_TESTS = (
     'tests/models_domain/test_process_workflow_settlement.py',
     'tests/models_domain/test_query_services.py',
     'tests/operation_execution/test_operation_execution_state_flow.py',
+    'tests/unit/test_duration_admission.py',
 )
 
 _CALENDAR_TESTS = (
-    'tests/calendar_maintenance/test_calendar_effective_segments.py',
     'tests/calendar_maintenance/test_calendar_periods.py',
     'tests/calendar_maintenance/test_exit_backup_maintenance.py',
     'tests/calendar_maintenance/test_freeze_window_bounds.py',
@@ -271,6 +263,9 @@ QUALITY_GATE_REQUIRED_TESTS = (
     *_DOMAIN_TESTS,
     *_CALENDAR_TESTS,
 )
+
+#: 五分厂样板库的建库数据：workbench 组的 CMD_SOLVE 黄金快照与 data_io 组的配置契约都按它建库。
+_WUFENCHANG_DEMO_DATA = 'tools/wufenchang_demo/data/*.json'
 
 _TEST_ENV_KEYS = ("APS_ENV", "APS_DB_PATH", "APS_LOG_DIR", "APS_BACKUP_DIR", "APS_EXCEL_TEMPLATE_DIR", "SECRET_KEY")
 
@@ -330,20 +325,24 @@ def _group(
 
 REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
     _group(
-        'scheduler', 'Scheduling, candidates, dispatch, and analysis', _SCHEDULER_TESTS,
+        'scheduler', 'Scheduling inputs, Gantt, and analysis', _SCHEDULER_TESTS,
         (
-            'tests/algorithm/**/*.py',
-            'tests/candidate/**/*.py',
             'tests/gantt/**/*.py',
             'tests/schedule/**/*.py',
             'tests/scheduler_analysis/**/*.py',
-            'tests/scheduler_graph/**/*.py',
-            'core/algorithm_contracts/**/*.py',
-            'core/algorithm_runtime/**/*.py',
-            'core/algorithms/**/*.py',
             'core/shared/local_datetime.py',
             'core/services/scheduler/**/*.py',
+            'core/services/workbench/run/input*.py',
+            'core/services/workbench/facts/calendar_inputs.py',
+            'core/services/workbench/facts/calendar_days.py',
+            'core/services/workbench/facts/piece_scope.py',
+            'solver_go/**/*.go',
+            'solver_go/**/*.s',
+            'solver_go/**/*.syso',
+            'solver_go/go.mod',
+            'solver_go/go.sum',
         ),
+        env_keys=('APS_GO_WIN7_BIN', 'APS_SOLVER_BIN'),
     ),
     _group(
         'workbench', 'Workbench API, commands, adoption, and UI Node contracts', _WORKBENCH_TESTS,
@@ -351,6 +350,9 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'tests/workbench/**/*.py',
             'tests/**/*.cjs',
             'core/services/workbench/**/*.py',
+            'core/services/scheduler/**/*.py',
+            'core/services/execution/plan_identity.py',
+            'core/models/external_context.py',
             'core/shared/local_datetime.py',
             'web/api_responses.py',
             'web/read_cache.py',
@@ -359,8 +361,17 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'frontend/workbench/**/*',
             'templates/workbench/**/*.html',
             'static/workbench/**/*',
+            _WUFENCHANG_DEMO_DATA,
+            'solver_go/**/*.go',
+            'solver_go/**/*.s',
+            'solver_go/**/*.syso',
+            'solver_go/go.mod',
+            'solver_go/go.sum',
         ),
-        env_keys=('WORKBENCH_NODE', 'NODE_PATH', 'NODE_OPTIONS', 'node_executable_realpath', 'node_version'),
+        env_keys=(
+            'WORKBENCH_NODE', 'NODE_PATH', 'NODE_OPTIONS', 'node_executable_realpath', 'node_version',
+            'APS_GO_WIN7_BIN', 'APS_SOLVER_BIN',
+        ),
         tool_file_scopes=ESBUILD_SCOPES,
         dependency_file_scopes=ESBUILD_SCOPES,
     ),
@@ -381,16 +392,24 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'validate_dist_exe.py',
             'templates/**/*.html',
             'static/**/*',
+            'solver_go/**/*.go',
+            'solver_go/**/*.s',
+            'solver_go/**/*.syso',
+            'solver_go/go.mod',
+            'solver_go/go.sum',
         ),
-        env_keys=('APS_HOST', 'APS_PORT', 'APS_SHARED_DATA_ROOT', 'APS_STATIC_VERSION', 'WERKZEUG_RUN_MAIN', 'APS_TEST_POWERSHELL', 'PATH', 'powershell_executable_realpath', 'powershell_version'),
+        env_keys=(
+            'APS_HOST', 'APS_PORT', 'APS_SHARED_DATA_ROOT', 'APS_STATIC_VERSION', 'WERKZEUG_RUN_MAIN', 'APS_TEST_POWERSHELL',
+            'PATH', 'powershell_executable_realpath', 'powershell_version', 'APS_GO_WIN7_BIN', 'APS_SOLVER_BIN',
+        ),
         tool_file_scopes=('.limcode/skills/aps-package-win7/scripts/package_win7.ps1',),
-        dependency_file_scopes=('vendor/wheels/*.whl',),
     ),
     _group(
         'data_io', 'Configuration and atomic Excel imports', _DATA_IO_TESTS,
         (
             'tests/config/**/*.py',
             'tests/excel_data_io/**/*.py',
+            'tests/sample/test_sample_injection.py',
             'core/models/schedule_config_runtime_*.py',
             'core/services/scheduler/config/**/*.py',
             'core/services/process/**/*.py',
@@ -398,6 +417,7 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'web/bootstrap/schedule_config.py',
             'data/**/*.py',
             'web/routes/**/*.py',
+            _WUFENCHANG_DEMO_DATA,
         ),
         tool_file_scopes=('tools/wufenchang_demo/**/*.py',),
     ),
@@ -424,7 +444,7 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
         'calendar', 'Calendar, freeze windows, and exit backup', _CALENDAR_TESTS,
         (
             'tests/calendar_maintenance/**/*.py',
-            'core/services/scheduler/calendar/**/*.py',
+            'core/services/workbench/resource/calendar_admin.py',
             'core/services/system/maintenance/**/*.py',
             'core/services/common/**/*.py',
             'core/infrastructure/**/*.py',
@@ -445,7 +465,7 @@ REQUIRED_REGRESSION_COMMON_SCOPES = {
         "pyrightconfig*.json", ".pre-commit-config.yaml", ".github/workflows/*.yml",
     ),
     "tool_file_scopes": ("tools/**/*.py", "scripts/**/*.py", *CODESTABLE_TOOL_FILES),
-    "dependency_file_scopes": ("requirements*.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "vendor/wheels/*.whl"),
+    "dependency_file_scopes": ("requirements*.txt", "poetry.lock", "uv.lock", "Pipfile.lock"),
     "env_keys": (
         "python_executable_realpath", "python_version", "pytest_version",
         "pytest_plugin_distribution_versions", "platform", "git_executable_realpath", "git_version",

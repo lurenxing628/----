@@ -1,8 +1,10 @@
-"""日常门禁的范围计划：本次改了哪些路径，据此决定 pytest 影响组、ruff 范围与要跑的扫描器。
+"""日常门禁的范围计划：本次改了哪些路径，据此决定 pytest 影响组、ruff 范围、要跑的扫描器，以及要不要跑 solver_go 门禁与台账同步检查。
 
 日常门禁 CLI（`scripts/run_daily_quality_gate.py`）与 pre-push hook（`tools/git_hook_checks.py`）
 都只用这里的公开机制：先取得变更路径（`ChangedPathSet`），再由 `plan_daily_gate_scope` 一次算出计划，
-同一份变更路径得到同一份计划。扫描器规格取自 `tools/quality_gate_shared.py` 的共同规格。
+同一份变更路径得到同一份计划。扫描器、solver_go 门禁与台账同步检查的规格都取自 `tools/quality_gate_shared.py` 的共同规格，
+后两者与无 Python 改动时的扫描器同一条规则：改动落在规格声明的范围里就跑。
+完整门禁 `--long-gate-impact-explain` 取本地变更路径也用这里的 `local_changed_paths`。
 """
 
 from __future__ import annotations
@@ -17,6 +19,8 @@ from tools.quality_gate_shared import (
     IMPORT_CYCLE_CHECK_IDS,
     GateCheckSpec,
     build_quality_gate_check_specs,
+    debt_ledger_sync_spec,
+    solver_go_gate_spec,
 )
 from tools.test_registry import (
     iter_required_regression_common_scope_policy,
@@ -25,6 +29,8 @@ from tools.test_registry import (
 )
 
 ZERO_SHA = "0" * 40
+#: 取变更路径的唯一 diff 写法：重命名按删除旧路径加新增新路径计，旧路径所在的门禁范围照样触发。
+_GIT_DIFF_NAME_ONLY: Tuple[str, ...] = ("diff", "--no-renames", "--name-only", "-z")
 
 
 class ChangedPathSet(NamedTuple):
@@ -51,15 +57,15 @@ class DailyGateScope(NamedTuple):
     changed: ChangedPathSet
     impact_plan: ImpactPlan
     ruff_plan: RuffPlan
+    #: 下面两项在变更范围未知，或改动落在对应门禁规格声明的范围里时为真；它们只由变更路径决定，不另写进范围文件。
+    solver_go_gate: bool
+    #: 台账同步检查的范围是台账本身与它对账时读取的 Python 源码（`debt_ledger_sync_spec`）。
+    debt_ledger_sync: bool
 
 
 _DOC_ONLY_EXTENSIONS: Tuple[str, ...] = (".md", ".rst", ".txt", ".adoc")
 _CODESTABLE_CONTENT_EXTENSIONS: Tuple[str, ...] = (".md", ".yaml", ".yml", ".json", ".txt", ".rst")
 _DOC_ONLY_PREFIXES: Tuple[str, ...] = ("docs/", "开发文档/", "audit/")
-_DOC_ONLY_EXCLUDED_PATHS = {
-    "开发文档/技术债务治理台账.md",
-    "开发文档/阶段留痕与验收记录.md",
-}
 _RUFF_CONFIG_PATTERNS: Tuple[str, ...] = (
     "pyproject.toml",
     "ruff.toml",
@@ -76,7 +82,7 @@ def scanner_specs(repo_root: str) -> Tuple[GateCheckSpec, ...]:
 
 
 def _spec_trigger_scopes(spec: GateCheckSpec) -> Tuple[str, ...]:
-    """扫描器规格声明的全部范围：读取的输入、基线、工具、依赖与只看存在性的输入。"""
+    """门禁规格声明的全部范围：读取的输入、基线、工具、依赖与只看存在性的输入。"""
     return (
         *spec.input_file_scopes,
         *spec.config_file_scopes,
@@ -141,7 +147,7 @@ def branch_diff_paths(repo_root: str) -> ChangedPathSet:
     if not merge_base:
         return ChangedPathSet([], False, "merge-base not found")
 
-    paths = _git_name_only(repo_root, ["diff", "--name-only", "-z", merge_base + "..HEAD"])
+    paths = _git_name_only(repo_root, [*_GIT_DIFF_NAME_ONLY, merge_base + "..HEAD"])
     if paths is None:
         return ChangedPathSet([], False, "branch diff failed")
     return ChangedPathSet(paths, True, "")
@@ -174,7 +180,7 @@ def _new_branch_pre_push_paths(repo_root: str, to_ref: str, remote_name: str) ->
     source = _git_stdout(repo_root, ["rev-parse", first_ancestor + "^"])
     if not source:
         return ChangedPathSet([], False, "pre-push new branch source detection failed")
-    paths = _git_name_only(repo_root, ["diff", "--name-only", "-z", source + ".." + to_ref])
+    paths = _git_name_only(repo_root, [*_GIT_DIFF_NAME_ONLY, source + ".." + to_ref])
     if paths is None:
         return ChangedPathSet([], False, "pre-push new branch diff failed")
     return ChangedPathSet(paths, True, "pre-push new branch diff")
@@ -191,26 +197,41 @@ def pre_push_diff_paths(repo_root: str, from_ref: str, to_ref: str, remote_name:
     if not _git_ref_exists(repo_root, to_value):
         return ChangedPathSet([], False, "pre-push to-ref not found")
     if _git_ref_exists(repo_root, from_value):
-        paths = _git_name_only(repo_root, ["diff", "--name-only", "-z", from_value + ".." + to_value])
+        paths = _git_name_only(repo_root, [*_GIT_DIFF_NAME_ONLY, from_value + ".." + to_value])
         if paths is None:
             return ChangedPathSet([], False, "pre-push ref diff failed")
         return ChangedPathSet(paths, True, "pre-push ref diff")
     return _new_branch_pre_push_paths(repo_root, to_value, remote_name)
 
 
-def with_local_changes(repo_root: str, target: ChangedPathSet) -> ChangedPathSet:
-    """本地未提交的变更（未暂存、已暂存、未跟踪）并上目标变更；范围是否已知与理由取目标的。"""
+class LocalChangedPathsError(Exception):
+    """取本地变更路径的 git 命令失败；消息是 `git <参数>：<git 输出>`。"""
+
+
+def local_changed_paths(repo_root: str) -> List[str]:
+    """本地未提交的变更路径：未暂存、已暂存与未跟踪，重命名同时计旧路径与新路径；git 命令失败抛 `LocalChangedPathsError`。"""
     changed: List[str] = []
     for args in (
-        ["diff", "--name-only", "-z"],
-        ["diff", "--cached", "--name-only", "-z"],
-        ["ls-files", "--others", "--exclude-standard", "-z"],
+        _GIT_DIFF_NAME_ONLY,
+        (*_GIT_DIFF_NAME_ONLY, "--cached"),
+        ("ls-files", "--others", "--exclude-standard", "-z"),
     ):
-        paths = _git_name_only(repo_root, args)
-        if paths is None:
-            return ChangedPathSet([], False, "git changed path detection failed")
-        changed.extend(paths)
-    return ChangedPathSet(_dedupe_paths([*changed, *target.paths]), target.scope_known, target.reason)
+        result = subprocess.run(["git", *args], cwd=repo_root, capture_output=True)
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace").strip()
+            stdout = result.stdout.decode("utf-8", errors="replace").strip()
+            raise LocalChangedPathsError("git " + " ".join(args) + "：" + (stderr or stdout or "git command failed"))
+        changed.extend(decode_nul_paths(result.stdout))
+    return _dedupe_paths(changed)
+
+
+def with_local_changes(repo_root: str, target: ChangedPathSet) -> ChangedPathSet:
+    """本地未提交的变更并上目标变更；范围是否已知与理由取目标的，取不到本地变更时范围未知。"""
+    try:
+        local_paths = local_changed_paths(repo_root)
+    except LocalChangedPathsError:
+        return ChangedPathSet([], False, "git changed path detection failed")
+    return ChangedPathSet(_dedupe_paths([*local_paths, *target.paths]), target.scope_known, target.reason)
 
 
 def _common_scope_patterns(common_policy: Dict[str, List[str]]) -> List[str]:
@@ -259,8 +280,6 @@ def _is_readme_path(path: str) -> bool:
 
 def _is_docs_only_path(path: str) -> bool:
     lowered = path.lower()
-    if path in _DOC_ONLY_EXCLUDED_PATHS:
-        return False
     if _is_readme_path(path):
         return True
     if path.startswith(".codestable/") and not path.startswith(".codestable/tools/"):
@@ -352,15 +371,28 @@ def _build_ruff_plan(
     return RuffPlan([], False, "no changed Python files")
 
 
+def _spec_scope_changed(changed: ChangedPathSet, spec: GateCheckSpec) -> bool:
+    if not changed.scope_known:
+        return True
+    scopes = _spec_trigger_scopes(spec)
+    return any(_matches_any(path, scopes) for path in changed.paths)
+
+
 def plan_daily_gate_scope(repo_root: str, changed: ChangedPathSet, specs: Sequence[GateCheckSpec]) -> DailyGateScope:
-    """同一份变更路径得到的唯一计划：pytest 影响组，以及 ruff 与扫描器（specs 取自 `scanner_specs`）。"""
+    """同一份变更路径得到的唯一计划：pytest 影响组、ruff 与扫描器（specs 取自 `scanner_specs`）、solver_go 门禁与台账同步检查。"""
     impact_plan = _build_impact_plan(changed)
-    return DailyGateScope(changed, impact_plan, _build_ruff_plan(repo_root, changed, impact_plan, specs))
+    return DailyGateScope(
+        changed,
+        impact_plan,
+        _build_ruff_plan(repo_root, changed, impact_plan, specs),
+        _spec_scope_changed(changed, solver_go_gate_spec()),
+        _spec_scope_changed(changed, debt_ledger_sync_spec()),
+    )
 
 
 def daily_gate_scope_payload(scope: DailyGateScope) -> Dict[str, Any]:
     """计划的 JSON 形状：hook 写给目标 worktree 的范围文件与日常缓存键都用它。"""
-    changed, impact_plan, ruff_plan = scope
+    changed, impact_plan, ruff_plan = scope.changed, scope.impact_plan, scope.ruff_plan
     return {
         "scope_known": changed.scope_known,
         "reason": changed.reason,
@@ -385,9 +417,11 @@ __all__ = [
     "ChangedPathSet",
     "DailyGateScope",
     "ImpactPlan",
+    "LocalChangedPathsError",
     "RuffPlan",
     "branch_diff_paths",
     "daily_gate_scope_payload",
+    "local_changed_paths",
     "plan_daily_gate_scope",
     "pre_push_diff_paths",
     "scanner_specs",
