@@ -1,11 +1,11 @@
 """Preserve actual execution across plan versions: single disposition entry for completed, continuation, and paused."""
 
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Tuple
 
-from core.algorithm_contracts.schedule_point_evidence import is_point_work
 from core.errors import AppError, ErrorCode
 from core.models.enums import SourceType
+from core.models.schedule_arrangement import is_point_work
 from core.services.execution.projection import (
     ParsedReportSegment,
     ReportTimeline,
@@ -31,12 +31,24 @@ PAUSED_REMAINING_UNKNOWN_MESSAGE = "暂停的工序剩余数量未知，请先�
 EXTERNAL_EXECUTION_INCOMPLETE_CODE = "external_execution_incomplete"
 
 
-def protection_blocker_code(reasons: Tuple[str, ...]) -> str:
-    """排产检查中受保护但不能沿用的工序对应的阻断码。"""
+def wip_blocker_code(reasons: Tuple[str, ...]) -> Optional[str]:
+    """受阻原因 ``reasons`` 里在制专属的阻断码（预计完工已过、暂停剩余数量未知），没有时为 None。"""
     if WIP_ETA_EXPIRED_CODE in reasons:
         return WIP_ETA_EXPIRED_CODE
     if PAUSED_REMAINING_UNKNOWN_CODE in reasons:
         return PAUSED_REMAINING_UNKNOWN_CODE
+    return None
+
+
+def protection_blocker_code(reasons: Tuple[str, ...], *, merged_external: bool) -> str:
+    """已报工但执行不能沿用的工序的阻断码，排产检查、排产受理与候选采用同一口径：在制专属码优先
+    （``wip_blocker_code``）；其余按 ``merged_external``（这道工序在合并外协组里）报合并外协组报工待核对，只阻断本工序，
+    同组已证成员照常推出周期；不在组里的报报工待核对。"""
+    wip_code = wip_blocker_code(reasons)
+    if wip_code is not None:
+        return wip_code
+    if merged_external:
+        return "execution_ledger_requires_reconciliation"
     return "execution_review_required"
 
 
@@ -164,8 +176,8 @@ def ledger_fact_changes(
     resources,
     *,
     source: str,
-    setup_hours,
-    unit_hours,
+    setup_us,
+    unit_us,
     planned_end: Optional[datetime],
     evaluated_at: datetime,
 ) -> Optional[Dict[str, Any]]:
@@ -175,7 +187,7 @@ def ledger_fact_changes(
     """
     if not projection.reports:
         return None
-    is_point = is_point_work(source, setup_hours, unit_hours, projection.target_quantity)
+    is_point = is_point_work(source, setup_us, unit_us, projection.target_quantity)
     reasons: List[str] = []
     timeline = execution_report_timeline(projection)
     positive = timeline.positive_segments
@@ -236,7 +248,6 @@ def ledger_fact_changes(
                 continuation_eta = eta
 
     return {
-        "actual_status": status,
         "actual_start_time": first_start,
         "actual_end_time": confirmed_finish,
         "actual_machine_id": machine,
@@ -264,13 +275,13 @@ def cached_ledger_fact_changes(
     resources,
     *,
     source: str,
-    setup_hours,
-    unit_hours,
+    setup_us,
+    unit_us,
     planned_end: Optional[datetime],
     evaluated_at: datetime,
 ):
-    """同一只读台账快照内按 (operation_ref, source, setup_hours, unit_hours, planned_end, evaluated_at) 归约一次。"""
-    key = (projection.operation_ref, source, setup_hours, unit_hours, planned_end, evaluated_at)
+    """同一只读台账快照内按 (operation_ref, source, setup_us, unit_us, planned_end, evaluated_at) 归约一次。"""
+    key = (projection.operation_ref, source, setup_us, unit_us, planned_end, evaluated_at)
     cache = ledger_scope.fact_changes
     if key in cache:
         return cache[key]
@@ -278,8 +289,8 @@ def cached_ledger_fact_changes(
         projection,
         resources,
         source=source,
-        setup_hours=setup_hours,
-        unit_hours=unit_hours,
+        setup_us=setup_us,
+        unit_us=unit_us,
         planned_end=planned_end,
         evaluated_at=evaluated_at,
     )
@@ -289,13 +300,9 @@ def cached_ledger_fact_changes(
 
 def _raise_reconciliation(blocked_items: List[Dict[str, Any]]):
     first = blocked_items[0]
-    reasons = first["data_gaps"]
     base = first["message"]
-    message = (
-        base
-        if WIP_ETA_EXPIRED_CODE in reasons or PAUSED_REMAINING_UNKNOWN_CODE in reasons
-        else base + "暂不能重排，本次没有写入排程。"
-    )
+    wip = first["code"] in (WIP_ETA_EXPIRED_CODE, PAUSED_REMAINING_UNKNOWN_CODE)
+    message = base if wip else base + "暂不能重排，本次没有写入排程。"
     raise AppError(
         ErrorCode.SCHEDULE_CONFLICT,
         message,
@@ -303,7 +310,7 @@ def _raise_reconciliation(blocked_items: List[Dict[str, Any]]):
             "reason": "execution_ledger_requires_reconciliation",
             "op_id": first["op_id"],
             "execution_state": first["execution_state"],
-            "data_gaps": reasons,
+            "data_gaps": first["data_gaps"],
             "remaining_quantity": first["remaining_quantity"],
             "blocked_items": blocked_items,
         },
@@ -312,16 +319,19 @@ def _raise_reconciliation(blocked_items: List[Dict[str, Any]]):
 
 def ledger_execution_blocked(fact) -> bool:
     """这道工序已有台账报工，但它的执行不能沿用成重排处置（``ledger_fact_changes`` 交出的
-    ``execution_protection_reasons``）。没有报工的工序不在其中。"""
-    return fact.ledger_operation_ref is not None and bool(fact.execution_protection_reasons)
+    ``execution_protection_reasons``）。没有报工的工序没有保护原因。"""
+    return bool(fact.execution_protection_reasons)
 
 
-def ensure_ledger_execution_schedulable(facts):
-    """按工序主键顺序收集全部 ``ledger_execution_blocked`` 工序；任一受阻即拒绝重排并交付全部明细。"""
+def ensure_ledger_execution_schedulable(facts, *, merged_external_op_ids: AbstractSet[int]) -> None:
+    """按工序主键顺序收集全部 ``ledger_execution_blocked`` 工序；任一受阻即拒绝重排并交付全部明细。
+    ``merged_external_op_ids`` 是本次工序里合并外协组成员的工序主键，它们的明细与排产检查同码。"""
     blocked_items = [
         {
             "op_id": op_id,
-            "code": protection_blocker_code(fact.execution_protection_reasons),
+            "code": protection_blocker_code(
+                fact.execution_protection_reasons, merged_external=op_id in merged_external_op_ids
+            ),
             "message": protection_blocker_message(fact.ledger_execution_state, fact.execution_protection_reasons),
             "execution_state": fact.ledger_execution_state,
             "data_gaps": list(fact.execution_protection_reasons),

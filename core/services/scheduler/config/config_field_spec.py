@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
-from core.models.enums import SortStrategy
-from core.models.objective import objective_choice_labels as _objective_choice_labels
 from core.models.schedule_config_runtime_coercion import (
     coerce_config_field as coerce_runtime_value,
 )
@@ -23,7 +21,6 @@ class ConfigFieldSpec:
     key: str
     label: str
     description: str
-    choice_labels: Dict[str, str] = field(default_factory=dict)
     runtime: RuntimeConfigFieldSpec = field(init=False, repr=False)
 
     def __post_init__(self):
@@ -33,34 +30,12 @@ class ConfigFieldSpec:
     def default(self):
         return self.runtime.default
 
-    @property
-    def choices(self):
-        return self.runtime.choices
-
-
-_YES_NO_LABELS = {
-    "yes": "是",
-    "no": "否",
-}
-
-_OBJECTIVE_LABELS = _objective_choice_labels()
-_GRAPH_ANALYSIS_MODE_LABELS = {
-    "off": "关闭",
-    "report": "只看分析报告",
-    "on": "参与排产",
-}
 
 _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec(
         key="sort_strategy",
         label="排产策略",
         description="当前排序策略",
-        choice_labels={
-            SortStrategy.PRIORITY_FIRST.value: "优先级优先",
-            SortStrategy.DUE_DATE_FIRST.value: "交期优先",
-            SortStrategy.WEIGHTED.value: "综合优先级和交期",
-            SortStrategy.FIFO.value: "先进先出",
-        },
     ),
     ConfigFieldSpec(
         key="priority_weight",
@@ -78,60 +53,44 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
         description="权重模式-齐套权重",
     ),
     ConfigFieldSpec(
-        key="holiday_default_efficiency",
+        key="holiday_default_efficiency_bp",
         label="假期工作效率",
-        description="工作日历：假期工作效率（>0；假期安排工作且效率未填时使用）",
+        description="工作日历：假期工作效率，万分比 1..20000（8000 即 80%；假期安排工作且效率未填时使用）",
     ),
     ConfigFieldSpec(
         key="dispatch_mode",
         label="派工方式",
         description="派工方式：按批次顺序排 / 智能派工",
-        choice_labels={
-            "batch_order": "按批次顺序排",
-            "sgs": "智能派工（系统自动挑选当前更合适的任务）",
-        },
     ),
     ConfigFieldSpec(
         key="dispatch_rule",
         label="智能派工策略",
         description="智能派工策略：时间余量少的先做 / 交期更紧的先做 / 综合判断更紧急的先做",
-        choice_labels={
-            "slack": "时间余量少的先做",
-            "cr": "交期更紧、剩余时间更吃紧的先做",
-            "atc": "综合判断更紧急的先做",
-        },
     ),
     ConfigFieldSpec(
         key="auto_assign_enabled",
         label="未指定设备或人员时，系统自动分配",
         description="自制工序没有填写设备或人员时，是否由系统自动补上",
-        choice_labels=_YES_NO_LABELS,
     ),
     ConfigFieldSpec(
         key="algo_mode",
         label="计算模式",
         description="计算模式：快速计算 / 精细计算",
-        choice_labels={
-            "greedy": "快速计算",
-            "improve": "精细计算（较慢，结果通常更好）",
-        },
     ),
     ConfigFieldSpec(
-        key="time_budget_seconds",
-        label="找更好排法先试多久",
-        description="一次共同优化的总计算预算，默认 10 秒",
+        key="search_depth_tier",
+        label="搜索深度",
+        description="一次共同优化找更好排法的深入程度：快速 / 常规 / 深入，默认常规",
     ),
     ConfigFieldSpec(
         key="objective",
         label="优化目标",
         description="优化目标：最少超期批次数 / 最少拖期小时 / 最少加权拖期小时 / 最少换型次数",
-        choice_labels=dict(_OBJECTIVE_LABELS),
     ),
     ConfigFieldSpec(
         key="freeze_window_enabled",
         label="锁定近期排程",
         description="锁定近期排程：复用上一版本近期排程，减少波动",
-        choice_labels=_YES_NO_LABELS,
     ),
     ConfigFieldSpec(
         key="freeze_window_days",
@@ -141,8 +100,7 @@ _FIELD_SPECS: Tuple[ConfigFieldSpec, ...] = (
     ConfigFieldSpec(
         key="graph_analysis_mode",
         label="工序图分析",
-        description="工序先后关系分析：关闭 / 只看分析报告 / 检查通过后参与排产",
-        choice_labels=dict(_GRAPH_ANALYSIS_MODE_LABELS),
+        description="工序先后关系分析：关闭 / 关闭图搜索（不生成报告，与关闭等效） / 检查通过后参与排产",
     ),
 )
 
@@ -157,18 +115,6 @@ def get_field_spec(key: str) -> ConfigFieldSpec:
     if key not in _FIELD_SPEC_BY_KEY:
         raise KeyError(f"未定义调度配置字段：{key!r}")
     return _FIELD_SPEC_BY_KEY[key]
-
-
-def choices_for(key: str) -> Tuple[str, ...]:
-    spec = get_field_spec(key)
-    return tuple(spec.choices)
-
-
-def choice_label_map_for(key: str) -> Dict[str, str]:
-    spec = get_field_spec(key)
-    if spec.choice_labels:
-        return dict(spec.choice_labels)
-    return {value: value for value in choices_for(key)}
 
 
 def coerce_config_field(key: str, value: Any, *, missing: bool = False) -> Any:

@@ -4,29 +4,25 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from core.models.operation_execution_scope import EXECUTION_STATUS_NOT_STARTED
+from core.models.content import same
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
+from core.services.execution.projection import projection_resource_refs
+from core.shared.local_datetime import us_to_datetime
 
-from .execution_ledger_adapter import adapt_ledger_facts
+from .execution_ledger_adapter import ledger_unavailable
+from .execution_ledger_guard import cached_ledger_fact_changes
 
 
 @dataclass(frozen=True)
 class ExecutionFact:
     op_id: int
-    batch_id: Optional[str]
-    actual_status: str = EXECUTION_STATUS_NOT_STARTED
     actual_start_time: Optional[datetime] = None
     actual_end_time: Optional[datetime] = None
     actual_machine_id: Optional[str] = None
     actual_operator_id: Optional[str] = None
-    state_revision: str = ""
-    schedule_version: Optional[int] = None
-    schedule_id: Optional[int] = None
     ledger_operation_ref: Optional[str] = None
     ledger_execution_state: Optional[str] = None
     remaining_quantity: Optional[int] = None
-    target_quantity: Optional[int] = None
-    quantity_basis: Optional[str] = None
     execution_protection_reasons: Tuple[str, ...] = ()
     entry_report_ref: Optional[str] = None
     exit_report_ref: Optional[str] = None
@@ -47,61 +43,50 @@ class ExecutionFact:
             for start, end, machine_id, operator_id, _ in self.execution_frozen_segments
         )
 
-    def __post_init__(self) -> None:
-        if not self.state_revision:
-            object.__setattr__(self, "state_revision", f"{self.op_id}:0:0")
 
-
-class ExecutionFactProvider:
-    """读取现场执行事实。
-
-    具体计划页和重排保护必须按计划身份读取。
-    """
-
-    def __init__(self, *, ledger: Any):
-        self.ledger = ledger
-
-    def facts_by_op_id_for_plan_rows(
-        self,
-        plan_rows: Mapping[int, Mapping[str, Any]],
-        *,
-        operations: Mapping[int, Mapping[str, Any]],
-        execution_projections: AdmittedExecutionProjections,
-        evaluated_at: datetime,
-    ) -> Dict[int, ExecutionFact]:
-        """``plan_rows`` 是一版计划按工序主键、每道一行的排程行（``ActiveChassis.plan_rows``），``operations`` 是调用方
-        读源里的 ``BatchOperations``（按工序主键索引）：直接按该行适配台账后按同一工序主键交回。"""
-        adapted = adapt_ledger_facts(
-            self.ledger,
-            plan_rows,
-            operations=operations,
-            execution_projections=execution_projections,
+def execution_facts_for_plan_rows(
+    ledger: Any,
+    plan_rows: Mapping[int, Mapping[str, Any]],
+    *,
+    operations: Mapping[int, Mapping[str, Any]],
+    execution_projections: AdmittedExecutionProjections,
+    evaluated_at: datetime,
+) -> Dict[int, ExecutionFact]:
+    """一版计划的执行事实，按工序主键每行构造一次。``plan_rows`` 是这版计划按工序主键、每道一行的排程行
+    （``ActiveChassis.plan_rows``），``operations`` 是调用方读源里的 ``BatchOperations``（按工序主键索引），
+    ``execution_projections`` 是 ``ledger`` 这份台账读快照已准入的执行投影。投影须覆盖全部排程行、与台账同一份当前正式
+    计划，当前正式计划的排程行还须就是工序的在用任务；对不上即排产冲突（``ledger_unavailable``）。各行报工设备人员一次
+    批读。"""
+    if not plan_rows:
+        return {}
+    plan = ledger.reader.current_plan(ledger)
+    by_ref = execution_projections.by_ref
+    if not all(row["operation_ref"] in by_ref for row in plan_rows.values()):
+        raise ledger_unavailable("execution_ledger_projection_scope_mismatch")
+    if execution_projections.plan_identity is not plan and not same(execution_projections.plan_identity, plan):
+        raise ledger_unavailable("execution_ledger_projection_plan_changed")
+    resource_refs = {
+        ref for row in plan_rows.values() for ref in projection_resource_refs(by_ref[row["operation_ref"]])
+    }
+    resources = {row["ref"]: row for row in ledger.reader.resources(ledger, resource_refs)}
+    facts: Dict[int, ExecutionFact] = {}
+    for op_id, row in plan_rows.items():
+        projection = by_ref[row["operation_ref"]]
+        if plan is not None and row["version"] == plan["version"] and projection.current_task_ref != row["task_ref"]:
+            raise ledger_unavailable("execution_ledger_current_task_mismatch", op_id=op_id)
+        operation = operations[op_id]
+        changes = cached_ledger_fact_changes(
+            ledger,
+            projection,
+            resources,
+            source=row["source"],
+            setup_us=operation["setup_us"],
+            unit_us=operation["unit_us"],
+            planned_end=us_to_datetime(row["end_us"]),
             evaluated_at=evaluated_at,
         )
-        facts: Dict[int, ExecutionFact] = {}
-        for op_id, row in plan_rows.items():
-            projection, changes = adapted[op_id]
-            if changes is not None:
-                facts[op_id] = ExecutionFact(
-                    op_id=op_id,
-                    batch_id=row["batch_id"],
-                    schedule_version=row["version"],
-                    schedule_id=row["schedule_id"],
-                    target_quantity=projection.target_quantity,
-                    quantity_basis=projection.target_basis,
-                    **changes,
-                )
-            else:
-                facts[op_id] = ExecutionFact(
-                    op_id=op_id,
-                    batch_id=row["batch_id"],
-                    schedule_version=row["version"],
-                    schedule_id=row["schedule_id"],
-                    target_quantity=projection.target_quantity,
-                    quantity_basis=projection.target_basis,
-                    open_pause_ref=None if projection.open_pause is None else projection.open_pause.pause_ref,
-                )
-        return facts
+        facts[op_id] = ExecutionFact(op_id=op_id) if changes is None else ExecutionFact(op_id=op_id, **changes)
+    return facts
 
 
-__all__ = ["ExecutionFact", "ExecutionFactProvider"]
+__all__ = ["ExecutionFact", "execution_facts_for_plan_rows"]
