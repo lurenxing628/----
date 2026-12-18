@@ -3,8 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
-from core.models.enums import SortStrategy
-from core.models.objective import objective_choice_labels
+from core.models.enums import EFFICIENCY_BP_MAX, EFFICIENCY_BP_MIN, SortStrategy
+from core.models.objective import OBJECTIVE_SPECS
 
 
 # 产品配置字段的共同语义；服务层只为这些字段补页面元数据。
@@ -14,12 +14,12 @@ class RuntimeConfigFieldSpec:
     field_type: str
     default: Any
     min_value: Optional[float] = None
-    min_inclusive: bool = True
+    max_value: Optional[int] = None
     choices: Tuple[str, ...] = field(default_factory=tuple)
 
 
 _YES_NO_CHOICES = ("yes", "no")
-_OBJECTIVE_CHOICES = tuple(objective_choice_labels().keys())
+_OBJECTIVE_CHOICES = tuple(OBJECTIVE_SPECS)
 
 _FIELD_SPECS: Tuple[RuntimeConfigFieldSpec, ...] = (
     RuntimeConfigFieldSpec(
@@ -32,11 +32,11 @@ _FIELD_SPECS: Tuple[RuntimeConfigFieldSpec, ...] = (
     RuntimeConfigFieldSpec(key="due_weight", field_type="float", default=0.5, min_value=0.0),
     RuntimeConfigFieldSpec(key="ready_weight", field_type="float", default=0.1, min_value=0.0),
     RuntimeConfigFieldSpec(
-        key="holiday_default_efficiency",
-        field_type="float",
-        default=0.8,
-        min_value=0.0,
-        min_inclusive=False,
+        key="holiday_default_efficiency_bp",
+        field_type="int",
+        default=8000,
+        min_value=EFFICIENCY_BP_MIN,
+        max_value=EFFICIENCY_BP_MAX,
     ),
     RuntimeConfigFieldSpec(
         key="dispatch_mode",
@@ -62,7 +62,12 @@ _FIELD_SPECS: Tuple[RuntimeConfigFieldSpec, ...] = (
         default="improve",
         choices=("greedy", "improve"),
     ),
-    RuntimeConfigFieldSpec(key="time_budget_seconds", field_type="int", default=10, min_value=1),
+    RuntimeConfigFieldSpec(
+        key="search_depth_tier",
+        field_type="enum",
+        default="standard",
+        choices=("fast", "standard", "deep"),
+    ),
     RuntimeConfigFieldSpec(
         key="objective",
         field_type="enum",
@@ -86,23 +91,13 @@ _FIELD_SPECS: Tuple[RuntimeConfigFieldSpec, ...] = (
 _FIELD_SPEC_BY_KEY: Dict[str, RuntimeConfigFieldSpec] = {spec.key: spec for spec in _FIELD_SPECS}
 
 
-def list_runtime_config_fields() -> Tuple[RuntimeConfigFieldSpec, ...]:
-    return _FIELD_SPECS
-
-
 def get_field_spec(key: str) -> RuntimeConfigFieldSpec:
     if key not in _FIELD_SPEC_BY_KEY:
         raise KeyError(f"未定义运行期配置字段：{key!r}")
     return _FIELD_SPEC_BY_KEY[key]
 
 
-def default_snapshot_values() -> Dict[str, Any]:
-    return {spec.key: spec.default for spec in list_runtime_config_fields()}
-
-
 __all__ = [
     "RuntimeConfigFieldSpec",
-    "default_snapshot_values",
     "get_field_spec",
-    "list_runtime_config_fields",
 ]

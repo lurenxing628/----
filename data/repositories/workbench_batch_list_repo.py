@@ -123,7 +123,7 @@ def _build_candidate_batches_cte(
         base_clauses.append("b.batch_id IN (SELECT value FROM json_each(?))")
         params.append(json.dumps(query_filter["batch_ids"]))
     # 批次数量由 Batches 的 CHECK 定为 1..2**53-1 的整数，直接用库里的值。
-    norm_due_sql = "CAST(+b.due_date AS TEXT)"
+    norm_due_sql = "CAST(b.due_date AS TEXT)"
     column_filters = query_filter["column_filters"]
     scalar_clauses = _scalar_filter_clauses(column_filters, norm_due_sql, params)
     if scalar_clauses is None:

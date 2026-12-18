@@ -57,7 +57,7 @@ _SUPPLIERS_PAGE_FROM = (
 """
 )
 _SUPPLIERS_SELECT = """
-    SELECT c.supplier_id AS business_code,s.name,s.status,s.remark,s.default_days,
+    SELECT c.supplier_id AS business_code,s.name,s.status,s.remark,s.default_ext_us,
            p.inactive_reason,r.ref
 """
 _RELATION_SQL = {

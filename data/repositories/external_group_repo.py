@@ -14,7 +14,7 @@ class ExternalGroupRepository(BaseRepository):
         self.execute(
             """
             INSERT INTO ExternalGroups
-            (group_id, part_no, start_seq, end_seq, merge_mode, total_days, supplier_id, remark)
+            (group_id, part_no, start_seq, end_seq, merge_mode, total_us, supplier_id, remark)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
@@ -23,7 +23,7 @@ class ExternalGroupRepository(BaseRepository):
                 group["start_seq"],
                 group["end_seq"],
                 group["merge_mode"],
-                group["total_days"],
+                group["total_us"],
                 group["supplier_id"],
                 group.get("remark"),
             ),
@@ -35,7 +35,7 @@ class ExternalGroupRepository(BaseRepository):
 
         说明：
         - 只更新 updates 中出现的字段
-        - 允许显式清空 total_days/supplier_id/remark 为 NULL（用于 separate/merged 切换）
+        - 允许显式清空 total_us/supplier_id/remark 为 NULL（用于 separate/merged 切换）
         """
         set_parts = [f"{key} = ?" for key in updates]
         sql = f"UPDATE ExternalGroups SET {', '.join(set_parts)} WHERE group_id = ?"
@@ -47,6 +47,6 @@ class ExternalGroupRepository(BaseRepository):
         """删除某零件下的指定外协组；``(part_no, group_id)`` 是工序 ``ext_group_id`` 外键引用的父键。"""
         self.execute("DELETE FROM ExternalGroups WHERE part_no=? AND group_id=?", (part_no, group_id))
 
-    def set_total_days(self, group_id: str, total_days: Any) -> None:
-        """只改合并组总周期，不做存在性裁决（工时确认场景原语义）。"""
-        self.execute("UPDATE ExternalGroups SET total_days=? WHERE group_id=?", (total_days, group_id))
+    def set_total_us(self, group_id: str, total_us: int) -> None:
+        """只改合并组总周期（微秒），不做存在性裁决（工时确认场景原语义）。"""
+        self.execute("UPDATE ExternalGroups SET total_us=? WHERE group_id=?", (total_us, group_id))

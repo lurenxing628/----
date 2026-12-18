@@ -3,18 +3,15 @@
 import json
 
 #: 模板工序（PartOperations）与批次工序（BatchOperations）共有、复制时照抄原值的列。
-SHARED_COLUMNS = ("seq", "op_type_id", "op_type_name", "source", "supplier_id", "setup_hours", "unit_hours", "ext_days")
+SHARED_COLUMNS = ("seq", "op_type_id", "op_type_name", "source", "supplier_id", "setup_us", "unit_us", "ext_us")
 
 
 def typed_value(value):
+    """模板行一列的带类型标签的快照值；模板列只有整数、文本与空值，整数照原值存成 JSON 整数。"""
     if value is None:
         return ["null", None]
-    if type(value) is bytes:
-        return ["blob", value.hex()]
-    if type(value) is float:
-        return ["real", value.hex()]
     if type(value) is int:
-        return ["integer", str(value)]
+        return ["integer", value]
     if type(value) is str:
         return ["text", value]
     raise TypeError("Unsupported SQLite lineage value: " + type(value).__name__)

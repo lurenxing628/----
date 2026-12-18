@@ -22,10 +22,9 @@ PORT_MAX = 65535
 WIN32_DWORD_MAX = 0xFFFFFFFF
 TIME_US_MIN = datetime_to_us(datetime.min)
 TIME_US_MAX = datetime_to_us(datetime.max)
-# 外协周期（自然日）的上限：100 年。外协周期、合并周期、供应商默认周期写入时都按它拒收，
-# 表上的 CHECK（enums.external_days_check）与日历的同量级上限也都取这一个数。
+# 外协周期（自然日）的上限：100 年。外协周期、合并周期、供应商默认周期的微秒上限（enums.EXTERNAL_CYCLE_US_MAX，
+# 准入见 duration.admit_external_cycle_us）与日历的同量级上限都取这一个数。
 EXTERNAL_DAYS_MAX = 36500
-EXTERNAL_DAYS_RANGE_TEXT = "必须大于 0 天且不超过 " + str(EXTERNAL_DAYS_MAX) + " 天（100 年）"
 
 
 def wire_int(value: int) -> Union[int, str]:
@@ -42,9 +41,9 @@ def is_blank_input(value: Any) -> bool:
 #   identity, version           -> is_exact_positive_int                              1..2**63-1
 #   operation/group sequence    -> is_stored_number(value, integer=True, positive=True) 1..2**53-1
 #   one entry's count/quantity  -> is_stored_number(value, integer=True)              0..2**53-1
-# An external cycle in natural days -> is_external_days                               (0, EXTERNAL_DAYS_MAX], int or float
-# Table columns typed by enums.positive_count_check / time_us_check / count_check / external_days_check hold these same
-# ranges; their readers do not re-check.
+# Durations, external cycles and calendar efficiencies are admitted by core.models.duration, not here.
+# Table columns typed by enums.positive_count_check / time_us_check / count_check hold these same ranges; their readers
+# do not re-check.
 
 
 def is_exact_positive_int(value: Any) -> bool:
@@ -94,21 +93,15 @@ def is_exact_non_negative_number(value: Any, *, positive: bool = False) -> bool:
 
 
 def is_stored_number(value: Any, *, positive: bool = False, integer: bool = False) -> bool:
-    """A stored count/hours/efficiency that can be used as is: an exact finite number (an exact int with
-    integer=True) in 0..2**53-1, or 1..2**53-1 / (0, 2**53-1] with positive=True.
+    """A stored count or amount that can be used as is: an exact finite number (an exact int with integer=True) in
+    0..2**53-1, or 1..2**53-1 / (0, 2**53-1] with positive=True.
 
     Write admission and read judgement of stored numbers both use this one rule. It bounds one entry: sums and
-    derived amounts (quantity × unit hours + setup) only have to be finite and non-negative.
+    derived amounts only have to be finite and non-negative.
     """
     if not (type(value) is int if integer else is_exact_finite_number(value)):
         return False
     return (0 < value if positive else 0 <= value) and value <= JS_SAFE_INT_MAX
-
-
-def is_external_days(value: Any) -> bool:
-    """An external cycle in natural days (operation cycle, merged-group cycle, supplier default): an exact int
-    or float (no bool, text or subclass), finite, in (0, EXTERNAL_DAYS_MAX]. Every write admits with this one rule."""
-    return is_exact_finite_number(value) and 0 < value <= EXTERNAL_DAYS_MAX
 
 
 def parse_bounded_positive_int(value: Any, *, max_value: int, allow_str: bool = True) -> Optional[int]:
@@ -156,12 +149,10 @@ def _raise_blank_required(field: str) -> None:
     raise ValidationError(f"“{field}”不能为空", field=field)
 
 
-def _ensure_min_float(value: float, *, field: str, min_value: Optional[float], min_inclusive: bool = True) -> float:
-    if min_value is not None:
-        is_valid = value >= float(min_value) if bool(min_inclusive) else value > float(min_value)
-        if not is_valid:
-            raise ValidationError(f"“{field}”必须{'大于等于' if bool(min_inclusive) else '大于'} {min_value}", field=field)
-    return float(value)
+def _ensure_min_float(value: float, *, field: str, min_value: Optional[float]) -> float:
+    if min_value is not None and value < min_value:
+        raise ValidationError(f"“{field}”必须大于等于 {min_value}", field=field)
+    return value
 
 
 def _ensure_min_int(
@@ -240,12 +231,10 @@ def _parse_finite_int(
     return 0 if number.is_zero() else int(number)
 
 
-def parse_required_float(
-    value: Any, *, field: str, min_value: Optional[float] = None, min_inclusive: bool = True
-) -> float:
+def parse_required_float(value: Any, *, field: str, min_value: Optional[float] = None) -> float:
     if is_blank_input(value):
         _raise_blank_required(field)
-    return _ensure_min_float(_parse_finite_float(value, field=field), field=field, min_value=min_value, min_inclusive=min_inclusive)
+    return _ensure_min_float(_parse_finite_float(value, field=field), field=field, min_value=min_value)
 
 
 def parse_required_int(

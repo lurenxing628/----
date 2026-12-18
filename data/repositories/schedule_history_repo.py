@@ -4,8 +4,8 @@ from typing import Any, Mapping, cast
 
 from .base_repo import BaseRepository
 
-_INSERT_COLUMNS = (
-    "version",
+#: 一版正式计划头行除版本号外的列；版本号在写锁里分配（``allocate_next_version``）后随写入单独给出。
+_HEAD_COLUMNS = (
     "plan_ref",
     "adopted_at",
     "batch_count",
@@ -35,6 +35,7 @@ _INSERT_COLUMNS = (
     "gantt_node_count",
     "gantt_graph_json",
 )
+_INSERT_COLUMNS = ("version",) + _HEAD_COLUMNS
 
 _INSERT_SQL = (
     "INSERT INTO ScheduleHistory ("
@@ -58,10 +59,10 @@ class ScheduleHistoryRepository(BaseRepository):
         cur = self.execute("INSERT INTO ScheduleVersionSeq DEFAULT VALUES")
         return cast(int, cur.lastrowid)
 
-    def create(self, payload: Mapping[str, Any]) -> str:
-        """Insert one plan head; returns the ``schedule_time`` the database stamped on it."""
+    def create(self, version: int, payload: Mapping[str, Any]) -> str:
+        """Insert the plan head of ``version``; returns the ``schedule_time`` the database stamped on it."""
         rows = self.execute(
             _INSERT_SQL + " RETURNING schedule_time",
-            tuple(payload[col] for col in _INSERT_COLUMNS),
+            (version, *(payload[col] for col in _HEAD_COLUMNS)),
         ).fetchall()
         return rows[0][0]

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Sequence, Tuple, Union
 
-# 评分分量的名称与单位：保存评分（``best_score_schema``）、计算过程曲线与推荐解释共用这一处。
+from .duration import HOUR_US
+
+# 评分分量的名称与单位：保存评分（``best_score_schema_for_spec``）、计算过程曲线与推荐解释共用这一处。
 _METRIC_LABELS: Dict[str, Tuple[str, str]] = {
     "failed_ops": ("未安排工序", "道"),
     "overdue_count": ("算法超期批次", "批次"),
@@ -85,34 +87,18 @@ OBJECTIVE_SPECS: Mapping[str, ObjectiveSpec] = MappingProxyType(
 )
 
 
-def normalize_objective_name(objective: Any) -> str:
-    if not isinstance(objective, str):
-        raise ValueError(f"Unsupported objective: {objective!r}")
-    text = objective.strip().lower()
-    if text not in OBJECTIVE_SPECS:
-        raise ValueError(f"Unsupported objective: {objective!r}")
-    return text
-
-
-def target_objectives_for(primary_objective: Any) -> Tuple[str, ...]:
-    """Return the primary objective followed by its two search directions."""
-    return OBJECTIVE_SPECS[normalize_objective_name(primary_objective)].target_objectives
-
-
-def objective_metric_keys(objective: Any) -> Tuple[str, ...]:
-    return OBJECTIVE_SPECS[normalize_objective_name(objective)].metric_keys
-
-
-def comparison_metric_key(objective: Any) -> str:
-    return objective_metric_keys(objective)[0]
-
-
 def metric_label_for(metric_key: str) -> str:
     return _METRIC_LABELS[metric_key][0]
 
 
 def metric_unit_for(metric_key: str) -> str:
     return _METRIC_LABELS[metric_key][1]
+
+
+def score_display_values(field_order: Sequence[str], exact: Sequence[int]) -> List[Union[int, float]]:
+    """评分精确分量（按 ``field_order`` 对位，分量未知时只有未安排工序数）换成展示数：单位是小时的分量是整数微秒除以
+    ``HOUR_US``（一次真除），计数原样。候选各方向评分与保存过程的过程点评分都用这一个换算。"""
+    return [value / HOUR_US if metric_unit_for(key) == "小时" else value for key, value in zip(field_order, exact)]
 
 
 def best_score_schema_for_spec(spec: ObjectiveSpec) -> List[Dict[str, Any]]:
@@ -122,24 +108,11 @@ def best_score_schema_for_spec(spec: ObjectiveSpec) -> List[Dict[str, Any]]:
     return [{"index": int(idx), "key": key, "label": label} for idx, (key, label) in enumerate(parts)]
 
 
-def best_score_schema(objective: Any) -> List[Dict[str, Any]]:
-    return best_score_schema_for_spec(OBJECTIVE_SPECS[normalize_objective_name(objective)])
-
-
-def objective_choice_labels() -> Dict[str, str]:
-    return {key: spec.choice_label for key, spec in OBJECTIVE_SPECS.items()}
-
-
 __all__ = [
     "OBJECTIVE_SPECS",
     "ObjectiveSpec",
-    "best_score_schema",
     "best_score_schema_for_spec",
-    "comparison_metric_key",
     "metric_label_for",
     "metric_unit_for",
-    "normalize_objective_name",
-    "objective_choice_labels",
-    "objective_metric_keys",
-    "target_objectives_for",
+    "score_display_values",
 ]

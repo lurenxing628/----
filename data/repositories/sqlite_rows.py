@@ -1,32 +1,7 @@
-"""Read SQLite storage classes independently of connection date converters, and the SQL forms of shared
-execution rules."""
+"""Whole-row reads of the raw-selectable tables as stored, and the SQL forms of shared execution rules."""
 
 
 from typing import Any, Dict, Tuple
-
-RAW_TABLE_COLUMNS: Dict[str, Tuple[str, ...]] = {
-    "Batches": (
-        "batch_id", "part_no", "part_name", "quantity", "+due_date", "priority",
-        "ready_status", "+ready_date", "remark", "created_at", "updated_at", "plan_code", "pinned",
-    ),
-    "WorkCalendar": ("+date", "day_type", "efficiency", "allow_normal", "allow_urgent", "remark", "periods_json"),
-}
-
-
-def raw_table_columns_sql(table: str, *, alias: str = "") -> str:
-    prefix = f"{alias}." if alias else ""
-    specs = RAW_TABLE_COLUMNS.get(table)
-    if specs is None:
-        return f"{prefix}*"
-    parts = []
-    for spec in specs:
-        if spec.startswith("+"):
-            col = spec[1:]
-            parts.append(f'+{prefix}"{col}" AS "{col}"')
-        else:
-            parts.append(f"{prefix}{spec}")
-    return ", ".join(parts)
-
 
 RAW_SELECTABLE_TABLES: Tuple[str, ...] = (
     "BatchExternalContexts",
@@ -61,10 +36,8 @@ RAW_SELECTABLE_TABLES: Tuple[str, ...] = (
     "WorkbenchSupplierProfiles",
 )
 
-_RAW_TABLE_SELECTS: Dict[str, str] = {
-    name: f'SELECT {raw_table_columns_sql(name)} FROM "{name}"'
-    for name in RAW_SELECTABLE_TABLES
-}
+
+_RAW_TABLE_SELECTS: Dict[str, str] = {name: f'SELECT * FROM "{name}"' for name in RAW_SELECTABLE_TABLES}
 
 
 def raw_table_select_sql(table: str) -> str:

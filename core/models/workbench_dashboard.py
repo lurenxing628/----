@@ -1,7 +1,7 @@
 """Dashboard wire contract. Handling state never stands in for risk evaluation."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, NoReturn, Optional
 
 from core.models.enums import DASHBOARD_ITEM_CATEGORY_VALUES
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -27,9 +27,13 @@ def reference(value):
     return value
 
 
+def reject_query_too_large() -> NoReturn:
+    raise WorkbenchCommandRejected("query_too_large", "值班台完整来源超过读取上限，未截断或改报零风险。", 413)
+
+
 def bounded(value, limit=MAX_ROWS):
     if len(value) > limit:
-        raise WorkbenchCommandRejected("query_too_large", "值班台完整来源超过读取上限，未截断或改报零风险。", 413)
+        reject_query_too_large()
     return value
 
 

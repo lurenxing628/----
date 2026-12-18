@@ -21,7 +21,7 @@ class WorkbenchCalibrationAdoptionRepository(BaseRepository):
         )
 
     def latest_adoption(self, template_operation_ref):
-        return self.fetchone("""SELECT adoption_ref, template_operation_ref, old_unit_hours, new_unit_hours,
+        return self.fetchone("""SELECT adoption_ref, template_operation_ref, old_unit_us, new_unit_us,
             template_revision_before, template_revision_after, reason, declared_operator, adopted_at
             FROM WorkbenchCalibrationAdoptions WHERE template_operation_ref=? ORDER BY rowid DESC LIMIT 1""",
             (template_operation_ref,))
@@ -32,8 +32,8 @@ class WorkbenchCalibrationAdoptionRepository(BaseRepository):
         before, suggestion = evidence.template, evidence.suggestion
         row = {"adoption_ref": new_ref(), "template_operation_ref": before["template_operation_ref"],
                "request_key": request_key, "template_revision_before": before["template_revision"],
-               "template_revision_after": after["template_revision"], "old_unit_hours": before["unit_hours"],
-               "new_unit_hours": after["unit_hours"], "reason": intent["reason"],
+               "template_revision_after": after["template_revision"], "old_unit_us": before["unit_us"],
+               "new_unit_us": after["unit_us"], "reason": intent["reason"],
                "declared_operator": intent["declared_operator"], "application_operator": actor,
                "adopted_at": adopted_at, "generated_at": evidence.generated_at,
                "method_version": suggestion["method_version"], "sample_count": suggestion["sample_count"],

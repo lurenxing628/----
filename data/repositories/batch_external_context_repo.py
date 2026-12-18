@@ -6,7 +6,7 @@ from .base_repo import BaseRepository
 
 TEMPLATE_COLUMNS = (
     "operation_id", "part_no", "sequence", "template_operation_id", "template_status", "group_id",
-    "start_sequence", "end_sequence", "merge_mode", "total_days", "supplier_id", "group_ref",
+    "start_sequence", "end_sequence", "merge_mode", "total_us", "supplier_id", "group_ref",
     "template_operation_ref",
 )
 _CONTEXT_COLUMNS = TEMPLATE_COLUMNS[1:]

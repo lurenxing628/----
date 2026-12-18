@@ -5,11 +5,12 @@ from datetime import date
 from typing import Optional
 
 from core.errors import ValidationError
+from core.models.duration import admit_external_cycle_us, admit_work_us
 from core.models.enums import BATCH_PRIORITY_VALUES, PYTHON38_ISSPACE_CODEPOINTS, READY_STATUS_VALUES
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
-from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, JS_SAFE_INT_MAX, is_external_days, is_stored_number
+from core.shared.strict_parse import JS_SAFE_INT_MAX, is_stored_number
 
 FIELDS = ("quantity", "due_date", "priority", "ready_status", "ready_date", "remark")
 SORTS = ("business_code", "plan_code", "part_no", "quantity", "due_date", "priority", "ready_status", "status")
@@ -136,23 +137,33 @@ def normalize_batch_input(action, payload):
             "part_ref": public_ref(payload["part_ref"])}
 
 
+#: 逐道改工序能改的时长项（公开键）准入后写入的 BatchOperations 整数微秒列。
+_OPERATION_DURATIONS = {"setup_hours": "setup_us", "unit_hours": "unit_us", "external_days": "ext_us"}
+
+
 def normalize_operation_input(payload):
+    """逐道改工序的输入：引用照收；工时（小时）与本序外协周期（天）准入成整数微秒，按写入的列交出；``None`` 是清空。"""
     object_fields(payload, ("operation_ref", "fields"), ("operation_ref", "fields"))
     fields = object_fields(payload["fields"], ("machine_ref", "operator_ref", "supplier_ref", "setup_hours", "unit_hours", "external_days"))
     if not fields:
         raise ValidationError("至少修改一项工序资料。", field="fields")
     normalized = {}
     for key, value in fields.items():
+        path = "fields." + key
+        if key.endswith("_ref"):
+            normalized[key] = None if value is None else public_ref(value)
+            continue
+        column = _OPERATION_DURATIONS[key]
         if value is None:
-            normalized[key] = None
-        elif key.endswith("_ref"):
-            normalized[key] = public_ref(value)
+            normalized[column] = None
         elif key == "external_days":
-            if not is_external_days(value):
-                raise ValidationError("外协周期" + EXTERNAL_DAYS_RANGE_TEXT + "。", field="fields." + key)
-            normalized[key] = value
+            if type(value) not in (int, float):
+                raise ValidationError("外协周期必须填数字。", field=path)
+            normalized[column] = admit_external_cycle_us(value, field=path)
         else:
-            normalized[key] = number(value, "fields." + key)
+            if type(value) not in (int, float):
+                raise ValidationError("请输入有效的非负有限数字。", field=path)
+            normalized[column] = admit_work_us(value, field=path, label="换型工时" if key == "setup_hours" else "单件工时")
     return {"operation_ref": public_ref(payload["operation_ref"]), "fields": normalized}
 
 

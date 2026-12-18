@@ -182,6 +182,25 @@ def decode_period_facts(raw: Any) -> PeriodFacts:
     )
 
 
+class PeriodFactsCache:
+    """已保存工作时段按存储文本去重的定型缓存：同一份 ``periods_json`` 只解码一次，坏数据照常报存储损坏（500）。
+
+    一次读取里的日历上下文编码、月视图、日历文件与人员日历共用一份；刚准入的新时段经 ``register`` 登记后同样复用。
+    """
+
+    def __init__(self) -> None:
+        self._facts: Dict[str, PeriodFacts] = {}
+
+    def get(self, periods_json: str) -> PeriodFacts:
+        facts = self._facts.get(periods_json)
+        if facts is None:
+            facts = self._facts[periods_json] = decode_period_facts(periods_json)
+        return facts
+
+    def register(self, facts: PeriodFacts) -> PeriodFacts:
+        return self._facts.setdefault(facts.periods_json, facts)
+
+
 def decode_periods(raw: Any) -> List[Dict[str, Any]]:
     """已保存的工作时段（返回隔离的新鲜 ``list[dict]``）：读不出来或内容不合规则都是存储损坏（500）。"""
     return decode_periods_with_bounds(raw)[0]

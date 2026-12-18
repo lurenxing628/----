@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from core.models.content import read_stored_json
 from core.models.enums import PLAN_IMPACT_COLOR_TIER_VALUES
@@ -12,7 +12,7 @@ from core.shared.strict_json import canonical_json
 _IMPACT_COLUMNS = (
     "target_kind,target_ref,reference_kind,reference_ref,batch_ref,"
     "batch_id,plan_code,part_no,part_name,due_date,is_pinned,"
-    "color_tier,old_finish_at,new_finish_at,shift_hours,slack_hours,"
+    "color_tier,old_finish_at,new_finish_at,shift_us,slack_us,"
     "machine_change_count,attribution_kind,reason_code,details_json"
 )
 _INSERT_SQL = (
@@ -21,10 +21,10 @@ _INSERT_SQL = (
 )
 
 _OVERDUE_SQL = "json_extract(details_json, '$.target_is_overdue')"
-_DELAY_SQL = "json_extract(details_json, '$.target_delay_hours')"
+_DELAY_SQL = "json_extract(details_json, '$.target_delay_us')"
 _DEFERRED_SQL = "json_extract(details_json, '$.target_deferred_count')"
 _UNPLANNED_SQL = "json_extract(details_json, '$.target_unplanned_count')"
-_DELAY_DELTA_SQL = "json_extract(details_json, '$.delay_delta_hours')"
+_DELAY_DELTA_SQL = "json_extract(details_json, '$.delay_delta_us')"
 _MEMBERSHIP_SQL = "json_extract(details_json, '$.membership_state')"
 _IS_ONLY_UNKNOWN_SQL = (
     "(json_array_length(details_json, '$.change_kinds') = 1 "
@@ -37,6 +37,42 @@ _DELIVERY_FILTER_CLAUSES = {
     "deferred": f"{_DEFERRED_SQL} > 0",
     "unplanned": f"{_UNPLANNED_SQL} > 0",
 }
+
+
+#: One bound impact row as ``encode_impact_rows`` yields it and ``WorkbenchPlanImpactsRepository.insert_encoded``
+#: writes it: ``_IMPACT_COLUMNS`` in order, its ``details`` already encoded.
+EncodedImpactRow = Tuple[Any, ...]
+
+
+def encode_impact_rows(rows: Iterable[Mapping[str, Any]]) -> Iterator[EncodedImpactRow]:
+    """Bound impact rows (``facts.plan_impacts.bind_plan_impact_rows``) encoded one at a time as ``insert_encoded``
+    writes them, each row's ``details`` encoded once (``canonical_json``). Writers materialize them before taking the
+    write lock, so the write transaction only inserts."""
+    return (
+        (
+            row["target_kind"],
+            row["target_ref"],
+            row["reference_kind"],
+            row["reference_ref"],
+            row["batch_ref"],
+            row["batch_id"],
+            row["plan_code"],
+            row["part_no"],
+            row["part_name"],
+            row["due_date"],
+            row["is_pinned"],
+            row["color_tier"],
+            row["old_finish_at"],
+            row["new_finish_at"],
+            row["shift_us"],
+            row["slack_us"],
+            row["machine_change_count"],
+            row["attribution_kind"],
+            row["reason_code"],
+            canonical_json(row["details"]),
+        )
+        for row in rows
+    )
 
 
 def _decode_row(row) -> Dict[str, Any]:
@@ -110,7 +146,7 @@ def _order_sql(filters: Optional[Mapping[str, Any]]) -> str:
             f"WHEN {_DEFERRED_SQL} > 0 THEN 1 "
             f"WHEN {_UNPLANNED_SQL} > 0 THEN 2 ELSE 3 END)"
         )
-        return f"{prio_expr} {direction}, (-COALESCE({_DELAY_SQL}, 0.0)) {direction}, batch_ref ASC"
+        return f"{prio_expr} {direction}, (-COALESCE({_DELAY_SQL}, 0)) {direction}, batch_ref ASC"
     if sort in ("worsened", "improved"):
         kinds = (
             ("completion_worsened", "new_overdue", "later")
@@ -127,13 +163,13 @@ def _order_sql(filters: Optional[Mapping[str, Any]]) -> str:
         )
         return (
             f"{_IS_ONLY_UNKNOWN_SQL} ASC, {rank_expr} {direction}, "
-            f"({sign}COALESCE({_DELAY_DELTA_SQL}, 0.0)) {direction}, "
-            f"({sign}COALESCE(shift_hours, 0.0)) {direction}, batch_ref ASC"
+            f"({sign}COALESCE({_DELAY_DELTA_SQL}, 0)) {direction}, "
+            f"({sign}COALESCE(shift_us, 0)) {direction}, batch_ref ASC"
         )
     col = {
         "after_delay_hours": _DELAY_SQL,
         "delay_delta_hours": _DELAY_DELTA_SQL,
-        "finish_delta_hours": "shift_hours",
+        "finish_delta_hours": "shift_us",
         "batch_id": "batch_id",
     }[sort]
     return f"({col} IS NULL) ASC, {col} {direction}, batch_ref ASC"
@@ -143,35 +179,9 @@ class WorkbenchPlanImpactsRepository:
     def __init__(self, conn):
         self.conn = conn
 
-    def insert_many(self, rows: Iterable[Mapping[str, Any]]) -> None:
-        self.conn.executemany(
-            _INSERT_SQL,
-            (
-                (
-                    row["target_kind"],
-                    row["target_ref"],
-                    row["reference_kind"],
-                    row["reference_ref"],
-                    row["batch_ref"],
-                    row["batch_id"],
-                    row["plan_code"],
-                    row["part_no"],
-                    row["part_name"],
-                    row["due_date"],
-                    row["is_pinned"],
-                    row["color_tier"],
-                    row["old_finish_at"],
-                    row["new_finish_at"],
-                    row["shift_hours"],
-                    row["slack_hours"],
-                    row["machine_change_count"],
-                    row["attribution_kind"],
-                    row["reason_code"],
-                    canonical_json(row["details"]),
-                )
-                for row in rows
-            ),
-        )
+    def insert_encoded(self, rows: Iterable[EncodedImpactRow]) -> None:
+        """Write encoded impact rows (``encode_impact_rows``) as they are."""
+        self.conn.executemany(_INSERT_SQL, rows)
 
     def _color_tier_summary_where(self, where_sql: str, params: Mapping[str, Any]) -> Dict[str, int]:
         counts = dict.fromkeys(PLAN_IMPACT_COLOR_TIER_VALUES, 0)

@@ -128,6 +128,7 @@ def scenario_snapshot(
         or not _freeze_policy_valid(metadata.get("freeze_policy"))
         or not _unplanned_execution_valid(metadata.get("unplanned_execution"))
         or not _continuation_tails_valid(metadata.get("continuation_tails"))
+        or not _merged_cycles_valid(metadata.get("merged_cycles"))
     ):
         _reject_invalid_scenario()
     tasks, rows = [], []
@@ -196,4 +197,20 @@ def _continuation_tails_valid(tails: Any) -> bool:
         and is_ref(tail["machine_ref"])
         and is_ref(tail["operator_ref"])
         for ref, tail in tails.items()
+    )
+
+
+_CYCLE_KEYS = frozenset(("start", "end"))
+
+
+def _merged_cycles_valid(cycles: Any) -> bool:
+    """A saved scenario records the merged external cycle its save settled each effective member on, by permanent
+    operation ref (``scenario_build._scenario_archive_fields``; ``{}`` without one): non-empty ``start``/``end`` local
+    ISO texts."""
+    return type(cycles) is dict and all(
+        is_ref(ref)
+        and type(cycle) is dict
+        and cycle.keys() == _CYCLE_KEYS
+        and all(type(cycle[key]) is str and bool(cycle[key]) for key in _CYCLE_KEYS)
+        for ref, cycle in cycles.items()
     )

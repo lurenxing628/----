@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from core.errors import AppError, BusinessError, ErrorCode, ValidationError
+from core.models.schedule_arrangement import ValidatedSchedulePayload
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_receipt import PersistedReceipt
 from core.shared.filled_text import is_filled_text
@@ -25,7 +26,7 @@ class CandidateAdoptionEvidence:
     """One candidate checked for adoption (``validate_adoption``): what its preview reports and its ticket binds.
 
     ``deferred_reasons`` maps, by op id, each operation the stage plan leaves pending for material to its deferral
-    reason: the run archive's one ``material_deferred_reasons`` (``load_adoption_candidate``: its dispositions under its
+    reason: the run archive's one ``material_deferred_reasons`` (``prove_adoption_scope``: its dispositions under its
     admitted settings), which the check proved the same as ``prepared``'s, its piece proof and snapshots used and the
     adoption persists. ``operation_refs`` binds each admitted operation to its ref (``prepared``'s dispositions).
 
@@ -41,7 +42,7 @@ class CandidateAdoptionEvidence:
     baseline: Dict[str, Any]
     snapshot: Dict[str, Any]
     prepared: Any
-    outcome: Any
+    payload: ValidatedSchedulePayload
     deferred_reasons: Dict[int, str]
     operation_refs: Dict[int, str]
     run: Dict[str, Any]

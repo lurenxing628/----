@@ -12,12 +12,9 @@ DispatchModeName = Literal["batch_order", "sgs"]
 AlgoModeName = Literal["greedy", "improve"]
 ObjectiveName = Literal["min_overdue", "min_tardiness", "min_weighted_tardiness", "min_changeover"]
 GraphAnalysisModeName = Literal["off", "report", "on"]
+SearchDepthTierName = Literal["fast", "standard", "deep"]
 
 _YES_NO_FLAGS = {YesNo.YES.value: True, YesNo.NO.value: False}
-
-
-def _yes_no(flag: bool) -> str:
-    return YesNo.YES.value if flag else YesNo.NO.value
 
 
 # 页面服务与算法共同使用的配置值对象：只放排产真用的字段，开关已是 bool。
@@ -30,24 +27,11 @@ class ScheduleConfigSnapshot:
     dispatch_rule: str
     auto_assign_enabled: bool
     algo_mode: AlgoModeName
-    time_budget_seconds: int
+    search_depth_tier: SearchDepthTierName
     objective: ObjectiveName
     freeze_window_enabled: bool
     freeze_window_days: int
     graph_analysis_mode: GraphAnalysisModeName
-
-    def public_config_snapshot(self) -> Dict[str, Any]:
-        return {
-            "sort_strategy": self.sort_strategy.value,
-            "dispatch_mode": self.dispatch_mode,
-            "dispatch_rule": self.dispatch_rule,
-            "algo_mode": self.algo_mode,
-            "objective": self.objective,
-            "auto_assign_enabled": _yes_no(self.auto_assign_enabled),
-            "freeze_window_enabled": _yes_no(self.freeze_window_enabled),
-            "time_budget_seconds": self.time_budget_seconds,
-            "freeze_window_days": self.freeze_window_days,
-        }
 
 
 _SNAPSHOT_FIELDS = tuple(item.name for item in fields(ScheduleConfigSnapshot))

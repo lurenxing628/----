@@ -77,7 +77,7 @@ class CalibrationTemplate:
     sequence: int
     operation_label: str
     source: str
-    old_unit_hours: Optional[float]
+    old_unit_us: Optional[int]
 
 
 @dataclass(frozen=True)

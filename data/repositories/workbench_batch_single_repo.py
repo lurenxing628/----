@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from core.models.workbench_batch import split_code_candidates
 from core.models.workbench_identity import WorkbenchEntityIdentity
 
-from .sqlite_rows import raw_table_columns_sql, raw_table_select_sql
+from .sqlite_rows import raw_table_select_sql
 from .workbench_batch_fact_reads import BatchFactReads, resource_owner_keys
 
 
@@ -18,7 +18,7 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
         self, ref: str
     ) -> Optional[Tuple[WorkbenchEntityIdentity, Dict[str, Any]]]:
         row = self.fetchone(
-            f"SELECT ref AS _ref, revision AS _revision, {raw_table_columns_sql('Batches', alias='b')} "
+            "SELECT ref AS _ref, revision AS _revision, b.* "
             'FROM "WorkbenchEntityRefs" '
             'CROSS JOIN "Batches" AS b ON b.batch_id = entity_key '
             "WHERE ref = ? AND kind = 'batch' AND active = 1",
@@ -165,7 +165,7 @@ class WorkbenchSingleBatchRepository(BatchFactReads):
         ]
         batches = [batch_row]
         parent = self.fetchone(
-            f"SELECT r.ref AS _ref, r.revision AS _revision, {raw_table_columns_sql('Batches', alias='b')} "
+            "SELECT r.ref AS _ref, r.revision AS _revision, b.* "
             'FROM "BatchQuantitySplits" AS s '
             'CROSS JOIN "Batches" AS b ON b.batch_id = s.source_batch_id '
             'CROSS JOIN "WorkbenchEntityRefs" AS r ON r.kind = \'batch\' AND r.active = 1 AND r.entity_key = b.batch_id '

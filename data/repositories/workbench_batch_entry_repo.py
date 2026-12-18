@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable, Collection, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
-from .sqlite_rows import raw_table_columns_sql, raw_table_select_sql
+from .sqlite_rows import raw_table_select_sql
 from .workbench_batch_fact_reads import BATCH_FACT_TABLES, BatchFactReads
 
 
@@ -19,7 +19,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
         admit_rows: Callable[[Mapping[str, Mapping[str, Any]], Mapping[str, Mapping[str, Any]]], Any],
     ) -> Dict[str, Any]:
         """按文件批号与图号批量点查批头与零件，交由 ``admit_rows`` 按物理源行顺次准入后，仅按实际需求补查完整关联、
-        物料存在性与真新增候选的主批反连接。"""
+        物料存在性、真新增候选的主批反连接，以及新建行要生成工序的零件的现用模板工序（``PartOperations``）。"""
         batches = self.fetchall(
             f"{raw_table_select_sql('Batches')} WHERE batch_id IN (SELECT value FROM json_each(?)) ORDER BY rowid",
             (json.dumps(list(batch_codes)),),
@@ -32,6 +32,9 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             {row["part_no"]: row for row in parts},
         )
         plan_parts = self.plan_part_batches(admitted.plan_part_pairs)
+        templates = (
+            self._active_template_operations(admitted.template_part_nos) if admitted.template_part_nos else []
+        )
         entity_refs = self._fetch_active_entity_refs_by_pairs(
             [*(("part", pno) for pno in all_parts), *(("batch", bid) for bid in matched_ids)]
         )
@@ -39,6 +42,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             light: Dict[str, Any] = {table: [] for table in BATCH_FACT_TABLES}
             light["Batches"] = batches
             light["Parts"] = parts
+            light["PartOperations"] = templates
             light["WorkbenchEntityRefs"] = entity_refs
             light["outsourcing_receipt_counts"] = {}
             light["material_batch_ids"] = self.batch_ids_with_materials(admitted.material_only_ids)
@@ -47,6 +51,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             return light
         tables = self._scoped_relation_tables(batches, list(admitted.full_ids), (), entity_refs)
         tables["Parts"] = parts
+        tables["PartOperations"] = templates
         material_ids = {row["batch_id"] for row in tables["BatchMaterials"]}
         material_ids |= self.batch_ids_with_materials(admitted.material_only_ids)
         tables["material_batch_ids"] = material_ids
@@ -83,7 +88,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
             self.fetchall(
                 "SELECT r.ref AS _ref, r.kind AS _kind, r.entity_key AS _entity_key, "
                 "r.revision AS _revision, r.active AS _active, "
-                f"{raw_table_columns_sql('Batches', alias='b')} "
+                "b.* "
                 "FROM json_each(?) AS j "
                 'CROSS JOIN "WorkbenchEntityRefs" AS r '
                 "ON r.ref = j.value AND r.kind IN ('batch', 'part') "
@@ -132,7 +137,7 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
 
     def active_part_by_ref(self, ref: str) -> Optional[Dict[str, Any]]:
         return self.fetchone(
-            f"SELECT {raw_table_columns_sql('Parts', alias='p')} "
+            "SELECT p.* "
             'FROM "WorkbenchEntityRefs" AS r '
             'CROSS JOIN "Parts" AS p ON p.part_no = r.entity_key '
             "WHERE r.ref = ? AND r.kind = 'part' AND r.active = 1",
@@ -141,7 +146,10 @@ class WorkbenchBatchEntryRepository(BatchFactReads):
 
     def template_tables(self, part_nos: Collection[str]) -> Dict[str, List[Dict[str, Any]]]:
         """``part_nos`` 这些零件的现用模板工序与外协组，连同模板工序与外协组的有效身份——
-        ``TemplateLineageWriter.prepare_templates`` 的全部输入；表名与批次快照同名。不读零件行（调用方已持有）。"""
+        ``TemplateLineageWriter.prepare_templates`` 的全部输入；表名与批次快照同名。不读零件行（调用方已持有）；没有零件
+        （新建批次的零件工艺都还没齐）时不读。"""
+        if not part_nos:
+            return {"PartOperations": [], "ExternalGroups": [], "WorkbenchEntityRefs": []}
         part_operations, external_groups = self._template_rows(part_nos)
         return {
             "PartOperations": part_operations,

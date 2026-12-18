@@ -13,17 +13,17 @@ class CalendarRepository(BaseRepository):
     def upsert_many(self, calendars: Iterable[WorkCalendar]) -> None:
         self.executemany(
             """
-            INSERT INTO WorkCalendar (date, day_type, efficiency, allow_normal, allow_urgent, remark, periods_json)
+            INSERT INTO WorkCalendar (date, day_type, efficiency_bp, allow_normal, allow_urgent, remark, periods_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(date) DO UPDATE SET
               day_type=excluded.day_type,
-              efficiency=excluded.efficiency,
+              efficiency_bp=excluded.efficiency_bp,
               allow_normal=excluded.allow_normal,
               allow_urgent=excluded.allow_urgent,
               remark=excluded.remark,
               periods_json=excluded.periods_json
             """,
-            ((c.date, c.day_type, c.efficiency, c.allow_normal, c.allow_urgent, c.remark, c.periods_json) for c in calendars),
+            ((c.date, c.day_type, c.efficiency_bp, c.allow_normal, c.allow_urgent, c.remark, c.periods_json) for c in calendars),
         )
 
     def delete_many(self, keys) -> None:

@@ -1,4 +1,4 @@
-"""Exact instance reads; raw SQL expressions bypass host DATE converters.
+"""Exact instance reads of stored values.
 
 Judgement (missing identities, drift, membership rules, row caps) belongs to
 core.services.workbench.outsourcing.source; this module only returns what is stored.
@@ -23,7 +23,7 @@ SOURCE_TABLES = {
 _EXTERNAL_OP_ORDER = "o.batch_id COLLATE NOCASE, o.piece_id COLLATE NOCASE, o.seq, o.id"
 
 _TARGET_ROW_COLUMNS = (
-    "o.id AS operation_id, r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, o.ext_days, "
+    "o.id AS operation_id, r.ref AS operation_ref, o.op_code, o.op_type_name, o.seq, o.piece_id, o.ext_us, "
     "o.batch_id, batch.part_name AS batch_part_name, batch.quantity AS batch_quantity, b.ref AS batch_ref, "
     "part.part_no, part.part_name, p.ref AS part_ref, "
     "o.supplier_id, supplier.name AS supplier_name, s.ref AS supplier_ref, "
@@ -115,15 +115,15 @@ class WorkbenchOutsourcingSourceFacts:
 
 
 _OP_COLUMNS = SOURCE_TABLES["operation"][2]
-_OP_SELECT_COLS = ",".join('+source."' + key + '" AS "op_' + key + '"' for key in _OP_COLUMNS)
+_OP_SELECT_COLS = ",".join('source."' + key + '" AS "op_' + key + '"' for key in _OP_COLUMNS)
 
 _CAPTURE_ENTITIES_SQL = (
     "WITH requested(value) AS (SELECT value FROM json_each(?)) "
     "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
-    '+b."batch_id" AS batch_id, +b."part_no" AS batch_part_no, +b."part_name" AS batch_part_name, '
-    '+b."quantity" AS batch_quantity, '
+    'b."batch_id" AS batch_id, b."part_no" AS batch_part_no, b."part_name" AS batch_part_name, '
+    'b."quantity" AS batch_quantity, '
     "pr.ref AS part_ref, pr.entity_key AS part_entity_key, pr.revision AS part_revision, pr.active AS part_active, "
-    '+p."part_no" AS part_no, +p."part_name" AS part_name, '
+    'p."part_no" AS part_no, p."part_name" AS part_name, '
     "NULL AS supplier_id, NULL AS supplier_name "
     "FROM requested AS j "
     "CROSS JOIN WorkbenchEntityRefs AS r "
@@ -137,7 +137,7 @@ _CAPTURE_ENTITIES_SQL = (
     "NULL AS batch_id, NULL AS batch_part_no, NULL AS batch_part_name, NULL AS batch_quantity, "
     "NULL AS part_ref, NULL AS part_entity_key, NULL AS part_revision, NULL AS part_active, "
     "NULL AS part_no, NULL AS part_name, "
-    '+s."supplier_id" AS supplier_id, +s."name" AS supplier_name '
+    's."supplier_id" AS supplier_id, s."name" AS supplier_name '
     "FROM requested AS j "
     "CROSS JOIN WorkbenchEntityRefs AS r "
     "ON r.ref = j.value AND r.active = 1 AND r.kind = 'supplier' "
@@ -164,7 +164,7 @@ _MERGED_MEMBER_CONTEXTS_SQL = (
     ") "
     "SELECT o.id, o.batch_id, o.piece_id, o.seq, o.supplier_id, "
     "c.part_no, c.sequence, c.template_operation_id, c.template_operation_ref, "
-    "c.template_status, c.group_ref, c.merge_mode, c.total_days, "
+    "c.template_status, c.group_ref, c.merge_mode, c.total_us, "
     "c.supplier_id AS ctx_supplier_id "
     "FROM (SELECT DISTINCT batch_id FROM targets) b "
     "CROSS JOIN BatchOperations o ON o.batch_id = b.batch_id "
@@ -182,7 +182,7 @@ class WorkbenchOutsourcingSourceRepository:
     def active_entity(self, ref, kind):
         """Active entity identity and its stored source row in one joined lookup; None when absent or retired."""
         table, column, columns = SOURCE_TABLES[kind]
-        selected = ",".join('+s."' + key + '" AS "src_' + key + '"' for key in columns)
+        selected = ",".join('s."' + key + '" AS "src_' + key + '"' for key in columns)
         row = self.conn.execute(
             "SELECT r.ref, r.kind, r.entity_key, r.revision, r.active, "
             + selected
@@ -366,7 +366,7 @@ class WorkbenchOutsourcingSourceRepository:
         }
         context_rows = self.conn.execute(
             "SELECT operation_id, part_no, sequence, template_operation_id, template_operation_ref, "
-            "template_status, group_ref, merge_mode, total_days, supplier_id "
+            "template_status, group_ref, merge_mode, total_us, supplier_id "
             "FROM BatchExternalContexts "
             "WHERE operation_id IN (SELECT value FROM json_each(?))",
             (json.dumps(op_ids),),
@@ -402,7 +402,7 @@ class WorkbenchOutsourcingSourceRepository:
                     "template_status": row["template_status"],
                     "group_ref": row["group_ref"],
                     "merge_mode": row["merge_mode"],
-                    "total_days": row["total_days"],
+                    "total_us": row["total_us"],
                     "supplier_id": row["ctx_supplier_id"],
                 }
             merged_member_ops.append(

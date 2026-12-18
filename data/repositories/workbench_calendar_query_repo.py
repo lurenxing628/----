@@ -28,8 +28,8 @@ class WorkbenchCalendarQueryRepository(BaseRepository):
         """Private SQL projection; caller owns one read/write transaction for both reads.
 
         SELECT * intentionally keeps all raw columns for snapshot comparison and
-        omission preservation. The stored date is returned as SQLite delivers it
-        (get_connection enables DATE conversion); the service decides whether it is a valid date key.
+        omission preservation. The stored date text is returned as stored; the service decides whether it
+        is a valid date key.
         """
         return self.fetchall(
             "SELECT * FROM WorkCalendar WHERE date >= ? AND date <= ? ORDER BY date", (start_date, end_date))

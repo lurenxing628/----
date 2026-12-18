@@ -3,43 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
-from core.errors import ValidationError
-from core.shared.stored_dates import stored_date
-
-from ._helpers import RowLike
-
-_SCOPE_LABELS = {"WorkCalendar": "工作日历", "OperatorCalendar": "个人日历"}
-
-
-def _parse_common_calendar_row(row: RowLike, scope: str) -> Dict[str, Any]:
-    """Stored row -> model. Every column is required by the DDL; only periods own time, so no clock or hours here.
-
-    类型、两项许可与效率的正有限数范围由存储值域约束保证，这里直接取；日期格式不在约束里，仍在这里核。
-    工作时段文本原样带出，由 ``calendar_periods.decode_periods`` 在用到时一处准入（损坏报存储失败）。
-    """
-    day = stored_date(row["date"])
-    if day is None:
-        raise ValidationError(
-            f"{_SCOPE_LABELS[scope]}里有日期填得不对，请按 2026-09-13 这样改好。",
-            field="date",
-            details={"reason": "invalid_calendar_date", "table": scope},
-        )
-    return {
-        "date": day,
-        "day_type": row["day_type"],
-        "efficiency": row["efficiency"],
-        "allow_normal": row["allow_normal"],
-        "allow_urgent": row["allow_urgent"],
-        "remark": row["remark"],
-        "periods_json": row["periods_json"],
-    }
-
 
 def _common_calendar_dict(cal: Any) -> Dict[str, Any]:
     return {
         "date": cal.date,
         "day_type": cal.day_type,
-        "efficiency": cal.efficiency,
+        "efficiency_bp": cal.efficiency_bp,
         "allow_normal": cal.allow_normal,
         "allow_urgent": cal.allow_urgent,
         "remark": cal.remark,
@@ -53,15 +22,11 @@ class WorkCalendar:
 
     date: str  # YYYY-MM-DD
     day_type: str  # 存储为 workday/holiday；未配置的周末在引擎里按 weekend 推导
-    efficiency: float
+    efficiency_bp: int  # 万分比，10000 即 100%
     allow_normal: str  # yes/no
     allow_urgent: str  # yes/no
     remark: Optional[str]
     periods_json: str  # 规范化的工作时段数组；"[]" 表示零工时
-
-    @classmethod
-    def from_row(cls, row: RowLike) -> WorkCalendar:
-        return cls(**_parse_common_calendar_row(row, "WorkCalendar"))
 
     def to_dict(self) -> Dict[str, Any]:
         return _common_calendar_dict(self)
@@ -80,18 +45,11 @@ class OperatorCalendar:
     operator_id: str
     date: str  # YYYY-MM-DD
     day_type: str  # workday/holiday
-    efficiency: float
+    efficiency_bp: int  # 万分比，10000 即 100%
     allow_normal: str  # yes/no
     allow_urgent: str  # yes/no
     remark: Optional[str]
     periods_json: str  # 规范化的工作时段数组；"[]" 表示零工时
-
-    @classmethod
-    def from_row(cls, row: RowLike) -> OperatorCalendar:
-        return cls(
-            operator_id=row["operator_id"],
-            **_parse_common_calendar_row(row, "OperatorCalendar"),
-        )
 
     def to_dict(self) -> Dict[str, Any]:
         return {"operator_id": self.operator_id, **_common_calendar_dict(self)}

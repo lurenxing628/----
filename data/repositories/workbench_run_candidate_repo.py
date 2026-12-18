@@ -12,6 +12,7 @@ from core.shared.local_datetime import LocalWindow
 
 from .base_repo import BaseRepository
 from .schedule_plan_query_repo import official_adoption_entry
+from .workbench_run_repo import JOB_CAPTURE_COLUMNS
 
 _TASK_COLUMNS = "row_ref,operation_ref,ordinal,op_id,source,machine_id,operator_id,start_us,end_us,retention_reason"
 
@@ -92,15 +93,7 @@ class WorkbenchRunCandidateRepository(BaseRepository):
 
     def job_capture(self, run_ref: str) -> Optional[Dict[str, Any]]:
         """四份生产原件及各原件实际字节数。"""
-        return self.fetchone(
-            """SELECT normalized_input_json,execution_json,revisions_json,conditions_archive_json,
-                length(CAST(normalized_input_json AS BLOB)) AS normalized_input_bytes,
-                length(CAST(execution_json AS BLOB)) AS execution_bytes,
-                length(CAST(revisions_json AS BLOB)) AS revisions_bytes,
-                length(CAST(conditions_archive_json AS BLOB)) AS conditions_archive_bytes
-                FROM WorkbenchRunJobs WHERE run_ref=?""",
-            (run_ref,),
-        )
+        return self.fetchone("SELECT " + JOB_CAPTURE_COLUMNS + " FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,))
 
     def task_rows(self, candidate_ref: str, limit: int) -> Iterator[Dict[str, Any]]:
         """结构化任务原件，按 ordinal 有界逐行读取。"""

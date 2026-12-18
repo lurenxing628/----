@@ -34,6 +34,9 @@ def adoption_input(value) -> Dict[str, str]:
 
 @dataclass(frozen=True)
 class CalibrationAdoptionEvidence:
+    """一次采用的依据，按规范 JSON 存进 ``evidence_json``：``snapshot`` 是写票绑定的建议快照（定额是整数微秒），
+    ``samples`` 是入选样本（单件工时是整数微秒 ``unit_us``）；公开出口才换算成小时。"""
+
     template: Dict[str, Any]
     suggestion: Dict[str, Any]
     samples: list

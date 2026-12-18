@@ -1,8 +1,10 @@
 """Saved scenario adoption has its own identity, never a candidate alias."""
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Dict, Mapping, Optional, Sequence
 
+from core.models.schedule_arrangement import ValidatedSchedulePayload
 from core.models.workbench_command import WorkbenchCommandRejected
 
 if TYPE_CHECKING:
@@ -70,7 +72,8 @@ class TrialAdoptionBlocked(WorkbenchCommandRejected):
 
 @dataclass(frozen=True)
 class TrialAdoptionEvidence:
-    """One saved scenario checked for adoption in the adoption's write transaction.
+    """One saved scenario checked for adoption, read in one short read transaction and checked with no transaction
+    open, before the adoption takes its write lock.
 
     ``scenario`` is the archive that check read and verified; the adoption's history entry digests it as it is,
     without reading the archive again. Its ref and draft are read from it.
@@ -80,17 +83,19 @@ class TrialAdoptionEvidence:
     baseline: Dict[str, Any]
     snapshot: Dict[str, Any]
     prepared: Any
-    outcome: Any
+    payload: ValidatedSchedulePayload
     # The source run's recorded start/end dates (and hold window when set); the new plan repeats them.
     run_window: Dict[str, Any]
     provenance: Dict[str, Any]
     task_snapshots: Dict[int, Dict[str, Any]]
     # The adoption's material-deferred operations, op id to reason, computed once from ``prepared``.
     deferred_reasons: Dict[int, str]
-    # Operation names and batch heads for ``official_persistence.persist_official_plan_in_tx``.
+    # Operation names and batch heads for ``official_persistence.prepare_official_plan``.
     adoption_labels: "AdoptionLabels"
     # The scenario's segment-owned names: its frozen actual segments take the draft admission's (``new_slot=False``).
     labels: "TrialLabels"
+    # The moment the check read its facts: the adoption's moment.
+    evaluated_at: datetime
 
     @property
     def scenario_ref(self) -> str:

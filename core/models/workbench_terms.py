@@ -129,65 +129,33 @@ ADMISSION_STATUS_LABELS = {
 # 计算过程
 # ============================================================
 
-#: 阶段、实际来源（phase、origin 同一套取值）。WorkbenchTerms.js 的 searchStages，经 WorkbenchTerms.search_stage 读出（契约钉住）；
-#: 页面兜底：没有记录写“阶段未记录”，词表外的码写“其他搜索阶段”。末尾 7 个码是共同优化实际会写的新起叫法：
-#: preparation——schedule_shared_optimizer.py 首次构造之前的准备计时；graph_features——共同的工序关系图特征准备；
-#: prepare_view——为一个方向建立局部搜索、随机构建与图阶段；search_finalize——停止后各阶段收尾（这四个是预算的
-#: phase_elapsed_seconds 键，「搜索阶段」表逐项列出）；grasp、ig——GRASP/IG 阶段两种批次顺序（grasp_ig_specs.py：从前几个
-#: 批次里随机挑、把上一排法取出几批随机重插）；graph_ready_weight_grid——按固定权重组合生成的图档排法（graph_ready_profiles.py
-#: 未写来源的 v1 权重档）。
+#: 搜索深度档位（运行配置 search_depth_tier）。RunGenerationContract.js 的 depthTiers（契约钉住）；配置项选项文案也取这一份。
+SEARCH_DEPTH_TIER_LABELS = {"fast": "快速", "standard": "常规", "deep": "深入"}
+#: 求解阶段（求解内核的 9 个阶段码，唯一映射在 core/infrastructure/solve_host.py 的 SOLVE_STAGE_CODES）：运行进度、候选来源
+#: 与保存过程的阶段都读它。WorkbenchTerms.js 的 searchStages，经 WorkbenchTerms.search_stage 读出（契约钉住）。
 SEARCH_STAGE_LABELS = {
-    "baseline": "起始排法", "initial": "起始排法", "multi_start": "尝试不同排法", "multi_start_search": "尝试不同排法",
-    "profiles": "按规则生成排法", "elite_repair": "局部调整排法", "iterated_greedy": "继续调整工序顺序",
-    "graph_ready": "按优先顺序安排工序", "graph_ready_search": "按优先顺序安排工序", "graph_ready_elite_repair": "局部调整排法",
-    "graph_ready_iterated_greedy": "继续调整工序顺序", "graph_ready_v2_generated": "生成优化排法",
-    "graph_ready_v2_repaired": "修整优化排法", "graph_ready_v2_iterated_greedy": "继续改进排法",
-    "heuristic_candidate_search": "尝试不同工序顺序", "grasp_ig_candidate_construction": "构建并调整排法",
-    "local_search": "调整已有排法", "local_search_restart": "重新调整已有排法", "completed": "计算结束",
-    "preparation": "计算前准备", "graph_features": "准备工序关系特征", "prepare_view": "准备各方向的搜索",
-    "search_finalize": "结束搜索收尾", "grasp": "随机构建批次顺序", "ig": "打散重排批次顺序", "graph_ready_weight_grid": "按固定权重生成排法",
+    "construct": "生成起始排法", "insert_only": "只插入新批次", "cutpoints": "按急单交付试切点", "relax": "放宽资源后重排",
+    "profiles": "按规则生成排法", "graph_ready": "按优先顺序安排工序", "repair": "局部调整排法", "vns": "换着方式调整排法",
+    "iterated_greedy": "继续调整工序顺序",
 }
-#: 执行方式（共同执行类型计数的键）。WorkbenchTerms.js 的 executionKinds，经 WorkbenchTerms.execution_kind 读出（契约钉住）；
-#: 页面兜底：没有记录写“未记录”，词表外的码写“其他执行方式”。
-EXECUTION_KIND_LABELS = {
-    "new_decision": "新算一次", "trial_decode": "尝试调整后重算", "capture_checkpoints": "补记中间状态",
-    "validation_decode": "复核计算", "restore_parent": "恢复上一排法", "decision_reused": "沿用已算结果",
-    "local_trial_reused": "沿用本轮计算", "reference_reused": "沿用参照结果", "decode_skipped": "未计算",
-}
-#: 进步标记。WorkbenchTerms.js 的 processFlags，经 WorkbenchTerms.process_flag 读出（契约钉住）；页面兜底：“其他标记”。
+#: 进步标记。WorkbenchTerms.js 的 processFlags，经 WorkbenchTerms.process_flag 读出（契约钉住）。
 PROCESS_FLAG_LABELS = {
-    "first_valid": "首次有效结果", "first_expected_complete": "本次计算范围首次排齐", "final": "最终记录",
-    "strict_improvement": "评分改善", "segment_start": "开始新的比较",
+    "first_valid": "首次有效结果", "first_complete": "本次计算范围首次排齐", "strict_improvement": "评分改善",
+    "final": "最终记录",
 }
-#: 停止原因、方向无机会原因、方向预算原因、动作跳过原因。RunDecisionProcess.jsx 的 skipLabels（含 stopLabels，契约钉住）；
-#: 页面兜底：停止原因“停止原因已保存”、方向预算原因“预算原因已保存”、动作跳过原因“动作未执行”。两个码是新起叫法：
-#: greedy_single_construction（停止原因，页面在 stopLabels）——快速计算（algo_mode 不是 improve）只做一次起始构造就停
-#: （schedule_shared_optimizer.py）；seen_without_payload（动作跳过原因）——同一计算请求已核验过，但那份排法已不在档案里，
-#: 本次不重算（shared_decode.py）。
-PROCESS_REASON_LABELS = {
-    "time_budget": "时间预算已用完", "iteration_limit": "达到迭代上限", "search_exhausted": "当前搜索已结束",
-    "baseline_scheduled": "保留原算法结果", "all_candidates_rejected": "搜索候选全部被拒绝",
-    "no_improvement": "本阶段没有进一步改善", "completed": "计算完成", "reserved_for_later_phases": "为后续阶段保留预算",
-    "candidate_time_budget_reached": "候选预算已用完", "disabled": "此阶段未启用", "stages_exhausted": "可执行尝试已结束",
-    "graph_ready_uses_graph_candidate_phase": "改用按规则生成和调整排法的阶段",
-    "greedy_single_construction": "快速计算只生成起始排法",
-    "estimated_decode_cost": "剩余预算不足以执行下一次计算", "waiting_for_parent": "等待可继续探索的排法",
-    "stagnation": "当前探索暂无进一步改善", "seen_without_payload": "已算过的排法未保留，不再重算",
+#: 共同优化的停止原因。RunDecisionProcess.jsx 的 stopLabels（契约钉住）：greedy_single_construction——快速计算
+#: （algo_mode 不是 improve）完成构造后不再迭代改进；budget_exhausted——本档搜索深度的排法计算次数已用完；
+#: stagnated——连续计算没有进一步改善；search_exhausted——可探索的排法已全部算过。
+PROCESS_STOP_REASON_LABELS = {
+    "greedy_single_construction": "快速计算完成，未继续迭代改进", "budget_exhausted": "已用完本档搜索深度的排法计算次数",
+    "stagnated": "连续计算暂无进一步改善", "search_exhausted": "当前搜索已结束",
 }
 #: 方向状态。RunDecisionProcess.jsx 的 opportunityLabels（契约钉住）。
-OBJECTIVE_STATUS_LABELS = {
-    "searched": "已探索", "paused_no_gain": "已暂停暂无改善的探索", "not_searched_budget": "本次预算内未探索此方向",
-    "not_applicable": "该方向当前不适用",
-}
+OBJECTIVE_STATUS_LABELS = {"searched": "已探索", "paused_no_gain": "已暂停暂无改善的探索", "not_applicable": "该方向当前不适用"}
 #: 目标评价范围。RunDecisionProcessChart.jsx 的 scopeLabels（契约钉住）。
 PROCESS_SCOPE_LABELS = {
     "all_batches": "本次参与计算的全部批次", "completed_batches_only": "本次计算范围内工序已排齐的批次", "unknown": "未知",
 }
-#: 桥接来源类型（页面「参考方式」）。RunDecisionProcess.jsx 的 referenceKinds（契约钉住）。叫法是新起的：
-#: parent_order 是按已保存排法的工序顺序重算（graph/iterated_greedy_reference.py），due_date_seed 是按交期生成的起始顺序
-#: （graph/iterated_greedy_start.py）；只有这两处写参考方式。
-BRIDGE_REFERENCE_KIND_LABELS = {"parent_order": "沿用已有排法顺序", "due_date_seed": "按交期生成起始顺序"}
-
 # ============================================================
 # 报工来源与更正记录、资源文件只读明细
 # ============================================================
@@ -310,13 +278,8 @@ DECISION_PREPARATION_SORT_LABELS = {
 }
 #: 工种切换的排序。RunDecisionPreparation.jsx 的 eventSorts（契约钉住）。
 DECISION_CHANGEOVER_SORT_LABELS = {"next_start": "后序开始", "machine_label": "设备名称", "next_batch_id": "后序批次"}
-#: 计算过程的记录视图（record_kind）。RunDecisionProcess.jsx「计算明细」切换按钮的行内文字。
-DECISION_PROCESS_RECORD_KIND_LABELS = {"attempts": "搜索动作", "progress": "曲线数据"}
-#: 计算过程的排序，按记录视图分开（同一个 elapsed_ms 在两种视图里叫法不同）。RunDecisionProcess.jsx 的 Pane 内 sorts 行内写法。
-DECISION_PROCESS_SORT_LABELS = {
-    "attempts": {"rank": "动作顺序", "elapsed_ms": "动作耗时"},
-    "progress": {"elapsed_ms": "累计耗时", "event_index": "保存事件顺序", "primary_value": "主目标值"},
-}
+#: 计算过程进展点的排序。RunDecisionProcess.jsx 的 sorts（契约钉住）。
+DECISION_PROCESS_SORT_LABELS = {"seq": "排法计算顺序", "primary_value": "主目标值"}
 
 # ============================================================
 # 新起叫法：页面暂无对应叫法，叫法按产生它的代码定
@@ -325,9 +288,6 @@ DECISION_PROCESS_SORT_LABELS = {
 #: 实际工作片段状态。页面暂无对应叫法。资源投影按时段内有无已保存的现场报工实绩段写 recorded / not_recorded
 #: （facts/resource_projection.py）；计划安排跨度不算实际工作片段。资源导出的「实际工作片段状态」列用这组叫法。
 ACTUAL_WORK_STATE_LABELS = {"recorded": "已保存现场工作片段", "not_recorded": "未记录实际工作片段"}
-#: 共同计时来源。页面暂无对应叫法。共同优化过程只写 shared_monotonic（optimizer/shared_process.py、shared_budget.py）：
-#: 各方向的耗时都从同一个计时起点量起。
-PROCESS_CLOCK_LABELS = {"shared_monotonic": "共同计算计时"}
 #: 范围成员类型。页面暂无对应叫法。评价范围的两组成员：已安排工序、已排齐批次；
 #: 页面同一组数字写作“已安排 N 道工序，已排齐 N 批”（RunCandidateControls.jsx）。
 SCOPE_MEMBER_KIND_LABELS = {"scheduled_operation": "已安排工序", "complete_batch": "已排齐批次"}
@@ -395,7 +355,7 @@ DECISION_CHANGE_KIND_LABELS = {**DECISION_BATCH_CHANGE_LABELS, **DECISION_OPERAT
 DECISION_ARRANGEMENT_STATE_LABELS = {"deferred": "待料未排", "closed_out": "已结案退出", "missing": "未安排", "unavailable": "比较基准缺失"}
 #: 「比较范围」附页“筛选条件”的项目名，按明细页签分开（同一个 change_kind 在批次页签叫“变化”、在工序页签叫“工序变化”）；
 #: 每个页签的键就是这个页签导出时收的全部筛选条件。取各页筛选控件旁的行内标签（RunDecisionDetails.jsx、RunDecisionResources.jsx、
-#: RunDecisionPreparation.jsx、RunDecisionProcess.jsx；记录视图取切换按钮所在的“计算明细”）。页面没有可见标签的项是新起叫法：
+#: RunDecisionPreparation.jsx、RunDecisionProcess.jsx）。页面没有可见标签的项是新起叫法：
 #: 资源类型同现场分析筛选（ReportControls.jsx）的叫法；小时筛选起止取附页“小时筛选范围”一行的说法；所选时段起止是
 #: 资源热力图里点选的时段；查看过程候选同计算过程导出的“查看过程候选编号”。
 DECISION_FILTER_FIELD_LABELS = {
@@ -411,8 +371,7 @@ DECISION_FILTER_FIELD_LABELS = {
     "preparation": {"work_scope": "需求范围", "batch_ref": "批次", "machine_ref": "设备", "allocation_state": "安排状态",
                     "sort": "排序", "order": "顺序"},
     "changeovers": {"machine_ref": "设备", "event_side": "方案", "sort": "排序", "order": "顺序"},
-    "process": {"process_candidate_ref": "查看过程候选", "objective": "优化方向", "record_kind": "计算明细", "sort": "排序",
-                "order": "顺序"},
+    "process": {"process_candidate_ref": "查看过程候选", "objective": "优化方向", "sort": "排序", "order": "顺序"},
 }
 #: 工序变化导出的排序（sort）。页面暂无对应叫法（选中批次的工序链固定按工序顺序）。
 #: run/decision_impact.py 的 OPERATION_SORTS，叫法取工序变化导出的同名列。
@@ -431,16 +390,9 @@ DECISION_OPERATION_SORT_LABELS = {
 SORT_STRATEGY_LABELS = {"priority_first": "优先级优先", "due_date_first": "交期优先", "weighted": "综合优先级和交期", "fifo": "先进先出"}
 DISPATCH_MODE_LABELS = {"batch_order": "按批次顺序排", "sgs": "智能派工"}
 DISPATCH_RULE_LABELS = {"slack": "时间余量少的先做", "cr": "交期更紧、剩余时间更吃紧的先做", "atc": "综合判断更紧急的先做"}
-#: 共同预算里的计算种类（decode_counts_by_kind、cost_samples、cost_estimates 的键）。页面暂无对应叫法。
-#: shared_budget.py 的三种计算——按批次顺序整次计算、智能派工整次计算、智能派工从中间状态接着算（shared_decode.py 的 sgs_resume）。
-DECODE_COST_KIND_LABELS = {"batch_order_full": "按批次顺序整次计算", "sgs_full": "智能派工整次计算", "sgs_resume": "智能派工接续计算"}
-#: 候选图档的生成方式（graph_ready_profile.candidate_policy）。页面暂无对应叫法。weight_grid——固定权重组合
-#: （graph_ready_profiles.py 默认）；objective_aware_portfolio——按优化目标挑选的排序规则组合；elite_repair——对优选排法做局部调整
-#: （graph/repair.py）；iterated_greedy——打散后重排工序（graph/iterated_greedy_contract.py）。
-GRAPH_PROFILE_POLICY_LABELS = {
-    "weight_grid": "固定权重组合", "objective_aware_portfolio": "按目标挑选的规则组合", "elite_repair": "局部调整优选排法",
-    "iterated_greedy": "打散重排工序",
-}
+#: 候选生成的计算模式（运行配置 algo_mode），方案来源的算法事实（facts/candidate_projection.algorithm_facts）读它。页面
+#: WorkbenchTerms.js 的 conditionValues.algo_mode 只写“快速计算 / 精细计算”，这里是方案来源记录的完整叫法。
+ALGO_MODE_LABELS = {"greedy": "快速计算", "improve": "精细计算（较慢，结果通常更好）"}
 #: 推荐说明里保存的选择依据（固定选择行、选择依据解释行）的状态。页面暂无对应叫法。固定选择行这一项保存了值写
 #: complete、没有值写 unavailable（run/decision_recommendation_export.py）；解释行同理（facts/decision_selection_explanation.py）。
 RECOMMENDATION_SELECTION_STATE_LABELS = {"complete": "已保存", "unavailable": "未保存"}
@@ -474,9 +426,8 @@ STRATEGY_ROLE_LABELS = {
     "rush_minimal_shift": "B 急单按期·最小顺延（推荐）",
     "global_reoptimize": "C 全厂重新统筹",
 }
-#: 策略卡沿用另一张策略卡已验证安排时的中文说明。
+#: C 卡沿用 B 卡已验证安排时的中文说明（C 卡只会复用 B 卡）。
 STRATEGY_CARD_REUSE_LABELS = {
-    "insert_only": "沿用原计划不动方案",
     "rush_minimal_shift": "沿用急单按期方案",
 }
 #: 导入外键报错与操作指路共用的唯一基础资料维护入口路径词表。

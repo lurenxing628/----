@@ -3,11 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 _FIELD_LABELS: Dict[str, str] = {
-    "default_days": "供应商默认周期",
     "due_date": "交期",
-    "ext_days": "外协周期",
-    "ext_group_total_days": "合并外协周期",
-    "setup_hours": "换型时间",
     "unit_hours": "单件工时",
 
     "algo_mode": "计算模式",
@@ -18,13 +14,12 @@ _FIELD_LABELS: Dict[str, str] = {
     "freeze_window_days": "锁定天数",
     "freeze_window_enabled": "锁定近期排程",
     "graph_analysis_mode": "工序图分析",
-    "holiday_default_efficiency": "假期工作效率",
+    "holiday_default_efficiency_bp": "假期工作效率",
     "objective": "优化目标",
     "priority_weight": "优先级权重",
     "ready_weight": "齐套权重",
     "sort_strategy": "排产策略",
-    "time_budget_seconds": "找更好排法先试多久",
-    "run_time_budget_seconds": "这次找更好排法先试多久",
+    "search_depth_tier": "搜索深度",
 
     "batch_id": "批次号",
     "batch_ids": "批次",

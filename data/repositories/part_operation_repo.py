@@ -30,14 +30,14 @@ class PartOperationRepository(BaseRepository):
         source: Any,
         op_type_id: Any,
         supplier_id: Any,
-        ext_days: Any,
+        ext_us: Optional[int],
     ) -> int:
         """路线确认新增的工序行：工时留空、状态 active；返回新行的 id。"""
         cursor = self.execute(
             """INSERT INTO PartOperations(part_no,seq,op_type_name,source,op_type_id,
-            supplier_id,ext_days,setup_hours,unit_hours,status)
+            supplier_id,ext_us,setup_us,unit_us,status)
             VALUES (?,?,?,?,?,?,?,NULL,NULL,'active')""",
-            (part_no, seq, op_type_name, source, op_type_id, supplier_id, ext_days),
+            (part_no, seq, op_type_name, source, op_type_id, supplier_id, ext_us),
         )
         return cast(int, cursor.lastrowid)
 

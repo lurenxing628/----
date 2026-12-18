@@ -4,7 +4,6 @@ A receipt's state follows from the pieces counted back: none yet keeps the state
 partially returned and all of them make it returned. An arrival may report its pieces as completed in the same write;
 the reports themselves belong to the execution ledger."""
 
-from datetime import date, datetime
 from typing import NoReturn, Sequence
 
 from core.models.enums import OutsourcingConfirmedState
@@ -26,7 +25,7 @@ MAX_ROWS = 20000
 MAX_BYTES = 8 * 1024 * 1024
 # Stored BatchOperations columns of receipt evidence: member identity, then the revision fingerprint.
 MEMBER_KEYS = ("op_code", "batch_id", "piece_id", "seq", "op_type_id", "op_type_name", "source", "supplier_id")
-OPERATION_REVISION_KEYS = ("id", "machine_id", "operator_id", "setup_hours", "unit_hours", "ext_days", "created_at")
+OPERATION_REVISION_KEYS = ("id", "machine_id", "operator_id", "setup_us", "unit_us", "ext_us", "created_at")
 
 
 def reject(message, code="invalid_input", status=422, *, fields: Sequence[str] = ()) -> NoReturn:
@@ -40,7 +39,7 @@ def reference(value):
 
 
 def raw_facts(value):
-    """Lossless JSON evidence, including SQLite storage values and DATE adapters."""
+    """Lossless JSON evidence of SQLite storage values."""
     if value is None or type(value) in (str, bool):
         return value
     if type(value) is int:
@@ -49,8 +48,6 @@ def raw_facts(value):
         return {"storage_type": "real", "hex": value.hex()}
     if type(value) is bytes:
         return {"storage_type": "blob", "hex": value.hex()}
-    if type(value) in (date, datetime):
-        return {"python_type": type(value).__name__, "value": value.isoformat()}
     if type(value) in (tuple, list):
         return [raw_facts(item) for item in value]
     if type(value) is dict:

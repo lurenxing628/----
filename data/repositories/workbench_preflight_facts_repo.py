@@ -1,9 +1,9 @@
-"""预检事实读仓储：按共享捕获绑定的活跃闭包读原始存储值，并保留转换器输入。"""
+"""预检事实读仓储：按共享捕获绑定的活跃闭包读原始存储值。"""
 
 from __future__ import annotations
 
 import json
-from typing import Dict, FrozenSet, Iterable, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from core.infrastructure.schema_declaration import declared_capture_tables
 
@@ -75,10 +75,13 @@ def capture_scope(versions: Iterable[int], batch_ids: Iterable[str]) -> Dict[str
 
 
 class WorkbenchActiveScopeRepository(BaseRepository):
-    """一份捕获的活跃闭包在读快照里的点查：最新正式版本与闭包涉及的批次。"""
+    """一份捕获的活跃闭包在读快照里的点查：最新正式计划头与闭包涉及的批次。"""
 
-    def latest_version(self) -> Optional[int]:
-        return self.fetchvalue('SELECT MAX(version) FROM "ScheduleHistory"')
+    def latest_official_head(self) -> Dict[str, Any]:
+        """最新正式计划的两列标量头 ``{"plan_ref", "version"}``，还没有正式计划时两值皆为 None：一个读快照里正式头的
+        唯一点查，活跃闭包（``CaptureScope.official_head``）、台账的当前正式计划与续用检查票的版本比对都读这一份。"""
+        row = self.fetchone('SELECT plan_ref, version FROM "ScheduleHistory" ORDER BY version DESC LIMIT 1')
+        return {"plan_ref": None, "version": None} if row is None else row
 
     def batch_ids(self, *, batch_refs: Iterable[str], versions: Iterable[int]) -> FrozenSet[str]:
         """``batch_refs`` 的有效批次与 ``versions`` 各版批次头里身份仍有效的批次。"""
@@ -119,28 +122,21 @@ class WorkbenchPreflightFactsRepository(BaseRepository):
         """之后读 ``SCOPED_TABLE_PREDICATES`` 的表只读这些正式版本与批次的闭包；未绑定时整表读取。"""
         self._scope = capture_scope(versions, batch_ids)
 
-    def capture_table(self, name):
-        """Capture actual columns and original storage values once in rowid order, within the bound scope."""
+    def capture_table(self, name) -> List[Dict[str, Any]]:
+        """Capture original storage values once in rowid order, within the bound scope, each row named by the table's
+        declared columns."""
         return self._capture(name, self._scope)
 
-    def capture_batches(self, name, scope: Dict[str, str]):
+    def capture_batches(self, name, scope: Dict[str, str]) -> List[Dict[str, Any]]:
         """``capture_table`` 之外，按 ``capture_scope`` 编码的另一份闭包读一张批次相关的表。"""
         return self._capture(name, scope)
 
-    def operation_batch_ids(self, operation_refs: Iterable[str]) -> FrozenSet[str]:
-        """有效工序编号所在的批次，按编号主键点查。"""
-        return frozenset(row[0] for row in self.execute(
-            'SELECT bo.batch_id FROM "WorkbenchPlanSourceRefs" psr JOIN "BatchOperations" bo'
-            " ON bo.id = CAST(psr.source_key AS INTEGER)"
-            " WHERE psr.ref IN (SELECT value FROM json_each(?)) AND +psr.active = 1",
-            (json.dumps(list(operation_refs)),)))
-
-    def _capture(self, name, scope):
+    def _capture(self, name, scope) -> List[Dict[str, Any]]:
         spec = self.tables[name]
         where, params = self._capture_predicate(name, scope)
-        rows = [list(row) for row in self.execute(
+        columns = spec.columns
+        return [dict(zip(columns, row)) for row in self.execute(
             "SELECT " + spec.projection + " FROM " + _quote(name) + where + " ORDER BY rowid", params)]
-        return spec.columns, rows
 
     def _capture_predicate(self, name, scope):
         if scope is not None and name in SCOPED_TABLE_PREDICATES:

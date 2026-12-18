@@ -23,7 +23,8 @@ def _validate_percent_weights(raw_weights: Tuple[float, float, float]) -> None:
 def _normalize_weight_values(raw_weights: Tuple[float, float, float]) -> Tuple[float, float, float]:
     if any(raw > 1.0 for raw in raw_weights):
         _validate_percent_weights(raw_weights)
-        return tuple(raw / 100.0 for raw in raw_weights)  # type: ignore[return-value]
+        pw, dw, rw = raw_weights
+        return pw / 100.0, dw / 100.0, rw / 100.0
     return raw_weights
 
 

@@ -27,26 +27,28 @@ WRITABLE = {
     "supplier": ("business_code", "label", "status", "default_days", "op_type_codes", "remark"),
 }
 READONLY = {
-    "op_type": ("default_hours", "created_at"),
+    "op_type": ("created_at",),
     "machine": ("category", "team_code", "machine_authorizations", "created_at", "updated_at"),
     "operator": ("inactive_reason", "team_code", "skills_declared", "skill_details",
                  "machine_authorizations", "created_at", "updated_at"),
     "supplier": ("inactive_reason", "created_at"),
 }
-#: v52 导出的设备、人员、供应商表里备注是只读参考列“备注（只读）”。v53 不迁移旧库，用户会拿旧导出回导：
-#: 这一列认得、不导入（旧文件里写的“未填写”不会变成备注），和“备注”同在时只认“备注”。
-_RETIRED_HEADERS = {"op_type": {}, **{kind: {"备注（只读）": None} for kind in ("machine", "operator", "supplier")}}
+#: 旧版导出里认得、不导入的列。v52 导出的设备、人员、供应商表里备注是只读参考列“备注（只读）”（旧文件里写的
+#: “未填写”不会变成备注，和“备注”同在时只认“备注”）；v54 删掉了工种的默认工时，v53 导出的工种表里
+#: “原默认工时（只读）”这一列同样认得、不导入。用户会拿旧导出回导，旧库不迁移。
+_RETIRED_HEADERS = {"op_type": {"原默认工时（只读）": None},
+                    **{kind: {"备注（只读）": None} for kind in ("machine", "operator", "supplier")}}
 LABELS = {
     "business_code": "编号", "label": "名称", "status": "状态", "category": "归属或设备类别",
     "default_merge_mode": "外协周期策略", "remark": "备注",
     "group_code": "设备组编号", "skill_codes": "技能工种编号", "shift_profile_code": "班次编号",
-    "default_days": "默认周期", "op_type_codes": "外协工种编号", "default_hours": "原默认工时（只读）",
+    "default_days": "默认周期", "op_type_codes": "外协工种编号",
     "inactive_reason": "停用原因（只读）", "team_code": "原班组编号（只读）",
     "skills_declared": "技能已声明（只读）", "skill_details": "原技能明细（只读）",
     "machine_authorizations": "原设备授权（只读）", "created_at": "创建时间（只读）", "updated_at": "更新时间（只读）",
 }
 MULTI_CODES = {"skill_codes", "op_type_codes"}
-#: 可写的数字列：导入按数字读、按数比较。只读列（含原默认工时）导出时由 resource/file_projection 写成页面同一格的写法，导入时不读值；
+#: 可写的数字列：导入按数字读、按数比较。只读列导出时由 resource/file_projection 写成页面同一格的写法，导入时不读值；
 #: 例外是人员“技能已声明（只读）”这一列，在“技能工种编号”填“清除”且该列存在时参与解释（resource/file_input.ResourceFileInput._field_changed）。
 NUMERIC_FIELDS = {"default_days"}
 NULLABLE = {"remark", "default_merge_mode", "group_code", "shift_profile_code"}
@@ -106,7 +108,6 @@ _VALUE_HINTS = {
 #: 否则文件里的「填写说明」会教用户去填一列根本不会被导入的格子。
 _READONLY_HINTS = {
     "category": "导出时带出的设备类别，导入时不看这一列",
-    "default_hours": "导出时带出的原默认工时，导入时不看这一列",
     "inactive_reason": "导出时带出的停用原因，导入时不看这一列",
     "team_code": "导出时带出的原班组编号，导入时不看这一列",
     # 导出文件不带版本标记：只要“技能工种编号”填“清除”且保留这一列，导入器就会结合这一格内容与人员原状态判定

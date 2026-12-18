@@ -44,7 +44,7 @@ class AtomicActionPreview:
 
     def check_current(self, current: "AtomicActionPreview") -> Dict[str, Any]:
         """At confirmation the retained preview must equal, as a whole, the one rebuilt from current
-        data inside the write transaction, and have no rejected rows."""
+        data, and have no rejected rows."""
         if self.document != current.document:
             raise WorkbenchCommandRejected("stale_write", self.stale_message)
         body = current.as_dict()

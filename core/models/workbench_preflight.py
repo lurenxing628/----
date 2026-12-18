@@ -1,10 +1,11 @@
-"""One-run input only. No ScheduleConfig mutation or business-code selection."""
+"""One-run input and the remembered scheduling preferences. No ScheduleConfig mutation or business-code selection."""
 
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, NoReturn, Optional, Sequence, Tuple
 
+from core.models.schedule_config_runtime_fields import get_field_spec
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_BATCHES, too_many_batches
 from core.models.workbench_plan_scope import parse_local_time
@@ -22,13 +23,19 @@ def default_preflight_date_window(today_date: Optional[date] = None) -> Tuple[st
     start = date.today() if today_date is None else today_date
     return start.isoformat(), (start + timedelta(days=DEFAULT_PREFLIGHT_WINDOW_DAYS - 1)).isoformat()
 INPUT_FIELDS = ("batch_refs", "start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy")
-# 提交时可省略的项：不带 material_strategy 按整批齐套（规范后的输入总带上它）；不带 hold_window 按交付设置推算不重排时段。
-OPTIONAL_FIELDS = frozenset(("material_strategy", "hold_window", "time_budget_seconds"))
-# 排产记录存下的是规范后的输入：规范补上 material_strategy、排产检查补上 time_budget_seconds，只有 hold_window 不设就不带。
+# 提交时可省略的项：不带 material_strategy 按整批齐套（规范后的输入总带上它）；不带 hold_window 按交付设置推算不重排时段；
+# 不带 search_depth_tier 按运行配置的搜索深度。
+OPTIONAL_FIELDS = frozenset(("material_strategy", "hold_window", "search_depth_tier"))
+# 排产记录存下的是规范后的输入：规范补上 material_strategy、排产检查补上 search_depth_tier，只有 hold_window 不设就不带。
 STORED_OPTIONAL_FIELDS = frozenset(("hold_window",))
 STORED_INPUT_FIELDS = frozenset(INPUT_FIELDS) | (OPTIONAL_FIELDS - STORED_OPTIONAL_FIELDS)
+# 长期排产偏好只记排产范围与规则，不记当次搜索深度：保存时可省略 material_strategy（补整批齐套）与 hold_window；
+# 存下的偏好总带 material_strategy，hold_window 照保存时的省略 / null / 区间原样保留。
+PREFERENCE_OPTIONAL_FIELDS = frozenset(("material_strategy", "hold_window"))
+STORED_PREFERENCE_FIELDS = frozenset(INPUT_FIELDS) | (PREFERENCE_OPTIONAL_FIELDS - STORED_OPTIONAL_FIELDS)
 _HOLD_MESSAGE = "不重排时段要填完整的开始和结束时刻，开始要早于结束，并且在排产日期范围内。"
 _DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_SEARCH_DEPTH_TIERS = get_field_spec("search_depth_tier").choices
 
 
 @dataclass(frozen=True)
@@ -127,16 +134,30 @@ def local_date(value, path):
 
 def admit_preflight_input(value) -> AdmittedRunInput:
     """准入并规范化排产检查输入（提交侧），交出规范字典与同一次准入定型的 ``RunDates``、三态 ``HoldWindowSpec``。"""
-    if not keys_conform(value, INPUT_FIELDS, OPTIONAL_FIELDS):
-        reject("排产检查的条件不完整或有多余项，请刷新页面后重新选择。")
+    return AdmittedRunInput(*_admit(value, OPTIONAL_FIELDS, "排产检查的条件不完整或有多余项，请刷新页面后重新选择。"))
+
+
+def admit_scheduling_preferences(value) -> Dict[str, Any]:
+    """准入并规范化要记住的长期排产偏好（提交侧）：键集只认 ``INPUT_FIELDS`` 与可省略的 material_strategy、hold_window，
+    带当次搜索深度等其他键按多余项拒绝；规范化与字段值、日期窗口的核对和排产检查同一套。"""
+    return _admit(value, PREFERENCE_OPTIONAL_FIELDS, "要记住的排产范围与规则不完整或有多余项，请刷新页面后重新选择。")[0]
+
+
+def _admit(value, optional, message) -> Tuple[Dict[str, Any], RunDates, HoldWindowSpec]:
+    if not keys_conform(value, INPUT_FIELDS, optional):
+        reject(message)
     strategy = value.get("material_strategy", "strict")
     dates, hold_spec = _checked_values(value, strategy)
-    normalized = {**value, "material_strategy": strategy, "batch_refs": sorted(value["batch_refs"])}
-    return AdmittedRunInput(normalized, dates, hold_spec)
+    return {**value, "material_strategy": strategy, "batch_refs": sorted(value["batch_refs"])}, dates, hold_spec
 
 
-def normalize_preflight_input(value) -> Dict[str, Any]:
-    return admit_preflight_input(value).settings
+def check_stored_preferences(value) -> Dict[str, Any]:
+    """已存的长期排产偏好（已解码的对象，存储侧）：键集与值域按保存时同一套规则核对，不剔除、不补任何项；
+    不合格抛 WorkbenchCommandRejected。"""
+    if not keys_conform(value, STORED_PREFERENCE_FIELDS, STORED_OPTIONAL_FIELDS):
+        reject("记住的排产范围与规则不完整或有多余项。")
+    _checked_values(value, value["material_strategy"])
+    return value
 
 
 def check_stored_input(value) -> AdmittedRunInput:
@@ -170,8 +191,8 @@ def _checked_values(value, strategy) -> Tuple[RunDates, HoldWindowSpec]:
         reject("请选择整批齐套或按工序齐套。")
     if strategy == "stage" and not value["ready_check"]:
         reject("按工序齐套需要开启齐套检查。")
-    if "time_budget_seconds" in value and (type(value["time_budget_seconds"]) is not int or value["time_budget_seconds"] < 1):
-        reject("计算时间要填大于或等于 1 的整数秒数。")
+    if "search_depth_tier" in value and value["search_depth_tier"] not in _SEARCH_DEPTH_TIERS:
+        reject("搜索深度请选择快速、常规或深入。")
     return dates, hold_spec
 
 

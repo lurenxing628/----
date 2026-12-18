@@ -3,6 +3,7 @@ from __future__ import annotations
 import heapq
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from typing import (
     AbstractSet,
     Any,
@@ -16,9 +17,6 @@ from typing import (
     Set,
     Tuple,
 )
-
-PUBLIC_ERROR_SCHEMA_VERSION = "1.0"
-GENERIC_PUBLIC_ERROR_MESSAGE = "排产执行遇到问题，请联系管理员查看日志。"
 
 _PUBLIC_FIELD_MAX_CHARS = 80
 
@@ -39,67 +37,23 @@ def public_safe_label(value: Any) -> str:
     return _clean_text(value)[:_PUBLIC_FIELD_MAX_CHARS]
 
 
-def make_public_error(
-    *,
-    code: str,
-    message: str,
-    batch_id: Any = None,
-    op_id: Optional[int] = None,
-    op_code: Any = None,
-    seq: Optional[int] = None,
-    failed_op_code: Any = None,
-) -> Dict[str, Any]:
-    clean_message = _clean_text(message)[:500] or GENERIC_PUBLIC_ERROR_MESSAGE
-    item: Dict[str, Any] = {
-        "schema_version": PUBLIC_ERROR_SCHEMA_VERSION,
-        "code": code,
-        "severity": "error",
-        "message": clean_message,
-    }
-
-    safe_batch_id = public_safe_identifier(batch_id)
-    if safe_batch_id:
-        item["batch_id"] = safe_batch_id
-    safe_op_code = public_safe_identifier(op_code)
-    if safe_op_code:
-        item["op_code"] = safe_op_code
-    safe_failed_op_code = public_safe_identifier(failed_op_code)
-    if safe_failed_op_code:
-        item["failed_op_code"] = safe_failed_op_code
-
-    if op_id is not None:
-        item["op_id"] = op_id
-    if seq is not None:
-        item["seq"] = seq
-    return item
-
-
 def _structured_failure_message(detail: Mapping[str, Any]) -> str:
+    """一条失败明细的公开文案。每条明细都带 ``code``、``op_id``、``op_code``、``batch_id``（``run/solve_candidates.failure_details``），
+    其余证据字段按失败码各自带上。"""
     code = detail["code"]
-    op_code = public_safe_identifier(detail.get("op_code")) or "-"
-    failed_op_code = public_safe_identifier(detail.get("failed_op_code")) or "-"
-    if code == "missing_internal_resource":
-        return f"自制工序未补全设备或人员，无法排产：工序 {op_code}"
-    if code == "auto_assign_resource_pool_incomplete":
-        return f"自动派工资料不完整，本次无法自动补齐设备和人员：工序 {op_code}"
+    op_code = public_safe_identifier(detail["op_code"])
     if code == "auto_assign_window_blocked":
         return (
             f"排产截止日期内无法完成：工序 {op_code}。"
             "请检查排产截止日期设置或减少排产量后再排产。"
         )
-    if code == "auto_assign_no_resource_combination":
-        return (
-            f"自动派工没有找到可用的设备和人员组合：工序 {op_code}。"
-            "请检查设备工种、人员可操作设备和资源可用时间后再排产。"
-        )
     if code in ("schedule_window_exceeded", "fixed_successor_deadline_exceeded"):
-        deadline = public_safe_identifier(detail.get("deadline")) or "-"
-        batch_id = public_safe_identifier(detail.get("batch_id")) or "-"
+        deadline = public_safe_identifier(detail["deadline"])
+        batch_id = public_safe_identifier(detail["batch_id"])
         raw_end = public_safe_identifier(detail.get("estimated_end_time"))
-        if detail.get("source") == "external":
+        if detail["source"] == "external":
             if detail.get("ext_merge_mode") == "merged":
-                group_id = public_safe_identifier(detail.get("ext_group_id")) or "-"
-                target = f"外协组 {group_id}"
+                target = f"外协组 {public_safe_identifier(detail['ext_group_id'])}"
             else:
                 target = f"外协工序 {op_code}"
         else:
@@ -111,11 +65,9 @@ def _structured_failure_message(detail: Mapping[str, Any]) -> str:
         end_time = raw_end or "-"
         return f"排产窗口截止到 {deadline}：{target}（批次 {batch_id}）预计完工 {end_time} 超出窗口"
     if code == "skipped_after_batch_failure":
-        if failed_op_code != "-":
-            return f"工序 {op_code}：同批前序工序 {failed_op_code} 排产失败，本次跳过。"
-        return f"工序 {op_code}：同批前序工序排产失败，本次跳过。"
+        return f"工序 {op_code}：同批前序工序 {public_safe_identifier(detail['failed_op_code'])} 排产失败，本次跳过。"
     if code == "graph_blocked_after_failure":
-        return f"工序 {op_code}：依赖的前序工序 {failed_op_code} 排产失败，本次跳过。"
+        return f"工序 {op_code}：依赖的前序工序 {public_safe_identifier(detail['failed_op_code'])} 排产失败，本次跳过。"
     if code == "graph_fixed_successor_order_conflict":
         return (
             f"工序 {op_code}：它的后道工序已报工，但该前道工序排产失败，"
@@ -127,51 +79,32 @@ def _structured_failure_message(detail: Mapping[str, Any]) -> str:
             f"请核对{CALENDAR_NO_WORKING_TIME_CHECK_ITEMS}。"
         )
     if code == "predecessor_excluded":
-        if failed_op_code != "-":
-            return f"工序 {op_code}：前道工序 {failed_op_code} 未排入，本次跳过。"
-        return f"工序 {op_code}：前道工序未排入，本次跳过。"
+        return f"工序 {op_code}：前道工序 {public_safe_identifier(detail['failed_op_code'])} 未排入，本次跳过。"
     raise ValueError(f"Unknown structured failure code: {code!r}")
 
 
-def public_error_from_structured_failure(detail: Dict[str, Any]) -> Dict[str, Any]:
-    code = detail["code"]
-    message = _structured_failure_message(detail)
-    return make_public_error(
-        code=code,
-        message=message,
-        batch_id=detail["batch_id"],
-        op_id=detail["op_id"],
-        op_code=detail["op_code"],
-        seq=detail["seq"],
-        failed_op_code=detail.get("failed_op_code"),
-    )
+#: 求解失败明细的窗口越界码：排产结束日期截止前排不完，与受固定后道开工时刻所限排不完。
+SCHEDULE_WINDOW_EXCEEDED = "schedule_window_exceeded"
+FIXED_SUCCESSOR_DEADLINE_EXCEEDED = "fixed_successor_deadline_exceeded"
 
 
-def build_public_error_records(structured_details: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    records: List[Dict[str, Any]] = []
-    seen = set()
-    for detail in structured_details:
-        record = public_error_from_structured_failure(detail)
-        dedupe_key = (record["code"], record["message"], record.get("op_id"), record.get("batch_id"))
-        if dedupe_key in seen:
-            continue
-        seen.add(dedupe_key)
-        records.append(record)
-    return records
-
+def failure_minute_label(at: datetime) -> str:
+    """失败明细里到分钟的时刻：受固定后道所限的截止（``deadline``，后道开工）与已证实的预计完工（``estimated_end_time``），
+    公开文案原样显示。"""
+    return at.strftime("%Y-%m-%d %H:%M")
 
 CALENDAR_NO_WORKING_TIME = "calendar_no_working_time"
 CALENDAR_NO_WORKING_TIME_CAUSE = "当前班表视界内没有可用工作班段（或关联人员班次已停用、被停机或占用挤满）"
 CALENDAR_NO_WORKING_TIME_CHECK_ITEMS = "工作日历、个人日历、班次设置、设备停机及设备和人员占用"
+#: 日历推算在视界内推不出时刻时的日历异常（``ErrorCode.CALENDAR_ERROR``）文案：排产日历引擎、点事件推算与正式采用的
+#: 内核点判定共用。
+CALENDAR_LOOP_EXHAUSTED_MESSAGE = "工作日历计算异常：循环次数过多，请检查日历配置。"
 
 UNSCHEDULED_REASON_LABELS: Dict[str, str] = {
     # 求解阶段失败明细原因码
     "schedule_window_exceeded": "超出排产结束日期",
     "auto_assign_window_blocked": "排产结束日期内无可用资源时段",
     "fixed_successor_deadline_exceeded": "受固定后道工序开工时间限制",
-    "auto_assign_resource_pool_incomplete": "缺少支持该工种的可用设备",
-    "auto_assign_no_resource_combination": "缺少具备资格且获授权的在岗设备人员组合",
-    "missing_internal_resource": "自制工序缺少设备或人员",
     "skipped_after_batch_failure": "同批前序工序未排入",
     "graph_blocked_after_failure": "依赖的前序工序未排入",
     "graph_fixed_successor_order_conflict": "固定后道报工顺序冲突",
@@ -453,15 +386,10 @@ __all__ = [
     "CALENDAR_NO_WORKING_TIME",
     "CALENDAR_NO_WORKING_TIME_CAUSE",
     "CALENDAR_NO_WORKING_TIME_CHECK_ITEMS",
-    "GENERIC_PUBLIC_ERROR_MESSAGE",
-    "PUBLIC_ERROR_SCHEMA_VERSION",
     "SupernodeTopology",
     "UNSCHEDULED_REASON_LABELS",
-    "build_public_error_records",
     "build_supernode_topology",
     "failure_reasons_by_op_id",
-    "make_public_error",
-    "public_error_from_structured_failure",
     "public_safe_identifier",
     "public_safe_label",
     "summarize_unscheduled_reasons",

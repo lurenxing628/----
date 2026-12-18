@@ -2,9 +2,9 @@
 
 A report's hours are an admitted ``int`` or ``float`` (``is_stored_number``). Its stored text is ``str()`` of
 that value (``hours_text``), the only text reading accepts, and also the value's exact decimal amount
-(``exact_hours``). Totals are summed and products multiplied exactly in ``Decimal``; totals are kept as
-canonical decimal text. A total or a derived amount is not held to the one-entry upper bound; it only has to
-be finite and non-negative. Public DTOs carry a total as a number (``public_hours``).
+(``exact_hours``). Totals are summed exactly in ``Decimal`` and kept as canonical decimal text. A total is
+not held to the one-entry upper bound; it only has to be finite and non-negative. Public DTOs carry a total
+as a number (``public_hours``).
 """
 
 import math
@@ -75,11 +75,6 @@ def stored_exact_hours(text: object) -> Decimal:
 def exact_hours(amount: HoursAmount) -> Decimal:
     """An amount's exact decimal value: a report's admitted hours are exactly their stored text."""
     return amount if isinstance(amount, Decimal) else Decimal(hours_text(amount))
-
-
-def hours_product(amount: HoursAmount, factor: HoursAmount) -> Decimal:
-    """The exact product of two amounts (such as unit hours times a quantity)."""
-    return exact_hours(amount) * exact_hours(factor)
 
 
 def sum_hours(amounts: Iterable[Optional[HoursAmount]]) -> HourTotals:

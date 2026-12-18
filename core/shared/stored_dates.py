@@ -5,9 +5,14 @@ from __future__ import annotations
 import re
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Optional, cast
+from typing import Any, Optional, cast
+
+from core.errors import ValidationError
 
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_OPTIONAL_ISO_DATETIME_RE = re.compile(
+    r"([0-9]{4}-[0-9]{2}-[0-9]{2})(?:([T ])((?:[01][0-9]|2[0-3]):[0-5][0-9])(?::([0-5][0-9])(?:\.([0-9]{1,6}))?)?)?\Z"
+)
 _LOCAL_DT_PATTERNS = {
     (False, False): re.compile(
         r"([0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]):([0-5][0-9])(?:\.([0-9]{1,6}))?\Z"
@@ -38,13 +43,39 @@ def stored_day(text: object) -> Optional[date]:
         return None
 
 
+def require_optional_date(value: Any, *, field: str) -> Optional[date]:
+    """可空存储日期 ``field`` 的日子：None 仍是 None，其余按 ``stored_day`` 读不出即拒绝。"""
+    if value is None:
+        return None
+    parsed = stored_day(value)
+    if parsed is None:
+        raise ValidationError(f"“{field}”格式不合法（期望：YYYY-MM-DD）", field=field)
+    return parsed
+
+
+def require_optional_datetime(value: Any, *, field: str) -> Optional[datetime]:
+    """可空存储时刻 ``field``：None 仍是 None，存储文本只认补零的 ``YYYY-MM-DD`` 或 ISO 本地日期时间，其余拒绝。"""
+    if value is None:
+        return None
+    matched = _OPTIONAL_ISO_DATETIME_RE.match(value) if type(value) is str else None
+    if matched is not None:
+        day, _sep, hm, sec, frac = matched.groups()
+        iso = f"{day}T{hm or '00:00'}:{sec or '00'}"
+        if frac is not None:
+            iso = f"{iso}.{frac.ljust(6, '0')}"
+        try:
+            return datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise ValidationError(
+                f"“{field}”格式不合法（期望：YYYY-MM-DD 或 ISO 本地日期时间）",
+                field=field,
+            ) from exc
+    raise ValidationError(f"“{field}”格式不合法（期望：YYYY-MM-DD 或 ISO 本地日期时间）", field=field)
+
+
 def stored_date(value: object) -> Optional[str]:
-    """Canonical ``YYYY-MM-DD`` text for a stored ``date`` or valid ``YYYY-MM-DD`` ``str``, else None."""
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, str) and stored_day(value) is not None:
-        return value
-    return None
+    """The stored text itself when it is a valid ``YYYY-MM-DD`` day (``stored_day``), else None."""
+    return cast(str, value) if stored_day(value) is not None else None
 
 
 def accumulate_arrival_day(

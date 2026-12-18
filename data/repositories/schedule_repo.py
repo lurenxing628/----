@@ -26,8 +26,8 @@ def stored_instants(start: datetime, end: datetime) -> Tuple[str, str, int, int,
     return us_to_iso(start_us), us_to_iso(end_us), start_us, end_us, point
 
 
-_ARRANGEMENT_COLUMNS = (
-    "version",
+#: 一条排程行除版本号外的列；版本号在写锁里分配后随整版写入单独给出。
+_ROW_COLUMNS = (
     "task_ref",
     "op_id",
     "op_code",
@@ -40,8 +40,8 @@ _ARRANGEMENT_COLUMNS = (
     "op_type_ref",
     "op_type_label",
     "source",
-    "setup_hours",
-    "unit_hours",
+    "setup_us",
+    "unit_us",
     "quantity",
     "remaining_quantity",
     "batch_quantity",
@@ -60,7 +60,7 @@ _ARRANGEMENT_COLUMNS = (
     "basis_kind",
 )
 
-_INSERT_COLUMNS = _ARRANGEMENT_COLUMNS + STORED_INSTANT_COLUMNS
+_INSERT_COLUMNS = ("version",) + _ROW_COLUMNS + STORED_INSTANT_COLUMNS
 
 _INSERT_SQL = (
     "INSERT INTO Schedule ("
@@ -71,15 +71,18 @@ _INSERT_SQL = (
 )
 
 
+def encode_schedule_rows(schedules: Sequence[Mapping[str, Any]]) -> Tuple[Tuple[Any, ...], ...]:
+    """排程行除版本号外的插入参数（``_ROW_COLUMNS`` 与 ``STORED_INSTANT_COLUMNS``），在写锁之外编码：每条安排的
+    ``start_time``/``end_time`` 是 datetime，时间列由 ``stored_instants`` 一处生成。"""
+    return tuple(
+        (*(item[col] for col in _ROW_COLUMNS), *stored_instants(item["start_time"], item["end_time"]))
+        for item in schedules
+    )
+
+
 class ScheduleRepository(BaseRepository):
     """排程结果仓库（Schedule）。"""
 
-    def bulk_create(self, schedules: Sequence[Mapping[str, Any]]) -> int:
-        """每条安排的 ``start_time``/``end_time`` 是 datetime；时间列由 ``stored_instants`` 一处生成。"""
-        return self.executemany(
-            _INSERT_SQL,
-            (
-                tuple(item[col] for col in _ARRANGEMENT_COLUMNS) + stored_instants(item["start_time"], item["end_time"])
-                for item in schedules
-            ),
-        ).rowcount
+    def bulk_create(self, version: int, rows: Sequence[Tuple[Any, ...]]) -> int:
+        """写入正式版 ``version`` 的排程行：``rows`` 是 ``encode_schedule_rows`` 编好的参数，这里只补版本号。"""
+        return self.executemany(_INSERT_SQL, ((version, *row) for row in rows)).rowcount

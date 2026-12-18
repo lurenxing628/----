@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Dict, Optional, Union
 
+from core.errors import ValidationError
+from core.models.duration import admit_external_cycle_us, admit_work_us
 from core.models.enums import SOURCE_TYPE_VALUES
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandRejected
 from core.models.workbench_process_route import (
@@ -13,7 +15,6 @@ from core.models.workbench_process_route import (
 )
 from core.shared.key_sets import keys_conform
 from core.shared.refs import is_ref
-from core.shared.strict_parse import EXTERNAL_DAYS_RANGE_TEXT, JS_SAFE_INT_MAX, is_external_days, is_stored_number
 
 PROCESS_ACTIONS = ("route_confirm", "source_confirm", "hours_confirm", "groups_confirm")
 MAX_STAGE_ITEMS = 10000
@@ -31,21 +32,19 @@ def process_ref(value):
     return value
 
 
-def process_number(value, path):
-    """Template hours (setup / unit): a finite non-negative stored number."""
+def process_number(value, path, label):
+    """Template hours (setup / unit) in hours, admitted as integer microseconds; a rejection names ``path``."""
     if type(value) not in (int, float):
-        raise WorkbenchCommandRejected("invalid_input", "请输入有效的工时，不能留空。", 422, fields=(path,))
-    if not is_stored_number(value):
-        message = "工时超出有效数字范围。" if value > JS_SAFE_INT_MAX else "工时必须是有限非负数。"
-        raise WorkbenchCommandRejected("invalid_input", message, 422, fields=(path,))
-    return float(value)
+        raise ValidationError("请输入有效的工时，不能留空。", field=path)
+    return admit_work_us(value, field=path, label=label)
 
 
 def process_days(value, path):
-    """An operation's own external cycle or a merged group's cycle, in natural days."""
-    if not is_external_days(value):
-        raise WorkbenchCommandRejected("invalid_input", "外协周期" + EXTERNAL_DAYS_RANGE_TEXT + "。", 422, fields=(path,))
-    return float(value)
+    """An operation's own external cycle or a merged group's cycle in natural days, admitted as integer
+    microseconds; a rejection names ``path``."""
+    if type(value) not in (int, float):
+        raise ValidationError("外协周期必须填数字。", field=path)
+    return admit_external_cycle_us(value, field=path)
 
 
 def process_list(value):
@@ -81,20 +80,23 @@ def _source_operations(rows):
 
 
 def _hours_operations(rows):
+    """Each operation's submitted hours as the columns they are written to: an outsourced operation's own cycle
+    (``ext_us``, ``None`` when left blank) or an in-house operation's setup and unit hours."""
     result = []
     for row in process_list(rows):
         if type(row) is not dict:
             raise WorkbenchCommandRejected("invalid_input", "工序工时的填写格式不对。", 400)
-        keys = {"ref", "external_days"} if "external_days" in row else {"ref", "setup_hours", "unit_hours"}
-        process_object(row, keys)
+        external = "external_days" in row
+        process_object(row, {"ref", "external_days"} if external else {"ref", "setup_hours", "unit_hours"})
         ref = process_ref(row["ref"])
-        normalized: Dict[str, Optional[Union[str, float]]] = {"ref": ref}
-        for key in sorted(keys - {"ref"}):
-            value, path = row[key], "operations." + ref + "." + key
-            if key == "external_days":
-                normalized[key] = None if value is None else process_days(value, path)
-            else:
-                normalized[key] = process_number(value, path)
+        path = "operations." + ref + "."
+        normalized: Dict[str, Optional[Union[str, int]]] = {"ref": ref}
+        if external:
+            value = row["external_days"]
+            normalized["ext_us"] = None if value is None else process_days(value, path + "external_days")
+        else:
+            normalized["setup_us"] = process_number(row["setup_hours"], path + "setup_hours", "换型工时")
+            normalized["unit_us"] = process_number(row["unit_hours"], path + "unit_hours", "单件工时")
         result.append(normalized)
     return process_unique(result)
 
@@ -116,7 +118,7 @@ def _normalize_group_input(payload):
         if ref is not None:
             existing.add(ref)
         groups.append({"ref": ref, "operation_refs": refs, "supplier_ref": process_ref(row["supplier_ref"]),
-                       "total_days": process_days(row["total_days"], "groups." + str(index) + ".total_days")})
+                       "total_us": process_days(row["total_days"], "groups." + str(index) + ".total_days")})
     if len(members) > 10000:
         raise WorkbenchCommandRejected("stage_too_large", "一次最多维护 10000 道工序，请缩小范围后重试。", 413)
     return {"groups": sorted(groups, key=lambda row: (row["ref"] or "", row["operation_refs"])),
@@ -135,7 +137,7 @@ def normalize_process_input(action, payload, *, admitted_route: Optional[Process
         for row in process_list(payload["groups"]):
             process_object(row, {"ref", "total_days"})
             ref = process_ref(row["ref"])
-            groups.append({"ref": ref, "total_days": process_days(row["total_days"], "groups." + ref + ".total_days")})
+            groups.append({"ref": ref, "total_us": process_days(row["total_days"], "groups." + ref + ".total_days")})
         return {"operations": operations, "groups": process_unique(groups)}
     field = "route" if action == "route_confirm" else "operations"
     if not keys_conform(payload, (field,), ("discard_group_refs",)):

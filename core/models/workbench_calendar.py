@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -10,6 +9,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from core.errors import ValidationError
 from core.models.calendar_periods import PeriodFacts, admit_periods, apply_rest_day_rules
+from core.models.duration import admit_efficiency_bp, bp_to_percent
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_input import resource_object
 from core.shared.strict_parse import EXTERNAL_DAYS_MAX
@@ -21,7 +21,7 @@ CALENDAR_PREVIEW_TTL_SECONDS = 900
 TIME = re.compile(r"([01][0-9]|2[0-3]):[0-5][0-9]\Z")
 _MONTH_INVALID = "请填写有效的年份和 1 至 12 的月份，当前月份没有变化。"
 _FIELDS = frozenset(("type", "periods", "eff", "allowNormal", "allowUrgent", "note"))
-_DOMAIN_FIELDS = {"periods": "periods", "eff": "efficiency", "allowNormal": "allow_normal",
+_DOMAIN_FIELDS = {"periods": "periods", "eff": "efficiency_bp", "allowNormal": "allow_normal",
                   "allowUrgent": "allow_urgent", "note": "remark", "type": "day_type"}
 _INPUTS = {
     "upsert": frozenset(("date", "fields")),
@@ -36,9 +36,10 @@ def calendar_date(value: Any, field: str = "date") -> str:
     if type(value) is not str or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
         raise ValidationError("日期必须为 YYYY-MM-DD。", field=field)
     try:
-        return date.fromisoformat(value).isoformat()
+        date.fromisoformat(value)
     except ValueError as exc:
         raise ValidationError("日期不存在，请核对年月日。", field=field) from exc
+    return value
 
 
 def calendar_month_query(arguments: Dict[str, str]) -> Dict[str, int]:
@@ -79,42 +80,34 @@ def _choice(key: str, raw: Any) -> str:
     return raw
 
 
-def check_efficiency_percent(number: float, *, field: str = "eff") -> float:
-    """校验已转为 float 的日历效率百分比：须为 (0, 200] 有限数字。"""
-    if not math.isfinite(number) or number <= 0 or number > 200:
-        raise ValidationError("效率须大于 0 且不超过 200%。", field=field)
-    return number
-
-
-def calendar_efficiency_percent(value: Any, *, field: str = "eff") -> float:
-    """日历效率百分比准入（全局/个人表单）：须为 (0, 200] 有限数字。"""
+def calendar_efficiency_bp(value: Any, *, field: str = "eff") -> int:
+    """全局与个人日历表单的效率：JSON 只收数字，按百分数（最多两位小数）准入成万分比。"""
     if type(value) not in (int, float):
         raise ValidationError("效率必须填数字。", field=field)
-    try:
-        number = float(value)
-    except OverflowError as exc:
-        raise ValidationError("效率须大于 0 且不超过 200%。", field=field) from exc
-    return check_efficiency_percent(number, field=field)
+    return admit_efficiency_bp(value, field=field, scale="percent")
 
 
 def _field_value(key: str, raw: Any) -> Any:
     if key == "periods":
         return admit_periods(raw)
     if key == "eff":
-        return calendar_efficiency_percent(raw)
+        return calendar_efficiency_bp(raw)
     if key == "note":
         return _note(raw)
     return _choice(key, raw)
 
 
 def calendar_command_json(normalized: Mapping[str, Any]) -> Dict[str, Any]:
-    """提取传给 WorkbenchCommandService 的纯 JSON 命令意图，不重拆或重编码时段。"""
+    """提取传给 WorkbenchCommandService 的纯 JSON 命令意图，也是预览回显的请求：时段不重拆或重编码，
+    准入成万分比的效率按表单口径写回百分数。"""
     if "fields" not in normalized:
         return dict(normalized)
     fields = dict(normalized["fields"])
     if "periods" in fields:
         facts: PeriodFacts = fields["periods"]
         fields["periods"] = facts.period_dicts()
+    if "eff" in fields:
+        fields["eff"] = bp_to_percent(fields["eff"])
     return {**normalized, "fields": fields}
 
 
@@ -142,14 +135,14 @@ def calendar_fields(value: Any) -> Dict[str, Any]:
 
 
 def normalize_calendar_input(action: str, payload: Any) -> Dict[str, Any]:
-    """Pure, idempotent input normalization; no DB, clock, token or default-row reads.
+    """Pure input normalization; no DB, clock, token or default-row reads.
 
     upsert: {date, fields:{type:work|rest, periods:[...], eff:(0..200] percent,
     allowNormal:yes|no, allowUrgent:yes|no, note:str|null}}. Omission is no change.
     delete: {date}. preview: {start_date,end_date,scope:all|weekday|weekend,
     operation:upsert|delete,fields:{...}}. confirm: {preview_ref} only.
     Dates/months are ISO/one-based, never the prototype's zero-based month keys.
-    eff stays in percent here so normalizing twice cannot divide it twice.
+    eff (percent, at most two decimals) is admitted to integer basis points; ``calendar_command_json`` echoes it in percent.
     Ranges include both endpoints and admit up to 36500 dates before filtering.
     """
     if type(action) is not str or action not in _INPUTS:
@@ -190,8 +183,6 @@ def calendar_domain_fields(fields: Dict[str, Any]) -> Dict[str, Any]:
     patch = {_DOMAIN_FIELDS[name]: value for name, value in fields.items()}
     if "type" in fields:
         patch["day_type"] = "workday" if fields["type"] == "work" else "holiday"
-    if "eff" in fields:
-        patch["efficiency"] = fields["eff"] / 100.0
     return patch
 
 
@@ -218,9 +209,9 @@ class CalendarRangePreview:
     """Private server-held preview. Never reconstruct this object from client JSON.
 
     HTTP assembly must retain it by preview_ref with its edit context, return only
-    a display projection, and pass the original object to confirm inside the outer
-    WorkbenchCommandService transaction. Prepared models belong to that operation;
-    confirmation prepares current models under the write lock. No write_token is stored here.
+    a display projection, and pass the original object to the confirmation command
+    (``WorkbenchCommandService.execute_prefetched``): it rebuilds the current models outside the write lock, checks
+    them against this preview and only writes under the lock. No write_token is stored here.
     """
 
     preview_ref: str

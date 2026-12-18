@@ -6,14 +6,14 @@ from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Seq
 
 from core.infrastructure.single_pass_indexes_schema import planned_machine_span_predicate
 from core.models.schedule_plan_resolution import ScheduleTimeSpanRow
-from core.shared.local_datetime import LocalWindow, datetime_to_us, us_to_datetime
+from core.shared.local_datetime import LocalWindow, datetime_to_us
 
 from .base_repo import BaseRepository
 from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
 from .sqlite_rows import batch_execution_summary_sql
 
 HISTORY_HEADER_COLUMNS = (
-    "version, plan_ref, +schedule_time AS schedule_time, adopted_at, "
+    "version, plan_ref, schedule_time, adopted_at, "
     "batch_count, op_count, request_key, declared_operator, "
     "application_operator, reason, source_kind, source_ref, source_label, run_ref, "
     "draft_ref, accepted_at, finished_at, baseline_version, baseline_ref, "
@@ -79,13 +79,13 @@ def schedule_row_columns(plan_alias: str) -> str:
         f"{p}.start_time, {p}.end_time, {p}.start_us, {p}.end_us, {p}.is_point_event, "
         "s.batch_id, s.batch_priority, s.piece_id, s.seq, "
         "s.op_type_name, s.op_type_ref, s.op_type_label, s.source, "
-        "s.setup_hours, s.unit_hours, s.quantity, s.remaining_quantity, s.batch_quantity, "
-        f"{p}.unit_hours AS basis_unit_hours, {p}.quantity AS basis_quantity, "
+        "s.setup_us, s.unit_us, s.quantity, s.remaining_quantity, s.batch_quantity, "
+        f"{p}.unit_us AS basis_unit_us, {p}.quantity AS basis_quantity, "
         "s.quantity_basis, s.quantity_reason, "
         f"{p}.machine_id, {p}.machine_ref, {p}.machine_label, "
         f"{p}.operator_id, {p}.operator_ref, {p}.operator_label, "
         f"{p}.supplier_id, {p}.supplier_ref, {p}.supplier_label, "
-        "s.retention_reason, s.basis_kind, +s.created_at AS created_at"
+        "s.retention_reason, s.basis_kind, s.created_at"
     )
 
 
@@ -507,7 +507,8 @@ class SchedulePlanQueryRepository(BaseRepository):
         *,
         version: int,
     ) -> List[Dict[str, Any]]:
-        """当前正式计划 ``version`` 的超期底稿：当下每个填了交期的批次，各带 ``finish_dt`` 与它的依据 ``finish_basis``。
+        """当前正式计划 ``version`` 的超期底稿：当下每个填了交期的批次，各带整数微秒完工时刻 ``finish_us`` 与它的依据
+        ``finish_basis``。
         凡按台账整批有效完工（无论是否仍排在该版本内或已结案退出）均优先取最晚实际完工，依据是 ``"actual"``；否则批次
         仍在该版本的在用底盘里（``ACTIVE_CHASSIS_BATCH_IDS_SQL``），且当下全部工序都按工序永久编号在该版本排齐时，取最晚结束时刻即计划
         完工（零工时点事件开工即完工，照样计入），依据是 ``"planned"``；其余（未排程、已撤出，或仅部分工序已排、仍有
@@ -545,9 +546,9 @@ class SchedulePlanQueryRepository(BaseRepository):
         for row in rows:
             max_end_us, actual_end = row.pop("max_end_us"), row.pop("actual_end")
             if actual_end is not None:
-                row["finish_dt"], row["finish_basis"] = datetime.fromisoformat(actual_end), "actual"
+                row["finish_us"], row["finish_basis"] = datetime_to_us(datetime.fromisoformat(actual_end)), "actual"
             elif max_end_us is not None:
-                row["finish_dt"], row["finish_basis"] = us_to_datetime(max_end_us), "planned"
+                row["finish_us"], row["finish_basis"] = max_end_us, "planned"
             else:
-                row["finish_dt"], row["finish_basis"] = None, None
+                row["finish_us"], row["finish_basis"] = None, None
         return rows

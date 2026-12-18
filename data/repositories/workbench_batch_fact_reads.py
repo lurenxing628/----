@@ -7,7 +7,7 @@ import json
 from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .base_repo import BaseRepository
-from .sqlite_rows import raw_table_columns_sql, raw_table_select_sql
+from .sqlite_rows import raw_table_select_sql
 
 BATCH_FACT_TABLES = (
     "Batches", "BatchOperations", "Parts", "PartOperations", "ExternalGroups",
@@ -336,7 +336,7 @@ class BatchFactReads(BaseRepository):
         joined = self.fetchall(
             "SELECT r.ref AS _ref, r.kind AS _kind, r.entity_key AS _entity_key, "
             "r.revision AS _revision, r.active AS _active, "
-            f"{raw_table_columns_sql('Batches', alias='b')} "
+            "b.* "
             "FROM json_each(?) AS j "
             'CROSS JOIN "WorkbenchEntityRefs" AS r '
             "ON r.ref = j.value AND r.kind = 'batch' AND r.active = 1 "
@@ -363,18 +363,21 @@ class BatchFactReads(BaseRepository):
         batches, entity_refs = self._active_batches_with_refs(target_refs)
         return {"Batches": batches, "WorkbenchEntityRefs": entity_refs}
 
+    def _active_template_operations(self, part_nos: Collection[str]) -> List[Dict[str, Any]]:
+        """``part_nos`` 这些零件的现用模板工序（``status='active'``），按 rowid 先后。"""
+        return self.fetchall(
+            f"{raw_table_select_sql('PartOperations')} "
+            "WHERE part_no IN (SELECT value FROM json_each(?)) AND status='active' ORDER BY rowid",
+            (json.dumps(list(part_nos)),),
+        )
+
     def _template_rows(self, part_nos: Collection[str]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """``part_nos`` 这些零件的现用模板工序（``status='active'``）与外协组，各按 rowid 先后。"""
-        encoded = json.dumps(list(part_nos))
         return (
-            self.fetchall(
-                f"{raw_table_select_sql('PartOperations')} "
-                "WHERE part_no IN (SELECT value FROM json_each(?)) AND status='active' ORDER BY rowid",
-                (encoded,),
-            ),
+            self._active_template_operations(part_nos),
             self.fetchall(
                 f"{raw_table_select_sql('ExternalGroups')} WHERE part_no IN (SELECT value FROM json_each(?)) ORDER BY rowid",
-                (encoded,),
+                (json.dumps(list(part_nos)),),
             ),
         )
 

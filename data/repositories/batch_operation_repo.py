@@ -15,7 +15,7 @@ class BatchOperationRepository(BaseRepository):
 
         说明：
         - 只更新 updates 中出现的字段
-        - 允许把 machine_id/operator_id/supplier_id/ext_days 等显式清空为 NULL
+        - 允许把 machine_id/operator_id/supplier_id/ext_us 等显式清空为 NULL
           （否则 COALESCE 会导致无法“取消选择/清空”）
         """
         set_parts = [f"{k} = ?" for k in updates]

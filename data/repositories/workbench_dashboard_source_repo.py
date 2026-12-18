@@ -12,7 +12,7 @@ from core.shared.strict_json import canonical_json
 
 from .schedule_lineage_sql import has_planned_basis_sql
 from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL
-from .sqlite_rows import raw_table_columns_sql, raw_table_select_sql
+from .sqlite_rows import raw_table_select_sql
 from .workbench_execution_repo import in_use_schedule_row_sql
 
 TABLES = {"SchemaVersion", "BatchMaterialArrivals", "BatchMaterials", "Machines"}
@@ -25,13 +25,13 @@ _FULL_TABLE_SELECTS = {
 _TABLE_COUNTS = {name: f'SELECT COUNT(*) FROM "{name}"' for name in ("BatchMaterials", "BatchMaterialArrivals")}
 _WHERE_COLUMNS = {col: '"' + col + '"' for col in ("batch_id", "machine_id")}
 _BATCHES_WITH_REFS_SQL = (
-    f"SELECT {raw_table_columns_sql('Batches', alias='b')}, r.ref, r.revision "
+    "SELECT b.*, r.ref, r.revision "
     'FROM "Batches" b '
     'CROSS JOIN "WorkbenchEntityRefs" r '
     "ON r.kind = 'batch' AND r.active = 1 AND r.entity_key = b.batch_id"
 )
 _ACTIVE_BATCH_BY_REF_SQL = (
-    f"SELECT {raw_table_columns_sql('Batches', alias='b')}, r.ref, r.revision "
+    "SELECT b.*, r.ref, r.revision "
     'FROM "WorkbenchEntityRefs" r '
     'CROSS JOIN "Batches" b ON b.batch_id = r.entity_key '
     "WHERE r.ref = ? AND r.kind = 'batch' AND r.active = 1"

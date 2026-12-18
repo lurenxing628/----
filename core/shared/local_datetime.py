@@ -90,6 +90,10 @@ def row_interval(row: Mapping[str, Any]) -> Tuple[datetime, datetime]:
     return us_to_datetime(row["start_us"]), us_to_datetime(row["end_us"])
 
 
-def us_to_iso(us: int) -> str:
-    dt = _EPOCH + timedelta(microseconds=us)
+def format_local_iso(dt: datetime) -> str:
+    """A factory-local instant as ISO text: whole seconds, or all six digits when it has microseconds."""
     return dt.isoformat(timespec="microseconds" if dt.microsecond else "seconds")
+
+
+def us_to_iso(us: int) -> str:
+    return format_local_iso(us_to_datetime(us))

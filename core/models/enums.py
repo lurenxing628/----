@@ -3,7 +3,9 @@
 DDL 模块用 ``enum_check`` / ``nullable_enum_check`` 生成值域约束，写入口准入、排序和显示都从这里取值，
 不在别处另写一份值域元组或标签表。导入文件的表头和填写叫法由各文件模块定义（多数直接取这里的叫法），这里不收别名。
 存储微秒、存储计数与存储正整数序号这三类整数列的 CHECK 片段（``time_us_check`` / ``nullable_time_us_check`` / ``count_check`` /
-``nullable_count_check`` / ``positive_count_check`` / ``nullable_positive_count_check``）也在这里生成。
+``nullable_count_check`` / ``positive_count_check`` / ``nullable_positive_count_check``），以及工时与外协周期微秒、带符号时长微秒和日历
+万分比效率的值域与 CHECK 片段（``demand_us_check`` / ``external_cycle_us_check`` / ``nullable_signed_span_us_check`` /
+``efficiency_bp_check`` 等）也在这里生成。
 """
 
 from __future__ import annotations
@@ -312,28 +314,49 @@ def count_check(column: str) -> str:
     return "CHECK(" + _integer_between(column, 0, JS_SAFE_INT_MAX) + ")"
 
 
-# 外协周期列（自然日，REAL 亲和）的值域取 strict_parse.is_external_days 的同一规则 (0, EXTERNAL_DAYS_MAX]：
-# REAL 亲和存得下文本、±Inf 和超过百年的数，typeof 加区间才把列定型。NaN 绑定进库就成了 NULL，只能由写入方
-# 按同一原语先拒收。
+# 工时、外协周期与带符号时长都存整数微秒，日历效率存万分比整数；值域在这里定一份，DDL 片段与 core.models.duration 的
+# 准入共用。单字段工时与单道工序总需求不超过 DEMAND_US_MAX（250,000 小时），使 W_us × 10000 ≤ 9e18 < 2**63-1，
+# 日历推进按 W_us × EFFICIENCY_BP 的整数积不会溢出 int64；外协周期 1 微秒到 36500 天；效率 1..20000（0.01%..200%）。
+DEMAND_US_MAX = 900_000_000_000_000
+EXTERNAL_CYCLE_US_MAX = EXTERNAL_DAYS_MAX * 86_400_000_000
+EFFICIENCY_BP_MIN = 1
+EFFICIENCY_BP_MAX = 20000
+SIGNED_SPAN_US_MAX = TIME_US_MAX - TIME_US_MIN
 
 
-def _external_days_between(column: str) -> str:
-    return ("typeof(" + column + ") IN ('integer', 'real') AND " + column + " > 0 AND "
-            + column + " <= " + str(EXTERNAL_DAYS_MAX))
+def demand_us_check(column: str) -> str:
+    """必填工时微秒列的约束（``0..DEMAND_US_MAX``），列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _integer_between(column, 0, DEMAND_US_MAX) + ")"
 
 
-def external_days_check(column: str) -> str:
-    """必填外协周期列的约束，列本身另写 ``NOT NULL``。"""
-    return "CHECK(" + _external_days_between(column) + ")"
+def nullable_demand_us_check(column: str) -> str:
+    """可空工时微秒列（换型/单件工时、所需工时）的约束：``NULL`` 或同一值域。"""
+    return "CHECK(" + column + " IS NULL OR (" + _integer_between(column, 0, DEMAND_US_MAX) + "))"
 
 
-def nullable_external_days_check(column: str) -> str:
-    """可空外协周期列的约束：``NULL``（还没设周期）或同一值域。"""
-    return "CHECK(" + column + " IS NULL OR (" + _external_days_between(column) + "))"
+def external_cycle_us_check(column: str) -> str:
+    """必填外协周期微秒列的约束（``1..EXTERNAL_CYCLE_US_MAX``），列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _integer_between(column, 1, EXTERNAL_CYCLE_US_MAX) + ")"
+
+
+def nullable_external_cycle_us_check(column: str) -> str:
+    """可空外协周期微秒列的约束：``NULL``（还没设周期）或同一值域。"""
+    return "CHECK(" + column + " IS NULL OR (" + _integer_between(column, 1, EXTERNAL_CYCLE_US_MAX) + "))"
+
+
+def nullable_signed_span_us_check(column: str) -> str:
+    """可空带符号时长微秒列（影响账单的推移量与余量）的约束：``NULL`` 或两个合法时刻之差的范围。"""
+    return ("CHECK(" + column + " IS NULL OR ("
+            + _integer_between(column, -SIGNED_SPAN_US_MAX, SIGNED_SPAN_US_MAX) + "))")
+
+
+def efficiency_bp_check(column: str) -> str:
+    """必填日历效率万分比列的约束（``1..20000``），列本身另写 ``NOT NULL``。"""
+    return "CHECK(" + _integer_between(column, EFFICIENCY_BP_MIN, EFFICIENCY_BP_MAX) + ")"
 
 
 # ============================================================
-# 0/1 标志、业务编号、班次轮换区间、效率与工时数值：DDL 片段与归档准入共用这一份
+# 0/1 标志、业务编号、班次轮换区间与物料数量：DDL 片段与归档准入共用这一份
 # ============================================================
 
 #: 存储 0/1 标志（是否有效、是否休息日、是否已登记技能这类）的值域。
@@ -386,26 +409,10 @@ def nullable_nonblank_text_check(column: str) -> str:
     return "CHECK(" + column + " IS NULL OR (" + _nonblank_text_predicate(column) + "))"
 
 
-def efficiency_check(column: str) -> str:
-    """必填日历效率列的约束：有限正数（``< 9e999`` 排除 ``+Inf``），列本身另写 ``NOT NULL``。"""
-    return "CHECK(typeof(" + column + ") IN ('integer', 'real') AND " + column + " > 0 AND " + column + " < 9e999)"
-
-
-def _nonnegative_hours_predicate(column: str) -> str:
-    return (
-        "typeof(" + column + ") IN ('integer', 'real') AND "
-        + column + " >= 0 AND " + column + " <= " + str(JS_SAFE_INT_MAX)
-    )
-
-
-def nullable_hours_check(column: str) -> str:
-    """可空标准工时列（换型/单件工时）的约束：``NULL`` 或 ``0..2**53-1`` 的有限非负数。"""
-    return "CHECK(" + column + " IS NULL OR (" + _nonnegative_hours_predicate(column) + "))"
-
-
 def nonnegative_amount_check(column: str) -> str:
-    """必填非负数值列（批次已有到料量、校准采用新单件工时）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
-    return "CHECK(" + _nonnegative_hours_predicate(column) + ")"
+    """必填非负数值列（批次已有到料量）的约束：``0..2**53-1`` 的有限非负数，列本身另写 ``NOT NULL``。"""
+    return ("CHECK(typeof(" + column + ") IN ('integer', 'real') AND "
+            + column + " >= 0 AND " + column + " <= " + str(JS_SAFE_INT_MAX) + ")")
 
 
 def flag_check(column: str) -> str:
@@ -550,6 +557,20 @@ class RunCandidateStrategyRole(str, Enum):
     GLOBAL_REOPTIMIZE = "global_reoptimize"
 
 
+class ObjectiveScope(str, Enum):
+    """候选评分覆盖的范围：全部批次、只算工序已排齐的批次，或无法说明缺口时的未知。"""
+
+    ALL = "all_batches"
+    COMPLETED = "completed_batches_only"
+    UNKNOWN = "unknown"
+
+
+class OperationEffortBasis(str, Enum):
+    """一次运行保存工序工时需求的依据；运行与试调落档都只写这一种。"""
+
+    RUNTIME_REQUIREMENT_V1 = "runtime_requirement_v1"
+
+
 class PlanImpactTargetKind(str, Enum):
     RUN_CANDIDATE = "run_candidate"
     TRIAL_SCENARIO = "trial_scenario"
@@ -601,6 +622,8 @@ RUN_TERMINAL_STATES = frozenset(RUN_TERMINAL_STATE_VALUES)
 RUN_RESOURCE_VIEW_VALUES = tuple(m.value for m in RunResourceView)
 #: 运行候选的策略卡角色。
 RUN_CANDIDATE_STRATEGY_ROLE_VALUES = tuple(m.value for m in RunCandidateStrategyRole)
+#: 候选评分范围；候选工件准入按它精确核对已存的评分范围。
+OBJECTIVE_SCOPE_VALUES = tuple(m.value for m in ObjectiveScope)
 #: 批次级影响账单的对象种类、对照种类与颜色档。
 PLAN_IMPACT_TARGET_KIND_VALUES = tuple(m.value for m in PlanImpactTargetKind)
 PLAN_IMPACT_REFERENCE_KIND_VALUES = tuple(m.value for m in PlanImpactReferenceKind)

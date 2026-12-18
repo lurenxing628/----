@@ -9,10 +9,17 @@ from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
 
 _HEAD_COLUMNS = "run_ref,request_key,input_ref,accepted_at,state,executor_ref,started_at,finished_at,error_json"
+#: A run's four immutable archive documents with each one's stored byte count (``decode_capture_row`` checks them).
+JOB_CAPTURE_COLUMNS = ("normalized_input_json,execution_json,revisions_json,conditions_archive_json,"
+                       "length(CAST(normalized_input_json AS BLOB)) AS normalized_input_bytes,"
+                       "length(CAST(execution_json AS BLOB)) AS execution_bytes,"
+                       "length(CAST(revisions_json AS BLOB)) AS revisions_bytes,"
+                       "length(CAST(conditions_archive_json AS BLOB)) AS conditions_archive_bytes")
 # A run's decision read model row: admission writes these columns once; its end fills ``_FINISHED_MODEL_FIELDS`` once.
-# The worker finishes a run from ``DECISION_BASELINE_FIELDS``, the official side's resources from its saved occupancy;
-# only decision reads decode the official arrangements.
-DECISION_BASELINE_FIELDS = ("context", "memberships", "calendar", "official", "official_occupancy")
+# The worker finishes a run from ``DECISION_BASELINE_FIELDS``, the official side's resources from its saved occupancy
+# and the admitted calendar from the run archive it holds decoded; only decision reads decode the saved calendar part
+# and the official arrangements.
+DECISION_BASELINE_FIELDS = ("context", "memberships", "official", "official_occupancy")
 ADMISSION_MODEL_FIELDS = ("scope", "context", "memberships", "calendar", "official", "official_arrangements",
                           "official_occupancy")
 _FINISHED_MODEL_FIELDS = ("header", "context", "memberships", "official", "process", "actual_background")
@@ -49,8 +56,8 @@ _SIDE_BATCH_INSERT_SQL = ("INSERT INTO WorkbenchRunSideBatches(run_ref,side_key,
 _OP_CATALOG_INSERT_SQL = ("INSERT INTO WorkbenchRunOperationCatalog(run_ref,operation_ref,batch_ref,batch_label,sequence,"
     "saved_machine_ref,label_json) VALUES (?,?,?,?,?,?,?)")
 _SIDE_OP_INSERT_SQL = ("INSERT INTO WorkbenchRunSideOperations(run_ref,side_key,operation_ref,arranged,deferred,allocation_state,"
-    "is_remaining,start_us,end_us,machine_identity,operator_identity,supplier_identity,source,resource_refs_json,setup_hours,"
-    "required_hours,arrangement_json,preparation_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    "is_remaining,start_us,end_us,machine_identity,operator_identity,supplier_identity,source,resource_refs_json,setup_us,"
+    "required_us,arrangement_json,preparation_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
 _CATALOG_MACHINE_INSERT_SQL = "INSERT INTO WorkbenchRunCatalogMachines(run_ref,machine_ref,label) VALUES (?,?,?)"
 
 
@@ -136,8 +143,7 @@ def encode_result(result):
 def encode_decision_read_models(read_models):
     """Convert the fixed physical columns and pagination rows once; the storage packet holds strings."""
     model = read_models["run_model"]
-    run = {name + "_json": None if name == "process" and model[name] is None else canonical_json(model[name])
-           for name in _FINISHED_MODEL_FIELDS}
+    run = {name + "_json": canonical_json(model[name]) for name in _FINISHED_MODEL_FIELDS}
     candidates = [{"candidate_ref": cand["candidate_ref"], **{name + "_json": canonical_json(cand[name]) for name in _CANDIDATE_MODEL_FIELDS}}
                   for cand in read_models["candidate_models"]]
     side_batches = [{**{k: v for k, v in row.items() if k != "detail"}, "detail_json": canonical_json(row["detail"])}
@@ -150,7 +156,7 @@ def encode_decision_read_models(read_models):
          "preparation_json": canonical_json(row["preparation"])} for row in read_models["side_operations"]]
     return {"run_model": run, "candidate_models": candidates, "side_batches": side_batches,
             "operation_catalog": operation_catalog, "side_operations": side_operations,
-            "catalog_machines": read_models["catalog_machines"], "impact_context": read_models["impact_context"]}
+            "catalog_machines": read_models["catalog_machines"]}
 
 
 def _side_params(run_ref, ref_side_key, sel_side_key, ref_avail) -> Dict[str, Any]:
@@ -218,8 +224,8 @@ def _prep_order_sql(sort: str, direction: str) -> str:
     if sort == "sequence":
         return f"cat.sequence {direction}, cat.operation_ref ASC"
     if sort == "setup_delta_hours":
-        return f"((a.setup_hours - b.setup_hours) IS NULL) ASC, (a.setup_hours - b.setup_hours) {direction}, cat.operation_ref ASC"
-    col = {"batch_id": "cat.batch_label", "after_setup_hours": "a.setup_hours", "after_required_hours": "a.required_hours"}[sort]
+        return f"((a.setup_us - b.setup_us) IS NULL) ASC, (a.setup_us - b.setup_us) {direction}, cat.operation_ref ASC"
+    col = {"batch_id": "cat.batch_label", "after_setup_hours": "a.setup_us", "after_required_hours": "a.required_us"}[sort]
     return f"({col} IS NULL) ASC, {col} {direction}, cat.operation_ref ASC"
 
 
@@ -227,7 +233,9 @@ class WorkbenchRunRepository:
     def __init__(self, conn): self.conn = conn
 
     def get(self, run_ref):
-        row = self.conn.execute("SELECT * FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,)).fetchone()
+        """A run's head, its archived dispositions and its four archive documents with their byte counts."""
+        row = self.conn.execute("SELECT " + _HEAD_COLUMNS + ",dispositions_json," + JOB_CAPTURE_COLUMNS +
+                                " FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,)).fetchone()
         return dict(row) if row else None
     def head(self, run_ref):
         row = self.conn.execute("SELECT " + _HEAD_COLUMNS + " FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,)).fetchone()
@@ -415,9 +423,9 @@ class WorkbenchRunRepository:
         self.conn.execute("INSERT INTO WorkbenchRunDecisionReadModels(run_ref," + self._read_columns(ADMISSION_MODEL_FIELDS) +
                           ") VALUES (?" + ",?" * len(ADMISSION_MODEL_FIELDS) + ")", (run_ref, *encoded_row))
 
-    def finish_failed_decision_read_model(self, run_ref, header):
-        """A run that saved no results only records its header; its admission columns stay as admitted."""
-        self.conn.execute("UPDATE WorkbenchRunDecisionReadModels SET header_json=? WHERE run_ref=?", (canonical_json(header), run_ref))
+    def finish_failed_decision_read_model(self, run_ref: str, header_json: str) -> None:
+        """A run that saved no results only records its encoded header; its admission columns stay as admitted."""
+        self.conn.execute("UPDATE WorkbenchRunDecisionReadModels SET header_json=? WHERE run_ref=?", (header_json, run_ref))
 
     def finish_prepared_decision_read_models(self, run_ref, prepared):
         """``prepared`` is ``encode_decision_read_models``' packet: the run row's one finishing update, then the
@@ -441,7 +449,7 @@ class WorkbenchRunRepository:
         if side_operations:
             self.conn.executemany(_SIDE_OP_INSERT_SQL, [(run_ref, r["side_key"], r["operation_ref"], r["arranged"], r["deferred"],
                 r["allocation_state"], r["is_remaining"], r["start_us"], r["end_us"], r["machine_identity"], r["operator_identity"],
-                r["supplier_identity"], r["source"], r["resource_refs_json"], r["setup_hours"], r["required_hours"],
+                r["supplier_identity"], r["source"], r["resource_refs_json"], r["setup_us"], r["required_us"],
                 r["arrangement_json"], r["preparation_json"]) for r in side_operations])
         self.conn.executemany(_CATALOG_MACHINE_INSERT_SQL, ((run_ref, r["machine_ref"], r["label"])
             for r in catalog_machines))
@@ -463,7 +471,7 @@ class WorkbenchRunRepository:
             "started_at=? WHERE run_ref=?", (executor_ref, now, run_ref))
 
     def finish_prepared(self, run_ref, result, now):
-        """``result`` is the encoded receipt (``encode_result``)."""
+        """``result`` is the encoded receipt (``encode_result``); the new receipt ref goes to the same transaction's entry."""
         state, receipt_ref = result["state"], new_ref()
         self.conn.execute("INSERT INTO WorkbenchRunReceipts(receipt_ref,run_ref,state,result_json,recorded_at) VALUES (?,?,?,?,?)",
                           (receipt_ref, run_ref, state, result["result_json"], now))
@@ -474,8 +482,10 @@ class WorkbenchRunRepository:
         return {"state": state, "finished_at": now, "error_json": result["error_json"], "receipt_ref": receipt_ref}
 
     def unfinished(self, run_ref):
+        """Every unfinished run in scope (``run_ref``, else all): its head with its four archive documents, the row
+        restart recovery settles it from."""
         where, params = ("", ()) if run_ref is None else (" AND run_ref=?", (run_ref,))
-        return [dict(row) for row in self.conn.execute("SELECT " + _HEAD_COLUMNS + " FROM WorkbenchRunJobs "
+        return [dict(row) for row in self.conn.execute("SELECT " + _HEAD_COLUMNS + "," + JOB_CAPTURE_COLUMNS + " FROM WorkbenchRunJobs "
             "WHERE " + enum_predicate("state", RUN_UNFINISHED_STATE_VALUES) + where + " ORDER BY accepted_at,run_ref", params)]
 
     def saved_catalog_machines(self, run_ref):
@@ -498,31 +508,6 @@ class WorkbenchRunRepository:
             "SELECT operation_ref, label_json FROM WorkbenchRunOperationCatalog "
             "WHERE run_ref=? AND operation_ref IN (SELECT value FROM json_each(?))", (run_ref, json.dumps(list(operation_refs))))}
 
-    def batch_operation_change_summaries(
-        self, run_ref: str, ref_side_key: str, sel_side_key: str
-    ) -> Dict[str, Tuple[int, int, int]]:
-        """Per-batch ``(op_total, op_changed, machine_change_count)`` over ``_op_cmp_cte`` for one compared pair."""
-        rows = self.conn.execute(
-            _OP_CMP_CTE
-            + " SELECT batch_ref, COUNT(*) AS op_total, COALESCE(SUM(adjusted), 0) AS op_changed,"
-            f" COALESCE(SUM(CASE WHEN {_MACHINE_CHANGED_SQL} THEN 1 ELSE 0 END), 0) AS machines"
-            f" FROM op_cmp WHERE {_ACTIVE_OP_CMP_SQL} GROUP BY batch_ref",
-            {"run_ref": run_ref, "ref_side": ref_side_key, "sel_side": sel_side_key, "ref_avail": 1},
-        )
-        return {batch_ref: (total, changed, machines) for batch_ref, total, changed, machines in rows}
-
-    def active_operation_counts_by_batch(self, run_ref: str, side_key: str) -> Dict[str, int]:
-        """Active operation count per batch on one side (identical to ``_ACTIVE_OP_CMP_SQL`` for self or no-baseline)."""
-        rows = self.conn.execute(
-            "SELECT cat.batch_ref, COUNT(*) FROM WorkbenchRunOperationCatalog cat "
-            "CROSS JOIN WorkbenchRunSideOperations a "
-            "ON a.run_ref=cat.run_ref AND a.side_key=? AND a.operation_ref=cat.operation_ref "
-            "WHERE cat.run_ref=? AND NOT (a.arranged=0 AND a.allocation_state='completed') "
-            "GROUP BY cat.batch_ref",
-            (side_key, run_ref),
-        )
-        return {batch_ref: count for batch_ref, count in rows}
-
     def supporting_operation_refs(
         self, run_ref: str, ref_side_key: str, sel_side_key: str, *, metric: str
     ) -> List[Tuple[str, bool, str]]:
@@ -541,19 +526,6 @@ class WorkbenchRunRepository:
                 {"run_ref": run_ref, "ref_side": ref_side_key, "sel_side": sel_side_key, "ref_avail": 1},
             )
         ]
-
-    def side_operation_bounds_us(
-        self, run_ref: str, side_key: str, operation_refs: List[str]
-    ) -> Dict[str, List[int]]:
-        """Point lookup of arranged envelope bounds in microseconds by ``(run_ref, side_key, operation_ref)``."""
-        return {
-            op_ref: read_stored_json(arr_json, dict)["bounds_us"]
-            for op_ref, arr_json in self.conn.execute(
-                "SELECT operation_ref, arrangement_json FROM WorkbenchRunSideOperations "
-                "WHERE run_ref=? AND side_key=? AND operation_ref IN (SELECT value FROM json_each(?))",
-                (run_ref, side_key, json.dumps(operation_refs)),
-            )
-        }
 
     def _rows(self, sql, params) -> List[Dict[str, Any]]:
         return [dict(row) for row in self.conn.execute(sql, params)]
