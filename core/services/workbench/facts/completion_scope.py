@@ -5,7 +5,7 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Tup
 from core.models.enums import DeliveryCompletionState, OperationRequirementRole
 
 from .candidate_tasks import operation_sequence_order
-from .preparation_projection import preparation_metrics, preparation_summary
+from .preparation_projection import preparation_metrics
 
 
 def _remaining_operation(row: Mapping[str, Any]) -> Dict[str, Any]:
@@ -61,8 +61,9 @@ def project_completion_summary(
     ``work_items`` are ``preparation_work_items``: the unarranged operations'
     public labels joined to their preparation rows and dispositions. They are
     full-admission facts, independent of resource windows and display pages.
-    ``remaining_work`` summarizes unarranged operations. Batch evidence that is
-    unresolved without a known missing operation stays in ``unknown_batch_refs``.
+    ``remaining_work`` carries the preparation metrics of every pending operation and each listed batch its own, in
+    whole microseconds (``preparation_metrics``). Batch evidence that is unresolved without a known missing operation
+    stays in ``unknown_batch_refs``.
     """
     by_batch = {row["batch_ref"]: row for row in delivery_items}
     complete = sorted(
@@ -109,7 +110,7 @@ def project_completion_summary(
               "incomplete_batch_refs": incomplete, "ordinary_incomplete_batch_refs": ordinary,
               "deferred_batch_refs": deferred, "unknown_batch_refs": unknown,
               "unplanned_operation_refs": unplanned_operations, "deferred_operation_refs": deferred_operations,
-              "remaining_batches": batches, "remaining_work": preparation_summary(pending, available=available)}
+              "remaining_batches": batches, "remaining_work": {"metrics": preparation_metrics(pending, available=available)}}
     if schedulable_coverage is not None:
         result["schedulable"] = schedulable_coverage
     return result

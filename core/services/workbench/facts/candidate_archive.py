@@ -7,10 +7,23 @@ from .candidate_read_source import load_saved_candidate
 from .preflight_dependencies import material_deferred_reasons, unadoptable_skipped_batches
 
 
-def load_adoption_candidate(candidate_ref, *, store):
-    """The candidate's saved archive with its proven scope. ``deferred_reasons`` is the archive's one
-    ``material_deferred_reasons``: its dispositions under its admitted settings, which the scope proof reads by op id."""
+def read_adoption_candidate(candidate_ref, *, store):
+    """In the caller's read snapshot, read what a candidate adoption proves of the candidate itself: its record and
+    its run's saved archive (``load_saved_candidate``) and the run's saved dispositions (read into ``store``, which
+    ``saved.disposition`` admits on its first read). The proof itself reads nothing more (``prove_adoption_scope``);
+    the candidate's saved arrangements are read only once the live official plan is proven the admitted one
+    (``candidate_adoption_storage.read_admission_facts``)."""
     saved, candidate = load_saved_candidate(store, candidate_ref)
+    store.dispositions(saved.run_ref)
+    return saved, candidate
+
+
+def prove_adoption_scope(saved, candidate):
+    """The candidate's proven scope over what ``read_adoption_candidate`` read, reading nothing more: the adoption's
+    read snapshot proves it before reading any live fact (``load_adoption``), so a defect of the candidate itself is
+    reported before staleness. It is the run's admitted dispositions, the op ids the candidate must arrange and
+    ``deferred_reasons``, the archive's one ``material_deferred_reasons`` (its dispositions under its admitted
+    settings), which the proof reads by op id."""
     scope = saved.disposition
     deferred_reasons = material_deferred_reasons(scope.values(), saved.capture["input"].settings)
     ids = require_candidate_scope(
@@ -20,8 +33,7 @@ def load_adoption_candidate(candidate_ref, *, store):
         scheduled_op_ids=scheduled_ids(candidate),
         closed_out_ids=saved.closed_out_op_ids,
     )
-    tasks = store.tasks(candidate_ref)
-    return saved.run, candidate, saved.persisted, scope, tasks, saved.capture, ids, saved.facts, deferred_reasons
+    return scope, ids, deferred_reasons
 
 
 def require_candidate_scope(candidate, scope, deferred, *, scheduled_op_ids, closed_out_ids):
@@ -70,9 +82,9 @@ def _unscheduled_beyond_skipped(candidate, scope, closed_out, scheduled_op_ids):
 
 
 def _require_complete_summary(artifact, ids):
-    """The decode succeeded without errors and scheduled exactly the proven operations; the store admitted the
-    summary's shape (candidate_artifact.admit_artifact)."""
+    """The decode succeeded and scheduled exactly the proven operations; the store admitted the summary's shape
+    (candidate_artifact.admit_artifact)."""
     summary = artifact["summary"]
-    if (not summary["success"] or summary["errors"] != [] or summary["failed_ops"] != 0
+    if (not summary["success"] or summary["failed_ops"] != 0
             or summary["total_ops"] != len(ids) or summary["scheduled_ops"] != len(ids)):
         raise CandidateAdoptionBlocked("candidate_unproven", "这个候选方案里有没排上的工序，或者缺少完整结果，不能采用。请重新排产后再试。")

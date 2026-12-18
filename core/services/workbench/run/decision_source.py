@@ -5,11 +5,6 @@ from datetime import datetime
 from functools import cached_property
 from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple, overload
 
-from core.algorithm_contracts.changeover_events import (
-    UNAVAILABLE_CHANGEOVER_SCAN,
-    ChangeoverScan,
-    ChangeoverSequence,
-)
 from core.models.content import read_stored_json
 from core.models.enums import (
     RUN_RESOURCE_VIEW_VALUES,
@@ -18,12 +13,18 @@ from core.models.enums import (
     PlanImpactTargetKind,
 )
 from core.models.workbench_plan_scope import request_window
+from core.models.workbench_run_artifact import UNIFIED_PROCESS_VERSION
 from core.models.workbench_run_candidate import local_time as archived_local_time
 from core.models.workbench_run_candidate import reference, reject
 from core.models.workbench_run_receipt import PersistedReceipt
-from core.services.scheduler.run.optimizer.shared_process import UNIFIED_PROCESS_VERSION
 from core.services.workbench.facts.candidate_read_source import SavedRun, load_saved_run
 from core.services.workbench.facts.candidate_values import corrupt
+from core.services.workbench.facts.changeover_scans import (
+    UNAVAILABLE_CHANGEOVER_SCAN,
+    ChangeoverInput,
+    ChangeoverScan,
+    ChangeoverScans,
+)
 from core.services.workbench.facts.changeovers import (
     EMPTY_ACTUAL_BACKGROUND,
     EMPTY_SIDE_OCCUPANCY,
@@ -32,9 +33,13 @@ from core.services.workbench.facts.changeovers import (
 )
 from core.services.workbench.facts.completion_scope import project_completion_summary
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
-from core.services.workbench.facts.decision_delivery import project_unbased_decision_delivery
-from core.services.workbench.facts.decision_metrics import METRIC_VERSION, delivery_summary_from_coverage
-from core.services.workbench.facts.decision_preparation import project_decision_preparation
+from core.services.workbench.facts.decision_delivery import UnbasedDelivery, project_unbased_decision_delivery
+from core.services.workbench.facts.decision_metrics import (
+    METRIC_DEFINITIONS_BY_KEY,
+    METRIC_VERSION,
+    delivery_summary_from_coverage,
+)
+from core.services.workbench.facts.decision_preparation import project_decision_preparation_rows
 from core.services.workbench.facts.decision_read_models import (
     Memberships,
     analysis_arrangements,
@@ -43,12 +48,22 @@ from core.services.workbench.facts.decision_read_models import (
     resource_catalog,
 )
 from core.services.workbench.facts.decision_selection import selection_basis
-from core.services.workbench.facts.delivery_projection import DELIVERY_SOURCES, delivery_summary
+from core.services.workbench.facts.delivery_projection import DELIVERY_SOURCES
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
+from core.services.workbench.facts.preparation_projection import preparation_summary
+from core.services.workbench.facts.resource_projection import OccupancyBudget
 from core.shared.local_datetime import LocalWindow
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_plan_impacts_repo import WorkbenchPlanImpactsRepository
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
+
+#: The stability differences a recommendation backs with saved operation comparison rows.
+STABILITY_METRIC_KEYS = tuple(key for key, row in METRIC_DEFINITIONS_BY_KEY.items() if row["group"] == "stability")
+
+_SEALED_MESSAGE = (
+    "决策读快照已关闭，投影阶段不能再查数据库。请在该视图的读取步骤（读快照内，decision_session.sealed_load "
+    "之前）先取出这项归档。"
+)
 
 
 @dataclass(frozen=True)
@@ -120,13 +135,13 @@ def admit_decision_query(
 class DecisionRunFacts:
     """One run's decision facts that no comparison mode or window changes, read and checked once: its head, its saved
     decision header, context and memberships and each saved candidate summary; on first use each side's saved
-    compact occupancy and changeover sequences, the admitted calendar and the run's saved historical work. Every
+    compact occupancy, the admitted calendar and the run's saved historical work. Every
     view of the run a request reads (``DecisionSource``: a history trend reads one run over several windows) shares
     them. The side caches are keyed by computation key, ``reference`` being the admission official plan (no other
     reference side saves any)."""
 
     def __init__(self, store, run_ref: str, *, checked_candidate_refs: Sequence[str] = ()):
-        self.repo = WorkbenchRunRepository(store.conn)
+        self._repo, self._sealed = WorkbenchRunRepository(store.conn), False
         self.run = store.run(run_ref)
         # A queued or running run's read model is still as admitted: it has no header yet.
         self.finished = self.run["state"] not in RUN_UNFINISHED_STATE_VALUES
@@ -163,10 +178,21 @@ class DecisionRunFacts:
         self.context, self.memberships = body["context"], Memberships(body["memberships"])
         self.candidate_models = self._load_candidate_models(run_ref)
         self.side_occupancy: Dict[str, SideOccupancy] = {}
-        self.changeover_sequences: Dict[str, ChangeoverSequence] = {}
 
-    def _load_candidate_models(self, run_ref: str) -> Dict[str, Any]:
-        models = {}
+    @property
+    def repo(self) -> WorkbenchRunRepository:
+        if self._sealed:
+            raise RuntimeError(_SEALED_MESSAGE)
+        return self._repo
+
+    def seal(self) -> None:
+        """Close the run's archive reads when its read snapshot closes: what was read stays, a further query raises."""
+        self._sealed = True
+
+    def _load_candidate_models(self, run_ref: str) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Each saved candidate's read model by candidate ref, its decoded fields (``decode_model``) by name: its
+        summary, checked here; ``DecisionSource._candidate_projection`` adds the others on first use."""
+        models: Dict[str, Dict[str, Dict[str, Any]]] = {}
         for row in self.repo.candidate_read_models(run_ref) if self.rows else ():
             model = decode_model(row, ("summary",))
             summary = model["summary"]
@@ -188,7 +214,7 @@ class DecisionRunFacts:
 
     @cached_property
     def actual_background(self) -> ActualBackground:
-        """The run's saved valid historical internal work its candidates' changeover sequences read."""
+        """The run's saved valid historical internal work its candidates' changeover scans read."""
         return ActualBackground(decode_model(
             self.repo.decision_read_model(self.run["run_ref"], ("actual_background",)), ("actual_background",),
         )["actual_background"])
@@ -196,9 +222,12 @@ class DecisionRunFacts:
 
 class DecisionSource:
     def __init__(self, store, run_ref, *, admitted_query: AdmittedDecisionQuery = DEFAULT_ADMITTED_DECISION_QUERY,
-                 run_facts: Optional[DecisionRunFacts] = None):
+                 run_facts: Optional[DecisionRunFacts] = None, changeover_scans: Optional[ChangeoverScans] = None,
+                 occupancy_budget: Optional[OccupancyBudget] = None):
         """``admitted_query`` is what the caller already admitted in this request; ``run_facts`` the run's facts
-        another view of it already read from ``store`` (``HistoryReader``), else this view reads them."""
+        another view of it already read from ``store`` (``HistoryReader``), else this view reads them;
+        ``changeover_scans`` the request's changeover batch and ``occupancy_budget`` the resource cells budget its
+        other views share (``HistoryReader``), else this view keeps its own."""
         if run_facts is None:
             checked = tuple(
                 dict.fromkeys(
@@ -208,18 +237,22 @@ class DecisionSource:
                 )
             )
             run_facts = DecisionRunFacts(store, run_ref, checked_candidate_refs=checked)
-        self.store, self.repo = store, run_facts.repo
-        self.impacts_repo = WorkbenchPlanImpactsRepository(store.conn)
+        self._store, self._impacts_repo, self._sealed = store, WorkbenchPlanImpactsRepository(store.conn), False
         self._run_facts = run_facts
-        self._saved_run: Optional[SavedRun] = None
+        self._archive: Optional[Tuple[SavedRun, Dict[str, Dict[str, Any]]]] = None
         self._official_full: Optional[Dict[str, Any]] = None
         self._official_summary: Optional[Dict[str, Any]] = None
         self._pair_impact_aggregates: Dict[str, Dict[str, Any]] = {}
+        self._batch_impacts: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]] = {}
+        self._supporting_operations: Dict[Tuple[str, str], List[Tuple[str, bool, str]]] = {}
+        self._identity_codes: Dict[str, Optional[str]] = {}
         self.run, self.finished = run_facts.run, run_facts.finished
         self.context, self.memberships = run_facts.context, run_facts.memberships
         self.header, self.rows = run_facts.header, run_facts.rows
         self._candidate_models = run_facts.candidate_models
-        self._side_occupancy, self._changeover_sequences = run_facts.side_occupancy, run_facts.changeover_sequences
+        self._side_occupancy = run_facts.side_occupancy
+        self._changeover_scans = ChangeoverScans() if changeover_scans is None else changeover_scans
+        self.occupancy_budget = OccupancyBudget() if occupancy_budget is None else occupancy_budget
         self.basis = selection_basis(None if self.header is None else self.header["selection"], self.rows)
         strategy_cards = self.basis["strategy_cards"]
         default_comparison = None if strategy_cards is None else strategy_cards["default_comparison"]
@@ -259,11 +292,38 @@ class DecisionSource:
         self._range_start, self._range_end, self.window_bounds = self._resolve_window(admitted_query)
 
     @property
+    def store(self):
+        if self._sealed:
+            raise RuntimeError(_SEALED_MESSAGE)
+        return self._store
+
+    @property
+    def repo(self) -> WorkbenchRunRepository:
+        return self._run_facts.repo
+
+    @property
+    def impacts_repo(self) -> WorkbenchPlanImpactsRepository:
+        if self._sealed:
+            raise RuntimeError(_SEALED_MESSAGE)
+        return self._impacts_repo
+
+    def seal(self) -> None:
+        """Close this view's archive reads once its read snapshot closes: everything the view's read step took out
+        stays readable for its projection, any further query raises."""
+        self._sealed = True
+        self._run_facts.seal()
+
+    def _saved_archive(self) -> Tuple[SavedRun, Dict[str, Dict[str, Any]]]:
+        """This run's saved archive, loaded on first use and bound to the candidates of the saved decision header, with
+        its admitted dispositions read in the same step: a sealed projection never reaches the store through it."""
+        if self._archive is None:
+            saved = load_saved_run(self.store, self.run, self.rows)
+            self._archive = saved, saved.disposition
+        return self._archive
+
+    @property
     def saved_run(self) -> SavedRun:
-        """This run's saved archive, loaded on first use and bound to the candidates of the saved decision header."""
-        if self._saved_run is None:
-            self._saved_run = load_saved_run(self.store, self.run, self.rows)
-        return self._saved_run
+        return self._saved_archive()[0]
 
     @property
     def receipt(self) -> PersistedReceipt:
@@ -277,7 +337,7 @@ class DecisionSource:
     def facts(self): return self.saved_run.facts
 
     @property
-    def disposition(self) -> Dict[str, Dict[str, Any]]: return self.saved_run.disposition
+    def disposition(self) -> Dict[str, Dict[str, Any]]: return self._saved_archive()[1]
 
     @property
     def input(self): return self.context["input"]
@@ -344,7 +404,12 @@ class DecisionSource:
         return self._pair_impact_aggregates[candidate_ref]
 
     def pair_comparable_by_refs(self, candidate_ref: str, batch_refs: Sequence[str]) -> Dict[str, bool]:
-        """Persisted per-batch delivery comparability for ``batch_refs`` against the active viewing baseline."""
+        """Persisted per-batch delivery comparability for ``batch_refs`` against the active viewing baseline: taken
+        from the impact rows this request already read for them (``impacts_by_batch_refs``), else read alone. Its one
+        caller keeps the projection per candidate (``DecisionCompletion._common_projection``)."""
+        key = candidate_ref, tuple(batch_refs)
+        if key in self._batch_impacts:
+            return {ref: row["details"]["comparable"] for ref, row in self._batch_impacts[key].items()}
         ref_kind, ref_ref = self.impact_reference()
         return self.impacts_repo.comparable_by_batch_refs(
             target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
@@ -355,23 +420,39 @@ class DecisionSource:
         )
 
     def impacts_by_batch_refs(self, candidate_ref: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-        """Persisted batch impact rows for ``batch_refs`` against the active viewing baseline."""
-        ref_kind, ref_ref = self.impact_reference()
-        return self.impacts_repo.impacts_by_batch_refs(
-            target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
-            target_ref=candidate_ref,
-            reference_kind=ref_kind,
-            reference_ref=ref_ref,
-            batch_refs=batch_refs,
-        )
+        """Persisted batch impact rows for ``batch_refs`` against the active viewing baseline, read once per candidate
+        and batch set."""
+        key = candidate_ref, tuple(batch_refs)
+        if key not in self._batch_impacts:
+            ref_kind, ref_ref = self.impact_reference()
+            self._batch_impacts[key] = self.impacts_repo.impacts_by_batch_refs(
+                target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
+                target_ref=candidate_ref,
+                reference_kind=ref_kind,
+                reference_ref=ref_ref,
+                batch_refs=batch_refs,
+            )
+        return self._batch_impacts[key]
+
+    def supporting_operation_rows(self, candidate_ref: str, metric: str) -> List[Tuple[str, bool, str]]:
+        """Up to three saved operation comparison rows backing stability ``metric`` of ``candidate_ref`` against the
+        available reference (``WorkbenchRunRepository.supporting_operation_refs``), read once per candidate and
+        metric."""
+        key = candidate_ref, metric
+        if key not in self._supporting_operations:
+            self._supporting_operations[key] = self.repo.supporting_operation_refs(
+                self.run["run_ref"], self.side_key("reference"), candidate_ref, metric=metric)
+        return self._supporting_operations[key]
 
     def side_delivery_summary(self, key: str) -> Dict[str, Any]:
-        """One side's whole-batch delivery summary restored from archived ``coverage.delivery`` without decoding
-        per-batch JSON."""
+        """One side's whole-batch delivery summary: a saved side's restored from its archived ``coverage.delivery``
+        without decoding per-batch JSON; a candidate comparison's reference choosing no candidate gets it with its
+        unbased rows from their one kernel frame, projected after the read (``_missing_reference_delivery``; read step
+        ``materialize_projection(key, "delivery")``)."""
         comp = self.computation_key(key)
         if comp == "reference":
             if self.comparison_mode != "admission_official":
-                return delivery_summary(self.delivery("reference"))
+                return self._missing_reference_delivery.summary
             cov = self.official_summary["coverage"]["delivery"]
         else:
             cov = self._candidate_models[comp]["summary"]["coverage"]["delivery"]
@@ -403,26 +484,45 @@ class DecisionSource:
             return {}
         known = self._context_resource_codes
         result = {ref: known[ref] for ref in wanted if ref in known}
-        missing = [ref for ref in wanted if ref not in result]
+        missing = [ref for ref in wanted if ref not in result and ref not in self._identity_codes]
         if missing:
             identities = WorkbenchIdentityRepository(self.store.conn).map_by_refs(missing)
             for ref in missing:
                 identity = identities.get(ref)
-                if identity is not None and identity.kind in ("machine", "operator", "supplier"):
-                    result[ref] = identity.entity_key
+                self._identity_codes[ref] = (
+                    identity.entity_key
+                    if identity is not None and identity.kind in ("machine", "operator", "supplier") else None
+                )
+        for ref in wanted:
+            if ref in result:
+                continue
+            code = self._identity_codes[ref]
+            if code is not None:
+                result[ref] = code
         return result
 
-    def precomputed_resource_cohort(
-        self, key: str, *, metric_keys: AbstractSet[str], include_summaries: bool = True
-    ) -> Optional[Dict[str, Any]]:
+    def _default_resource_cohort(self, key: str) -> Optional[Dict[str, Any]]:
+        """This side's saved default resource cohort of the read's comparison mode and resource view, still in its
+        membership encoding; None off the default window, for a candidate comparison's reference choosing none, or
+        for a side that saved none."""
         comp = self.computation_key(key)
         if not self.is_default_window or comp == "reference" and self.comparison_mode == "candidates":
             return None
         container = self.official if comp == "reference" else self._candidate_models[comp]["summary"]
         cohorts = container.get("default_resource_cohorts")
-        if cohorts is None:
+        return None if cohorts is None else cohorts[f"{self.comparison_mode}:{self.resource_view}"]
+
+    def has_precomputed_resource_cohort(self, key: str) -> bool:
+        """Whether this side saved the default cohort ``precomputed_resource_cohort`` expands, read without expanding
+        it."""
+        return self._default_resource_cohort(key) is not None
+
+    def precomputed_resource_cohort(
+        self, key: str, *, metric_keys: AbstractSet[str], include_summaries: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        raw = self._default_resource_cohort(key)
+        if raw is None:
             return None
-        raw = cohorts[f"{self.comparison_mode}:{self.resource_view}"]
         metrics = {k: v for k, v in raw["metrics"].items() if k in metric_keys}
         expanded_metrics = self.memberships.expand(metrics) if metrics else {}
         if not include_summaries:
@@ -434,13 +534,17 @@ class DecisionSource:
         key = self.computation_key(key)
         if key == "reference":
             if self.comparison_mode == "candidates":
-                return self.missing_reference[field]
+                return self._missing_reference_projection(field)
             if field == "completion":
                 return self.official_summary["completion"]
             return self.official[field]
-        model = self._candidate_models[key]
+        return self._candidate_projection(key, field)
+
+    def _candidate_projection(self, candidate_ref: str, field: str) -> Dict[str, Any]:
+        """``candidate_ref``'s saved read-model ``field``, decoded into its model (``_load_candidate_models``) once."""
+        model = self._candidate_models[candidate_ref]
         if field not in model:
-            saved = self.repo.candidate_read_model(key, (field,))
+            saved = self.repo.candidate_read_model(candidate_ref, (field,))
             if saved is None or saved["run_ref"] != self.run["run_ref"]:
                 corrupt()
             model.update(decode_model(saved, (field,)))
@@ -449,13 +553,23 @@ class DecisionSource:
     def saved_projection(self, key, field):
         return self.memberships.expand(self._saved_projection(key, field))
 
+    def materialize_projection(self, key, field) -> None:
+        """Read the saved ``field`` projection ``saved_projection`` returns for ``key``. A candidate comparison's
+        reference choosing no candidate projects it from the saved run (``_missing_reference_projection``) after the
+        read."""
+        comp = self.computation_key(key)
+        if comp == "reference" and self.comparison_mode == "candidates":
+            self._saved_archive()
+        else:
+            self._saved_projection(comp, field)
+
     def _arrangements(self, key) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[datetime, datetime]]]:
         """This side's arranged rows and their intervals from one decode of its compact arrangements
         (``analysis_arrangements``); nothing while no candidate is chosen to compare against."""
         key = self.computation_key(key)
         if key not in self._analysis:
             if key != "reference":
-                self._analysis[key] = analysis_arrangements(self._saved_projection(key, "arrangements"))
+                self._analysis[key] = analysis_arrangements(self._candidate_projection(key, "arrangements"))
             elif self.comparison_mode == "admission_official":
                 self._analysis[key] = self.official_arrangements
             else:
@@ -598,21 +712,14 @@ class DecisionSource:
 
     def batch_detail(self, side_key: str, batch_ref: str, raw: str) -> Dict[str, Any]:
         """The saved batch detail ``raw`` that ``side_key`` holds for ``batch_ref`` (``WorkbenchRunSideBatches.detail_json``),
-        decoded once per request: a side's whole delivery, its single-batch read and the paged comparison rows share it."""
+        decoded once per request: a side's whole delivery, its single-batch read and the paged comparison rows share it,
+        and its delivery row is the one ``side_delivery_rows`` gives for that batch."""
         key = side_key, batch_ref
         if key not in self._batch_details:
-            self._batch_details[key] = read_stored_json(raw, dict)
+            decoded = read_stored_json(raw, dict)
+            self._batch_details[key] = decoded
+            self._batch_deliveries[key] = decoded["delivery"]
         return self._batch_details[key]
-
-    def _side_batch_details(self, side_key: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-        """``side_key``'s saved batch details of ``batch_refs`` by batch ref (``batch_detail``): the ones this request
-        already decoded are reused, the rest read in one query without the side's other batches."""
-        result = {ref: self._batch_details[side_key, ref] for ref in batch_refs if (side_key, ref) in self._batch_details}
-        missing = [ref for ref in batch_refs if ref not in result]
-        if missing:
-            for ref, raw in self.repo.side_batch_details_for_refs(self.run["run_ref"], side_key, missing).items():
-                result[ref] = self.batch_detail(side_key, ref, raw)
-        return result
 
     @staticmethod
     def _checked_delivery(rows):
@@ -622,37 +729,44 @@ class DecisionSource:
 
     def delivery(self, key):
         """Each admitted batch's saved delivery on this side, in permanent batch-ref order: a candidate's is the one its
-        batch pagination rows hold (``batch_detail``), the reference's its own projection's, whose delivery rows hold
-        no membership field."""
+        batch pagination rows hold (``batch_detail``), taken as is once this request holds every admitted batch's row
+        (``side_delivery_rows``); the reference's its own projection's, whose delivery rows hold no membership field
+        and, against the admission's official plan, are the rows that side saved per batch, so ``side_delivery_rows``
+        gives them back."""
         comp = self.computation_key(key)
+        if comp == "reference":
+            rows = self._checked_delivery(self._saved_projection(comp, "delivery"))
+            if self.comparison_mode == "admission_official":
+                self._batch_deliveries.update((("official", row["batch_ref"]), row) for row in rows)
+            return rows
+        if all((comp, ref) in self._batch_deliveries for ref in self.batch_refs):
+            return self._checked_delivery([self._batch_deliveries[comp, ref] for ref in self.batch_refs])
         return self._checked_delivery(
-            self._saved_projection(comp, "delivery") if comp == "reference" else
             [self.batch_detail(comp, batch_ref, raw)["delivery"]
              for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], comp)])
 
     def side_deliveries(self, key: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-        """Saved delivery rows for ``batch_refs`` on ``key`` without decoding unselected batches."""
+        """Saved delivery rows of admitted ``batch_refs`` on ``key`` by batch ref: a saved side's per-batch rows
+        (``side_delivery_rows``); the reference's own projection rows of them while it saved none, comparing no chosen
+        candidate or in a run without candidates."""
         if not batch_refs:
             return {}
-        side = self.side_key(key)
-        if side == "missing_reference" or not self.rows:
+        if self.side_key(key) == "missing_reference" or not self.rows:
             wanted = set(batch_refs)
             return {row["batch_ref"]: row for row in self.delivery("reference") if row["batch_ref"] in wanted}
-        result = {ref: detail["delivery"] for ref, detail in self._side_batch_details(side, batch_refs).items()}
-        self._checked_delivery(result.values())
-        return result
+        return self.side_delivery_rows(key, batch_refs)
 
     def side_delivery_rows(self, key: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-        """Saved ``$.delivery`` rows for ``batch_refs`` on ``key`` without reading ``last_operations`` or
-        ``task_bounds_us``."""
+        """A saved side's ``$.delivery`` rows of admitted ``batch_refs`` (every side saved a row per admitted batch) by
+        batch ref: a row this request already holds (a decoded detail's, the reference's whole delivery or an earlier
+        read; ``batch_detail`` / ``delivery``) gives its own, the rest read in one query without ``last_operations``
+        or ``task_bounds_us``."""
         side = self.side_key(key)
         result: Dict[str, Dict[str, Any]] = {}
         missing: List[str] = []
         for ref in dict.fromkeys(batch_refs):
             pair = (side, ref)
-            if pair in self._batch_details:
-                result[ref] = self._batch_details[pair]["delivery"]
-            elif pair in self._batch_deliveries:
+            if pair in self._batch_deliveries:
                 result[ref] = self._batch_deliveries[pair]
             else:
                 missing.append(ref)
@@ -702,9 +816,18 @@ class DecisionSource:
                 for batch_ref, raw in self.repo.side_batch_details(self.run["run_ref"], candidate_ref)]
 
     def side_delivery_details(self, candidate_ref: str, batch_refs: Sequence[str]) -> Dict[str, Dict[str, Any]]:
-        """``delivery_detail`` of ``batch_refs`` by batch ref, without decoding the candidate's other batches."""
-        return {ref: self._delivery_with_last_operations(detail)
-                for ref, detail in self._side_batch_details(candidate_ref, batch_refs).items()}
+        """``delivery_detail`` of admitted ``batch_refs`` (the candidate saved a detail per admitted batch) by batch
+        ref: a detail this request already decoded (``batch_detail``) gives its own, the rest read in one query without
+        the candidate's other batches."""
+        wanted = tuple(dict.fromkeys(batch_refs))
+        missing = [ref for ref in wanted if (candidate_ref, ref) not in self._batch_details]
+        if missing:
+            fetched = self.repo.side_batch_details_for_refs(self.run["run_ref"], candidate_ref, missing)
+            if len(fetched) != len(missing):
+                corrupt()
+            for ref, raw in fetched.items():
+                self.batch_detail(candidate_ref, ref, raw)
+        return {ref: self._delivery_with_last_operations(self._batch_details[candidate_ref, ref]) for ref in wanted}
 
     def computation_key(self, key):
         return self.reference_ref if key == "reference" and self.comparison_mode == "candidates" and self.reference_ref is not None else key
@@ -791,16 +914,36 @@ class DecisionSource:
         self._official_full = decode_model(row, ("official",))["official"]
         return True
 
-    @cached_property
-    def missing_reference(self) -> Dict[str, Any]:
+    def _missing_reference_projection(self, field: str):
         """The candidate comparison's reference while no candidate is chosen to compare against: nothing is arranged,
-        so its preparation, delivery and completion are those of the admitted work with every arrangement unknown."""
-        refs, deferred = self.admitted_operation_refs, self.deferred_refs
-        preparation = project_decision_preparation(self.facts, refs, {}, {}, run_ref=self.run["run_ref"], available=False,
-                                                   deferred_refs=deferred)
-        delivery = project_unbased_decision_delivery(self.facts, self.batch_refs)
-        return {"preparation": preparation["summary"], "delivery": delivery,
-                "completion": project_completion_summary(delivery, [], available=False)}
+        so its preparation, delivery and completion are those of the admitted work with every arrangement unknown, each
+        projected on first use from the saved run ``materialize_projection`` read, and only the one asked for."""
+        if field == "preparation":
+            return self._missing_reference_preparation
+        if field == "delivery":
+            return self._missing_reference_delivery.rows
+        if field == "completion":
+            return self._missing_reference_completion
+        raise KeyError(field)
+
+    @cached_property
+    def _missing_reference_preparation(self) -> Dict[str, Any]:
+        """Every admitted operation unarranged, summarized without the kernel."""
+        rows = project_decision_preparation_rows(self.facts, self.admitted_operation_refs, {}, {},
+                                                 run_ref=self.run["run_ref"], available=False,
+                                                 deferred_refs=self.deferred_refs)
+        return preparation_summary(rows, available=False)
+
+    @cached_property
+    def _missing_reference_delivery(self) -> UnbasedDelivery:
+        """Every admitted batch without an admission baseline and their summary, judged by the kernel in one frame its
+        completion and ``side_delivery_summary`` share, so it is projected after the read."""
+        return project_unbased_decision_delivery(self.facts, self.batch_refs)
+
+    @cached_property
+    def _missing_reference_completion(self) -> Dict[str, Any]:
+        """The completion of ``_missing_reference_delivery``: no batch is known complete."""
+        return project_completion_summary(self._missing_reference_delivery.rows, [], available=False)
 
     @cached_property
     def official_arrangements(self) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[datetime, datetime]]]:
@@ -838,7 +981,7 @@ class DecisionSource:
             return EMPTY_SIDE_OCCUPANCY
         if comp not in self._side_occupancy:
             self._side_occupancy[comp] = SideOccupancy(
-                self._saved_projection(comp, "occupancy") if comp != "reference" else decode_model(
+                self._candidate_projection(comp, "occupancy") if comp != "reference" else decode_model(
                     self.repo.decision_read_model(self.run["run_ref"], ("official_occupancy",)), ("official_occupancy",),
                 )["official_occupancy"])
         return self._side_occupancy[comp]
@@ -848,26 +991,34 @@ class DecisionSource:
         """The run's saved valid historical internal work (``DecisionRunFacts.actual_background``)."""
         return self._run_facts.actual_background
 
-    def _changeover_sequence(self, comp) -> ChangeoverSequence:
-        """This side's saved changeover sequences, restored once for every view of the run. A candidate's are preceded
-        by the entries of the run's valid historical work it saved (those of operations it arranges no row of): the
-        run's background is read only for a side that saved any. An official reference plan saves none."""
-        if comp not in self._changeover_sequences:
-            side = self.side_occupancy(comp)
-            background = self.actual_background if side.has_background else EMPTY_ACTUAL_BACKGROUND
-            self._changeover_sequences[comp] = side.changeover_sequence(background)
-        return self._changeover_sequences[comp]
+    def _changeover_input(self, side: SideOccupancy) -> ChangeoverInput:
+        """A side's arrangements for its changeover scan. A candidate's are followed by the entries of the run's valid
+        historical work it saved (those of operations it arranges no row of): the run's background is read only for a
+        side that saved any. An official reference plan saves none."""
+        return side.changeover_input(self.actual_background if side.has_background else EMPTY_ACTUAL_BACKGROUND)
+
+    def _changeover_handle(self, key, batch_refs: Optional[AbstractSet[str]]) -> int:
+        comp = self.computation_key(key)
+        side = self.side_occupancy(comp)
+        members = side.operation_refs if batch_refs is None else side.batch_operation_refs(batch_refs)
+        return self._changeover_scans.register(
+            (self.run["run_ref"], comp), lambda: self._changeover_input(side), scope=members & self.operation_refs,
+            window=self.window_bounds)
+
+    def materialize_changeovers(self, key, *, batch_refs: Optional[AbstractSet[str]] = None) -> None:
+        """Register ``changeover_scan``'s scan of ``key`` (of ``batch_refs`` unless None) in the request's changeover
+        batch, reading its side's saved occupancy and, when that side saved entries of the run's historical work, the
+        background they come from."""
+        if self.arrangement_available(key):
+            self._changeover_handle(key, batch_refs)
 
     def changeover_scan(self, key, *, batch_refs: Optional[AbstractSet[str]] = None) -> ChangeoverScan:
-        """This side's changeovers under the request window, sliced from its saved changeover sequences: each admitted
+        """This side's changeovers under the request window (``materialize_changeovers`` registered it): each admitted
         operation it occupies machine time for (of ``batch_refs`` unless None) is a member. A reference side without
         an arrangement knows none."""
         if not self.arrangement_available(key):
             return UNAVAILABLE_CHANGEOVER_SCAN
-        comp, (start, end) = self.computation_key(key), self.window_bounds
-        side = self.side_occupancy(comp)
-        members = side.operation_refs if batch_refs is None else side.batch_operation_refs(batch_refs)
-        return self._changeover_sequence(comp).scan(next_operation_refs=members & self.operation_refs, start=start, end=end)
+        return self._changeover_scans.scan(self._changeover_handle(key, batch_refs))
 
     def unplaced_occupancy_count(self, key, batch_refs: AbstractSet[str]) -> int:
         """This side's whole occupancy rows of ``batch_refs`` in the resource view holding no machine."""

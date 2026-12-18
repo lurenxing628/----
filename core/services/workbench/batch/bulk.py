@@ -6,6 +6,7 @@ transaction; only the first group is generated, and the receipt counts all three
 
 import re
 
+from core.errors import ValidationError
 from core.models.workbench_batch import normalize_batch_input, object_fields, public_ref
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.process.workflow_state import project_part_workflow
@@ -15,7 +16,7 @@ from data.repositories.batch_material_repo import BatchMaterialRepository
 from .projection import BatchProjection
 from .scope import BatchFactScope
 from .service import DELETED_MATERIALS_PURGED, WorkbenchBatchService, stored_batch_values
-from .template_generation import WORKFLOW_STAGE_LABELS, generate_template_operations
+from .template_generation import WORKFLOW_STAGE_LABELS, TemplateGeneration, require_template_demand, templates_by_part
 
 _GENERATION_GROUPS = ("generate", "has_operations", "template_incomplete")
 _HAS_OPERATIONS = "这个批次已经有工序，没有重复生成；要按新工艺更新，请到批次详情更新工序。"
@@ -83,8 +84,7 @@ class WorkbenchBatchBulkService:
         rows = []
         for ref in payload["refs"]:
             batch = preparation.batch(ref)
-            part = preparation.parts[batch["part_no"]]
-            stage = project_part_workflow(part)["stage"]
+            stage = project_part_workflow(preparation.parts[batch["part_no"]])["stage"]
             if preparation.relations[batch["batch_id"]]["operations"]:
                 group, reason = "has_operations", _HAS_OPERATIONS
             elif stage != "ready":
@@ -92,12 +92,27 @@ class WorkbenchBatchBulkService:
                 reason = "零件工艺的" + WORKFLOW_STAGE_LABELS[stage] + "还没齐，请先到工艺详情查看具体缺项，补齐并保存。"
             else:
                 group, reason = "generate", None
-            rows.append(({"entity_ref": ref, "business_code": batch["batch_id"], "group": group, "reason": reason}, part))
+            rows.append(({"entity_ref": ref, "business_code": batch["batch_id"], "group": group, "reason": reason}, batch))
         return rows
 
     @staticmethod
     def _group_counts(rows):
-        return {group: sum(row["group"] == group for row, _part in rows) for group in _GENERATION_GROUPS}
+        return {group: sum(row["group"] == group for row, _batch in rows) for group in _GENERATION_GROUPS}
+
+    @staticmethod
+    def _demand_exceeded(rows, facts):
+        """第一组每批按自己的数量核对模板自制工序的总工时上限（快照里读出的待生成批次的零件现用模板）；返回超限各批的
+        (行, 超限说明)。"""
+        templates = templates_by_part(facts["PartOperations"])
+        exceeded = []
+        for row, batch in rows:
+            if row["group"] != "generate":
+                continue
+            try:
+                require_template_demand(templates[batch["part_no"]], batch["quantity"])
+            except ValidationError as exc:
+                exceeded.append((row, exc.message))
+        return exceeded
 
     def plan_normalized(self, scope: BatchFactScope, payload):
         facts = scope.load()
@@ -105,8 +120,13 @@ class WorkbenchBatchBulkService:
         if payload["action"] == "generate_operations":
             rows = self._generation_rows(payload, preparation)
             groups = self._group_counts(rows)
-            return {"operation": "batch.bulk_confirm", "action": payload["action"], "rows": [row for row, _part in rows],
-                    "count": len(rows), "groups": groups, "warnings": [], "can_confirm": groups["generate"] > 0}
+            exceeded = self._demand_exceeded(rows, facts)
+            # 超限的批次在“说明”里写明超出的那道工序；有超限就一批都不生成，不签确认票。
+            for row, message in exceeded:
+                row["reason"] = message
+            return {"operation": "batch.bulk_confirm", "action": payload["action"], "rows": [row for row, _batch in rows],
+                    "count": len(rows), "groups": groups, "warnings": [],
+                    "can_confirm": groups["generate"] > 0 and not exceeded}
         prepared = self._prepare_changes(payload, preparation)
         # 关系索引由 preparation 按需建一次（删除与复制准备时已建好，修改在这里首次建），直接交给投影复用。
         relations = preparation.relations
@@ -197,14 +217,16 @@ class WorkbenchBatchBulkService:
 
     def _generate(self, payload, preparation):
         """确认在写事务里按同一规则重新分组，只给第一组生成；回执逐批给出生成道数，并给三组计数。第一组一定非空：预检
-        第一组为空时不签写票，签票后批次、工序或零件工艺有变化，确认守卫会先按指纹报“预检之后资料有变化”。"""
+        第一组为空或有批次超出总工时上限时不签写票，签票后批次、工序或零件工艺有变化，确认守卫会先按指纹报“预检之后资料
+        有变化”。"""
         rows = self._generation_rows(payload, preparation)
-        generated = [(row, part) for row, part in rows if row["group"] == "generate"]
-        counts = generate_template_operations(self.conn, [(row["business_code"], part["part_no"]) for row, part in generated])
+        generated = [(row, batch) for row, batch in rows if row["group"] == "generate"]
+        counts = TemplateGeneration(self.conn, preparation.facts).write(
+            [(row["business_code"], batch["part_no"]) for row, batch in generated])
         result = self._outcome(payload, [
             {"entity_ref": row["entity_ref"], "business_code": row["business_code"],
              "operation_count": counts[row["business_code"]], "result": "committed"}
-            for row, _part in generated])
+            for row, _batch in generated])
         result.data["groups"] = self._group_counts(rows)
         return result
 

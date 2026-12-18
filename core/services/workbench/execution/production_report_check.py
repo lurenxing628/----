@@ -32,6 +32,7 @@ from core.services.workbench.facts.plan_closeout import batch_execution_complete
 
 from .production_report_dependencies import ReportDependencies
 from .production_report_validation import (
+    DeferredRead,
     Period,
     adopted_conflicts,
     execution_conflict_details,
@@ -218,17 +219,18 @@ def _has_overlap(projection: ExecutionProjection) -> bool:
 
 
 class ReportBatchCheck:
-    """Validates a prepared batch once all rows are admitted; raises the first causing step's rejection."""
+    """Validates a prepared batch once all rows are admitted; raises the first causing step's rejection. The frozen
+    segments of the current plan, needed only by some checks, are read through ``read_later``."""
 
     def __init__(self, *, ledger: ExecutionLedgerReader, ledger_scope: ExecutionLedgerReadScope,
                  before: Dict[str, Any], before_projections: Dict[str, ExecutionProjection],
                  parsed_times: Dict[str, datetime], closed_out: FrozenSet[str], dependencies: ReportDependencies,
-                 steps: Sequence[BatchStep], states: Dict[str, OperationState]):
+                 steps: Sequence[BatchStep], states: Dict[str, OperationState], read_later: DeferredRead):
         self.ledger, self.ledger_scope, self.before = ledger, ledger_scope, before
         self.before_projections, self.parsed_times, self.closed_out = before_projections, parsed_times, closed_out
         self.deps, self.steps, self.states = dependencies, steps, states
         self._load_frozen_segments = (
-            frozen_segments_loader(ledger_scope.conn, before["plan"]["version"])
+            frozen_segments_loader(ledger_scope.conn, before["plan"]["version"], read_later)
             if before["plan"] is not None
             else None
         )

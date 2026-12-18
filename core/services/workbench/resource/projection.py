@@ -3,6 +3,7 @@
 from typing import Any, Dict, List, Mapping, Tuple
 
 from core.models.calendar_periods import shift_pattern_fields
+from core.models.duration import us_to_days
 from core.models.resource_capabilities import skills_are_declared
 from core.models.workbench_resource_status import public_resource_status
 
@@ -118,7 +119,7 @@ def _shift_profile(entity, raw, state):
 
 
 def _supplier(entity, raw):
-    entity["fields"]["default_days"] = raw["default_days"]
+    entity["fields"]["default_days"] = us_to_days(raw["default_ext_us"])
     refs = [_related(item) for item in raw["op_types"]]
     entity["relationships"] = {"op_types": refs, "op_type_refs": [row["ref"] for row in refs],
                                 "counts": raw["counts"]}

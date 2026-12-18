@@ -28,6 +28,9 @@ from .production_report_dependencies import ReportDependencies
 Period = Tuple[Optional[datetime], Optional[datetime]]
 FrozenSegmentsLoader = Callable[[str], Sequence[FrozenSegment]]
 ProjectionsLoader = Callable[[Sequence[str]], List[ExecutionProjection]]
+# 核对算到一半才知道要不要读的事实怎么读：在调用方仍开着的读快照里直接读（``read_now``）；读快照已关闭的核对
+# 在读出事实时的库版本上补读（``command_prefetch.read_at_stamp``），库变了就抛 ``FactsChanged``。
+DeferredRead = Callable[[Callable[[], Any]], Any]
 _ADOPTED_CYCLE_REASONS = (RetentionReason.GROUP_DERIVED.value, RetentionReason.REPORT_PROTECTED.value)
 
 REPORT_VOIDED_MESSAGE = "这条报工已经撤销，不能再补齐、更正或用原单号导入。需要登记实际生产时请新增报工。"
@@ -369,16 +372,22 @@ def adopted_before_projection(
     return project_adopted_rows(before, op_ref, plan_ref)
 
 
-def frozen_segments_loader(conn: Any, plan_version: int) -> FrozenSegmentsLoader:
-    """按需延迟加载 ``plan_version`` 冻结段的共享回调：仅当跨版开放原单补齐终点时才读历史文档。"""
+def read_now(reader: Callable[[], Any]) -> Any:
+    """在调用方仍开着的读快照里核对时，算到一半才要的事实就地读。"""
+    return reader()
+
+
+def frozen_segments_loader(conn: Any, plan_version: int, read: DeferredRead) -> FrozenSegmentsLoader:
+    """按需延迟加载 ``plan_version`` 冻结段的共享回调：仅当跨版开放原单补齐终点时才经 ``read`` 读历史文档的冻结段列，
+    读出后再解析。"""
     cached: Optional[Dict[str, Tuple[FrozenSegment, ...]]] = None
 
     def load(op_ref: str) -> Tuple[FrozenSegment, ...]:
         nonlocal cached
         if cached is None:
             repo = SchedulePlanQueryRepository(conn)
-            cached = HistoryDocuments.lazy(
-                partial(repo.get_history_document_column, plan_version)
+            cached = HistoryDocuments(
+                lambda column: read(partial(repo.get_history_document_column, plan_version, column))
             ).parsed_frozen_segments
         return cached.get(op_ref, ())
 

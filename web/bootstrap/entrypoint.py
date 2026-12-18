@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Optional
 
 from flask import Flask
 
+from core.infrastructure.kernel_session import close_default_kernel_session
 from core.infrastructure.migration_state import SchemaVersionMismatchError
 from web.runtime_host import runtime_identity
 
@@ -312,13 +313,14 @@ def _serve_created_app(
         deps.serve_runtime_app(server=prepared_server)
         return 0
     finally:
-        # 唯一停机顺序：关监听 → 排空请求与后台作业 → 退出备份 → 删契约 → 释锁。
+        # 唯一停机顺序：关监听 → 排空请求与后台作业 → 关内核会话 → 退出备份 → 删契约 → 释锁。
         try:
             if prepared_server is not None:
                 prepared_server.server_close()
         finally:
             try:
                 stop_run_runtime(runtime_lock_state.get("runtime"))
+                close_default_kernel_session()
                 _factory.run_exit_backup_now()
             finally:
                 release_runtime_after_jobs(deps, runtime_lock_state, lock_scope_target)

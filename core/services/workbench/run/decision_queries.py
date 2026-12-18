@@ -8,6 +8,7 @@ from core.models.content import read_stored_json
 from core.models.enums import PlanImpactTargetKind
 from core.models.scheduler_public_errors import failure_reasons_by_op_id
 from core.models.workbench_run_candidate import reference, reject
+from core.models.workbench_run_effort import public_operation_effort, public_standard_effort
 from core.services.workbench.facts.arrangement_segments import arrangement_resource_refs
 from core.services.workbench.facts.candidate_tasks import unplanned_reason
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
@@ -26,8 +27,9 @@ from .decision_impact import (
     OPERATION_CHANGES,
     OPERATION_SORTS,
     drill_target,
+    impact_public_hours,
 )
-from .decision_session import decision_read, decision_snapshot_scope
+from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 
@@ -119,18 +121,27 @@ def admit_detail_filters(
 
 
 def _saved_batch_summary(source):
-    before_summary = source.side_delivery_summary("reference")
-    after_summary = source.side_delivery_summary(source.selected_ref)
-    common_delivery = source.completion.common(source.selected_ref)["common_delivery"]
-    changes = operation_change_metrics_from_sql(source, source.selected_ref)
+    """The comparison summary's saved sides and operation changes, read inside the snapshot with what its common
+    completed cohort projects from (``DecisionCompletion.materialize_common``); ``_batch_summary`` projects it after."""
+    source.completion.materialize_common(source.selected_ref)
     summary = {
-        "before": before_summary,
-        "after": after_summary,
-        "common_completed_batch_count": common_delivery["batch_count"],
-        "common_delivery": common_delivery,
-        "operation_changes": changes,
+        "before": source.side_delivery_summary("reference"),
+        "after": source.side_delivery_summary(source.selected_ref),
+        "operation_changes": operation_change_metrics_from_sql(source, source.selected_ref),
     }
     return summary, saved_batch_options(source)
+
+
+def _batch_summary(source, saved):
+    """The comparison summary with its common completed cohort's delivery (``DecisionCompletion.common``)."""
+    common_delivery = source.completion.common(source.selected_ref)["common_delivery"]
+    return {
+        "before": saved["before"],
+        "after": saved["after"],
+        "common_completed_batch_count": common_delivery["batch_count"],
+        "common_delivery": common_delivery,
+        "operation_changes": saved["operation_changes"],
+    }
 
 
 def _sides(source):
@@ -144,13 +155,14 @@ def _materialize_batch_row(source, impact, before_by_ref, after_by_ref, window_b
     previous, current = before_by_ref[batch_ref], after_by_ref[batch_ref]
     labels = {k: current[k] for k in ("batch_ref", "batch_id", "part_no", "part_label",
                                       "priority", "quantity", "due_date", "due_state", "due_issue")}
+    hours = impact_public_hours(impact)
     result = {
         **labels,
         "plan_code": impact["plan_code"],
         "before": previous,
         "after": current,
-        "finish_delta_hours": impact["shift_hours"],
-        "delay_delta_hours": details["delay_delta_hours"],
+        "finish_delta_hours": hours["shift_hours"],
+        "delay_delta_hours": hours["delay_delta_hours"],
         "delivery_comparable": details["comparable"],
         "change_kinds": details["change_kinds"],
         "attention_kinds": details["attention_kinds"],
@@ -160,8 +172,8 @@ def _materialize_batch_row(source, impact, before_by_ref, after_by_ref, window_b
         "color_tier": impact["color_tier"],
         "old_finish_at": impact["old_finish_at"],
         "new_finish_at": impact["new_finish_at"],
-        "shift_hours": impact["shift_hours"],
-        "slack_hours": impact["slack_hours"],
+        "shift_hours": hours["shift_hours"],
+        "slack_hours": hours["slack_hours"],
         "machine_change_count": projected_machine_change_count(impact),
         "is_pinned": bool(impact["is_pinned"]),
         "still_overdue": details["still_overdue"],
@@ -253,8 +265,9 @@ def _materialize_operation_row(
             failure_reason=before_failure,
         ),
         "after_state": _side_state(row["a_status"], disp, failure_reason=after_failure), **delta,
-        "effort": cat["effort"],
-        "runtime_effort": {"before": read_stored_json(row["b_prep_json"], dict), "after": read_stored_json(row["a_prep_json"], dict)},
+        "effort": public_standard_effort(cat["effort"]),
+        "runtime_effort": {"before": public_operation_effort(read_stored_json(row["b_prep_json"], dict)),
+                           "after": public_operation_effort(read_stored_json(row["a_prep_json"], dict))},
         "constraints": constraints, "data_gaps": cat["data_gaps"],
     }
     if include_drill:
@@ -318,7 +331,26 @@ def _materialize_operation_rows(source, rows, window_bounds, *, include_drill: b
     ]
 
 
-def decision_details(source, admitted: AdmittedDetailFilters, *, page: int = 1, size: int = 20):
+@dataclass(frozen=True)
+class DetailPage:
+    """One batch or operation comparison page read inside the snapshot: its saved summary sides (``_saved_batch_summary``)
+    and filter options, the
+    page's rows materialized from their comparison rows with the deliveries and failure reasons they join, and the
+    business codes of the resources they name."""
+
+    admitted: AdmittedDetailFilters
+    page: int
+    size: int
+    summary: Dict[str, Any]
+    options: Dict[str, Any]
+    items: List[Dict[str, Any]]
+    total: int
+    selected_batch: Optional[Dict[str, Any]]
+    impact_summary: Optional[Dict[str, Any]]
+    resource_business_codes: Dict[str, str]
+
+
+def read_detail_page(source, admitted: AdmittedDetailFilters, *, page: int = 1, size: int = 20) -> DetailPage:
     section, filters = admitted.section, admitted.filters
     resources = (
         admitted.arranged_resources
@@ -383,16 +415,23 @@ def decision_details(source, admitted: AdmittedDetailFilters, *, page: int = 1, 
                     referenced_resources.update(arrangement_resource_refs(side))
                     if side["supplier"] is not None:
                         referenced_resources.add(side["supplier"]["ref"])
-        selected_batch = None
-    result = {"run_ref": run_ref, "scope": source.scope, "baseline": source.baseline,
+        selected_batch, impact_summary = None, None
+    return DetailPage(admitted, page, size, summary, options, items, total, selected_batch, impact_summary,
+                      source.resource_business_codes(referenced_resources))
+
+
+def decision_details(source, detail: DetailPage) -> Dict[str, Any]:
+    page, size, total = detail.page, detail.size, detail.total
+    result = {"run_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
               "candidate": {"candidate_ref": source.selected_ref, "label": source.selected["label"]},
-              "filters": dict(filters), "filter_options": options, "items": items,
-              "page": page_dict(page, size, total, has_more=offset + size < total),
-              "summary": {**summary, "scope": "full_admission"}, "metric_version": METRIC_VERSION,
-              "resource_business_codes": source.resource_business_codes(referenced_resources)}
-    if section == "batches":
-        result["selected_batch"] = selected_batch
-        result["impact_summary"] = impact_summary
+              "filters": dict(detail.admitted.filters), "filter_options": detail.options, "items": detail.items,
+              "page": page_dict(page, size, total, has_more=(page - 1) * size + size < total),
+              "summary": {**_batch_summary(source, detail.summary), "scope": "full_admission"},
+              "metric_version": METRIC_VERSION,
+              "resource_business_codes": detail.resource_business_codes}
+    if detail.admitted.section == "batches":
+        result["selected_batch"] = detail.selected_batch
+        result["impact_summary"] = detail.impact_summary
     return result
 
 
@@ -423,7 +462,7 @@ def decision_export_items(source, admitted: AdmittedDetailFilters) -> List[Dict[
     return _materialize_operation_rows(source, rows, window_bounds, include_drill=False)
 
 
-def read_decision_details(
+def load_decision_details(
     conn,
     run_ref,
     section,
@@ -433,10 +472,10 @@ def read_decision_details(
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
     size: int = 20,
-):
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        admitted = admit_detail_filters(source, section, filters)
-        snapshot = bind_snapshot(
-            decision_snapshot_scope(source, filters=snapshot_detail_filters(admitted.filters)), source.state()
-        )
-        return decision_details(source, admitted, page=page, size=size), snapshot
+) -> DecisionLoad:
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    admitted = admit_detail_filters(source, section, filters)
+    snapshot = bind_snapshot(
+        decision_snapshot_scope(source, filters=snapshot_detail_filters(admitted.filters)), source.state()
+    )
+    return sealed_load(source, snapshot, decision_details, read_detail_page(source, admitted, page=page, size=size))

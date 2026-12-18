@@ -1,13 +1,16 @@
 """Import planning from the retained decoded file and full-cohort exports; AJ validates all facts.
 
 An import is not bound to the page's filters or version: each row names its operation by its 工序永久编号 and new
-reports go to that operation's in-use task in the current official plan (``FieldFileCohortService``)."""
+reports go to that operation's in-use task in the current official plan (``FieldFileCohortService``). Preview and
+confirmation admit the rows and read every fact checking them needs inside one read snapshot (``read_preview`` /
+``read_confirm``), then check them after it closes (``check_preview`` / ``check_confirm``)."""
 
 import uuid
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, Union, cast
+from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Set, Tuple, Union, cast
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ProductionReport
@@ -28,7 +31,8 @@ from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepo
 from .field_file_cohort import FieldFileTargets
 from .field_report_files_codec import encode_reports
 from .field_report_files_identity import identity_values, source_operation
-from .production_report_prepare import new_report_key
+from .production_report import ReadReportFileBatch
+from .production_report_prepare import PreparedReportBatch, new_report_key
 from .production_report_validation import excel_supplement_target
 
 # 一行报工自己填写的内容。判断新报工行是否为空白行只看这四项与备注；
@@ -107,7 +111,8 @@ class ClassifiedReportRows:
 
 @dataclass(frozen=True)
 class PreloadedReportTargets:
-    """文件行解析后的预读单号表与逐行早查已确认的同工序活跃补齐目标引用。"""
+    """文件行解析后的预读单号表与逐行补齐目标：显式单号命中的同工序活跃报工、空单号按内容认回的生成单号报工，
+    都在这里给出原报工引用；其余行为新增（``None``）。"""
 
     by_number: Dict[str, Any]
     supplement_targets: Tuple[Optional[str], ...]
@@ -130,6 +135,30 @@ class PreviewPresentation:
 
     positions: List[int] = field(default_factory=list)
     resource_display: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class FilePreviewReads:
+    """预检在读快照内准入的文件行与展示收集；没有拒绝行且有待写报工时带上这批报工核对要读的全部事实（``read``）。"""
+
+    classified: ClassifiedReportRows
+    prepared: PreparedReportItems
+    presentation: PreviewPresentation
+    read: Optional[ReadReportFileBatch]
+
+
+_CONFIRM_STALE = '预检之后报工记录有变化，报工还没有写入。请点「重新预检」。'
+
+
+@contextmanager
+def _row_rejections_stale() -> Iterator[None]:
+    """确认时落在某一行上的拒绝说明预检之后报工记录有变化；整批拒绝（没有行号）原样返回。"""
+    try:
+        yield
+    except WorkbenchCommandRejected as exc:
+        if exc.row_number is None:
+            raise
+        raise WorkbenchCommandRejected('stale_write', _CONFIRM_STALE) from exc
 
 
 def _content_numbers(
@@ -411,6 +440,8 @@ class FieldReportFileService:
                     row['errors'].append({'row': row['row'], 'message': '内容相同的导入报工无法唯一对应，请填写原报工编号。',
                                           'code': 'invalid_input'})
                     continue
+                else:
+                    supplement_ref = persisted_by_number[fixed_no]['report_ref']
             payload['report_no'] = fixed_no
             items.append({'action': 'create', 'ref': task_ref, 'payload': payload})
             task_operation_refs[task_ref] = operation_ref
@@ -430,32 +461,48 @@ class FieldReportFileService:
             generated_report_nos=generated_report_nos,
         )
 
-    def preview_classified(
+    def _read_batch(self, ledger_scope, classified: ClassifiedReportRows, targets: FieldFileTargets,
+                    prepared: PreparedReportItems) -> ReadReportFileBatch:
+        return self.production.read_file_batch(
+            ledger_scope,
+            prepared.items,
+            task_operation_refs=prepared.task_operation_refs,
+            preloaded_by_number=prepared.preloaded.by_number,
+            supplement_targets=prepared.preloaded.supplement_targets,
+            generated_report_nos=prepared.generated_report_nos,
+            parsed_times=classified.parsed_times,
+            before_projections=targets.before_projections,
+        )
+
+    def read_preview(
         self,
         ledger_scope: ExecutionLedgerReadScope,
         classified: ClassifiedReportRows,
         targets: FieldFileTargets,
-    ) -> Dict[str, Any]:
-        """仅文件预检路径：共用行准入与状态模拟，额外构造资源展示名、行级写入差量与公开预检行。"""
+    ) -> FilePreviewReads:
+        """仅文件预检路径，在读快照内：共用行准入，额外收集资源展示名与 Excel 行号；没有拒绝行时读齐这批报工核对要读的事实。"""
         presentation = PreviewPresentation()
         prepared = self._items_from_classified(targets, classified, preview=presentation)
-        rows = prepared.rows
-        check, deltas_by_row = None, {}
-        if not any(row['errors'] for row in rows):
+        read = None
+        if prepared.items and not any(row['errors'] for row in prepared.rows):
             try:
-                check, deltas_by_row = self._preview_checked_rows(
-                    ledger_scope,
-                    prepared.items,
-                    rows,
-                    presentation.positions,
-                    preloaded=prepared.preloaded,
-                    task_operation_refs=prepared.task_operation_refs,
-                    generated_report_nos=prepared.generated_report_nos,
-                    parsed_times=classified.parsed_times,
-                    before_projections=targets.before_projections,
-                )
+                read = self._read_batch(ledger_scope, classified, targets, prepared)
             except WorkbenchCommandRejected as exc:
-                # 没有行号的是整批拒绝（如报工历史超过读取上限、工艺前后关系核对不了），原样作为这次请求的错误返回。
+                # 没有行号的是整批拒绝（如报工历史超过读取上限），原样作为这次请求的错误返回。
+                if exc.row_number is None:
+                    raise
+                self._preview_error(exc, prepared.rows, presentation.positions)
+        return FilePreviewReads(classified, prepared, presentation, read)
+
+    def check_preview(self, reads: FilePreviewReads) -> Dict[str, Any]:
+        """读快照结束后：状态模拟并构造行级写入差量与公开预检行。"""
+        presentation, rows = reads.presentation, reads.prepared.rows
+        check, deltas_by_row = None, {}
+        if reads.read is not None:
+            try:
+                check, deltas_by_row = self._preview_checked_rows(reads.read, rows, presentation.positions)
+            except WorkbenchCommandRejected as exc:
+                # 没有行号的是整批拒绝（如工艺前后关系核对不了），原样作为这次请求的错误返回。
                 if exc.row_number is None:
                     raise
                 self._preview_error(exc, rows, presentation.positions)
@@ -475,62 +522,29 @@ class FieldReportFileService:
             }
             for row in rows
         ]
-        return {'rows': public, 'summary': summary, 'can_confirm': not rejected and bool(prepared.items),
-                'actual_source_ref': classified.source_ref}
+        return {'rows': public, 'summary': summary, 'can_confirm': not rejected and bool(reads.prepared.items),
+                'actual_source_ref': reads.classified.source_ref}
 
-    def confirm_classified(
+    def read_confirm(
         self,
         ledger_scope: ExecutionLedgerReadScope,
         classified: ClassifiedReportRows,
         targets: FieldFileTargets,
-    ):
-        """文件确认路径：共用行准入与状态模拟，直接消费共用命令产物，不构造资源展示名、Excel positions、差量摘要与公开预检行。"""
+    ) -> ReadReportFileBatch:
+        """文件确认路径，在读快照内：共用行准入并读齐这批报工核对要读的事实，不构造资源展示名与 Excel positions。"""
         prepared = self._items_from_classified(targets, classified)
-        stale_message = '预检之后报工记录有变化，报工还没有写入。请点「重新预检」。'
         if any(row['errors'] for row in prepared.rows) or not prepared.items:
-            raise WorkbenchCommandRejected('stale_write', stale_message)
-        try:
-            return self.production.prepare_batch_in_scope(
-                ledger_scope,
-                prepared.items,
-                preloaded_by_number=prepared.preloaded.by_number,
-                supplement_targets=prepared.preloaded.supplement_targets,
-                task_operation_refs=prepared.task_operation_refs,
-                generated_report_nos=prepared.generated_report_nos,
-                parsed_times=classified.parsed_times,
-                before_projections=targets.before_projections,
-            )
-        except WorkbenchCommandRejected as exc:
-            if exc.row_number is None:
-                raise
-            raise WorkbenchCommandRejected('stale_write', stale_message) from exc
+            raise WorkbenchCommandRejected('stale_write', _CONFIRM_STALE)
+        with _row_rejections_stale():
+            return self._read_batch(ledger_scope, classified, targets, prepared)
 
-    def _preview_checked_rows(
-        self,
-        ledger_scope: ExecutionLedgerReadScope,
-        items,
-        rows,
-        positions,
-        *,
-        task_operation_refs: Mapping[str, str],
-        preloaded: PreloadedReportTargets,
-        generated_report_nos: AbstractSet[str],
-        parsed_times: Dict[str, datetime],
-        before_projections,
-    ):
-        if not items:
-            return {'changed': 0, 'unchanged': 0}, {}
-        preparation = self.production.prepare_batch_in_scope(
-            ledger_scope,
-            items,
-            task_operation_refs=task_operation_refs,
-            preloaded_by_number=preloaded.by_number,
-            supplement_targets=preloaded.supplement_targets,
-            generated_report_nos=generated_report_nos,
-            parsed_times=parsed_times,
-            before_projections=before_projections,
-            collect_preview_deltas=True,
-        )
+    def check_confirm(self, read: ReadReportFileBatch) -> PreparedReportBatch:
+        """读快照结束后：状态模拟与整批核对，直接产出写入用的报工批，不构造差量摘要与公开预检行。"""
+        with _row_rejections_stale():
+            return self.production.prepare_file_batch(read)
+
+    def _preview_checked_rows(self, read: ReadReportFileBatch, rows, positions):
+        preparation = self.production.prepare_file_batch(read, collect_preview_deltas=True)
         checked = preparation.rows
         deltas_by_rev = preparation.preview_deltas
         changed = len(preparation.appended)

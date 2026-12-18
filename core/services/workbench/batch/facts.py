@@ -6,6 +6,7 @@ from typing import Any, Callable, Collection, Dict, Iterator, Mapping, NamedTupl
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_batch import split_code_candidates
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.process.workflow_state import project_part_workflow
 from core.services.workbench.facts.source_revisions import BATCH_SOURCE_KEYS, read_source_revisions
 from data.repositories.workbench_batch_choice_repo import WorkbenchBatchChoiceRepository
 from data.repositories.workbench_batch_closure_repo import WorkbenchBatchClosureRepository
@@ -212,6 +213,22 @@ class BatchFacts:
             tables = self.listing.export_tables(scope.target_refs)
             operation_refs = {}
             execution = None
+        elif mode == "batch_generate":
+            if scope.target_refs is None:
+                raise ValueError("Mode 'batch_generate' requires target_refs")
+            # 批量生成工序：所选批次的关联闭包，另读其中还没有工序、零件工艺已齐的批次（将生成一组）的零件现用模板（与
+            # ``template_tables`` 同一读取）；预检按它核对总工时上限（确认由写票指纹守卫），确认按它生成。
+            tables = self.closures.closure_batch_tables(scope.target_refs)
+            with_operations = {row["batch_id"] for row in tables["BatchOperations"]}
+            ready_parts = {part["part_no"] for part in tables["Parts"] if project_part_workflow(part)["ready"]}
+            templates = self.entry.template_tables(
+                {row["part_no"] for row in tables["Batches"]
+                 if row["batch_id"] not in with_operations and row["part_no"] in ready_parts}
+            )
+            tables["PartOperations"] = templates["PartOperations"]
+            tables["ExternalGroups"] = templates["ExternalGroups"]
+            tables["WorkbenchEntityRefs"] = [*tables["WorkbenchEntityRefs"], *templates["WorkbenchEntityRefs"]]
+            operation_refs, execution = self._populate_bounded_operation_facts(tables)
         elif scope.target_refs is not None:
             tables = self.closures.closure_batch_tables(
                 scope.target_refs, include_batch_codes=(mode == "batch_copy")

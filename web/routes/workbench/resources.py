@@ -9,6 +9,7 @@ from core.models.workbench_resource_query import ResourcePageRequest, resource_k
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.resource.projection import resource_action_policy
 from core.services.workbench.resource.queries import WorkbenchResourceQueryService
+from core.services.workbench.resource.scope import project_resource_summary
 from core.services.workbench.resource.suppliers import WorkbenchSupplierService
 from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
@@ -136,9 +137,9 @@ def resource_summary():
     reader = WorkbenchResourceQueryService(g.db, "op_type", current_app.logger)
     as_of = current_snapshot_time()
     with reader.read_snapshot(capture_fingerprint=False) as scope:
-        data = scope.summary_projection(as_of)
-    # 汇总只做展示、不续读也不据此保存。
-    return query_success(data, unbound_snapshot(as_of))
+        facts = scope.summary_facts(as_of)
+    # 读快照只读原始事实；日历周汇总与就绪度在读快照外算。汇总只做展示、不续读也不据此保存。
+    return query_success(project_resource_summary(facts), unbound_snapshot(as_of))
 
 
 def register_resource_routes(bp):

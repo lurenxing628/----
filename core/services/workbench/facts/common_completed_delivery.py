@@ -1,6 +1,6 @@
 """Pair delivery differences over the exact shared completed batch set."""
 
-from typing import Any, Dict, Iterable, List, Mapping
+from typing import Any, Dict, Iterable, List, Mapping, Tuple
 
 from core.services.workbench.facts.decision_metrics import (
     METRIC_DEFINITIONS_BY_KEY,
@@ -8,14 +8,16 @@ from core.services.workbench.facts.decision_metrics import (
     metric_delta,
 )
 from core.services.workbench.facts.delivery_projection import (
-    delivery_summary,
+    delivery_summaries,
+    empty_delivery_summary,
     known_delivery_batch_refs,
 )
 
 
-def _common_completed_refs(
+def common_completed_refs(
     old: Mapping[str, Mapping[str, Any]], after: Mapping[str, Mapping[str, Any]],
 ) -> List[str]:
+    """The batches both sides' delivery rows schedule completely by plan (not closed out), in permanent ref order."""
     return sorted(
         ref
         for ref in set(old) & set(after)
@@ -86,9 +88,29 @@ def common_completed_delivery_from_summaries(
 
 def empty_common_completed_delivery() -> Dict[str, Any]:
     """The common-completed delivery result when no batch is completed on both sides."""
-    empty = delivery_summary([])
+    empty = empty_delivery_summary()
     return common_completed_delivery_from_summaries(
         [], empty, empty, old_covered_refs=(), new_covered_refs=(), comparable=True
+    )
+
+
+def common_completed_delivery_over(
+    refs: List[str],
+    old: Mapping[str, Mapping[str, Any]],
+    after: Mapping[str, Mapping[str, Any]],
+    comparable_by_ref: Mapping[str, bool],
+    summaries: Tuple[Dict[str, Any], Dict[str, Any]],
+) -> Dict[str, Any]:
+    """The common completed delivery over ``refs`` (``common_completed_refs`` of the pre-indexed batch maps), selected
+    minus reference, from both sides' ``summaries`` over the cohort's rows and precomputed per-batch comparability."""
+    old_summary, new_summary = summaries
+    return common_completed_delivery_from_summaries(
+        refs,
+        old_summary,
+        new_summary,
+        old_covered_refs=known_delivery_batch_refs([old[ref] for ref in refs]),
+        new_covered_refs=known_delivery_batch_refs([after[ref] for ref in refs]),
+        comparable=all(comparable_by_ref[ref] for ref in refs),
     )
 
 
@@ -97,15 +119,8 @@ def common_completed_delivery_with_comparability(
     after: Mapping[str, Mapping[str, Any]],
     comparable_by_ref: Mapping[str, bool],
 ) -> Dict[str, Any]:
-    """Use selected minus reference from pre-indexed batch maps and precomputed per-batch comparability."""
-    refs = _common_completed_refs(old, after)
-    old_rows = [old[ref] for ref in refs]
-    new_rows = [after[ref] for ref in refs]
-    return common_completed_delivery_from_summaries(
-        refs,
-        delivery_summary(old_rows),
-        delivery_summary(new_rows),
-        old_covered_refs=known_delivery_batch_refs(old_rows),
-        new_covered_refs=known_delivery_batch_refs(new_rows),
-        comparable=all(comparable_by_ref[ref] for ref in refs),
-    )
+    """``common_completed_delivery_over`` the common completed cohort, both sides summarized in one delivery request
+    (``delivery_summaries``)."""
+    refs = common_completed_refs(old, after)
+    old_summary, new_summary = delivery_summaries([old[ref] for ref in refs], [after[ref] for ref in refs])
+    return common_completed_delivery_over(refs, old, after, comparable_by_ref, (old_summary, new_summary))

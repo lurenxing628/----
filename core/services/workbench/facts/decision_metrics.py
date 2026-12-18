@@ -4,16 +4,17 @@ from fractions import Fraction
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Tuple
 
-from core.algorithm_contracts.changeover_events import CHANGEOVER_METRIC_VERSION
+from core.models.duration import us_to_hours
+from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_baseline import baseline_reason
-from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS, hours_microseconds
 
-from .delivery_projection import delivery_summary, known_delivery_batch_refs
+from .delivery_projection import known_delivery_batch_refs
 from .preflight_dependencies import material_deferred_ids
 from .preparation_projection import (
     PREPARATION_METRIC_VERSION,
     PREPARATION_METRICS,
     preparation_delta,
+    public_preparation_delta,
 )
 from .resource_projection import RESOURCE_METRIC_VERSION
 
@@ -129,8 +130,9 @@ def closed_out_delivery_batch_refs(items) -> List[str]:
     return sorted(row["batch_ref"] for row in items if row["delivery_source"] == "closed_out_actual")
 
 
-def delivery_coverage(items):
-    summary = delivery_summary(items)
+def delivery_coverage(summary, items):
+    """``summary`` is ``items``' delivery summary, a group of the request that projected them
+    (``DeliveryRequest.summary``)."""
     coverage = {**summary, "state": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
                 "delivery_state": summary["state"]}
     return coverage, delivery_metric_values(
@@ -156,12 +158,14 @@ def delivery_metric_values(summary, covered_refs=None, closed_out_refs=None):
                           ("total_tardiness_hours", summary["known_tardiness_hours"])):
         result[key] = metric_value(summary[key], total=summary["due_evaluation_count"], unknown=unknown, subtotal=subtotal,
                                    state=summary["state"], reason=reason, covered_refs=covered_refs, member_unit="batch")
+        if key == "total_tardiness_hours":
+            result[key]["value_us"] = summary["total_tardiness_us"]
         result[key].update({name: summary[name] for name in ("due_eligible_count", "excluded_due_count", "invalid_due_count", "due_evaluation_count")})
         result[key]["closed_out_batch_refs"] = list(closed_out_refs or ())
     return result
 
 
-def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_items, operation_scope):
+def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_items, delivery_summary, operation_scope):
     """``saved`` is the catalog card's ``metrics`` of the same archive (``candidate_projection.metrics``)."""
     refs, deferred, skipped, closed_out = operation_scope
     active_refs = refs - closed_out
@@ -172,7 +176,7 @@ def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_it
     state = "partial" if missing or skipped else "complete"
     schedulable = {"state": state, "expected_count": len(expected), "scheduled_count": len(scheduled),
                    "missing_count": len(missing), "skipped_count": len(skipped), "deferred_count": len(deferred_active)}
-    coverage, values = delivery_coverage(delivery_items)
+    coverage, values = delivery_coverage(delivery_summary, delivery_items)
     for definition in _METRIC_DEFINITIONS:
         key = definition["key"]
         if key in values or key not in saved:
@@ -209,8 +213,8 @@ def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_it
     return {"schedulable": schedulable, "delivery": coverage}, values
 
 
-def project_official_core_metrics(tasks, operation_refs, deferred_refs, available, delivery_items, *, task_intervals,
-                                  closed_out_refs):
+def project_official_core_metrics(tasks, operation_refs, deferred_refs, available, delivery_items, delivery_summary, *,
+                                  task_intervals, closed_out_refs):
     """Project the saved official arrangement without reading its source archive.
 
     ``tasks`` is the already-selected official rows for ``operation_refs``; both the coverage metrics and the
@@ -219,7 +223,7 @@ def project_official_core_metrics(tasks, operation_refs, deferred_refs, availabl
     every value it cannot know gives that one reason; a saved plan lacks only its algorithm metrics, and its span
     while it arranged none of these operations."""
     refs = frozenset(operation_refs)
-    coverage, delivery_values = delivery_coverage(delivery_items)
+    coverage, delivery_values = delivery_coverage(delivery_summary, delivery_items)
     absent_reason = baseline_reason("no_admission_baseline")
     reason = ({"code": "official_algorithm_metric_missing", "message": "排产时的正式计划未保存这项计算指标。"}
               if available else absent_reason)
@@ -271,29 +275,24 @@ def _missing_side_reason(selected, previous):
                 missing[0]["reason"] if missing else None)
 
 
-def ratio_difference(after_num: float, after_den: float, before_num: float, before_den: float) -> float:
-    """Exact difference of two microsecond-backed ratios, converted to float once."""
-    return float(
-        Fraction(hours_microseconds(after_num), hours_microseconds(after_den))
-        - Fraction(hours_microseconds(before_num), hours_microseconds(before_den))
-    )
+def ratio_difference(after_num_us: int, after_den_us: int, before_num_us: int, before_den_us: int) -> float:
+    """Exact difference of two microsecond ratios, converted to float once."""
+    return float(Fraction(after_num_us, after_den_us) - Fraction(before_num_us, before_den_us))
 
 
 def metric_difference(definition, selected_metric: Mapping[str, Any], previous_metric: Mapping[str, Any]):
     """``selected - previous`` of two comparable metrics of ``definition``, the one difference every comparison takes.
-    Saved delivery and calendar hours are integer microseconds published as hours, so they subtract restored integers
-    (``hours_microseconds``); archived resource utilization ratios subtract exact ``Fraction`` ratios from their
-    restored numerator/denominator hours."""
+    Saved delivery and calendar hours carry their exact microseconds (``value_us``), so they subtract integers and
+    convert once; archived resource utilization ratios subtract exact ``Fraction`` ratios of their microsecond
+    numerator and denominator."""
     if definition["source"] in ("archived_delivery", "archived_resource_calendar") and definition["unit"] == "小时":
-        return (
-            hours_microseconds(selected_metric["value"]) - hours_microseconds(previous_metric["value"])
-        ) / HOUR_MICROSECONDS
+        return us_to_hours(selected_metric["value_us"] - previous_metric["value_us"])
     if definition["source"] == "archived_resource_calendar" and definition["unit"] == "%":
         return ratio_difference(
-            selected_metric["numerator_hours"],
-            selected_metric["denominator_hours"],
-            previous_metric["numerator_hours"],
-            previous_metric["denominator_hours"],
+            selected_metric["numerator_us"],
+            selected_metric["denominator_us"],
+            previous_metric["numerator_us"],
+            previous_metric["denominator_us"],
         )
     return selected_metric["value"] - previous_metric["value"]
 
@@ -309,12 +308,13 @@ def metric_delta(
 ):
     """The difference of two sides' values of ``definition``. Two sides both not applicable leave a not-applicable
     difference with their reason; a side without a value leaves no difference, with the reason of the side missing
-    it (``_missing_side_reason``), work demand (``preparation_delta``) included. Every difference carries each side's
-    own state (``reference_state`` / ``selected_state``): a side without a value reads whether that side alone is
-    not applicable or unknown."""
+    it (``_missing_side_reason``), work demand included: its two sides' whole microseconds subtract exactly
+    (``preparation_delta``) and the difference is published in hours once (``public_preparation_delta``). Every
+    difference carries each side's own state (``reference_state`` / ``selected_state``): a side without a value reads
+    whether that side alone is not applicable or unknown."""
     sides = {"reference_state": previous["state"], "selected_state": selected["state"]}
     if definition["source"] == "runtime_operation_effort":
-        result = {**preparation_delta(selected, previous), **sides}
+        result = {**public_preparation_delta(preparation_delta(selected, previous)), **sides}
         if result["state"] == "unavailable":
             result["reason"] = _missing_side_reason(selected, previous)
         return result

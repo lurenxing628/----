@@ -1,7 +1,7 @@
 """Draft and scenario rulings over WorkbenchTrialRepository facts; the repository itself never rejects."""
 
 from functools import partial
-from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
@@ -12,11 +12,17 @@ from core.models.workbench_trial_scenario_archive import (
     scenario_snapshot,
     validate_scenario_resources,
 )
-from core.services.workbench.facts.history_documents import HistoryDocuments
-from core.services.workbench.facts.production_capture import table_rows, validate_production_archive
+from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.history_documents import decode_frozen_segments
+from core.services.workbench.facts.production_capture import validate_production_archive
 from core.services.workbench.facts.trial_origin import TRIAL_FACTS_INVALID, TrialSource
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
-from core.services.workbench.facts.trial_source_official import OfficialTrialSource, PublishedVersion
+from core.services.workbench.facts.trial_source_official import (
+    OfficialTrialSource,
+    PublishedVersion,
+    settles_seed_segments,
+)
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 
 _CURRENT_FIELDS = frozenset(ARRANGEMENT_GEOMETRY_KEYS)
@@ -69,31 +75,51 @@ def _is_net_edit(original: Mapping[str, Any], current: Mapping[str, Any]) -> boo
     return "execution_anchor" not in original and not same_arrangement(current, original["arrangement"])
 
 
-def load_draft_source(conn, head) -> TrialSource:
-    """The typed base the admitted draft ``head`` stores, dispatched by the source document's own identity kind
-    (so derived drafts resolve straight to their root source kind without checking ``base_kind``): a candidate base
-    reads its run archive back without the run's head (``SavedRunArchive``) through
-    ``CandidateTrialSource.from_stored``. An official plan base reads what its
-    version published (``PublishedVersion``: machine names and frozen seed segments): a base that was the newest
-    official plan at the draft's creation from the plan the admission captured (``admission["baseline"]``), an older
-    one from that version's permanent archive, on first use."""
+def _names_plan_row(original: Mapping[str, Any]) -> bool:
+    """Whether naming a trial row's original side reads its plan row's names (``PublishedVersion.row_name``, read only
+    where ``TrialLabels.original_resource`` names a resource of the row's original arrangement; a report segment is
+    named by its frozen segment): that arrangement holds a machine or an operator."""
+    arrangement = original["arrangement"]
+    return arrangement["machine_ref"] is not None or arrangement["operator_ref"] is not None
+
+
+def _official_source(conn, head, rows: Sequence[Mapping[str, Any]], *, names: bool) -> OfficialTrialSource:
+    """An official plan base with what its version published (``PublishedVersion``: machine names and frozen seed
+    segments): a base that was the newest official plan at the draft's creation takes it from the plan the admission
+    captured (``admission["baseline"]``). An older one reads, in the caller's read transaction, only what this reading
+    uses from that version's permanent archive: its plan rows' names when the reading names the original side
+    (``names``) of an admitted row that holds a machine or an operator there (``_names_plan_row``), and the text of its
+    gantt graph when one of the admitted ``rows`` settles its seed segments (``settles_seed_segments``); its frozen
+    segments are decoded from that text (``decode_frozen_segments``) where they are first used, after the read
+    transaction ends."""
     document = head["admission"]["source"]
-    identity = document["identity"]
-    if identity["kind"] == "candidate":
-        # 候选运行记录自身的损坏与超限由读取方如实报出，不改说成草稿损坏。
-        return CandidateTrialSource.from_stored(conn, document)
-    version, baseline = identity["version"], head["admission"]["baseline"]
+    version, baseline = document["identity"]["version"], head["admission"]["baseline"]
     if baseline["version"] == version:
         return OfficialTrialSource.of(document, PublishedVersion.from_baseline(baseline))
     repo = SchedulePlanQueryRepository(conn)
-    documents = HistoryDocuments.lazy(partial(repo.get_history_document_column, version))
-    return OfficialTrialSource.of(
-        document,
-        PublishedVersion(
-            partial(repo.list_schedule_resource_labels, version=version),
-            lambda: documents.frozen_segments,
-        ),
+    labels = (
+        repo.list_schedule_resource_labels(version=version)
+        if names and any(_names_plan_row(row["original"]) for row in rows)
+        else ()
     )
+    if not any(settles_seed_segments(row["original"]) for row in rows):
+        return OfficialTrialSource.of(document, PublishedVersion(labels, dict))
+    raw_graph = repo.get_history_document_column(version, "gantt_graph_json")
+    return OfficialTrialSource.of(document, PublishedVersion(labels, partial(decode_frozen_segments, raw_graph)))
+
+
+def load_draft_source(store: CandidateStore, head, rows: Sequence[Mapping[str, Any]], *, names: bool) -> TrialSource:
+    """The typed base the admitted draft ``head`` stores, dispatched by the source document's own identity kind
+    (so derived drafts resolve straight to their root source kind without checking ``base_kind``): a candidate base
+    reads its run archive back without the run's head (``SavedRunArchive``) through the caller's request-local
+    ``store`` (``CandidateTrialSource.from_stored``); an official plan base what its version published that a reading
+    of the admitted ``rows`` (its draft's or a scenario's; none when the reading only restores members) uses
+    (``_official_source``), on the store's connection."""
+    document = head["admission"]["source"]
+    if document["identity"]["kind"] == "candidate":
+        # 候选运行记录自身的损坏与超限由读取方如实报出，不改说成草稿损坏。
+        return CandidateTrialSource.from_stored(store, document)
+    return _official_source(store.conn, head, rows, names=names)
 
 
 def public_source_identity(source):
@@ -139,8 +165,10 @@ def stored_admission(admission: Mapping[str, Any], facts: Dict[str, Any]) -> Dic
 
 def admit_draft_header(raw):
     """Pure decode of one fetched draft header row (its ``admission_json``); rejects missing or corrupt storage. The
-    baseline's plan rows are its archive's ``Schedule`` rows (``stored_admission``), so every reader of the stored
-    admission sees the baseline its creation captured."""
+    admitted ``facts`` archive is handed on as its one decoded ``ArchivedFactsCapture``: the origin
+    (``TrialOrigin.saved``), the live capture still matching it (``ProductionFactsCapture.use_admitted_tables``) and
+    the adopted suppliers all read that one instance. The baseline's plan rows are its ``Schedule`` rows
+    (``stored_admission``), so every reader of the stored admission sees the baseline its creation captured."""
     if raw is None:
         reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
     head = dict(raw)
@@ -151,7 +179,8 @@ def admit_draft_header(raw):
         validate_production_archive(admission["facts"])
     except ValueError:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
-    admission["baseline"]["rows"] = tuple(table_rows(admission["facts"], "Schedule"))
+    facts = admission["facts"] = ArchivedFactsCapture(admission["facts"])
+    admission["baseline"]["rows"] = tuple(facts.table("Schedule"))
     document = admission.get("source")
     identity = document.get("identity") if type(document) is dict else None
     kind = identity.get("kind") if type(identity) is dict else None
@@ -175,10 +204,22 @@ def load_draft_head(raw):
     return head
 
 
-def load_draft(repo, header):
-    """(head, rows, source) of one draft whose full head row was already fetched."""
+def load_draft(repo, header, *, names: bool):
+    """(head, rows, source) of one draft whose full head row was already fetched, its source dispatched as
+    ``load_draft_source`` does: a candidate base's run archive is read before the draft's rows, what an official base's
+    version published once they are admitted (``_official_source``; ``names`` when the reading names the original
+    side)."""
     head = load_draft_head(header)
-    source = load_draft_source(repo.conn, head)
+    document = head["admission"]["source"]
+    if document["identity"]["kind"] == "candidate":
+        # 候选运行记录自身的损坏与超限先于草稿行由读取方如实报出，不改说成草稿损坏。
+        source: TrialSource = CandidateTrialSource.from_stored(CandidateStore(repo.conn), document)
+        return head, _admitted_draft_rows(repo, head), source
+    rows = _admitted_draft_rows(repo, head)
+    return head, rows, _official_source(repo.conn, head, rows, names=names)
+
+
+def _admitted_draft_rows(repo, head) -> List[Dict[str, Any]]:
     rows = repo.draft_rows(head["draft_ref"])
     for index, item in enumerate(rows):
         if item["ordinal"] != index:
@@ -191,7 +232,7 @@ def load_draft(repo, header):
             reject("trial_snapshot_invalid", _DRAFT_BAD_CURRENT)
     if len(rows) != head["row_count"] or not 0 < len(rows) <= MAX_WINDOW_OPERATIONS:
         reject("trial_snapshot_invalid", "草稿原范围行数不一致，未截断或重建。")
-    return head, rows, source
+    return rows
 
 
 def read_refresh_draft_spec(repo, header: Mapping[str, Any]) -> RefreshDraftSpec:

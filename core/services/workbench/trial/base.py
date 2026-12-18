@@ -1,10 +1,10 @@
 """Copy the explicit complete base."""
 
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Dict, Mapping
 
-from core.algorithm_contracts.operation_effort import RUNTIME_REQUIREMENT_BASIS
-from core.models.enums import RetentionReason, ScheduleBasisKind
+from core.models.enums import OperationEffortBasis, RetentionReason, ScheduleBasisKind
 from core.models.target_quantity import target_quantity
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
@@ -13,11 +13,12 @@ from core.models.workbench_trial import issue, reject
 from core.services.workbench.facts.candidate_projection import candidate_completeness
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.production_capture import CaptureScope, official_baseline, scope_at_version
+from core.services.workbench.facts.production_capture import official_baseline, scope_at_version
 from core.services.workbench.facts.trial_origin import TrialOrigin, TrialSource
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.trial_source_official import OfficialTrialSource, PublishedVersion
 from core.services.workbench.plan.projection import project_official_plan
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.shared.local_datetime import row_interval
 from core.shared.refs import new_ref
 from core.shared.stored_dates import stored_day
@@ -26,7 +27,7 @@ from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentity
 
 from .effort import preparation_dispositions, slot_operation_types
 from .execution_anchors import attach_execution_anchors, resolve_execution_anchors
-from .facts import LiveTables, ProductionFactsCapture, live_context, trial_source_state
+from .facts import project_live, read_live_context
 from .materials import parse_trial_batch_ready_dates
 from .source_publication import archived_external_judge, external_group, version_publication
 from .topology import source_predecessors
@@ -90,9 +91,9 @@ def _uncovered_issues(origin):
     ]
 
 
-def _plan(conn, ref, capture, latest):
+def _plan(facts: LivePreflightFacts, ref, latest):
     try:
-        return _plan_capture(conn, ref, capture, latest)
+        return _plan_capture(facts, ref, latest)
     except WorkbenchPlanReferenceError as exc:
         raise WorkbenchCommandRejected("entity_not_found", str(exc), 404) from exc
 
@@ -105,8 +106,8 @@ def _official_point_work(raw_row):
             "id": raw_row["op_id"],
             "piece_id": raw_row["piece_id"],
             "source": raw_row["source"],
-            "setup_hours": raw_row["setup_hours"],
-            "unit_hours": raw_row["unit_hours"],
+            "setup_us": raw_row["setup_us"],
+            "unit_us": raw_row["unit_us"],
         },
         "batch": {"quantity": raw_row["batch_quantity"]},
         "execution": {"target_quantity": raw_row["quantity"], "target_basis": target_basis},
@@ -118,7 +119,7 @@ def _candidate_point_work(op, batch, execution):
     candidate (``schedule_payload_contract``), so its operation, batch quantity and execution target are taken as
     the run archived them."""
     return {
-        "operation": {key: op[key] for key in ("id", "piece_id", "source", "setup_hours", "unit_hours")},
+        "operation": {key: op[key] for key in ("id", "piece_id", "source", "setup_us", "unit_us")},
         "batch": {"quantity": batch["quantity"]},
         "execution": {key: execution[key] for key in ("target_quantity", "target_basis")},
     }
@@ -132,7 +133,7 @@ def _formal_effort_source(efforts, schedule_rows):
     }
     return {
         "operation_effort": (
-            None if efforts is None else {"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": list(efforts.values())}
+            None if efforts is None else {"effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value, "items": list(efforts.values())}
         ),
         "operation_types": types,
     }
@@ -160,7 +161,8 @@ def _version_batches(archive, retired, refs, live_batches, parts):
     return result
 
 
-def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
+def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
+    conn, capture = facts.conn, facts.capture
     # 所选计划就是这次已读出的最新正式计划（``latest``）时直接用它的版本；历史正式计划按计划编号定点取版本号，
     # 不再另查最新正式版本。
     if ref == latest["plan_ref"]:
@@ -170,8 +172,9 @@ def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
     # 只读这一版与当前正式版本的活跃闭包。先按两个版本绑定，读这一版自己的归档（版本表只按版本读）；闭包按
     # extra_versions 已并入这一版批次头里身份仍有效的批次，再按读到的批次头的批次号并入已删除批次的编号，让同号重建
     # 的新批次也进闭包：回读（stored_trial_scope）与归档（scoped_archive）都按来源批次的批次号并入它，建稿、归档与
-    # 回读读同一份活库批次闭包。批次相关的表都在第二次绑定之后才读。
-    versions = scope_at_version(conn, latest["version"], extra_versions=(version,))
+    # 回读读同一份活库批次闭包。批次相关的表都在第二次绑定之后才读。第一次只是为窄读先行的中间绑定（只绑捕获），
+    # 第二次是最终闭包（``LivePreflightFacts.bind_scope``，同时按最新正式头注入台账的当前正式计划）。
+    versions = scope_at_version(conn, latest, extra_versions=(version,))
     capture.bind_scope(versions)
     # 这一版的计划头行取捕获自己读的那一行：它的文档按版本只建一次，同版建稿时与随后的正式基准
     # （official_baseline）共用同一份，甘特图只解码一次；发布来源也读这一行。
@@ -180,7 +183,7 @@ def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
     # 原安排、批次与待料工序都按这一版自己的归档（铁律①）：仍是现场同一永久身份的取现场原样，之后已删除或被替换
     # 的取来源存档的原样，只读不能改，不参与本次试调（TrialOrigin.bind_admission）。
     archive = capture.version_archive_scope(version)
-    capture.bind_scope(CaptureScope(versions.versions, versions.batch_ids | frozenset(archive.batches)))
+    facts.bind_scope(replace(versions, batch_ids=versions.batch_ids | frozenset(archive.batches)))
     operations = capture.index("BatchOperations", "id")
     refs = capture.entity_refs
     live_op_ids = capture.operation_ids_by_ref
@@ -196,6 +199,7 @@ def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
     )
     result = []
     frozen_segments = documents.frozen_segments
+    first_actual_starts = documents.frozen_first_actual_starts
     for raw_row in schedule_rows:
         op_ref = raw_row["operation_ref"]
         op = operations[live_op_ids[op_ref]] if op_ref in live_op_ids else retired[op_ref][0]
@@ -220,6 +224,8 @@ def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
         orig["source_retention_reason"] = raw_row["retention_reason"]
         if raw_row["basis_kind"] != ScheduleBasisKind.EXECUTION_SEED.value and op_ref in frozen_segments:
             orig["source_frozen_segments"] = frozen_segments[op_ref]
+        if op_ref in first_actual_starts:
+            orig["source_first_actual_start"] = first_actual_starts[op_ref]
         if raw_row["is_point_event"] == 1:
             orig["point_work"] = _official_point_work(raw_row)
     # 仍有效的待料工序按准入闭包读；之后已删除或被替换的留来源存档的原样与所在批次。
@@ -249,7 +255,7 @@ def _plan_capture(conn, ref, capture, latest: Mapping[str, Any]):
             },
             "deferred_operation_refs": deferred_refs,
             "retired_deferred": retired_deferred,
-        }, PublishedVersion(lambda: schedule_rows, lambda: documents.frozen_segments)),
+        }, PublishedVersion(schedule_rows, lambda: frozen_segments)),
         published,
     )
 
@@ -262,7 +268,7 @@ def _date_issues(rows, delivery_batches, batch_ready_dates):
         batch_ref, batch_id = row["original"]["batch_ref"], row["original"]["batch"]["batch_id"]
         if batch_ref not in due_invalid:
             due_value = delivery_batches[batch_ref]["due_date"]
-            due_invalid[batch_ref] = due_value is not None and (type(due_value) is not str or stored_day(due_value) is None)
+            due_invalid[batch_ref] = due_value is not None and stored_day(due_value) is None
         if due_invalid[batch_ref]:
             issues.append(
                 dict(
@@ -341,48 +347,34 @@ def _candidate(conn, ref):
         return result, CandidateTrialSource(document, source.saved_run)
 
 
-def prepare_base(conn, intent, *, root, latest: Mapping[str, Any], ledger, evaluated_at: datetime):
-    """``latest`` is the newest official plan head (``WorkbenchTrialRepository.latest_official_head``) the caller
-    already read in this transaction; the base's live closure and identity read it instead of querying it again."""
+def prepare_base(facts: LivePreflightFacts, intent, *, root, latest: Mapping[str, Any], evaluated_at: datetime):
+    """Read a new draft's base in ``facts``, the caller's managed live read (``LivePreflightFacts.open``) over this
+    transaction's capture for it (``new_draft_capture``): a rejection here (an empty or oversized base) leaves that
+    read sealed with no write stamp. ``latest`` is the newest official plan head
+    (``WorkbenchActiveScopeRepository.latest_official_head``) the caller already read in this transaction; the base's
+    live closure and identity read it instead of querying it again."""
+    conn, capture = facts.conn, facts.capture
     key, ref = next(iter(root.items()))
-    # 本事务的试调来源修订只读这一次，现场快照与 live_context 共用。
-    source_state = trial_source_state(conn)
-    capture = ProductionFactsCapture.under_revisions(conn, source_state)
-    # 两种来源都先给捕获绑定活跃闭包；之后有效工序身份都读捕获的同一份索引（``operation_ids_by_ref``）。
+    # 两种来源都先给捕获绑定最终活跃闭包（每个读快照只绑一次，台账的当前正式计划随它注入）；之后有效工序身份都读捕获的
+    # 同一份索引（``operation_ids_by_ref``）。
     if key == "plan_ref":
-        rows, source, published = _plan(conn, ref, capture, latest)
+        rows, source, published = _plan(facts, ref, latest)
     else:
         rows, source = _candidate(conn, ref)
         # 候选来源的外协原分组都按它自己的运行归档核对，不另读发布来源。
         published = None
         # 建稿、归档（scoped_archive）与回读（stored_trial_scope）读同一份活库批次闭包：所选批次按归档里的业务编号
         # 并入（仍有效的批次就是这个编号），旧批次删除后同码重建时照样读到它；身份、结案成员与采用准入仍按永久编号核对。
-        capture.bind_scope(scope_at_version(
-            conn, latest["version"],
+        facts.bind_scope(scope_at_version(
+            conn, latest,
             extra_batch_ids=(source.facts.batch_id(batch_ref) for batch_ref in source.settings["batch_refs"]),
         ))
     if not rows:
         reject("trial_base_empty", "基础方案没有真实任务行，未从摘要重造任务。")
     if len(rows) > MAX_WINDOW_OPERATIONS:
         reject("query_too_large", f"完整基础范围超过{MAX_WINDOW_OPERATIONS}条，未按可见范围截断。", 413)
-    origin = TrialOrigin(
-        rows,
-        tables=LiveTables(capture),
-        source=source,
-        admission_op_ids=capture.operation_ids_by_ref,
-        admission_refs_by_op_id=capture.operation_refs,
-        admission_entity_refs=capture.entity_refs,
-        admission_operations=capture.index("BatchOperations", "id"),
-        admission_batches=capture.index("Batches", "batch_id"),
-    )
-    live = live_context(
-        conn,
-        origin,
-        capture,
-        ledger=ledger,
-        baseline=official_baseline(capture),
-        evaluated_at=evaluated_at,
-    )
+    origin = TrialOrigin(rows, capture=capture, source=source)
+    live = project_live(read_live_context(facts, origin, baseline=official_baseline(capture), evaluated_at=evaluated_at))
     # 建稿当次的结案判定随准入冻结：之后给批次补的工序、改的报工不改写这份草稿的结案成员。准入的执行范围连同这次台账
     # 读到的工序行一起绑定：捕获只绑了试调闭包，范围外报工的工序行只在台账读里。
     # 准入输入只保留来源与显示范围（不含草稿显示名 name），确保自动预检后填写草稿名不令写票失效。

@@ -2,7 +2,6 @@
 
 import math
 import re
-from decimal import Decimal
 
 from core.models.workbench_process_file import (
     INTEGER_FIELDS,
@@ -37,19 +36,15 @@ def _integer(value, field, number):
 
 
 def _number(value, field, number):
+    """工时与周期格只核写法：纯十进制数字文本，或 XLSX 的数字格（不是 TRUE、FALSE）。原值不转浮点，交给工时准入
+    按十进制精确换成微秒，有限与值域都由准入判。"""
     if type(value) is str:
         valid = NUMBER.fullmatch(value) is not None
     else:
         valid = type(value) in (int, float)
-    try:
-        result = float(value) if valid else float("nan")
-    except (ValueError, OverflowError):
-        result = float("nan")
-    if not math.isfinite(result):
+    if not valid:
         raise file_error(LABELS[field] + "必须是有限数字，不能填 TRUE、FALSE、单位或带千分位逗号。", number, field)
-    if result == 0 and type(value) is str and not Decimal(value).is_zero():
-        raise file_error(LABELS[field] + "的数值精度超出支持范围，请调整数值。", number, field)
-    return result
+    return value
 
 
 def typed_value(value, field, number, file_format):

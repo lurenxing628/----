@@ -15,10 +15,11 @@ from typing import Any, Collection, Dict, List, Mapping, Optional, Sequence, Set
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_plan_scope import PlanReadScope
+from core.services.workbench.facts.history_documents import HistoryDocuments
 from core.shared.local_datetime import LocalWindow
 from core.shared.pagination import page_count
 
-from .occupancy import VersionOccupancy
+from .occupancy import EMPTY_VERSION_OCCUPANCY, VersionOccupancy
 from .projection import (
     build_plan_provenance,
     project_plan,
@@ -26,7 +27,7 @@ from .projection import (
     row_frozen_resource_entries,
     row_resource_entries,
 )
-from .read_context import PlanReadContext, overlaps_us
+from .read_context import PlanReadContext, overlaps_us, paused_efforts
 
 _CHANGE_FIELDS = ("start", "end", "machine_ref", "operator_ref", "supplier_ref")
 
@@ -188,31 +189,22 @@ def _available_envelope(
     }
 
 
-def _items(
-    context: PlanReadContext,
-    scope,
-    page: List[_Pair],
-    *,
-    base_version: int,
-    selected_version: int,
-    base_ref: str,
-) -> List[Dict[str, Any]]:
+def _items(scope, loaded: PlanBaselinePageLoad, base_ref: str) -> List[Dict[str, Any]]:
     """The page's compared operations with their display tasks: only this page's rows are projected, and each
     version's occupancy segments come from its own frozen gantt_graph."""
+    page = loaded.pairs
     before_rows = [pair.before for pair in page if pair.before is not None]
-    after_rows = [pair.after for pair in page if pair.after is not None]
     out_of_scope_rows = [pair.after for pair in page if pair.after is not None and not pair.after_in_scope]
-    before_occupancy = context.version_occupancy(base_version, before_rows)
-    after_occupancy = context.version_occupancy(selected_version, after_rows)
-    before_efforts = context.paused_remainder_efforts(base_version, before_rows, before_occupancy)
-    after_efforts = context.paused_remainder_efforts(selected_version, out_of_scope_rows, after_occupancy)
+    before_occupancy, after_occupancy = loaded.before_occupancy, loaded.after_occupancy
     before_tasks = {
         task["task_ref"]: task
-        for task in project_tasks(base_ref, before_rows, before_occupancy, efforts=before_efforts)
+        for task in project_tasks(base_ref, before_rows, before_occupancy, efforts=paused_efforts(loaded.before_efforts))
     }
     out_of_scope_tasks = {
         task["task_ref"]: task
-        for task in project_tasks(scope.plan_ref, out_of_scope_rows, after_occupancy, efforts=after_efforts)
+        for task in project_tasks(
+            scope.plan_ref, out_of_scope_rows, after_occupancy, efforts=paused_efforts(loaded.after_efforts)
+        )
     }
     items = []
     for pair in page:
@@ -247,38 +239,63 @@ def _items(
     return items
 
 
-def build_plan_baseline_summary(
+@dataclass(frozen=True)
+class PlanBaselineSummaryRead:
+    """The workspace comparison summary's snapshot reads: the plan's provenance inputs and, when a baseline is
+    readable, the SQL-counted comparison over the requested window with its out-of-scope live rows and baseline rows."""
+
+    history: Dict[str, Any]
+    algorithm: Optional[Dict[str, Any]]
+    resolved: Optional[Tuple[int, str, SchedulePlanResolution]]
+    total: int
+    out_of_scope_after_rows: List[Dict[str, Any]]
+    before_rows: List[Dict[str, Any]]
+
+
+def read_plan_baseline_summary(
     *,
     entry: SchedulePlanResolution,
     scope: PlanReadScope,
     context: PlanReadContext,
     resolution: PlanBaselineResolution,
-    registered_resource_keys: Set[Tuple[str, str]],
-) -> Tuple[Dict[str, Any], PlanBaselineFacts]:
-    """The workspace's comparison summary: the compared count from SQL over the requested window, with the plan's
-    provenance and the incremental directory entries not yet registered by the workspace.
-
-    ``registered_resource_keys`` is the workspace's newly built exclusive set; out-of-scope live keys are added
-    in place before filtering baseline frozen entries.
-    """
+) -> PlanBaselineSummaryRead:
+    """The comparison summary's reads: counted in SQL over the requested window (or whole versions)."""
     algorithm = context.history_documents(entry.version).algorithm
-    provenance = build_plan_provenance(resolution.history, algorithm=algorithm)
     if resolution.resolved is None:
-        return _unavailable(), PlanBaselineFacts(provenance, [])
-    base_version, base_ref, base_entry = resolution.resolved
-    base_extra_ops = context.frozen_window_ops(base_version, scope.window)
-    selected_extra_ops = context.frozen_window_ops(entry.version, scope.window)
+        return PlanBaselineSummaryRead(resolution.history, algorithm, None, 0, [], [])
+    base_version, _, _ = resolution.resolved
     total, out_of_scope_after_rows, before_rows = context.repo.read_baseline_summary(
         base_version=base_version,
         selected_version=entry.version,
         window=scope.window,
-        base_extra_ops=base_extra_ops,
-        selected_extra_ops=selected_extra_ops,
+        base_extra_ops=context.frozen_window_ops(base_version, scope.window),
+        selected_extra_ops=context.frozen_window_ops(entry.version, scope.window),
     )
-    data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
-    out_of_scope_entries = row_resource_entries(out_of_scope_after_rows) if out_of_scope_after_rows else []
+    return PlanBaselineSummaryRead(
+        resolution.history, algorithm, resolution.resolved, total, out_of_scope_after_rows, before_rows
+    )
+
+
+def project_plan_baseline_summary(
+    read: PlanBaselineSummaryRead,
+    *,
+    scope: PlanReadScope,
+    registered_resource_keys: Set[Tuple[str, str]],
+) -> Tuple[Dict[str, Any], PlanBaselineFacts]:
+    """The workspace's comparison summary with the plan's provenance and the incremental directory entries not yet
+    registered by the workspace.
+
+    ``registered_resource_keys`` is the workspace's newly built exclusive set; out-of-scope live keys are added
+    in place before filtering baseline frozen entries.
+    """
+    provenance = build_plan_provenance(read.history, algorithm=read.algorithm)
+    if read.resolved is None:
+        return _unavailable(), PlanBaselineFacts(provenance, [])
+    _, base_ref, base_entry = read.resolved
+    data = _available_envelope(scope, read.history, base_entry, base_ref, read.total)
+    out_of_scope_entries = row_resource_entries(read.out_of_scope_after_rows) if read.out_of_scope_after_rows else []
     registered_resource_keys.update((item["kind"], item["ref"]) for item in out_of_scope_entries)
-    frozen_entries = row_frozen_resource_entries(before_rows, registered_resource_keys)
+    frozen_entries = row_frozen_resource_entries(read.before_rows, registered_resource_keys)
     return data, PlanBaselineFacts(provenance, out_of_scope_entries + frozen_entries)
 
 
@@ -290,15 +307,45 @@ def _page(total: int, page: int, size: int) -> Dict[str, Any]:
     return {"number": page, "size": size, "total": total, "pages": pages, "has_more": page < pages}
 
 
-def build_plan_baseline_page(
+@dataclass(frozen=True)
+class PlanBaselinePageLoad:
+    """One detail page of the comparison read inside the snapshot: the page's rejoined pairs and each version's
+    occupancy and paused-remainder efforts of those rows; ``project`` builds the page without SQL."""
+
+    scope: PlanReadScope
+    history: Dict[str, Any]
+    resolved: Optional[Tuple[int, str, SchedulePlanResolution]]
+    page_dto: Dict[str, Any]
+    total: int
+    pairs: List[_Pair]
+    before_occupancy: VersionOccupancy
+    after_occupancy: VersionOccupancy
+    before_efforts: Optional[HistoryDocuments]
+    after_efforts: Optional[HistoryDocuments]
+
+    def project(self) -> Dict[str, Any]:
+        if self.resolved is None:
+            return dict(_unavailable(), page=self.page_dto)
+        _, base_ref, base_entry = self.resolved
+        data = _available_envelope(self.scope, self.history, base_entry, base_ref, self.total)
+        if not self.pairs:
+            return dict(data, page=self.page_dto)
+        items = _items(self.scope, self, base_ref)
+        return dict(data, items=items, items_complete=len(items) == self.total, page=self.page_dto)
+
+
+def load_plan_baseline_page(
     *, entry: SchedulePlanResolution, scope: PlanReadScope, context: PlanReadContext, page: int, size: int,
-) -> Dict[str, Any]:
-    """One detail page of the comparison: ``operation_ref ASC`` pagination is pushed into SQLite and only the
-    requested page's rows are rejoined and projected."""
+) -> PlanBaselinePageLoad:
+    """``operation_ref ASC`` pagination is pushed into SQLite and only the requested page's rows are rejoined, their
+    occupancy and efforts read for the projection."""
     resolution = resolve_plan_baseline(entry, context)
     if resolution.resolved is None:
-        return dict(_unavailable(), page=_page(0, page, size))
-    base_version, base_ref, base_entry = resolution.resolved
+        return PlanBaselinePageLoad(
+            scope, resolution.history, None, _page(0, page, size), 0, [],
+            EMPTY_VERSION_OCCUPANCY, EMPTY_VERSION_OCCUPANCY, None, None,
+        )
+    base_version = resolution.resolved[0]
     base_extra_ops = context.frozen_window_ops(base_version, scope.window)
     selected_extra_ops = context.frozen_window_ops(entry.version, scope.window)
     total, paged_refs, before_by_op, after_by_op = context.repo.page_baseline_pairs(
@@ -311,9 +358,6 @@ def build_plan_baseline_page(
         selected_extra_ops=selected_extra_ops,
     )
     page_dto = _page(total, page, size)
-    data = _available_envelope(scope, resolution.history, base_entry, base_ref, total)
-    if not paged_refs:
-        return dict(data, page=page_dto)
     pairs = [
         _Pair(
             op_ref,
@@ -325,12 +369,14 @@ def build_plan_baseline_page(
         for op_ref in paged_refs
         for old, new in ((before_by_op.get(op_ref), after_by_op.get(op_ref)),)
     ]
-    items = _items(
-        context,
-        scope,
-        pairs,
-        base_version=base_version,
-        selected_version=entry.version,
-        base_ref=base_ref,
+    before_rows = [pair.before for pair in pairs if pair.before is not None]
+    after_rows = [pair.after for pair in pairs if pair.after is not None]
+    out_of_scope_rows = [pair.after for pair in pairs if pair.after is not None and not pair.after_in_scope]
+    before_occupancy = context.version_occupancy(base_version, before_rows)
+    after_occupancy = context.version_occupancy(entry.version, after_rows)
+    return PlanBaselinePageLoad(
+        scope, resolution.history, resolution.resolved, page_dto, total, pairs,
+        before_occupancy, after_occupancy,
+        context.paused_remainder_efforts(base_version, before_rows, before_occupancy),
+        context.paused_remainder_efforts(entry.version, out_of_scope_rows, after_occupancy),
     )
-    return dict(data, items=items, items_complete=len(items) == total, page=page_dto)

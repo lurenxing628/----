@@ -3,6 +3,7 @@
 from flask import current_app, g, request
 
 from core.errors import BusinessError, ValidationError
+from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.run.jobs import WorkbenchRunService, admit_input_ref
 from core.shared.key_sets import keys_conform
@@ -10,7 +11,7 @@ from web.api_responses import json_response, query_success
 from web.runtime_host import run_dispatcher, wall_clock
 
 from .api_responses import api_endpoint
-from .preflight import admit_preflight_input_token, evaluate_preflight_input_prepared
+from .preflight import admit_preflight_input_token, evaluate_preflight_input, load_preflight_input
 from .read_context import current_snapshot_time, unbound_snapshot
 from .request_json import BodyTexts, command_body, read_json_body, rejecter
 from .write_context import admit_write_context, issue_write_context
@@ -21,8 +22,8 @@ _ENSURE_REQUEST_DB_EXTENSION = "aps.ensure_request_db"
 def _service():
     dispatcher = run_dispatcher(current_app)
     enabled = current_app.config.get("WORKBENCH_RUN_JOBS_ENABLED") is True and dispatcher is not None
-    return WorkbenchRunService(g.db, integration_enabled=enabled, input_resolver=evaluate_preflight_input_prepared,
-                               input_admitter=admit_preflight_input_token,
+    return WorkbenchRunService(g.db, integration_enabled=enabled, input_loader=load_preflight_input,
+                               input_resolver=evaluate_preflight_input, input_admitter=admit_preflight_input_token,
                                context_factory=issue_write_context, context_admitter=admit_write_context,
                                clock=wall_clock(current_app))
 
@@ -74,7 +75,14 @@ def get_scheduling_run(run_ref):
     if request.args:
         raise WorkbenchCommandRejected("invalid_input", "查询这次排产不需要其他条件。请直接点「刷新」。", 400)
     as_of = current_snapshot_time()
-    return _query(_service().get(run_ref), as_of)
+    status = _service().get(run_ref)
+    if status["state"] == RunState.RUNNING.value:
+        # 停机或运行时停用后分发器已撤下，正在落盘的运行照常查得到，只是不再有内存进度可读。
+        dispatcher = run_dispatcher(current_app)
+        progress = dispatcher.solve_host.progress_for(run_ref) if dispatcher is not None else None
+        if progress is not None:
+            status["progress"] = progress
+    return _query(status, as_of)
 
 
 def register_scheduling_job_routes(bp):

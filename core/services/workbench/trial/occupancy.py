@@ -23,7 +23,7 @@ Span = Tuple[datetime, datetime]
 
 
 class ReportedExecution(NamedTuple):
-    """One operation's live execution parsed once from its ledger projection (``trial.facts.live_context``): its
+    """One operation's live execution parsed once from its ledger projection (``trial.facts.project_live``): its
     report timeline (``execution_report_timeline``), what the operation occupies, its confirmed finish and its first
     actual start.
 
@@ -119,7 +119,7 @@ def admission_actuals(origin, active_refs: AbstractSet[str]) -> Tuple[Unarranged
     """Valid historical internal work the current side holds no row of, which precedes its changeovers: each valid
     reported internal operation of the draft admission's execution scope (``origin.admission["execution"]``, the
     source's members, the active chassis's plan rows and the work reported into the source window,
-    ``trial.facts.execution_facts``) outside ``active_refs`` (the operation refs of the current side's rows,
+    ``trial.facts.read_execution_facts``) outside ``active_refs`` (the operation refs of the current side's rows,
     ``TrialEvaluation.active_refs``) with a positive historical segment (completed, WIP, or paused truncated). The
     closed-out members and unscheduled paused/WIP operations without a trial row are among them, and so is historical
     work outside the trial, as a candidate's changeovers count its run archive's

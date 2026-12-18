@@ -2,10 +2,10 @@
 
 import codecs
 import csv
-import sys
 from tempfile import SpooledTemporaryFile
 
 from core.models.calendar_period_columns import PERIOD_COLUMNS
+from core.models.duration import bp_to_percent
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_calendar_file import (
     file_columns,
@@ -22,16 +22,9 @@ from .file_codec import file_error
 # 日历的导出、预检对比、回导都经本模块取，所以在这里一并导出。
 
 
-def percent_text(ratio: float) -> str:
-    """效率按百分数写：0.57 × 100 会是 56.99999999999999，只把这种换算尾巴按 15 位有效数字收掉，写成 57。
-
-    与页面显示同一口径，不改真实取值，回导仍判不变。工时不走这里，免得分钟工时被截成存不稳的小数。
-    """
-    value = ratio * 100
-    tidy = float(format(value, ".15g"))
-    if abs(value - tidy) <= abs(value) * sys.float_info.epsilon * 2:
-        value = tidy
-    return number_text(value)
+def percent_text(efficiency_bp: int) -> str:
+    """效率按百分数写（``bp_to_percent``，8025 写成 80.25），与页面显示同一口径；回导按同一口径准入回同一个万分比。"""
+    return number_text(bp_to_percent(efficiency_bp))
 
 
 def _value(value, field, row, fmt):

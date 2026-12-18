@@ -4,7 +4,7 @@ from typing import Any, Collection, Dict, Iterable, List, NoReturn
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY, normalize_preflight_input
+from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY, check_stored_preferences
 from core.shared.strict_json import canonical_json
 from data.repositories.system_config_repo import SystemConfigRepository
 from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
@@ -15,6 +15,8 @@ def invalid_preferences() -> NoReturn:
 
 
 def decode_stored_preferences(stored: Any) -> Dict[str, Any]:
+    """已存排产偏好的唯一读取：信封与偏好键集、值域按保存时同一套规则核对（``check_stored_preferences``），带当次搜索深度或
+    缺物料齐套规则都按损坏报 409，不剔除、不补齐。"""
     try:
         value = read_stored_json(stored, dict)
     except StoredJsonCorrupt:
@@ -23,14 +25,14 @@ def decode_stored_preferences(stored: Any) -> Dict[str, Any]:
     if set(value) != {"version", "input"} or type(value["version"]) is not int or value["version"] != 1:
         invalid_preferences()
     try:
-        return normalize_preflight_input(value["input"])
-    except (TypeError, ValueError, WorkbenchCommandRejected) as exc:
-        raise WorkbenchCommandRejected("scheduling_preferences_invalid", "保存的排产范围或条件无法读取，请联系维护人员核对。", 409) from exc
+        return check_stored_preferences(value["input"])
+    except WorkbenchCommandRejected:
+        invalid_preferences()
 
 
 def active_chassis_batch_refs(conn) -> List[str]:
     scope_repo = WorkbenchActiveScopeRepository(conn)
-    return list(scope_repo.active_chassis_batch_refs(scope_repo.latest_version()))
+    return list(scope_repo.active_chassis_batch_refs(scope_repo.latest_official_head()["version"]))
 
 
 def without_batches(normalized: Dict[str, Any], excluded: Collection[str]) -> Dict[str, Any]:

@@ -33,6 +33,7 @@ from .production_report_validation import (
     merged_cycle_parted,
     periods_conflict,
     project_adopted_rows,
+    read_now,
     require_current_plan_task,
     require_target_admissible,
     validate_projection_change,
@@ -69,7 +70,7 @@ def _downstream_impacts(
         after,
         dependencies=dependencies,
         adopted=adopted,
-        load_frozen_segments=frozen_segments_loader(ledger_scope.conn, facts["plan"]["version"]),
+        load_frozen_segments=frozen_segments_loader(ledger_scope.conn, facts["plan"]["version"], read_now),
     )
     frozen_cycle = adopted_merged_cycle(
         facts, dependencies, facts["operations"][op_ref], closed_out=closed_out
@@ -112,7 +113,7 @@ class WorkbenchReportVoidService:
         facts = self.ledger.load(ledger_scope, [operation_ref])
         # 投影先核对这道工序每条报工都有完整的更正链（缺链按存储损坏拒绝），之后原报工的更正链必在。
         before = project_loaded_operation(facts, operation_ref)
-        closed_out = self.ledger.closed_out_operation_refs(facts)
+        closed_out = self.ledger.closed_out_operation_refs(ledger_scope, facts)
         require_target_admissible(facts, operation_ref, "report_void", closed_out=closed_out)
         if ticket is None:
             require_current_plan_task(facts, operation_ref)

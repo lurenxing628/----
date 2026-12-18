@@ -1,30 +1,48 @@
 """Select exact permanent identities for AQ; never interpret ledger protection."""
 
-from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, cast
 
-from core.algorithm_contracts.changeover_events import (
+from core.models.resource_occupancy import ResourceOccupancy
+from core.models.schedule_arrangement import is_point_work
+from core.models.target_quantity import target_quantity
+from core.models.workbench_changeover import (
     EMPTY_CHANGEOVER_BACKGROUND,
     ChangeoverSegment,
     MachineChangeoverBackground,
 )
-from core.algorithm_contracts.resource_occupancy import ResourceOccupancy
-from core.algorithm_contracts.schedule_point_evidence import is_point_work
-from core.models.target_quantity import target_quantity
 from core.models.workbench_execution import ExecutionProjection, ProductionReport
+from core.models.workbench_piece_adoption import PieceAdoptionScope
+from core.models.workbench_run_compute import fail
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
 from core.services.execution.projection import execution_report_timeline, report_segments
-from core.services.scheduler.run.schedule_execution_guardrails import build_execution_guardrails_from_projections
-from core.services.scheduler.run.schedule_input_contracts import ExecutionGuardState
+from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
 from core.services.workbench.facts.piece_scope import block
-from core.services.workbench.facts.run_input_rows import fail
 
+from .execution_guardrails import build_execution_guardrails_from_projections
 from .jobs_facts import internal_reservation_starts, occupancy_since
 from .reported_execution import require_protection_window
 
 UNPROVEN_RESOURCE_MESSAGE = "同一设备或人员在排产起日之后有起止时间不完整的历史报工，无法证明资源何时可用。"
+
+
+@dataclass(frozen=True)
+class ExecutionGuardState:
+    """一次排产输入准备的台账执行守卫结论（``execution_guards``）。"""
+
+    execution_facts: Mapping[int, ExecutionFact]
+    execution_completed_op_ids: Set[int]
+    execution_continuation_op_ids: Set[int]
+    execution_paused_op_ids: Set[int]
+    execution_seed_results: Sequence[Dict[str, Any]]
+    #: 求解器预先占住、但不推进批次进度也不出排程行的历史实占：范围外已完工实际 + 暂停让机工序的历史段；不装载占用时
+    #: （``include_outside_occupancies=False``，试调采用已按试调核对过占用）为空。
+    historical_occupancies: Tuple[ResourceOccupancy, ...]
+    #: 范围外已完工非点事件在排产起日之后存在起止时间不成区间的报工，无法证明何时可用的设备与人员编号。
+    unproven_machine_ids: FrozenSet[str]
+    unproven_operator_ids: FrozenSet[str]
 
 
 def _validate_execution_target(op, batches, projection):
@@ -128,7 +146,7 @@ def scan_outside_execution(
     unproven_machines: Set[str] = set()
     unproven_operators: Set[str] = set()
     for ref, op, projection in matched:
-        point = is_point_work(op["source"], op["setup_hours"], op["unit_hours"], projection.target_quantity)
+        point = is_point_work(op["source"], op["setup_us"], op["unit_us"], projection.target_quantity)
         # 台账完工的报工必填项齐全，起止都在。
         for begin, end, report in cast(Tuple[Tuple[datetime, datetime, ProductionReport], ...], report_segments(projection)):
             if end <= since or (point and begin == end and report.effective_processing_hours == 0):
@@ -149,7 +167,7 @@ def scan_outside_execution(
                 unproven_machines.add(machine)
                 unproven_operators.add(operator)
                 continue
-            occupied.append(ResourceOccupancy(op["id"], op["op_type_id"], op["op_type_name"], begin, end, machine, operator))
+            occupied.append(ResourceOccupancy(op["id"], op["op_type_id"], begin, end, machine, operator))
     return (
         tuple(sorted(occupied, key=lambda occ: (occ.start_time, occ.end_time, occ.op_id))),
         frozenset(unproven_machines),
@@ -175,166 +193,6 @@ def cached_outside_execution(
 
 AUTO_ASSIGN_MISSING_MACHINE_POOL = "auto_assign_missing_machine_pool"
 AUTO_ASSIGN_NO_OPERATOR_COMBINATION = "auto_assign_no_operator_combination"
-OUTSIDE_OCCUPANCY_EXHAUSTED = "outside_occupancy_exhausted"
-
-
-class ProvenAutoPairChecker:
-    """基于单次捕捉的 ``CapturedResourceFacts`` 预建各工种启用设备与有效人机对并缓存查询结果。
-
-    前检、产能概览与求解准备共用 ``CapturedResourceFacts.qualified_resource_edges`` 同源资格边。
-    """
-
-    def __init__(self, resource_facts, *, required_op_type_ids: AbstractSet[str]):
-        self._required_op_type_ids = frozenset(required_op_type_ids)
-        self._machines_by_op_type, self._pairs_by_op_type = resource_facts.qualified_resource_edges(
-            self._required_op_type_ids
-        )
-        pairs_by_type_machine: Dict[Tuple[str, str], List[Tuple[str, str]]] = defaultdict(list)
-        pairs_by_type_operator: Dict[Tuple[str, str], List[Tuple[str, str]]] = defaultdict(list)
-        pair_set_by_type: Dict[str, FrozenSet[Tuple[str, str]]] = {}
-        for op_type_id, pairs in self._pairs_by_op_type.items():
-            pair_set_by_type[op_type_id] = frozenset(pairs)
-            for mid, oid in pairs:
-                pairs_by_type_machine[(op_type_id, mid)].append((mid, oid))
-                pairs_by_type_operator[(op_type_id, oid)].append((mid, oid))
-        self._pairs_by_type_machine: Dict[Tuple[str, str], Tuple[Tuple[str, str], ...]] = {
-            key: tuple(values) for key, values in pairs_by_type_machine.items()
-        }
-        self._pairs_by_type_operator: Dict[Tuple[str, str], Tuple[Tuple[str, str], ...]] = {
-            key: tuple(values) for key, values in pairs_by_type_operator.items()
-        }
-        self._pair_set_by_type = pair_set_by_type
-        self._resolved_cache: Dict[
-            Tuple[str, Optional[str], Optional[str], FrozenSet[str], FrozenSet[str]],
-            Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...], Optional[str]],
-        ] = {}
-
-    def matching_pairs(
-        self,
-        op_type_id: str,
-        *,
-        machine_id: Optional[str] = None,
-        operator_id: Optional[str] = None,
-        excluded_machines: FrozenSet[str] = frozenset(),
-        excluded_operators: FrozenSet[str] = frozenset(),
-    ) -> Tuple[Tuple[str, str], ...]:
-        if machine_id is not None and operator_id is not None:
-            if machine_id in excluded_machines or operator_id in excluded_operators:
-                return ()
-            pair = (machine_id, operator_id)
-            return (pair,) if pair in self._pair_set_by_type.get(op_type_id, frozenset()) else ()
-        if machine_id is not None:
-            if machine_id in excluded_machines:
-                return ()
-            candidates = self._pairs_by_type_machine.get((op_type_id, machine_id), ())
-            if not candidates or not excluded_operators:
-                return candidates
-            return tuple(pair for pair in candidates if pair[1] not in excluded_operators)
-        if operator_id is not None:
-            if operator_id in excluded_operators:
-                return ()
-            candidates = self._pairs_by_type_operator.get((op_type_id, operator_id), ())
-            if not candidates or not excluded_machines:
-                return candidates
-            return tuple(pair for pair in candidates if pair[0] not in excluded_machines)
-        candidates = self._pairs_by_op_type.get(op_type_id, ())
-        if not candidates or (not excluded_machines and not excluded_operators):
-            return candidates
-        return tuple(
-            pair
-            for pair in candidates
-            if pair[0] not in excluded_machines and pair[1] not in excluded_operators
-        )
-
-    def resolve(
-        self,
-        op_type_id: str,
-        *,
-        machine_id: Optional[str] = None,
-        operator_id: Optional[str] = None,
-        excluded_machines: FrozenSet[str] = frozenset(),
-        excluded_operators: FrozenSet[str] = frozenset(),
-    ) -> Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...], Optional[str]]:
-        """一次定型交出 ``(合格人机边, 去重排序候选人员, 静态缺口诊断码)``；存在可用人机对时诊断码为 ``None``。"""
-        key = (op_type_id, machine_id, operator_id, excluded_machines, excluded_operators)
-        cached = self._resolved_cache.get(key)
-        if cached is not None:
-            return cached
-        edges = self.matching_pairs(
-            op_type_id,
-            machine_id=machine_id,
-            operator_id=operator_id,
-            excluded_machines=excluded_machines,
-            excluded_operators=excluded_operators,
-        )
-        if edges:
-            result: Tuple[Tuple[Tuple[str, str], ...], Tuple[str, ...], Optional[str]] = (
-                edges,
-                tuple(sorted({oid for _, oid in edges})),
-                None,
-            )
-        else:
-            if (excluded_machines or excluded_operators) and self.has_pair(
-                op_type_id, machine_id=machine_id, operator_id=operator_id
-            ):
-                diag = OUTSIDE_OCCUPANCY_EXHAUSTED
-            elif machine_id is None and not self._machines_by_op_type.get(op_type_id):
-                diag = AUTO_ASSIGN_MISSING_MACHINE_POOL
-            else:
-                diag = AUTO_ASSIGN_NO_OPERATOR_COMBINATION
-            result = ((), (), diag)
-        self._resolved_cache[key] = result
-        return result
-
-    def has_pair(
-        self,
-        op_type_id: str,
-        *,
-        machine_id: Optional[str],
-        operator_id: Optional[str],
-    ) -> bool:
-        return bool(
-            self.resolve(
-                op_type_id,
-                machine_id=machine_id,
-                operator_id=operator_id,
-            )[0]
-        )
-
-    def diagnose(
-        self,
-        op_type_id: str,
-        *,
-        machine_id: Optional[str],
-        operator_id: Optional[str],
-        excluded_machines: FrozenSet[str] = frozenset(),
-        excluded_operators: FrozenSet[str] = frozenset(),
-    ) -> Optional[str]:
-        """一次性精确区分自动派工静态资源缺口，存在可用人机对时返回 None。"""
-        return self.resolve(
-            op_type_id,
-            machine_id=machine_id,
-            operator_id=operator_id,
-            excluded_machines=excluded_machines,
-            excluded_operators=excluded_operators,
-        )[2]
-
-
-def _execution_resource_segments(execution_facts, active_op_ids, outside):
-    """归约已准入本厂已报工工序（完工、续占、暂停）的全部历史正时长段及范围外实占，按资源排序输出时间轴。"""
-    timelines = defaultdict(list)
-    for op_id in sorted(active_op_ids):
-        fact = execution_facts.get(op_id)
-        if fact is None:
-            continue
-        for start, end, machine, operator in fact.execution_resource_segments:
-            timelines["machine_id", machine].append((start, end, op_id))
-            timelines["operator_id", operator].append((start, end, op_id))
-    for occupancy in outside:
-        span = (occupancy.start_time, occupancy.end_time, occupancy.op_id)
-        timelines["machine_id", occupancy.machine_id].append(span)
-        timelines["operator_id", occupancy.operator_id].append(span)
-    return {key: tuple(sorted(intervals)) for key, intervals in timelines.items()}
 
 
 def execution_guards(
@@ -345,14 +203,16 @@ def execution_guards(
     prev_version,
     *,
     active_official_op_ids: AbstractSet[int],
+    merged_external_op_ids: AbstractSet[int],
     start: datetime,
     evaluated_at: datetime,
     include_outside_occupancies: bool,
     retained_seeds: Sequence[Mapping[str, Any]],
-    piece_scope=None,
+    piece_scope: Optional[PieceAdoptionScope],
 ) -> ExecutionGuardState:
     """``execution_projections`` 已按整批结案范围核对过（``plan_closeout.official_scope``）；``active_official_op_ids`` 是这次之后
-    仍留在正式计划里的上一版工序，只有它们的台账执行必须能沿用成排程处置。"""
+    仍留在正式计划里的上一版工序，只有它们的台账执行必须能沿用成排程处置；``merged_external_op_ids`` 是 ``operations`` 里
+    合并外协组成员的工序编号，受阻时与排产检查同码。"""
     projections = execution_projections.by_ref
     if piece_scope is not None:
         verify_piece_quantities(piece_scope, {op.id: facts.operation_refs[op.id] for op in operations}, projections)
@@ -364,6 +224,7 @@ def execution_guards(
         execution_projections=execution_projections,
         facts=facts,
         guarded_op_ids=active_official_op_ids,
+        merged_external_op_ids=merged_external_op_ids,
         evaluated_at=evaluated_at,
     )
     execution_facts = guardrail.execution_facts
@@ -371,44 +232,36 @@ def execution_guards(
     continuations = guardrail.continuation_op_ids
     paused = guardrail.paused_op_ids
     execution_seeds = guardrail.execution_seed_results
-    snapshot = guardrail.execution_snapshot
-    since = occupancy_since(
-        start,
-        internal_reservation_starts(
-            held_seeds=retained_seeds,
-            continuation_starts=(
-                cast(datetime, execution_facts[op_id].continuation_tail_start)
-                for op_id in continuations
+    if include_outside_occupancies:
+        since = occupancy_since(
+            start,
+            internal_reservation_starts(
+                held_seeds=retained_seeds,
+                continuation_starts=(
+                    cast(datetime, execution_facts[op_id].continuation_tail_start)
+                    for op_id in continuations
+                ),
             ),
-        ),
-    )
-    outside, unproven_machines, unproven_operators = (
-        cached_outside_execution(facts, projections, {facts.operation_refs[op_id] for op_id in completed}, since)
-        if include_outside_occupancies
-        else ((), frozenset(), frozenset())
-    )
-    op_by_id = {op.id: op for op in operations}
-    paused_occupancies = [
-        ResourceOccupancy(
-            op_id,
-            op_by_id[op_id].op_type_id,
-            op_by_id[op_id].op_type_name,
-            seg_start,
-            seg_end,
-            machine,
-            operator,
         )
-        for op_id in sorted(paused)
-        for seg_start, seg_end, machine, operator in execution_facts[op_id].execution_resource_segments
-    ]
-    historical_occupancies = tuple(
-        sorted((*outside, *paused_occupancies), key=lambda occ: (occ.start_time, occ.end_time, occ.op_id))
-    )
+        outside, unproven_machines, unproven_operators = cached_outside_execution(
+            facts, projections, {facts.operation_refs[op_id] for op_id in completed}, since
+        )
+        if paused:
+            op_by_id = {op.id: op for op in operations}
+            paused_occupancies = [
+                ResourceOccupancy(op_id, op_by_id[op_id].op_type_id, seg_start, seg_end, machine, operator)
+                for op_id in sorted(paused)
+                for seg_start, seg_end, machine, operator in execution_facts[op_id].execution_resource_segments
+            ]
+            historical_occupancies = tuple(
+                sorted((*outside, *paused_occupancies), key=lambda occ: (occ.start_time, occ.end_time, occ.op_id))
+            )
+        else:
+            historical_occupancies = outside
+    else:
+        unproven_machines, unproven_operators, historical_occupancies = frozenset(), frozenset(), ()
     return ExecutionGuardState(
         execution_facts=execution_facts,
-        execution_resource_segments=_execution_resource_segments(
-            execution_facts, completed | continuations | paused, outside
-        ),
         execution_completed_op_ids=completed,
         execution_continuation_op_ids=continuations,
         execution_paused_op_ids=paused,
@@ -416,6 +269,4 @@ def execution_guards(
         historical_occupancies=historical_occupancies,
         unproven_machine_ids=unproven_machines,
         unproven_operator_ids=unproven_operators,
-        execution_snapshot_op_ids=tuple(snapshot.op_ids),
-        execution_snapshot_op_count=snapshot.op_count,
     )

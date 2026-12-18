@@ -78,16 +78,10 @@ def resource_readiness(counts, metrics, calendar, process):
         "basis": "这里只数物料资料有多少条，没有按批次需求核对齐套。",
     }
     items["calendar"] = {
-        "status": (
-            "unavailable"
-            if calendar["status"] != "known"
-            else "not_configured"
-            if not calendar["stats"]["configured_days"]
-            else "recorded"
-        ),
+        "status": "not_configured" if not calendar["stats"]["configured_days"] else "recorded",
         "counts": calendar["stats"],
         "basis": calendar["basis"],
-        "issues": calendar["stats"]["issues"] + [issue for day in calendar["days"] for issue in day["issues"]],
+        "issues": [],
     }
     return {
         "status": "unknown",

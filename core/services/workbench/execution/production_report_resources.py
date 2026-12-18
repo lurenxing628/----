@@ -5,6 +5,9 @@ the machine. An operator whose declared skills include the work type but who hol
 may record the report as a one-off cover, or have the authorization added with it; an operator with no declared
 skills and no authorization is refused outright. A cover records that the operator held no authorization when the
 work was done, so a cover report keeps it for its own operator and machine even after the authorization is added.
+
+The resources a batch names are preloaded by ref; their operators' skills and authorizations are read on first use, or
+all at once (``read_operator_facts``) by a batch validated after its read snapshot closes.
 """
 
 from typing import Any, Mapping, Optional, Tuple
@@ -74,28 +77,43 @@ class ReportResourceValidator:
             if row["kind"] == "machine":
                 self.machine_types[row["entity_key"]] = set(row["op_type_ids"])
 
-    def _pending_operators(self, loaded, operator_id):
-        return sorted(
-            {
-                entity.entity_key
-                for entity in self.entities.values()
-                if entity.kind == "operator" and entity.active and entity.entity_key not in loaded
-            }
-            | {operator_id}
-        )
+    def _pending_operators(self, loaded):
+        """The preloaded active operators whose facts ``loaded`` does not hold yet."""
+        return {
+            entity.entity_key
+            for entity in self.entities.values()
+            if entity.kind == "operator" and entity.active and entity.entity_key not in loaded
+        }
+
+    def _read_skills(self, operators):
+        profiles, skills = self.skill_facts.read_skill_facts(operators)
+        for row in profiles:
+            self._skill_profiles.setdefault(row["operator_id"], []).append(row)
+        for row in skills:
+            self._skill_rows.setdefault(row["operator_id"], []).append(row)
+        self._skills_loaded.update(operators)
+
+    def _read_authorizations(self, operators):
+        for row in self.authorizations.list_simple_rows_for_operators(operators):
+            self._authorized_pairs.add((row["operator_id"], row["machine_id"]))
+        self._authorizations_loaded.update(operators)
+
+    def read_operator_facts(self):
+        """Read now, inside the read snapshot, the skills and authorizations of every preloaded active operator:
+        everything ``validate`` can look up afterwards."""
+        skills = sorted(self._pending_operators(self._skills_loaded))
+        if skills:
+            self._read_skills(skills)
+        authorizations = sorted(self._pending_operators(self._authorizations_loaded))
+        if authorizations:
+            self._read_authorizations(authorizations)
 
     def _qualification(self, operator_id):
         """The operator's projected skills (``OperatorQualificationService.project_facts``): ``None`` when undeclared.
         Every pending operator's skill facts are read in one batch the first time one of them is checked."""
         if operator_id not in self.operator_qualifications:
             if operator_id not in self._skills_loaded:
-                operators = self._pending_operators(self._skills_loaded, operator_id)
-                profiles, skills = self.skill_facts.read_skill_facts(operators)
-                for row in profiles:
-                    self._skill_profiles.setdefault(row["operator_id"], []).append(row)
-                for row in skills:
-                    self._skill_rows.setdefault(row["operator_id"], []).append(row)
-                self._skills_loaded.update(operators)
+                self._read_skills(sorted(self._pending_operators(self._skills_loaded) | {operator_id}))
             self.operator_qualifications.update(
                 OperatorQualificationService.project_facts(self._skill_profiles[operator_id],
                                                            self._skill_rows.get(operator_id, [])))
@@ -104,10 +122,7 @@ class ReportResourceValidator:
     def _authorized_pairs_for(self, operator_id):
         """Every pending operator's authorizations, read in one batch the first time one of them is checked."""
         if operator_id not in self._authorizations_loaded:
-            operators = self._pending_operators(self._authorizations_loaded, operator_id)
-            for row in self.authorizations.list_simple_rows_for_operators(operators):
-                self._authorized_pairs.add((row["operator_id"], row["machine_id"]))
-            self._authorizations_loaded.update(operators)
+            self._read_authorizations(sorted(self._pending_operators(self._authorizations_loaded) | {operator_id}))
         return self._authorized_pairs
 
     def resolve(self, ref, kind, *, require_recordable_now: bool = False):

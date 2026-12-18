@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, time
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 
 from core.errors import ValidationError
 from core.models.enums import (
@@ -81,7 +81,7 @@ def _normalize_batch_date_cell(value: Any, field_label: str) -> Tuple[Optional[s
 
 def get_batch_row_validate_and_normalize(
     *,
-    parts_cache: dict,
+    parts_cache: Mapping[str, Any],
 ) -> Callable[[dict], Optional[str]]:
     """使用已有零件缓存构建“批次信息”Excel 原地归一化校验器。"""
 

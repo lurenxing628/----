@@ -8,28 +8,25 @@ from functools import cached_property, partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
-from core.errors import AppError
-from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import AdmittedRunInput
-from core.models.workbench_run_adoption import adoption_business_rejection
+from core.models.workbench_run_effort import OperationEffort
 from core.models.workbench_trial import (
     issue,
     reject,
     same_arrangement,
     validation,
 )
-from core.services.scheduler.calendar.engine import CalendarEngine
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_archive_tables
+from core.services.workbench.facts.eval_frame import EvalCalendar
 from core.services.workbench.facts.trial_origin import IDENTITY_CHANGED
-from core.services.workbench.run.candidate_adoption_constraints import evaluate_draft_schedule_constraints
-from core.services.workbench.run.input_runtime import RetainedArrangements, runtime_resource_inputs
-from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL, TrialIntervals, TrialRowFacts
+from core.services.workbench.run.input_runtime import RetainedArrangements
+from core.services.workbench.run.schedule_row_constraints import TrialIntervals, TrialRowFacts
 
-from .calendar import effective_slot_quantity, estimate, original_duration, prepare_slot_work
-from .constraints import admitted_spans, build_trial_intervals, original_interval, settle_archived_rows
+from .constraints import admitted_spans, build_trial_intervals, settle_archived_rows
+from .draft_check import draft_constraint_issues
+from .effort import SlotWorkCache, WorkRejection, original_duration
+from .evaluate import Adjustment, EditedRow, EditPlan, OriginalInterval, SlotWork, slot_work
 from .execution_anchors import ExecutionAnchors, PausedRemainder, resolve_execution_anchors
-from .facts import occupancy_live
 from .materials import ParsedBatchReadyDate, adoption_input, parse_trial_batch_ready_dates, trial_readiness_end
 from .piece_scope import TrialPieceWork, evaluate_trial_piece_scope
 from .protection import (
@@ -53,8 +50,6 @@ from .work_scope import TrialLiveWork
 if TYPE_CHECKING:
     from core.models.workbench_piece_adoption import PieceAdoptionScope
 
-    from .cascade import EditPlan
-
 
 @dataclass(frozen=True)
 class TrialEvaluation:
@@ -75,7 +70,7 @@ class TrialEvaluation:
     readiness_end_for: Callable[[str], str]
     dispositions: Mapping[int, ExecutionFact]
     paused_remainders: Mapping[str, PausedRemainder]
-    prepared_slot_work: Mapping[Tuple[str, Optional[int]], Union[Tuple[Any, Any, Any], WorkbenchCommandRejected]]
+    prepared_slot_work: SlotWorkCache
 
     @cached_property
     def validation(self) -> Dict[str, Any]:
@@ -88,18 +83,6 @@ class TrialEvaluation:
         """The split scope of the selection the adoption writes (``SelectedScope.piece_scope``), built on its read: only
         the adoption reads it; without a split batch there is none."""
         return None if self.piece_work is None else self.piece_work.scope()
-
-
-@dataclass(frozen=True)
-class EditedRow:
-    """Precomputed facts of one row changed in this edit: its admitted ``span``, raw calendar estimate, and
-    admitted original ``(span, witness)``; ``adjusted`` already verified ``protection.check`` is ``None`` and enforced
-    any admitted ``pause_release_at`` lower bound for it, so ``_evaluate`` reuses all without recomputing."""
-
-    span: Tuple[datetime, datetime]
-    estimated_span: Tuple[datetime, datetime]
-    original_interval: Tuple[Tuple[datetime, datetime], Any]
-    prepared_work: Tuple[Any, Any, Any]
 
 
 _EMPTY_EDITED: Mapping[str, EditedRow] = MappingProxyType({})
@@ -130,9 +113,6 @@ class TrialValidator:
         self.origin = live["origin"]
         self.source = self.origin.source
         self.checks = live["preflight_facts"].checks()
-        # 班表引擎只读本事务的日历表；停机只在某行真按计划占设备时，经同一捕获的停机索引读一次（候选核对同一原语）。
-        self.engine = CalendarEngine(calendar_inputs_from_archive_tables(live["facts"]["tables"]))
-        self.downtimes = runtime_resource_inputs(live["preflight_facts"])
         # 这次核对的执行锚与合并外协组周期：逐行事实、保护与锚过期都读这一份；建稿当次交来它刚解析的那一份。
         self.resolved: ExecutionAnchors = (
             resolve_execution_anchors(rows, live) if resolved_anchors is None else resolved_anchors
@@ -155,6 +135,8 @@ class TrialValidator:
         # 本试调来源不重排时段的冻结结果与保护检查器，在这份行与现场上下文里只算一次。
         self._frozen: Optional[Tuple[Any, ...]] = None
         self._protection_by_row_ref: Dict[str, Optional[Dict[str, Any]]] = {}
+        # 本次核对唯一的工时准备：准入、估时、任务投影与需求账本都经它读取，每行每个计件量只准备一次。
+        self.prepared_slot_work = SlotWorkCache()
 
     def evaluate(self, *, edited: Mapping[str, EditedRow] = _EMPTY_EDITED) -> TrialEvaluation:
         """Check the trial's rows against this transaction's live context (optionally with replayed edits)."""
@@ -164,7 +146,7 @@ class TrialValidator:
     def evaluate_adjusted(self, plan: EditPlan) -> TrialEvaluation:
         """``evaluate`` of the rows after ``plan_edit`` changed one or more of them: ``plan`` carries every
         active row's admitted current interval, each edited row's ``EditedRow`` (already verified unprotected by
-        ``adjusted``), and already-settled facts of unmoved same-batch rows so nothing is recomputed twice."""
+        ``admit_adjustment``) and already-settled facts of unmoved same-batch rows, so nothing is recomputed twice."""
         pre_settled = {**self._exited_row_facts, **plan.pre_settled}
         return self._evaluate(plan.current_spans, edited=plan.edited, pre_settled=pre_settled)
 
@@ -175,7 +157,8 @@ class TrialValidator:
         them again; no edit moves them, no live tail holds them and only the active rows' current spans are admitted."""
         return settle_archived_rows(
             self.row_identities.inactive_rows, self.origin, self.origin.admission["execution"],
-            active_refs=self.row_identities.active_refs, continuation_tails={}, admitted_paused_refs=frozenset(),
+            active_refs=self.row_identities.active_refs, merged_cycles={}, continuation_tails={},
+            admitted_paused_refs=frozenset(),
         )
 
     def _ensure_frozen(self):
@@ -197,27 +180,6 @@ class TrialValidator:
         return held, frozen, pinned, TrialProtection(
             self.live, pinned, self.resolved.cycles, self.live_work,
             self.resolved.dispositions, self.row_identities.left_reasons,
-        )
-
-    def _estimate_row(self, row, start, point_proven, *, edited: Mapping[str, EditedRow], prepared_slot_work):
-        row_ref = row["row_ref"]
-        if row_ref in edited:
-            return edited[row_ref].estimated_span
-        paused = self.paused_remainders.get(row["operation_ref"])
-        slot_qty = None if paused is None else paused.slot_quantity
-        key = (row_ref, effective_slot_quantity(row["original"], slot_qty))
-        try:
-            prepared = prepare_slot_work(
-                row["original"], execution=self.live["execution"][row["operation_ref"]], slot_quantity=slot_qty
-            )
-        except WorkbenchCommandRejected as exc:
-            prepared_slot_work[key] = WorkbenchCommandRejected(exc.code, str(exc), exc.status)
-            raise
-        prepared_slot_work[key] = prepared
-        algo_op, batch_model, effort = prepared
-        duration = original_duration(row["original"], effort=effort, point_proven=point_proven)
-        return estimate(
-            self.engine, row["current"], algo_op=algo_op, batch_model=batch_model, start=start, duration=duration
         )
 
     def _evaluate(
@@ -273,25 +235,17 @@ class TrialValidator:
             effective_refs, self.live, hold.run_input.settings, readiness_end_for,
         )
         base_issues.extend(self.resolved.problems)
-        prepared_slot_work: Dict[Tuple[str, Optional[int]], Union[Tuple[Any, Any, Any], WorkbenchCommandRejected]] = {
-            (row_ref, item.prepared_work[2].slot_quantity): item.prepared_work
-            for row_ref, item in edited.items()
-        }
         predecessor_topology = draft_predecessor_topology(
             self.origin, active_rows, intervals.rows, self.live["execution_reported"],
             unarranged_started=self.unarranged_started, inactive_unarranged=inactive_unarranged,
             inactive_rows=self.row_identities.inactive_rows,
             get_predecessors=lambda: self.source_predecessors, group_keys=self.source_group_keys,
         )
-        context = self._context(
-            active_rows, intervals, hold.run_input.settings, base_issues, piece_issues, row_protections,
-            readiness_end_for=readiness_end_for, predecessor_topology=predecessor_topology,
-            edited_row_refs=edited.keys(),
-            estimate_fn=lambda row, start, point_proven: self._estimate_row(
-                row, start, point_proven, edited=edited, prepared_slot_work=prepared_slot_work
-            ),
+        issues = draft_constraint_issues(
+            self, intervals, settings=hold.run_input.settings, readiness_end_for=readiness_end_for,
+            edited=edited, row_protections=row_protections, topology=predecessor_topology,
+            base_issues=base_issues, piece_issues=piece_issues,
         )
-        issues = evaluate_draft_schedule_constraints(self.downtimes, active_rows, active_refs=active_refs, context=context)
         return TrialEvaluation(
             issues=issues, trial_intervals=intervals, row_blocks=row_blocks,
             unarranged_issues=unarranged_issues,
@@ -299,44 +253,8 @@ class TrialValidator:
             piece_work=piece_work, live_work=self.live_work, run_input=hold.run_input, held=kept_held,
             batch_ready_dates=self.batch_ready_dates, readiness_end_for=readiness_end_for,
             dispositions=self.resolved.dispositions, paused_remainders=self.paused_remainders,
-            prepared_slot_work=prepared_slot_work,
+            prepared_slot_work=self.prepared_slot_work,
         )
-
-    def _context(
-        self, active_rows, intervals, settings, base_issues, piece_issues, row_protections, *, readiness_end_for,
-        estimate_fn, predecessor_topology, edited_row_refs,
-    ):
-        # 试调行可以挪到来源排产起日之前：范围外历史实占从最早的安排行、续占尾段与来源起日中最早者起核对。按建稿完工
-        # 实绩固定的行（当前侧 COMPLETED_ACTUAL）只保留自己的历史实绩，不把范围外保护起点无故拉早；完工已被撤销或降级
-        # 的锚定行退回普通安排，照常从它的起点补读；更早开工的有效尾段从尾段起点补读。
-        occupancy_since = self.live["window_start"]
-        for row in active_rows:
-            side = intervals.rows[row["operation_ref"]].current
-            if side.role != COMPLETED_ACTUAL:
-                occupancy_since = min(occupancy_since, side.span[0], *(segment[0] for segment in side.segments))
-        return {
-            "live": {
-                **occupancy_live(self.live, occupancy_since),
-                "chassis_execution_facts": self.resolved.chassis_execution_facts,
-                "continuation_tails": self.resolved.continuation_tails,
-            },
-            "occupancy_since": occupancy_since,
-            "checks": self.checks,
-            "settings": settings,
-            "readiness_end_for": readiness_end_for,
-            "batch_ready_dates": self.batch_ready_dates,
-            "paused_remainders": self.paused_remainders,
-            "edited_row_refs": edited_row_refs,
-            "trial_intervals": intervals,
-            # 范围外占用只认当前正式计划在用底盘的安排；整批结案退出的批次只剩真实报工，由执行占用一处核对。
-            "chassis_rows": self.live["chassis"].plan_rows,
-            "piece_issues": piece_issues,
-            "estimate_fn": estimate_fn,
-            "base_issues": base_issues,
-            "row_protections": row_protections,
-            "unarranged_started": self.unarranged_started,
-            "predecessor_topology": predecessor_topology,
-        }
 
     def _row_protection(self, row, protected, hold, span, kept_frozen):
         """Protection issues and hold-window override warning of one row, from its protection ``protected`` and its
@@ -414,73 +332,79 @@ class TrialValidator:
             self._protection_by_row_ref[row_ref] = self._ensure_frozen()[3].check(row)
         return self._protection_by_row_ref[row_ref]
 
-    def adjusted(
-        self, row, *, start: datetime, machine_ref: Optional[str], operator_ref: Optional[str], earliest: bool = False
-    ) -> Tuple[Dict[str, Any], EditedRow]:
-        """``(row's arrangement after the requested move, EditedRow)``.
+    @cached_property
+    def calendar(self) -> EvalCalendar:
+        """这次核对的日历来源：只读读事务预读的日历表，拖动、重放与草稿核对的各帧共用这一份。"""
+        return EvalCalendar(self.live["capture"].table, self.checks.catalogs)
 
-        When ``earliest`` is False (user drag or replay), ``start`` is kept as the requested start and a point event
-        off shift rejects ``point_calendar_conflict`` (and a paused remainder before ``pause_release_at`` rejects
-        ``before_execution_release``). When ``earliest`` is True (downstream cascade only), a paused remainder's start
-        is advanced to ``pause_release_at`` first and the calendar's returned start is adopted so off-shift starts roll
-        to the next valid shift or point."""
+    def admit_adjustment(
+        self, row, *, machine_ref: Optional[str], operator_ref: Optional[str], start: Optional[datetime],
+        original: OriginalInterval,
+    ) -> Adjustment:
+        """Admit moving ``row`` onto the requested resources, rejecting on the first failure in this order: its
+        protection, the resources themselves, an external operation's empty internal resources, a paused remainder's
+        lower bound and its own standard work on them: its preparation, its point witness and its slot on the resources,
+        whose rejections (``WorkRejection``) become the command's only here.
+
+        ``start`` is the requested start a drag or a replay keeps exactly, so a paused remainder may not start before
+        its ``pause_release_at``; a cascade push gives none: the kernel advances a paused remainder to that bound and
+        adopts the calendar's start. ``original`` is the row's admitted original ``(span, witness)``: a push hands over
+        the one its settled facts already hold."""
         protected = self.check_protection(row)
-        if protected:
+        if protected is not None:
             reject(protected["code"], protected["message"])
-        current = self._requested_arrangement(machine_ref, operator_ref)
+        arrangement = self._requested_arrangement(machine_ref, operator_ref)
         if row["original"]["operation"]["source"] == "external" and (machine_ref is not None or operator_ref is not None):
             reject("external_internal_resource", "外协工序必须明确使用空内部资源。", 422)
         paused = self.paused_remainders.get(row["operation_ref"])
-        if paused is not None and start < paused.pause_release_at:
-            if not earliest:
-                reject("before_execution_release", "暂停工序的剩余安排不能早于暂停后的最早可重排时间。", 422)
-            start = paused.pause_release_at
-        slot_qty = None if paused is None else paused.slot_quantity
-        prepared = prepare_slot_work(
-            row["original"], execution=self.live["execution"][row["operation_ref"]], slot_quantity=slot_qty
+        if start is not None and paused is not None and start < paused.pause_release_at:
+            reject("before_execution_release", "暂停工序的剩余安排不能早于暂停后的最早可重排时间。", 422)
+        prepared = self._live_slot_work(row)
+        if isinstance(prepared, WorkRejection):
+            reject(prepared.code, prepared.message, 422)
+        duration = original_duration(row["original"], effort=prepared, point_proven=original[1] is not None)
+        if isinstance(duration, WorkRejection):
+            reject(duration.code, duration.message, 422)
+        work = slot_work(row["original"], arrangement, arrangement["operator_id"], duration)
+        if isinstance(work, WorkRejection):
+            reject(work.code, work.message, 422)
+        return Adjustment(row, arrangement, prepared, original, work)
+
+    def draft_row_work(self, row, *, point_proven: bool) -> Union[SlotWork, WorkRejection]:
+        """An unedited planned row's work on its current arrangement for the check's estimate, or the rejection
+        (``WorkRejection``) that is the row's own issue: its chosen permanent operator is looked up live (``live_key``),
+        so one deleted since, even with a namesake rebuilt under the same code, is estimated on the global calendar."""
+        current = row["current"]
+        prepared = self._live_slot_work(row)
+        if isinstance(prepared, WorkRejection):
+            return prepared
+        duration = original_duration(row["original"], effort=prepared, point_proven=point_proven)
+        if isinstance(duration, WorkRejection):
+            return duration
+        return slot_work(row["original"], current, self.live_key("operator", current["operator_ref"]), duration)
+
+    def _live_slot_work(self, row) -> Union[OperationEffort, WorkRejection]:
+        """An active row's standard work on this check's live execution, a paused remainder's on its remaining slot
+        quantity, or its rejection, through the check's one work preparation (``prepared_slot_work``)."""
+        paused = self.paused_remainders.get(row["operation_ref"])
+        return self.prepared_slot_work.prepare(
+            row, execution=self.live["execution"][row["operation_ref"]],
+            slot_quantity=None if paused is None else paused.slot_quantity,
         )
-        algo_op, batch_model, effort = prepared
-        orig_interval = original_interval(row)
-        point_proven = orig_interval[1] is not None
-        hours = original_duration(row["original"], effort=effort, point_proven=point_proven)
-        resolved_start, end, estimated_span = self._adjusted_times(
-            row, current, algo_op=algo_op, batch_model=batch_model, start=start, duration=hours, earliest=earliest
-        )
-        current["start"] = resolved_start.isoformat()
-        current["end"] = end.isoformat()
-        edited = EditedRow((resolved_start, end), estimated_span, orig_interval, prepared)
-        if not same_arrangement(current, row["original"]["arrangement"]):
-            current["operation_effort"] = dict(effort.to_dict(), operation_ref=row["operation_ref"])
-        return current, edited
+
+    def live_key(self, kind: str, ref: Optional[str]) -> Optional[str]:
+        """The business key the permanent ``kind`` resource ``ref`` holds in live data (``entity_keys_by_ref``): None
+        when none is chosen and when that permanent resource is gone, even if another one was created under its code
+        since; an inactive one keeps its key."""
+        return None if ref is None else self.live["preflight_facts"].entity_keys_by_ref.get((kind, ref))
 
     def _requested_arrangement(self, machine_ref: Optional[str], operator_ref: Optional[str]):
-        """The requested resources by live permanent ref of their kind (``entity_keys_by_ref``); None clears one."""
-        keys = self.live["preflight_facts"].entity_keys_by_ref
+        """The requested resources by live permanent ref of their kind (``live_key``); None clears one."""
         current: Dict[str, Any] = {}
         for kind, ref in (("machine", machine_ref), ("operator", operator_ref)):
-            key = None if ref is None else keys.get((kind, ref))
+            key = self.live_key(kind, ref)
             if ref is not None and key is None:
                 reject("entity_not_found", "所选设备或人员不存在、已被替换或类型不对。", 404)
             current[kind + "_ref"] = ref
             current[kind + "_id"] = key
         return current
-
-    def _adjusted_times(
-        self, row, current, *, algo_op, batch_model, start: datetime, duration, earliest: bool
-    ):
-        """The ``(start, end)`` of the arrangement and its raw calendar estimate ``(estimated_start, end)``."""
-        try:
-            estimated_start, end = estimate(
-                self.engine, current, algo_op=algo_op, batch_model=batch_model, start=start, duration=duration
-            )
-        except AppError as exc:
-            # 日历引擎的业务拒绝（班次里找不到可排时间、越过可表示日期、日历资料不合规则）按采用同一分类判定；
-            # 存储与系统故障原样上抛，estimate 自己的拒绝和代码缺陷不是 AppError。
-            if not adoption_business_rejection(exc):
-                raise
-            reject("calendar_unproven", "真实日历或原工时不能计算完工时间，本次调整未写入。", 422)
-        if earliest:
-            return estimated_start, end, (estimated_start, end)
-        if row["original"].get("point_work") is not None and estimated_start != start:
-            reject("point_calendar_conflict", "所选点时间不在允许班次内，未推迟完工或改成正时长，原草稿保留。", 422)
-        return start, end, (estimated_start, end)

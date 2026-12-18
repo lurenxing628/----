@@ -95,13 +95,13 @@ def _official_identity(admission):
     }
 
 
-def _operation_standard(row, evidence_source, **execution):
+def _operation_standard(row, evidence_source, *, remaining_quantity):
     """The work standard the baseline version froze for one operation it answers for, from its ``Schedule`` or
-    ``ScheduleDeferredOperations`` row: its source, standard hours and target quantity, with ``execution``'s further
-    frozen counts. A deferred operation was never arranged, so it froze no remaining quantity."""
+    ``ScheduleDeferredOperations`` row: its source, standard work (microseconds), target quantity and the
+    ``remaining_quantity`` it froze. A deferred operation was never arranged, so it froze none (None)."""
     return {
-        "operation": {"source": row["source"], "setup_hours": row["setup_hours"], "unit_hours": row["unit_hours"]},
-        "execution": {"target_quantity": row["quantity"], **execution},
+        "operation": {"source": row["source"], "setup_us": row["setup_us"], "unit_us": row["unit_us"]},
+        "execution": {"target_quantity": row["quantity"], "remaining_quantity": remaining_quantity},
         "evidence_source": evidence_source,
     }
 
@@ -137,7 +137,7 @@ def read_decision_baseline(capture, facts, disposition):
         standards_by_ref[ref] = _operation_standard(row, effort_source, remaining_quantity=row["remaining_quantity"])
         tasks.append(_task(admission, row, source["plan_ref"]))
     for ref, row in deferred.items():
-        standards_by_ref[ref] = _operation_standard(row, effort_source)
+        standards_by_ref[ref] = _operation_standard(row, effort_source, remaining_quantity=None)
     tasks.sort(key=lambda row: (row["operation_ref"], row["row_ref"]))
     identity.update(
         {

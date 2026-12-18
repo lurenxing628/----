@@ -32,11 +32,12 @@ def _source_revisions(detail):
 
 
 def read_evidence_facts(conn, repo, template_ref, clock: Callable[[], datetime]) -> EvidenceFacts:
-    """The stored facts behind one template's adoption evidence and the clock they are judged at."""
-    as_of = clock()
+    """The stored facts behind one template's adoption evidence and the clock they are judged at, read once inside
+    the read snapshot right after the template's read pinned it."""
     facts_reader = CalibrationFacts(conn)
     with facts_reader.read_snapshot() as ledger_scope:
         template, cal_template = require_template(repo, template_ref)
+        as_of = clock()
         loaded = facts_reader.load_single_template(ledger_scope, cal_template)
         return EvidenceFacts(template, loaded, repo.latest_adoption(template_ref), as_of)
 

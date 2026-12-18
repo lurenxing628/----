@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 from uuid import uuid4
 
 from flask import current_app, g, request
@@ -18,9 +18,9 @@ from core.models.workbench_preflight import (
     default_preflight_date_window,
 )
 from core.models.workbench_run_job import AdmittedPreflightInput
-from core.services.workbench.facts.work_freshness import disposition_semantics
+from core.services.workbench.facts.work_freshness import disposition_semantics, work_scope_text
 from core.services.workbench.run.preferences import SchedulingPreferencesService
-from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService
+from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService, evaluate_preflight
 from core.services.workbench.run.preflight_facts import SelectedBatchMissing
 from core.shared.refs import new_ref
 from web.api_responses import failure, json_response, query_success
@@ -32,8 +32,8 @@ from .request_json import BodyTexts, command_body, read_json_body
 from .write_context import admit_write_context, issue_write_context
 
 if TYPE_CHECKING:
-    from core.services.workbench.run.preflight import PreparedPreflight
-    from core.services.workbench.run.preflight_facts import PreflightFacts
+    from core.services.workbench.run.preflight import LoadedPreflight, PreparedPreflight
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
 
 INPUT_SCOPE = "workbench-preflight-input-v1"
 _PREFLIGHT_BODY = BodyTexts(
@@ -70,18 +70,39 @@ def _preflight_semantics(prepared: "PreparedPreflight"):
     return semantics, blocker_signatures, config_error_code
 
 
+def _work_scope(prepared: "PreparedPreflight") -> Optional[str]:
+    """这次检查的排产工作范围（``work_scope_text``）：生效的所选批次，与保持安排种子占用的设备、人员。"""
+    settings = prepared.run_input.settings
+    return work_scope_text(
+        prepared.capture,
+        baseline_version=prepared.baseline_version,
+        batch_refs=settings["batch_refs"],
+        assigned_resources=[
+            (kind, seed[kind + "_id"])
+            for seed in prepared.held_arrangements.seed_results
+            for kind in ("machine", "operator")
+            if seed[kind + "_id"] is not None
+        ],
+        ready_check=settings["ready_check"],
+    )
+
+
 def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=900):
-    """签发私有排产检查续读令牌：把这次检查定型的排产输入、指纹、处置语义与阻断身份签名集合一并绑定，另绑正式版本与在用底盘，
-    续用时由 ``evaluate_prepared(expected_scope=...)`` 先于整轮重查核对。"""
+    """签发私有排产检查续读令牌：把这次检查定型的排产输入、指纹、处置语义、阻断身份签名集合与排产工作范围一并绑定，另绑正式版本
+    与在用底盘，续用时由 ``load_preflight_input`` 先于读表核对。"""
     semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
+    work_scope = _work_scope(prepared)
+    if work_scope is None:
+        raise RuntimeError("A checked preflight's selected batches, operations and seed resources all have permanent refs")
     binding = {
         "input": prepared.run_input,
         "fingerprint": prepared.fingerprint,
         "disposition_semantics": semantics,
         "blocker_codes": blocker_signatures,
         "config_error_code": config_error_code,
-        "baseline_version": prepared.baseline["version"],
+        "baseline_version": prepared.baseline_version,
         "chassis_batch_refs": tuple(prepared.data["chassis_batch_refs"]),
+        "work_scope": work_scope,
         "check_ref": new_ref(),
     }
     return issue_public_token_with_expiry(
@@ -118,27 +139,32 @@ def admit_preflight_input_token(input_ref: str) -> AdmittedPreflightInput:
         config_error_code=bound["config_error_code"],
         baseline_version=bound["baseline_version"],
         chassis_batch_refs=bound["chassis_batch_refs"],
+        work_scope=bound["work_scope"],
     )
 
 
-def evaluate_preflight_input_prepared(conn, admitted: AdmittedPreflightInput, *, facts: "PreflightFacts",
-                                      material_day: str, evaluated_at: datetime) -> "PreparedPreflight":
-    """Private same-transaction continuation; caller owns transaction, admitted token, PreflightFacts and the material day.
-
-    The signed official version and active chassis are checked first (``expected_scope``); a changed fingerprint then
-    compares the dispositions, held arrangements, blocker codes and configuration code."""
+def load_preflight_input(conn, admitted: AdmittedPreflightInput, *, facts: "LivePreflightFacts") -> "LoadedPreflight":
+    """续用排产检查票的第一阶段，在调用方 ``facts`` 的读事务里：先核签票时的正式版本与在用底盘（``expected_scope``），
+    再读完检查要用的事实；所选批次已删除或同号重建即按检查已变拒绝。"""
     try:
-        prepared = PreflightService(conn).evaluate_prepared(
-            admitted.run_input, facts=facts, material_day=material_day, evaluated_at=evaluated_at,
-            expected_scope=(admitted.baseline_version, admitted.chassis_batch_refs),
+        return PreflightService(conn).load(
+            admitted.run_input, facts=facts, expected_scope=(admitted.baseline_version, admitted.chassis_batch_refs)
         )
     except SelectedBatchMissing as exc:
         raise WorkbenchCommandRejected("snapshot_stale", PREFLIGHT_CHANGED) from exc
+
+
+def evaluate_preflight_input(loaded: "LoadedPreflight", admitted: AdmittedPreflightInput, *, material_day: str,
+                             evaluated_at: datetime) -> "PreparedPreflight":
+    """续用排产检查票的第二阶段，不开 SQLite 事务：在读完的事实上重做检查。指纹变了再比排产工作范围、处置语义、保持安排、
+    阻断身份与配置错误码：只有非工作改动（备注、展示名、排产偏好）免重检放行。"""
+    prepared = evaluate_preflight(loaded, material_day=material_day, evaluated_at=evaluated_at)
     if prepared.fingerprint == admitted.fingerprint:
         return prepared
     semantics, blocker_signatures, config_error_code = _preflight_semantics(prepared)
     if (
-        not same(semantics, admitted.disposition_semantics)
+        _work_scope(prepared) != admitted.work_scope
+        or not same(semantics, admitted.disposition_semantics)
         or blocker_signatures != admitted.blocker_codes
         or config_error_code != admitted.config_error_code
     ):

@@ -12,12 +12,13 @@ from core.errors import BusinessError, ValidationError
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
-from core.services.workbench.command_prefetch import FactsChanged, Prefetched
+from core.services.workbench.command_prefetch import FactsChanged, write_stamp
 from data.repositories.workbench_command_repo import WorkbenchCommandRepository
 
 _DEFAULT_CONFLICT_MESSAGE = "这个操作编号对应的内容和上次提交的不一样，请先核对上次的结果。"
 _NOT_SAVED_MESSAGE = "这次保存结果尚未确认，请直接重试核对上次结果；仍不行请联系维护人员。"
 _TicketT = TypeVar("_TicketT")
+_PreparedT = TypeVar("_PreparedT")
 
 
 @dataclass(frozen=True)
@@ -158,22 +159,24 @@ class WorkbenchCommandService:
         context_ref: object,
         normalized_input: Any,
         admit_ticket: Callable[[], _TicketT],
-        prefetch: Callable[[_TicketT], Tuple[Any, Any]],
-        guard: Callable[[Prefetched, _TicketT], Any],
-        mutate: Callable[[Any], WorkbenchCommandOutcome],
+        prefetch: Callable[[_TicketT], Tuple[_PreparedT, Any]],
+        confirm_in_lock: Callable[[_TicketT, bool], None],
+        mutate: Callable[[_PreparedT], WorkbenchCommandOutcome],
     ) -> Dict[str, Any]:
-        """Own Step 0 ticket admission, pre-lock prefetch, concurrent replay reconciliation, and the outer write lock.
+        """Own Step 0 replay and ticket admission, then the two-attempt three-phase commit.
 
-        Replays before admitting the ticket or prefetching, re-checks the receipt under ``BEGIN IMMEDIATE`` if
-        ticket admission or prefetch rejects after a concurrent commit, and re-checks again before ``guard``.
-        Only the second attempt recomputes inside the write lock when facts change between read and lock.
+        ``prefetch(ticket)`` reads its facts in a short read transaction, takes ``write_stamp`` there and computes
+        the write payload with no transaction open, returning ``(prepared, stamp)``; a further read that depends on
+        that computation goes through ``read_at_stamp``. Under ``BEGIN IMMEDIATE`` the receipt is looked up again,
+        then ``confirm_in_lock(ticket, facts_changed)`` re-checks the ticket; ``mutate(prepared)`` only writes.
+        Facts that changed after the first prefetch are prefetched once more outside the lock; changed again, the
+        command rejects as stale. Nothing is recomputed under the write lock.
         """
         intent = admit_command_intent(action=action, context_ref=context_ref, normalized_input=normalized_input)
         if self.conn.in_transaction:
             raise RuntimeError("工作台命令必须拥有最外层事务，不能在调用方未提交的事务中声称已保存。")
-        action_name, ctx_ref, input_text = intent.action, intent.context_ref, intent.input_text
         with _command_storage_boundary():
-            result = self._replay(request_key, action_name, ctx_ref, input_text)
+            result = self._replay(request_key, intent.action, intent.context_ref, intent.input_text)
             if result is not None:
                 return result
             admitted = self.admit_ticket_or_replay(
@@ -181,54 +184,64 @@ class WorkbenchCommandService:
             )
             if not isinstance(admitted, AdmittedTicket):
                 return admitted
-            ticket = admitted.ticket
-            prefetch_call = partial(prefetch, ticket)
-            replayed, value, stamp = self._prefetch_or_replay(
-                request_key, action_name, ctx_ref, input_text, prefetch_call
+            return self._run_prefetched_attempts(
+                request_key, intent, admitted.ticket, prefetch, confirm_in_lock, mutate
             )
-            if replayed is not None:
-                return replayed
-            try:
-                return self._commit(
-                    request_key,
-                    action_name,
-                    ctx_ref,
-                    input_text,
-                    partial(guard, Prefetched(self.conn, value, stamp, final=False), ticket),
-                    mutate,
-                )
-            except FactsChanged:
-                replayed, value, stamp = self._prefetch_or_replay(
-                    request_key, action_name, ctx_ref, input_text, prefetch_call
-                )
-                if replayed is not None:
-                    return replayed
-                return self._commit(
-                    request_key,
-                    action_name,
-                    ctx_ref,
-                    input_text,
-                    partial(guard, Prefetched(self.conn, value, stamp, final=True), ticket),
-                    mutate,
-                )
 
-    def _prefetch_or_replay(
+    def execute_prepared_prefetched(
+        self,
+        *,
+        request_key: str,
+        intent: PreparedCommandIntent,
+        admitted_ticket: AdmittedTicket[_TicketT],
+        prefetch: Callable[[_TicketT], Tuple[_PreparedT, Any]],
+        confirm_in_lock: Callable[[_TicketT, bool], None],
+        mutate: Callable[[_PreparedT], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        """``execute_prefetched`` for a caller that already replayed ``intent`` and admitted its ticket
+        (``admit_ticket_or_replay``) before taking its own domain locks."""
+        if self.conn.in_transaction:
+            raise RuntimeError("工作台命令必须拥有最外层事务，不能在调用方未提交的事务中声称已保存。")
+        with _command_storage_boundary():
+            return self._run_prefetched_attempts(
+                request_key, intent, admitted_ticket.ticket, prefetch, confirm_in_lock, mutate
+            )
+
+    def _run_prefetched_attempts(
         self,
         request_key: str,
-        action: str,
-        context_ref: str,
-        input_text: str,
-        prefetch: Callable[[], Tuple[Any, Any]],
-    ) -> Tuple[Optional[Dict[str, Any]], Any, Any]:
-        try:
-            value, stamp = prefetch()
-        except (WorkbenchCommandRejected, BusinessError, ValidationError):
+        intent: PreparedCommandIntent,
+        ticket: _TicketT,
+        prefetch: Callable[[_TicketT], Tuple[_PreparedT, Any]],
+        confirm_in_lock: Callable[[_TicketT, bool], None],
+        mutate: Callable[[_PreparedT], WorkbenchCommandOutcome],
+    ) -> Dict[str, Any]:
+        action, context_ref, input_text = intent.action, intent.context_ref, intent.input_text
+        for _attempt in range(2):
+            # The second attempt prefetches without holding on to the first attempt's stale payload.
+            prefetched: Optional[Tuple[_PreparedT, Any]] = None
+            try:
+                prefetched = prefetch(ticket)
+            except FactsChanged:
+                # A read at the stamp (``read_at_stamp``) saw a newer commit. It is settled under the lock like a
+                # changed stamp, so a concurrent same-key receipt or a ticket rejection still wins over staleness.
+                pass
+            except (WorkbenchCommandRejected, BusinessError, ValidationError):
+                with self.tx.transaction(begin_immediate=True):
+                    row = self._replay_row(request_key, action, context_ref, input_text)
+                if row is not None:
+                    return self.repo.public_result(row)
+                raise
             with self.tx.transaction(begin_immediate=True):
                 row = self._replay_row(request_key, action, context_ref, input_text)
+                if row is None:
+                    if prefetched is not None and write_stamp(self.conn) == prefetched[1]:
+                        confirm_in_lock(ticket, False)
+                        return self._record(request_key, action, context_ref, input_text, mutate(prefetched[0]))
+                    confirm_in_lock(ticket, True)
             if row is not None:
-                return self.repo.public_result(row), None, None
-            raise
-        return None, value, stamp
+                return self.repo.public_result(row)
+        raise FactsChanged()
 
     def _commit(
         self,
@@ -264,8 +277,9 @@ class WorkbenchCommandService:
             raise WorkbenchCommandRejected("request_key_conflict", _DEFAULT_CONFLICT_MESSAGE)
 
     def _apply(self, request_key, action, context_ref, input_text, guard, mutate):
-        checked = guard()
-        outcome = mutate(checked)
+        return self._record(request_key, action, context_ref, input_text, mutate(guard()))
+
+    def _record(self, request_key, action, context_ref, input_text, outcome: WorkbenchCommandOutcome):
         receipt_ref = uuid.uuid4().hex
         public_result, committed_at_utc = self.repo.insert(
             request_key=request_key, receipt_ref=receipt_ref, action=action,

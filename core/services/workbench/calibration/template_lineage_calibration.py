@@ -6,7 +6,7 @@ from typing import Dict
 
 from core.models.workbench_calibration import CalibrationCandidate, issue
 
-from .method import build_suggestion, summarize_samples
+from .method import build_suggestion, public_suggestion, summarize_samples
 from .samples import project_instance_lineage, review_sample, review_state_sample, template_snapshot_text
 
 
@@ -28,11 +28,11 @@ def _build_template_rows(templates, samples_by_template, unbound, exact_unit_hou
         template_samples = samples_by_template.get(template.operation_ref, [])
         summary = summarize_samples(template_samples, exact_unit_hours)
         missing = unbound_summaries.get(template.part_no, empty)
-        summary.public["candidate_count"] += missing.public["candidate_count"]
-        summary.public["excluded_count"] += missing.public["excluded_count"]
-        if missing.public["exclusion_reasons"]:
-            summary.public["exclusion_reasons"] = _merge_exclusion_reasons(
-                summary.public["exclusion_reasons"], missing.public["exclusion_reasons"]
+        summary.fields["candidate_count"] += missing.fields["candidate_count"]
+        summary.fields["excluded_count"] += missing.fields["excluded_count"]
+        if missing.fields["exclusion_reasons"]:
+            summary.fields["exclusion_reasons"] = _merge_exclusion_reasons(
+                summary.fields["exclusion_reasons"], missing.fields["exclusion_reasons"]
             )
         rows.append(build_suggestion(template, summary, generated_at=generated_at))
     constraints = (
@@ -44,6 +44,7 @@ def _build_template_rows(templates, samples_by_template, unbound, exact_unit_hou
 
 
 def project_state_calibration(templates, instances, *, as_of):
+    """全部模板的公开建议行（列表、筛选与导出共用，定额按小时）、样本与来源限制。"""
     by_ref = {row.operation_ref: row for row in templates}
     samples_by_template, unbound = defaultdict(list), defaultdict(list)
     samples_by_ref = {}
@@ -63,13 +64,14 @@ def project_state_calibration(templates, instances, *, as_of):
         templates, samples_by_template, unbound, exact_unit_hours, as_of=as_of
     )
     return {
-        "rows": rows,
+        "rows": [public_suggestion(row) for row in rows],
         "samples_by_ref": samples_by_ref,
         "source_constraints": constraints,
     }
 
 
 def project_single_template_calibration(template, instances, projections, *, as_of):
+    """一道模板的建议行（定额是整数微秒，采用依据照原样存档，对外经 ``public_suggestion``）与它的样本。"""
     linked, unbound = [], []
     exact_unit_hours: Dict[str, Fraction] = {}
     for row in instances:

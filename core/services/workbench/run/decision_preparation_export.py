@@ -1,7 +1,7 @@
 """Flat offline tables for saved requirements and exact type transition events."""
 
-from core.algorithm_contracts.changeover_events import CHANGEOVER_METRIC_VERSION
 from core.models.enums import MERGE_MODE_LABELS, SOURCE_TYPE_LABELS
+from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION
 from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_terms import (
     CHANGEOVER_SIDE_LABELS,

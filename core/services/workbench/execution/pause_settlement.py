@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any, Collection, Dict, List, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from core.models.enums import ExecutionPauseClosedKind
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -139,14 +139,14 @@ def apply_settlement_to_projection(
 
 
 def settle_batch_pauses(
-    progress_repo: OperationExecutionProgressRepository,
+    pinned_batch_ids: Callable[[Tuple[str, ...]], FrozenSet[str]],
     facts: Mapping[str, Any],
     projections: Mapping[str, ExecutionProjection],
     *,
     fact_ops: Collection[str],
     steps_by_op: Mapping[str, Sequence[Any]],
 ) -> PauseSettlement:
-    """对整批涉及执行事实变化的工序单遍算出纯暂停与预计完工结算，仅汇集恢复候选批次一次查询钉死。"""
+    """对整批涉及执行事实变化的工序单遍算出纯暂停与预计完工结算，仅汇集恢复候选批次经 ``pinned_batch_ids`` 一次读钉死。"""
     latest_pauses = facts["latest_pauses"]
     finish_estimates = facts["finish_estimates"]
     by_op: Dict[str, OperationPauseSettlement] = {}
@@ -164,7 +164,7 @@ def settle_batch_pauses(
         reopen_batch_ids = tuple(
             dict.fromkeys(facts["operations"][op_ref]["batch_id"] for op_ref in reopen_ops)
         )
-        pinned_batches = progress_repo.pinned_batch_ids(reopen_batch_ids)
+        pinned_batches = pinned_batch_ids(reopen_batch_ids)
         if pinned_batches:
             for op_ref in reopen_ops:
                 if facts["operations"][op_ref]["batch_id"] in pinned_batches:

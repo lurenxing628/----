@@ -6,16 +6,14 @@ from datetime import datetime
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_file import DISPLAY_NAMES
-from core.services.capacity.resource_utilization_metrics import METRIC_VERSION
-from core.services.common.overdue_calculations import compute_overdue_items
 from core.services.report.date_range_limits import ensure_report_date_range_within_limit
 from core.services.report.exporters.xlsx import (
     export_downtime_impact_xlsx,
     export_overdue_xlsx,
     export_utilization_xlsx,
 )
-from core.services.report.report_engine import downtime_report, utilization_report
-from core.services.report.utilization import utilization_availability_note, utilization_percent
+from core.services.report.report_engine import METRIC_VERSION, downtime_report, utilization_report
+from core.services.workbench.facts.delivery_projection import project_overdue_items
 from core.services.workbench.facts.source_revisions import (
     DOWNTIME_CATALOG_SOURCE_KEYS,
     OVERDUE_CATALOG_SOURCE_KEYS,
@@ -95,7 +93,7 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
             keys = {}
         else:
             raw = engine.utilization_facts(resolution, *scope.window_days)
-            keys = {kind: set(values) for kind, values in raw["calendar_facts"].ids.items()}
+            keys = {kind: set(values) for kind, values in raw["resource_ids"].items()}
     else:
         raw = engine.downtime_facts(resolution, *scope.window_days)
         keys = {"machine": raw["machine_ids"]}
@@ -114,7 +112,7 @@ def _identity(facts, kind, key):
 
 def _overdue_rows(facts, *, as_of: datetime, include_sources: bool):
     rows, source_by_key = [], {}
-    for row in compute_overdue_items(facts["raw"], now_dt=as_of):
+    for row in project_overdue_items(facts["raw"], as_of=as_of):
         batch_ref = _identity(facts, "batch", row["batch_id"])
         public = {"batch_ref": batch_ref, "batch_label": row["batch_id"]}
         public.update((key, row[key]) for key, _ in CATALOG_COLUMNS["overdue"] if key not in public)
@@ -134,9 +132,6 @@ def _resource_rows(facts, report, *, include_sources: bool):
             public = {"resource_ref": resource_ref,
                 "resource_label": row[kind + "_name"] or "名称未填写", "resource_kind": kind,
                 "resource_kind_label": DISPLAY_NAMES[kind]}
-            if scope.kind == "utilization":
-                public["utilization_percent"] = utilization_percent(row["utilization"])
-                public["availability_note"] = utilization_availability_note(row)
             public.update((key, row[key]) for key, _ in CATALOG_COLUMNS[scope.kind] if key not in public)
             rows.append(public)
             if include_sources:

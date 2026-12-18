@@ -13,7 +13,6 @@ from core.services.common.excel_templates import (
     preserve_xlsx_archive_carriage_returns,
     validate_xlsx_cell,
 )
-from core.services.report.utilization import utilization_availability_note, utilization_percent
 from core.services.workbench.facts.bounded_export_stream import save_workbook_archive
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
@@ -230,9 +229,9 @@ def export_utilization_xlsx(
                 _append_row(sheet, header)
             for row in rows:
                 values = [row[kind + "_id"], row[kind + "_name"], row["hours"],
-                          row["task_count"], row["capacity_hours"], utilization_percent(row["utilization"]),
+                          row["task_count"], row["capacity_hours"], row["utilization_percent"],
                           row["summed_load_hours"], row["overlap_hours"], row["outside_calendar_hours"],
-                          row["metric_version"], utilization_availability_note(row)]
+                          row["metric_version"], row["availability_note"]]
                 if write_only:
                     append_write_only_row(sheet, values)
                 else:

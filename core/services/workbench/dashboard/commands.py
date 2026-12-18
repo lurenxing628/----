@@ -1,6 +1,7 @@
-"""One SQLite transaction for guard, disposition, immutable history and receipt.
-
-Only the target item's source closure is read before BEGIN IMMEDIATE; the guard reuses it while unchanged.
+"""Dashboard disposition: the target item's source closure is read in a short read transaction; with the read
+budget still held it is projected and judged, and a changed handling is encoded and sized for storage. Under
+BEGIN IMMEDIATE the encoded rows and the receipt are written only while the database is unchanged since that read
+(``WorkbenchCommandService.execute_prefetched``); nothing is re-read, re-projected or re-encoded under the write lock.
 """
 
 import getpass
@@ -13,6 +14,7 @@ from core.models.workbench_dashboard import reference
 from core.models.workbench_dashboard_input import next_handling, normalize_input
 from core.services.workbench.command_prefetch import write_stamp
 from core.services.workbench.commands import WorkbenchCommandService
+from data.repositories.workbench_dashboard_repo import encode_handling_change
 
 from .service import WorkbenchDashboardService
 
@@ -25,22 +27,27 @@ class WorkbenchDashboardCommandService:
         self.commands = WorkbenchCommandService(conn)
         self.actor_provider = actor_provider or getpass.getuser
 
-    def _prefetch(self, item_ref, admission):
-        """拿写锁前先在读快照里仅读取目标条目的来源闭包并记下库版本；投影在读事务结束后做。"""
+    def _prefetch(self, ticket, action, item_ref, normalized, admission):
+        """读额度内完成写锁前的全部准备：读事务里先读目标条目身份定住读快照，再取一次时钟，接着读它的来源闭包并记下库版本；
+        出了读事务投影、核对写票据、算出新处置并取本机操作人，处置有变化时把要落库的文本编码好并核过体积。"""
         with admission():
             with self.reader.read_snapshot():
+                identity = self.reader.item_identity(item_ref)
                 now = self.clock().replace(microsecond=0)
-                captured = self.reader.load_command_item(item_ref, now)
+                captured = self.reader.load_command_item(item_ref, identity, now)
                 stamp = write_stamp(self.conn)
-            return (now, self.reader.project_command_item(captured)), stamp
-
-    def _recompute(self, item_ref):
-        now = self.clock().replace(microsecond=0)
-        return now, self.reader.read_command_item(item_ref, now)
+            item = self.reader.project_command_item(captured)
+            ticket.confirm(item["_guard"])
+            outcome = next_handling(action, item["_handling"], normalized, now)
+            actor = self.actor_provider()
+            if type(actor) is not str or not actor.strip():
+                raise RuntimeError("Server local operator is required")
+            change = encode_handling_change(item, outcome.handling) if outcome.changed else None
+        return (outcome.handling, change, now, actor), stamp
 
     def execute(self, action, item_ref, payload, *, request_key, admit_context,
                 admission: Callable[[], ContextManager]):
-        """admission: the read-budget slot, held only while prefetching and never under the write lock."""
+        """admission: the read-budget slot, held through the whole prefetch and never under the write lock."""
         if action not in DASHBOARD_HANDLING_ACTION_VALUES:
             raise WorkbenchCommandRejected("invalid_input", "未知处置动作。", 400)
         reference(item_ref)
@@ -51,45 +58,22 @@ class WorkbenchDashboardCommandService:
             "context_ref": item_ref,
             "normalized_input": normalized,
         }
-        def prefetch(_ticket):
-            return self._prefetch(item_ref, admission)
-
-        def guard(prefetched, ticket):
-            now, item = prefetched.current(lambda: self._recompute(item_ref))
-            ticket.confirm(item["_guard"])
-            outcome = next_handling(action, item["_handling"], normalized, now)
-            actor = self.actor_provider()
-            if type(actor) is not str or not actor.strip():
-                raise RuntimeError("Server local operator is required")
-            return item, outcome, now, actor
-
         return self.commands.execute_prefetched(
             **intent,
             admit_ticket=lambda: admit_context(item_ref, action),
-            prefetch=prefetch,
-            guard=guard,
+            prefetch=lambda ticket: self._prefetch(ticket, action, item_ref, normalized, admission),
+            confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
             mutate=self._mutate(action, item_ref, request_key),
         )
 
     def _mutate(self, action, item_ref, request_key):
         def mutate(prepared):
-            item, outcome, now, actor = prepared
-            history_ref = None
-            if outcome.changed:
-                history_ref = self.reader.repo.append(
-                    item=item,
-                    before=item["_handling"],
-                    after=outcome.handling,
-                    actor=actor,
-                    action=action,
-                    request_key=request_key,
-                    now=now,
-                )
-            result = {
-                "item_ref": item_ref,
-                "handling": outcome.handling,
-                "history_ref": history_ref,
-            }
-            return WorkbenchCommandOutcome("committed" if outcome.changed else "unchanged", result)
+            handling, change, now, actor = prepared
+            if change is None:
+                return WorkbenchCommandOutcome("unchanged", {"item_ref": item_ref, "handling": handling, "history_ref": None})
+            history_ref = self.reader.repo.append(change, actor=actor, action=action, request_key=request_key, now=now)
+            return WorkbenchCommandOutcome(
+                "committed", {"item_ref": item_ref, "handling": handling, "history_ref": history_ref}
+            )
 
         return mutate

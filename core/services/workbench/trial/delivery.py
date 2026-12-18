@@ -1,19 +1,28 @@
 """Each side's delivery of a trial's source batches over all their source members, from the rows' settled facts
-(``build_trial_intervals``)."""
+(``build_trial_intervals``), both sides in one delivery request (``delivery_sides``)."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, Mapping, Tuple
+from typing import AbstractSet, Any, Dict, FrozenSet, Mapping
 
-from core.services.workbench.facts.delivery_projection import (
-    DeliveryBatch,
-    DeliveryTask,
-    delivery_summary,
-    project_delivery_batch,
-)
+from core.services.workbench.facts.delivery_projection import DeliveryBatch, DeliveryRequest, DeliveryTask
 from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
+from core.shared.local_datetime import datetime_to_us
+
+
+@dataclass(frozen=True)
+class TrialDelivery:
+    """Both sides' delivery rows by batch ref, each current batch's delivery impact against its source side
+    (``DeliveryProjection.impact``) and each side's summary."""
+
+    before: Dict[str, Dict[str, Any]]
+    after: Dict[str, Dict[str, Any]]
+    impacts: Dict[str, Dict[str, Any]]
+    before_summary: Dict[str, Any]
+    after_summary: Dict[str, Any]
 
 
 def _candidate_before_tasks(rows, origin, trial_rows):
@@ -29,11 +38,11 @@ def _candidate_before_tasks(rows, origin, trial_rows):
             finish = datetime.fromisoformat(snap["confirmed_finish"])
         else:
             finish = trial_rows[op_ref].original.span[1]
-        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, datetime_to_us(finish)))
     for op_ref, member in origin.unarranged.items():
         if op_ref in origin.source_closed_out_refs:
             finish = datetime.fromisoformat(execution[op_ref]["confirmed_finish"])
-            tasks[member["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+            tasks[member["batch"]["batch_id"]].append(DeliveryTask(op_ref, datetime_to_us(finish)))
     return tasks, actual_refs
 
 
@@ -45,7 +54,7 @@ def _official_before_tasks(rows, trial_rows):
         original = trial_rows[row["operation_ref"]].original
         if original.role == COMPLETED_ACTUAL:
             actual_refs.add(row["operation_ref"])
-        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(row["operation_ref"], original.span[1]))
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(row["operation_ref"], datetime_to_us(original.span[1])))
     return tasks, actual_refs
 
 
@@ -75,14 +84,15 @@ def _current_tasks(
             finish = settled.confirmed_finish
         else:
             finish = settled.current.span[1]
-        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+        tasks[row["original"]["batch"]["batch_id"]].append(DeliveryTask(op_ref, datetime_to_us(finish)))
     for op_ref in closed_out_unarranged_refs:
         finish = datetime.fromisoformat(live_execution[op_ref]["confirmed_finish"])
-        tasks[origin.unarranged[op_ref]["batch"]["batch_id"]].append(DeliveryTask(op_ref, finish))
+        tasks[origin.unarranged[op_ref]["batch"]["batch_id"]].append(DeliveryTask(op_ref, datetime_to_us(finish)))
     return tasks, actual_refs, closed_out_refs
 
 
 def _delivery_side(
+    request: DeliveryRequest,
     origin,
     tasks,
     actual_refs: AbstractSet[str],
@@ -93,10 +103,11 @@ def _delivery_side(
     members: Mapping[str, FrozenSet[str]],
     closed_out_refs: AbstractSet[str],
 ):
-    """One side's delivery of the selected source batches (``batch_refs``), each counted over its source members by
-    permanent ref (``members``, by batch ref: the whole batch is the denominator) against the head the batch shows
-    (``TrialOrigin.delivery_batches``) and its due parsed once (``TrialOrigin.delivery_dues``), the same head on both
-    sides; ``tasks`` are that side's arranged work by batch id and ``actual_refs`` the ones finishing at actuals."""
+    """One side's selected source batches (``batch_refs``) admitted into ``request``, their row indices by batch ref,
+    each counted over its source members by permanent ref (``members``, by batch ref: the whole batch is the
+    denominator) against the head the batch shows (``TrialOrigin.delivery_batches``) and its due parsed once
+    (``TrialOrigin.delivery_dues``), the same head on both sides; ``tasks`` are that side's arranged work by batch id and
+    ``actual_refs`` the ones finishing at actuals."""
     result = {}
     for ref, batch in origin.batches.items():
         if ref not in batch_refs:
@@ -116,7 +127,7 @@ def _delivery_side(
             closed_out_operation_refs=side_closed,
             actual_operation_refs=side_closed | (op_refs & actual_refs),
         )
-        result[ref] = project_delivery_batch(item, deferred_operation_refs=deferred_refs)
+        result[ref] = request.batch(item, deferred_operation_refs=deferred_refs)
     return result
 
 
@@ -158,8 +169,9 @@ def delivery_sides(
     evaluation,
     live_execution: Mapping[str, Mapping[str, Any]],
     closed_out_unarranged_refs: AbstractSet[str],
-) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Dict[str, Any]]]:
-    """The ``(before, after)`` delivery by batch ref (``_delivery_side``), each batch over all its source members:
+) -> TrialDelivery:
+    """Both sides' delivery by batch ref (``_delivery_side``) in one delivery request, each batch over all its source
+    members, every current batch paired with its source side and each side summarized:
     ``before`` covers every source batch as the source delivers ``rows``; ``after`` only the batches with a member
     still effective at this check (``TrialEvaluation.effective_refs``; a batch that left whole has no current
     delivery), arranging only the rows that check left live (``_current_tasks``), so a frozen row that left counts as
@@ -176,7 +188,9 @@ def delivery_sides(
         ref: frozenset(origin.refs_by_op_id[op["id"]] for op in origin.operations[batch["batch_id"]])
         for ref, batch in origin.batches.items()
     }
+    request = DeliveryRequest()
     before = _delivery_side(
+        request,
         origin,
         before_tasks,
         before_actual,
@@ -198,6 +212,7 @@ def delivery_sides(
         _blocked_delivery_batches(evaluation.validation, rows, verdict.whole_actual_batch_ids) | verdict.stale_batch_ids
     )
     after = _delivery_side(
+        request,
         origin,
         after_tasks,
         after_actual,
@@ -207,11 +222,19 @@ def delivery_sides(
         members=members,
         closed_out_refs=after_closed_out_refs,
     )
-    return before, after
+    pairs = {ref: request.pair(before[ref], index) for ref, index in after.items()}
+    before_group, after_group = request.summary(before.values()), request.summary(after.values())
+    projected = request.project()
+    return TrialDelivery(
+        before={ref: projected.row(index) for ref, index in before.items()},
+        after={ref: projected.row(index) for ref, index in after.items()},
+        impacts={ref: projected.impact(index, pairs[ref]) for ref, index in after.items()},
+        before_summary=projected.summary(before_group),
+        after_summary=projected.summary(after_group),
+    )
 
 
-def current_delivery(after_deliveries: Iterable[Mapping[str, Any]]) -> Dict[str, Any]:
-    """The comparison's current delivery totals over the current-side effective delivery rows."""
-    summary = delivery_summary(list(after_deliveries))
+def current_delivery(summary: Mapping[str, Any]) -> Dict[str, Any]:
+    """The comparison's current delivery totals from the current side's summary over its effective batches."""
     return {"late_count": summary["overdue_count"], "total_delay_hours": summary["total_tardiness_hours"],
             "delivery_summary": summary}

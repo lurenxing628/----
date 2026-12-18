@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 from uuid import uuid4
 
+from core.models.duration import us_to_days
 from core.models.workbench_command import WorkbenchCommandRejected
 from data.repositories.external_group_repo import ExternalGroupRepository
 
@@ -43,7 +44,7 @@ def _prepare_group(row, members, old, replaced, identities, catalog):
         raise WorkbenchCommandRejected("invalid_relation", "所选供应商已失效，请重新选择。", 422)
     for member in members:
         require_supplier(member, supplier.entity_key, member["op_type_id"], catalog)
-    return {"old": old, "members": members, "supplier_id": supplier.entity_key, "total_days": row["total_days"]}
+    return {"old": old, "members": members, "supplier_id": supplier.entity_key, "total_us": row["total_us"]}
 
 
 def prepare_groups(payload, operations, groups, identities, *, catalog):
@@ -71,26 +72,35 @@ def active_group_members(operations):
 
 
 def group_changes(prepared, discarded, *, names, by_group):
-    def summary(group, members, supplier_id, total_days):
+    """The groups a save changes, creates or discards, each as its review shows it before and after; a segment's
+    cycle is compared in microseconds and shown in days."""
+    def summary(group, members, supplier_id, total_us):
         label = names.get(supplier_id)
         mismatched = [row for row in members if group and row["supplier_id"] != supplier_id]
         if mismatched:
             label = (label or "未选供应商") + "；" + "、".join("工序 {} 当前供应商 {}".format(
                 row["seq"], names.get(row["supplier_id"]) or row["supplier_id"] or "未选") for row in mismatched)
         return {"operation_refs": [row["ref"] for row in members], "sequences": [row["seq"] for row in members],
-                "supplier_id": supplier_id, "supplier_label": label, "total_days": total_days,
+                "supplier_id": supplier_id, "supplier_label": label, "total_us": total_us,
                 "merge_mode": group["merge_mode"] if group else "merged"}
     def before(group):
         members = by_group.get(group["group_id"], [])
-        return summary(group, members, group["supplier_id"], group["total_days"])
+        return summary(group, members, group["supplier_id"], group["total_us"])
+    def shown(value):
+        if value is not None:
+            cycle = value.pop("total_us")
+            value["total_days"] = None if cycle is None else us_to_days(cycle)
+        return value
     changes = []
     for item in prepared:
         old = item["old"]
         previous = before(old) if old else None
-        after = summary(None, item["members"], item["supplier_id"], item["total_days"])
+        after = summary(None, item["members"], item["supplier_id"], item["total_us"])
         if previous != after:
-            changes.append({"ref": old["ref"] if old else None, "action": "update" if old else "create", "before": previous, "after": after})
-    changes.extend({"ref": group["ref"], "action": "discard", "before": before(group), "after": None} for group in discarded)
+            changes.append({"ref": old["ref"] if old else None, "action": "update" if old else "create",
+                            "before": shown(previous), "after": shown(after)})
+    changes.extend({"ref": group["ref"], "action": "discard", "before": shown(before(group)), "after": None}
+                   for group in discarded)
     return changes
 
 
@@ -137,7 +147,7 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
             "start_seq": members[0]["seq"],
             "end_seq": members[-1]["seq"],
             "merge_mode": "merged",
-            "total_days": item["total_days"],
+            "total_us": item["total_us"],
             "supplier_id": item["supplier_id"],
         }
         header_changes = {key: value for key, value in fields.items() if old[key] != value}
@@ -157,7 +167,7 @@ def plan_groups_write(part_no, prepared, discarded, operations, *, changes):
             "start_seq": members[0]["seq"],
             "end_seq": members[-1]["seq"],
             "merge_mode": "merged",
-            "total_days": item["total_days"],
+            "total_us": item["total_us"],
             "supplier_id": item["supplier_id"],
         })
         added = [(op["id"], op["supplier_id"]) for op in members]

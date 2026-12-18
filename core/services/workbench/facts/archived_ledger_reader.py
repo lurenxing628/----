@@ -6,8 +6,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from core.services.scheduler.execution.execution_plan_identity import official_plan_identity
+from core.services.execution.plan_identity import official_plan_identity
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
+from core.services.workbench.facts.production_capture import latest_history
 
 
 @dataclass
@@ -26,58 +27,33 @@ class ArchivedLedgerReader:
 
     def __init__(self, capture: ArchivedFactsCapture):
         self.capture = capture
-        self._entity_by_ref: Optional[Dict[str, Dict[str, Any]]] = None
-
-    @contextmanager
-    def read_snapshot(self) -> Iterator[ArchivedLedgerReadScope]:
-        yield ArchivedLedgerReadScope(reader=self)
 
     def current_plan(self, scope: ArchivedLedgerReadScope) -> Optional[Dict[str, Any]]:
         if not scope.plan_read:
-            histories = self.capture.table("ScheduleHistory")
-            latest = max(histories, key=lambda row: row["version"]) if histories else None
-            scope.plan = official_plan_identity(latest)
+            scope.plan = official_plan_identity(latest_history(self.capture))
             scope.plan_read = True
         return scope.plan
 
-    def _entities(self) -> Dict[str, Dict[str, Any]]:
-        if self._entity_by_ref is None:
-            self._entity_by_ref = {row["ref"]: row for row in self.capture.table("WorkbenchEntityRefs")}
-        return self._entity_by_ref
-
     def resources(self, scope: ArchivedLedgerReadScope, refs: Iterable[str]) -> List[Dict[str, Any]]:
+        """归档身份表里 ``refs`` 这些报工资源的身份（``kind``、``ref``、业务编码 ``business_code`` 与是否仍有效
+        ``available``）：计算只按它们判报工资源可不可用（``execution_ledger_guard._resource_id``），不读资源名称。"""
         unique = sorted(set(refs))
         stored = scope.resources
         missing = [ref for ref in unique if ref not in stored]
         if missing:
-            entities = self._entities()
-            machines = self.capture.index("Machines", "machine_id")
-            operators = self.capture.index("Operators", "operator_id")
+            entities = self.capture.index("WorkbenchEntityRefs", "ref")
             for ref in missing:
                 entity = entities.get(ref)
-                if entity is None:
-                    stored[ref] = None
-                    continue
-                kind = entity["kind"]
-                key = entity["entity_key"]
-                active = bool(entity["active"])
-                label = None
-                if active and kind == "machine":
-                    machine = machines.get(key)
-                    label = None if machine is None else machine["name"]
-                elif active and kind == "operator":
-                    operator = operators.get(key)
-                    label = None if operator is None else operator["name"]
-                stored[ref] = {
-                    "kind": kind,
+                stored[ref] = None if entity is None else {
+                    "kind": entity["kind"],
                     "ref": ref,
-                    "business_code": key,
-                    "label": label or key,
-                    "available": active,
+                    "business_code": entity["entity_key"],
+                    "available": bool(entity["active"]),
                 }
         return [stored[ref] for ref in unique if stored[ref] is not None]
 
 
-def archived_ledger_snapshot(capture: ArchivedFactsCapture):
+@contextmanager
+def archived_ledger_snapshot(capture: ArchivedFactsCapture) -> Iterator[ArchivedLedgerReadScope]:
     """Open a connection-free ledger read scope backed by ``capture``."""
-    return ArchivedLedgerReader(capture).read_snapshot()
+    yield ArchivedLedgerReadScope(reader=ArchivedLedgerReader(capture))

@@ -14,7 +14,7 @@ from core.services.execution.ledger_reader import ExecutionLedgerReadScope
 from core.shared.pagination import page_count
 
 from .facts import CalibrationFacts, project_single_template, read_single_template_row
-from .method import calibration_method_spec
+from .method import calibration_method_spec, public_sample, public_suggestion
 from .samples import ensure_sample_reports, populate_selected_revisions
 from .table import filter_rows
 
@@ -119,14 +119,11 @@ def export_rows(facts, rows, revision_refs, *, snapshot):
 def suggestion_detail(detail, query, *, as_of: datetime):
     """One suggestion and its samples projected from ``detail``, report DTOs and correction histories included."""
     projected = project_single_template(detail["loaded"], as_of=as_of)
-    row = projected["row"]
+    row = public_suggestion(projected["row"])
     if not filtered_suggestions([row], query):
         raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
     samples = [
-        ensure_sample_reports(
-            sample,
-            report_histories=projected["report_histories"],
-        )
+        public_sample(ensure_sample_reports(sample, report_histories=projected["report_histories"]))
         for sample in projected["linked_samples"] + projected["unbound_samples"]
     ]
     return {

@@ -15,6 +15,7 @@ from typing import Optional
 from core.infrastructure.database import get_connection
 from core.infrastructure.maintenance_lock import MaintenanceWindowError
 from core.infrastructure.operation_logging import OperationLogger
+from core.infrastructure.solve_host import SolveHost
 from core.models.enums import RUN_TERMINAL_STATES, RunState
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
@@ -22,7 +23,6 @@ from core.services.system.system_maintenance_service import SystemMaintenanceSer
 from core.services.workbench.run.worker_claim import RunClaimBusy, is_sqlite_lock
 from core.services.workbench.run.worker_recovery import recover_unfinished_runs
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
-from web.error_boundary import user_visible_app_error_message
 from web.runtime_host import (
     RUN_DISPATCHER_EXTENSION,
     normalize_runtime_db_path,
@@ -52,11 +52,8 @@ class WorkbenchRunRuntime:
         self._maintenance_requested_at = None
         self._stop = threading.Event()
         self._thread = None
-        self._compute_runner = None
-        if os.name == "nt" and getattr(sys, "frozen", False):
-            from .run_compute_process import run_compute_in_process
-
-            self._compute_runner = run_compute_in_process
+        # 本运行时唯一的求解进程宿主：worker 经它跑每次排产的 aps-solver，停机先关它打断交付前的在途求解。
+        self.solve_host = SolveHost()
         self._closed = False
         self._claim_stopped = False
         self._ready = False
@@ -188,8 +185,7 @@ class WorkbenchRunRuntime:
             with closing(get_connection(self.db_path)) as conn:
                 if claim_failures > 0 and not self._claimable(conn, run_ref):
                     return
-                worker = WorkbenchRunWorker(conn, clock=wall_clock(self.app), compute_runner=self._compute_runner,
-                                            app_error_message=user_visible_app_error_message)
+                worker = WorkbenchRunWorker(conn, clock=wall_clock(self.app), solve_host=self.solve_host)
                 try:
                     existing = worker.execute(run_ref, admit_claim=self._admit_claim())
                     if existing is not None:
@@ -379,17 +375,19 @@ class WorkbenchRunRuntime:
         return finished
 
     def shutdown(self, wait=True, timeout=None):
-        """Stop admission, finish an executing worker; True permits lock release.
+        """Stop admission, interrupt a solve not yet delivered, finish an executing worker; True permits lock release.
 
-        Waits only for a claim transaction already running; once ``claim_stopped`` is True no queued run can be claimed.
-        Queued, unclaimed work stays durable for next startup reconciliation.
-        Call from the server/lifecycle thread, never from the worker itself.
+        Closing the solve host first makes a claimed run whose solve is not yet delivered settle ``interrupted`` under the
+        worker's scheduler lock; a delivered result still gets persisted. Waits only for a claim transaction already
+        running; once ``claim_stopped`` is True no queued run can be claimed. Queued, unclaimed work stays durable for
+        next startup reconciliation. Call from the server/lifecycle thread, never from the worker itself.
         """
         with self._condition:
             self._closed = True
             self._publish(False, "runtime_shutdown")
             self._stop.set()
             self._condition.notify_all()
+        self.solve_host.close()
         if timeout is None:
             self._claim_lock.acquire()
             end = None

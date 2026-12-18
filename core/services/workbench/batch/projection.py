@@ -3,13 +3,14 @@
 from functools import cached_property
 from typing import Any, Dict, List, Mapping
 
+from core.models.duration import us_to_days, us_to_hours
+from core.models.external_context import group_from_context, merged_supplier_problem
 from core.models.workbench_batch import FIELDS
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_template_lineage import operation_code
 from core.services.material.stage_availability import MaterialReadiness, row_review_required
-from core.services.scheduler.contracts.external_context import group_from_context, merged_supplier_problem
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
-from core.shared.stored_dates import stored_date
+from core.shared.stored_dates import stored_day
 
 from .execution import batch_progress, copied_execution, operation_execution_fields, operation_progress
 from .facts import (
@@ -32,25 +33,16 @@ def issue(message, code="data_gap"):
     return {"code": code, "message": message}
 
 
-def _normalize_date(value):
-    if value is None:
-        return None, True
-    normalized = stored_date(value)
-    if normalized is not None:
-        return normalized, True
-    return str(value), False
-
-
 def stored_or_raw_date(value):
-    """已存日期合法时返回标准日期文本，空值返回 None，非法原值保真转文本。"""
-    return _normalize_date(value)[0]
+    """已存日期的展示文本：空值返回 None，其余（合法日期或非法原值）原样转文本。"""
+    return None if value is None else str(value)
 
 
 def date_text(value, issues, label):
-    text, valid = _normalize_date(value)
-    if not valid:
+    """``stored_or_raw_date`` 的展示文本；非空且不是合法 ``YYYY-MM-DD`` 时另记一条原值不合法。"""
+    if value is not None and stored_day(value) is None:
         issues.append(issue(label + "原值不合法，请核对。"))
-    return text
+    return stored_or_raw_date(value)
 
 
 def active_entity_refs(facts):
@@ -67,7 +59,7 @@ def entity_ref(refs, kind, key):
 
 
 def stored_batch_fields(row):
-    """批次六项字段的展示/导出值：日期合法时标准化，非法原值保真转文本。"""
+    """批次六项字段的展示/导出值：两项日期按 ``stored_or_raw_date`` 原样转文本，非法原值同样保真。"""
     fields = {key: row[key] for key in FIELDS}
     for key in ("due_date", "ready_date"):
         fields[key] = stored_or_raw_date(row[key])
@@ -160,6 +152,13 @@ def batch_detail_action_policy(
     return _published(_DETAIL_ACTIONS, reasons)
 
 
+def operation_durations(setup_us, unit_us, ext_us):
+    """一道工序展示的换型、单件工时（小时）与本序外协周期（天），未填为空；批次工序和模板替换后的行都由这里换算。"""
+    return {"setup_hours": None if setup_us is None else us_to_hours(setup_us),
+            "unit_hours": None if unit_us is None else us_to_hours(unit_us),
+            "external_days": None if ext_us is None else us_to_days(ext_us)}
+
+
 class BatchOperationInspector:
     """工序记录缺项的唯一检查器。``facts`` 只需按实际引用收窄的静态资源目录、``BatchOperations``
     与 ``BatchExternalContexts``，即列表“工序缺项”筛选读的 ``gap_check_tables``；``batch_part_nos`` 给出这些工序所属批次的
@@ -176,7 +175,7 @@ class BatchOperationInspector:
         )
 
     def internal_issues(self, row, issues):
-        for key, label in (("setup_hours", "换型工时"), ("unit_hours", "单件工时")):
+        for key, label in (("setup_us", "换型工时"), ("unit_us", "单件工时")):
             if row[key] is None:
                 issues.append(issue(label + "未填写。"))
         machine = self.catalogs["machine"].get(row["machine_id"])
@@ -212,7 +211,7 @@ class BatchOperationInspector:
                     row["supplier_id"],
                     self.external_members.get((row["batch_id"], context["group_ref"], row["piece_id"])),
                 )
-            if not merged and row["ext_days"] is None:
+            if not merged and row["ext_us"] is None:
                 # 外协周期的值域由表约束保证，只剩没填一种情况。
                 issues.append(issue("外协周期未填写。"))
         if row["op_type_id"] not in self.catalogs["op_type"]:
@@ -226,13 +225,12 @@ class BatchOperationInspector:
         return self._inspect_operation(batch, row)[3]
 
     def operation_record_details(self, batch, row):
-        """一道工序在执行台账之外的缺项（资源、工时、外协周期与合并组），连同详情展示用的合并组与工时。"""
+        """一道工序在执行台账之外的缺项（资源、工时、外协周期与合并组），连同详情展示用的合并组与工时（小时、天）。"""
         context, merged, problem, issues = self._inspect_operation(batch, row)
         group = None if context is None else group_from_context(context)
         # 合并组按整段周期排产（成员旧逐序周期不生效），上下文不完整时同样不展示逐序周期。
-        ext_days = None if (merged or problem) else row["ext_days"]
-        numbers = {"setup_hours": row["setup_hours"], "unit_hours": row["unit_hours"], "ext_days": ext_days}
-        return group, numbers, issues
+        ext_us = None if (merged or problem) else row["ext_us"]
+        return group, operation_durations(row["setup_us"], row["unit_us"], ext_us), issues
 
 
 def _batch_fields(row, issues):
@@ -358,7 +356,7 @@ class BatchProjection(_MaterialProjectionBase):
         execution = operation_execution_fields(projection)
         return {"ref": ref, "operation_ref": ref, "business_code": row["op_code"], "sequence": row["seq"],
                 "piece_id": row["piece_id"], "label": row["op_type_name"], "source": row["source"], **execution,
-                "setup_hours": numbers["setup_hours"], "unit_hours": numbers["unit_hours"], "external_days": numbers["ext_days"],
+                **numbers,
                 **self.operation_resources(machine=row["machine_id"], operator=row["operator_id"],
                                            supplier=row["supplier_id"], op_type=row["op_type_id"]),
                 "external_group": group, "issues": issues}

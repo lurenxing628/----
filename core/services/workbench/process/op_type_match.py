@@ -1,4 +1,6 @@
-"""Bulk unbound op-type matching inside the caller's read snapshot and command transaction.
+"""Bulk unbound op-type matching: the targets' rows are read in the caller's read snapshot (``read_preview`` /
+``read_confirm``), planned after it closes with no connection (``plan_preview`` / ``check_confirm``), and applied in
+the command's write transaction (``apply_confirm``).
 
 All three route-binding entries (route file re-import, single-part route save, and this bulk match)
 plan through ``plan_route(..., rewrite_synonymous_raw=False)`` reading stored active ``(seq, op_type_name)``
@@ -10,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
@@ -32,7 +34,7 @@ from .queries import WorkbenchProcessQueryService
 from .route_facts import ProcessRouteFacts
 from .route_plan import RoutePlan, apply_route_plan, plan_route, route_references
 from .route_preview import ProcessRoutePreviewService
-from .scope import ProcessFactScope
+from .scope import ProcessFactScope, ProcessRouteReads
 
 
 @dataclass(frozen=True)
@@ -44,6 +46,29 @@ class _PlannedPartMatch:
 @dataclass(frozen=True)
 class _PreparedOpTypeMatch:
     targets: Tuple[_PlannedPartMatch, ...]
+
+
+@dataclass(frozen=True)
+class _ChosenMatchReads:
+    """Explicitly chosen parts, read in the snapshot: each ref's active part identity (``None``: no active part) and
+    the closure of the parts they name."""
+
+    request: Dict[str, Any]
+    part_identities: Dict[str, Optional[WorkbenchEntityIdentity]]
+    routes: ProcessRouteReads
+
+
+@dataclass(frozen=True)
+class _ScopeMatchReads:
+    """Every part the viewed list scope matches, read in the snapshot: the template and dictionary revisions the match
+    binds (``state``) and the closure of the parts with an unbound operation (``None``: none has one)."""
+
+    request: Dict[str, Any]
+    state: str
+    routes: Optional[ProcessRouteReads]
+
+
+_MatchReads = Union[_ChosenMatchReads, _ScopeMatchReads]
 
 
 def _active_part_identity(
@@ -105,38 +130,43 @@ class WorkbenchProcessOpTypeMatchService:
         if not self.conn.in_transaction:
             raise RuntimeError("批量匹配已登记工种的预检和确认必须在外层工作台事务中执行。")
 
-    def preview_match(
+    def read_preview(
         self, refs: Any, *, scope: ProcessTablePageRequest, read_scope: ProcessFactScope
-    ) -> OpTypeMatchPreview:
+    ) -> _MatchReads:
+        """The preview's rows, read in ``read_scope``'s snapshot; ``plan_preview`` plans them after it closes."""
         self._require_transaction()
         admitted = normalize_match_op_types_input(refs)
         request = {
             "refs": list(admitted.refs),
             "scope": wire_process_scope(scope),
         }
-        preview, _ = self._prepare_match(
-            request,
-            read_scope=read_scope,
-            page_request=None if admitted.refs else scope,
-        )
-        return preview
+        return self._read_match(request, read_scope=read_scope, page_request=None if admitted.refs else scope)
 
-    def prepare_confirm(self, preview: OpTypeMatchPreview) -> Tuple[Dict[str, int], _PreparedOpTypeMatch]:
-        """Re-check ``preview`` inside the caller's read or write transaction; empty-refs full-scope confirms verify
-        the lightweight revision fingerprint before scanning parts so stale tickets fail immediately. Returns the
-        checked preview's summary counts, which the receipt carries, with the planned targets."""
+    def plan_preview(self, reads: _MatchReads) -> OpTypeMatchPreview:
+        return self._plan_match(reads)[0]
+
+    def read_confirm(self, preview: OpTypeMatchPreview) -> _MatchReads:
+        """The rows to re-check ``preview`` against, read in the caller's read transaction; empty-refs full-scope
+        confirms verify the lightweight revision fingerprint before scanning parts so stale tickets fail immediately."""
         self._require_transaction()
         stored_request = preview.as_dict()["request"]
         base_request = {key: stored_request[key] for key in ("refs", "scope")}
         expected_empty_state = None if base_request["refs"] else stored_request["state"]
         page_request = None if base_request["refs"] else process_scope_request(base_request["scope"])
         with WorkbenchProcessQueryService(self.conn).read_snapshot() as read_scope:
-            current, prepared = self._prepare_match(
+            return self._read_match(
                 base_request,
                 read_scope=read_scope,
                 page_request=page_request,
                 expected_empty_state=expected_empty_state,
             )
+
+    def check_confirm(
+        self, preview: OpTypeMatchPreview, reads: _MatchReads
+    ) -> Tuple[Dict[str, int], _PreparedOpTypeMatch]:
+        """Re-check ``preview`` against the plans of ``reads``; returns the checked preview's summary counts, which the
+        receipt carries, with the planned targets."""
+        current, prepared = self._plan_match(reads)
         return preview.check_current(current)["summary"], prepared
 
     def apply_confirm(
@@ -162,33 +192,36 @@ class WorkbenchProcessOpTypeMatchService:
         }
         return WorkbenchCommandOutcome("committed" if updated_operation_count else "unchanged", data)
 
-    def _prepare_match(
+    def _read_match(
         self,
         request: Dict[str, Any],
         *,
         read_scope: ProcessFactScope,
         page_request: Optional[ProcessTablePageRequest],
         expected_empty_state: Optional[str] = None,
-    ) -> Tuple[OpTypeMatchPreview, _PreparedOpTypeMatch]:
+    ) -> _MatchReads:
         refs: List[str] = request["refs"]
-        rows: List[Dict[str, Any]] = []
-        targets: List[_PlannedPartMatch] = []
-
         if refs:
             identities = WorkbenchIdentityRepository(self.conn).map_by_refs(refs)
             part_identities = {ref: _active_part_identity(identities, ref) for ref in refs}
-            valid_codes = [identity.entity_key for identity in part_identities.values() if identity is not None]
-            closure_scope = ProcessFactScope(
-                reader=read_scope.reader,
-                revisions=read_scope.revisions,
-                targets=tuple(sorted(set(valid_codes))),
-                part=None,
-            )
-            route_facts = closure_scope.route_facts()
-            parts_by_code = {row["part_no"]: row for row in closure_scope.raw_facts().parts}
+            codes = sorted({identity.entity_key for identity in part_identities.values() if identity is not None})
+            return _ChosenMatchReads(request, part_identities, read_scope.route_reads(tuple(codes)))
+        state = read_scope.state_fingerprint(revision_keys=PROCESS_OP_TYPE_MATCH_SOURCE_KEYS)
+        if expected_empty_state is not None and state != expected_empty_state:
+            raise WorkbenchCommandRejected("stale_write", OpTypeMatchPreview.stale_message)
+        unbound_codes = read_scope.repo.part_codes_with_unbound_ops(read_scope.matching_part_codes(page_request))
+        routes = read_scope.route_reads(tuple(unbound_codes)) if unbound_codes else None
+        return _ScopeMatchReads(request, state, routes)
+
+    def _plan_match(self, reads: _MatchReads) -> Tuple[OpTypeMatchPreview, _PreparedOpTypeMatch]:
+        rows: List[Dict[str, Any]] = []
+        targets: List[_PlannedPartMatch] = []
+        if isinstance(reads, _ChosenMatchReads):
+            route_facts = reads.routes.route_facts()
+            parts_by_code = {row["part_no"]: row for row in reads.routes.raw.parts}
             parser = ProcessRoutePreviewService(facts=route_facts)
             plans: List[RoutePlan] = []
-            for ref, identity in part_identities.items():
+            for ref, identity in reads.part_identities.items():
                 if identity is None:
                     rows.append(_missing_part_row(len(rows) + 1, ref))
                     continue
@@ -198,25 +231,18 @@ class WorkbenchProcessOpTypeMatchService:
                     targets.append(planned)
                     plans.append(planned.plan)
             shared = route_references(route_facts, plans) if plans else False
-            state = closure_scope.state_fingerprint(shared_dictionaries=shared)
+            state = reads.routes.state_fingerprint(shared_references=shared)
         else:
-            state = read_scope.state_fingerprint(revision_keys=PROCESS_OP_TYPE_MATCH_SOURCE_KEYS)
-            if expected_empty_state is not None and state != expected_empty_state:
-                raise WorkbenchCommandRejected("stale_write", OpTypeMatchPreview.stale_message)
-            matching_codes = read_scope.matching_part_codes(page_request)
-            unbound_codes = read_scope.repo.part_codes_with_unbound_ops(matching_codes)
-            if unbound_codes:
-                raw = read_scope.closure_facts(unbound_codes)
-                route_facts = ProcessRouteFacts(
-                    raw, read_scope.op_type_catalog(), read_scope.outsourcing_catalog, read_scope.availability
-                )
+            state = reads.state
+            if reads.routes is not None:
+                route_facts = reads.routes.route_facts()
                 parser = ProcessRoutePreviewService(facts=route_facts)
-                for part in raw.parts:
+                for part in reads.routes.raw.parts:
                     planned = self._plan_part(parser, route_facts, part, part["ref"], rows)
                     if planned is not None:
                         targets.append(planned)
 
-        bound_request = {**request, "state": state}
+        bound_request = {**reads.request, "state": state}
         return (
             OpTypeMatchPreview.build(MATCH_OP_TYPES_OPERATION, bound_request, rows),
             _PreparedOpTypeMatch(tuple(targets)),

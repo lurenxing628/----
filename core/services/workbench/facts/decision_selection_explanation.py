@@ -1,6 +1,6 @@
 """Describe the recorded business-objective selection without rerunning it."""
 
-from core.models.objective import metric_label_for, metric_unit_for, objective_choice_labels
+from core.models.objective import OBJECTIVE_SPECS, metric_label_for, metric_unit_for
 from core.models.workbench_terms import STRATEGY_ROLE_LABELS
 
 
@@ -21,32 +21,36 @@ def objective_winner_reason_text(reason_code):
     return None if reason_code is None else _WINNER_UNAVAILABLE_TEXT[reason_code]
 
 
+#: 有主方向赢家时，按它和默认推荐方案的关系（``primary_winner_relation``）说明。
+_WINNER_RELATION_TEXT = {
+    "same_candidate": "与默认推荐方案一致。",
+    "broader_coverage": "另有候选方案排齐范围更完整（已排工序或完整批次更多），可按需切换查看。",
+    "tied": "与默认推荐方案主目标评分并列（按策略顺序记为该方向代表），可按需切换查看。",
+    "strictly_better": "另有候选方案在主目标评分上更优，可按需切换查看。",
+}
+#: 默认推荐的策略卡：内核先推荐 B 卡，B 卡未通过时推荐 C 卡。
+_STRATEGY_HEADLINES = {
+    "rush_minimal_shift": "按{count}方案默认推荐“{label}”，优先保障急单按期并尽量减少老计划顺延。",
+    "global_reoptimize": "急单最小顺延方案未通过，已回退推荐“{label}”。",
+}
+
+
 def _strategy_card_explanation(basis, candidates_by_ref):
     cards = basis["strategy_cards"]
     primary = basis["primary_objective"]
-    primary_label = objective_choice_labels()[primary]
+    primary_label = OBJECTIVE_SPECS[primary].choice_label
     scope = basis["scoring_scope"]
     known = scope["components_known"]
     count_label = {1: "一套", 2: "两套", 3: "三套"}[len(candidates_by_ref)]
-    selected_row = candidates_by_ref[basis["selected_candidate_ref"]]
-    selected_role = selected_row["strategy_role"]
+    selected_role = candidates_by_ref[basis["selected_candidate_ref"]]["strategy_role"]
     selected_label = STRATEGY_ROLE_LABELS[selected_role]
-    if selected_role == "rush_minimal_shift":
-        headline = f"按{count_label}方案默认推荐“{selected_label}”，优先保障急单按期并尽量减少老计划顺延。"
-    elif selected_role == "global_reoptimize":
-        headline = f"急单最小顺延方案未通过，已回退推荐“{selected_label}”。"
-    else:
-        headline = f"其余候选方案未通过，已回退推荐“{selected_label}”。"
-    winner_ref = cards["objective_winner_candidate_ref"]
-    if winner_ref is None:
+    headline = _STRATEGY_HEADLINES[selected_role].format(count=count_label, label=selected_label)
+    relation = cards["primary_winner_relation"]
+    if relation == "unavailable":
         winner_reason = basis["objective_winner_reasons"][primary]
         winner_text = objective_winner_reason_text(winner_reason)
-    elif winner_ref == basis["selected_candidate_ref"]:
-        winner_reason = None
-        winner_text = "与默认推荐方案一致。"
     else:
-        winner_reason = None
-        winner_text = "另有候选方案在主目标评分上更优，可按需切换查看。"
+        winner_reason, winner_text = None, _WINNER_RELATION_TEXT[relation]
     entries = [
         _entry(
             "strategy_card_selection",
@@ -58,9 +62,9 @@ def _strategy_card_explanation(basis, candidates_by_ref):
         ),
         _entry(
             "primary_objective_winner",
-            f"主目标（{primary_label}）最优",
+            f"主目标（{primary_label}）方向代表",
             winner_text,
-            state="complete" if winner_ref is not None else "unavailable",
+            state="unavailable" if relation == "unavailable" else "complete",
             source="saved_selection",
             scope="shared_search",
         ),
@@ -84,8 +88,9 @@ def selection_explanation(basis, candidates_by_ref):
     primary = basis["primary_objective"]
     scope = basis["scoring_scope"]
     known = scope["components_known"]
-    headline = ("按“" + objective_choice_labels()[primary] + "”推荐本次找到的最佳完整方案。" if scope["is_complete"] else
-                "在本次已安排工序和完整批次范围内，按“" + objective_choice_labels()[primary] + "”推荐最佳方案。" if known else
+    label = OBJECTIVE_SPECS[primary].choice_label
+    headline = ("按“" + label + "”推荐本次找到的最佳完整方案。" if scope["is_complete"] else
+                "在本次已安排工序和完整批次范围内，按“" + label + "”推荐最佳方案。" if known else
                 "已保存算法选中的部分安排；所选范围缺少完整评分依据。")
     entries = [_entry("shared_objectives", "共同优化", "多个业务方向共用一次求解和一份安排档案。",
                       state="complete", source="saved_selection", scope="shared_search")]

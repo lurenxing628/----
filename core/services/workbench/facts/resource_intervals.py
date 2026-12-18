@@ -1,26 +1,38 @@
-"""Permanent-operation task intervals, counted and queried without daily rescans.
+"""Permanent-operation occupancy rows and the plan-occupancy bit (``BIT_PLAN_OCCUPANCY``) of one ``CMD_PROJECT`` frame.
 
 Resource occupancy rows are the arranged rows a resource index reads: a row that occupies as a whole, or one
 report segment of a row whose occupancy is its actual report segments. Each carries its saved ``row_ref`` and its
 0-based ``segment_index`` (``None`` for a whole row); ``occupancy_key`` is its key in the interval table and in
 the set of rows carrying actual occupancy.
+
+``OccupancyQueries`` is a frame's only contributor of the occupancy bit: callers register sources (a window, and
+whether a zero-capacity reservation may look past it), occupancy rows, subjects (one resource on one source) and
+their cell queries, ``submit`` once, and after the frame ran ``decode`` the response once. The kernel owns all interval
+algebra — the per-operation union, the conflict layers, calendar intersection, zero-capacity evidence, counts,
+shift buckets, details and segments; every measure comes back as integer microseconds.
 """
 
-from bisect import bisect_left, bisect_right
-from collections import defaultdict
 from datetime import datetime
-from itertools import tee
-from typing import AbstractSet, Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
-from core.services.capacity.plan_calendar_intervals import (
-    HOUR_MICROSECONDS,
-    IntervalIndex,
-    intersection,
-    interval_microseconds,
-    segments,
-    union,
-    union_sorted,
+from core.infrastructure.kernel_session import KernelProtocolError
+from core.infrastructure.wire_codec import (
+    BIT_PLAN_OCCUPANCY,
+    OCC_GRAIN_SHIFT,
+    OCC_GRAIN_WINDOW,
+    OCC_SPAN_CALENDAR,
+    OCC_SPAN_RESERVATION,
+    OccCellRow,
+    OccDayCellRow,
+    OccQueryInputRow,
+    OccRowInputRow,
+    OccSourceInputRow,
+    OccSubjectInputRow,
+    ProjectResponse,
 )
+from core.shared.local_datetime import us_to_iso
+
+from .project_frame import ProjectFrame
 
 KINDS = ("machine", "operator")
 
@@ -70,309 +82,222 @@ def resource_identity_issues(tasks, start: datetime, end: datetime, *, task_inte
             for kind in KINDS if task[kind] is None]
 
 
-class _OverlapNode:
-    """Balanced interval tree enumerates only rows intersecting a requested day."""
+class OccupancyDetail(NamedTuple):
+    """One row strictly intersecting a detail cell: its occupancy-row handle, its span clipped to the cell and the
+    part of that span inside the cell's work windows (microseconds)."""
 
-    def __init__(self, rows):
-        middle = len(rows) // 2
-        self.row = rows[middle]
-        self.left = _OverlapNode(rows[:middle]) if middle else None
-        self.right = _OverlapNode(rows[middle + 1:]) if middle + 1 < len(rows) else None
-        self.low = rows[0][0]
-        self.high = max(self.row[1], self.left.high if self.left else self.row[1],
-                        self.right.high if self.right else self.row[1])
-
-    def query(self, start, end, result):
-        if self.high <= start or self.low >= end:
-            return
-        if self.left:
-            self.left.query(start, end, result)
-        if self.row[0] < end and self.row[1] > start:
-            result.append(self.row)
-        if self.right:
-            self.right.query(start, end, result)
+    row: int
+    start_us: int
+    end_us: int
+    inside_us: int
 
 
-def _row_order(row):
-    """Rows by time, then saved row and segment; a whole row sorts before its own segments."""
-    task = row[2]
-    segment_index = task["segment_index"]
-    return row[0], row[1], task["row_ref"], -1 if segment_index is None else segment_index
+class ConflictSpan(NamedTuple):
+    """A span of a detail cell where a planned row is active alongside rows of more than one operation; ``ops`` and
+    ``ranks`` are the active rows' operation indexes and row ranks, ascending and distinct."""
+
+    start_us: int
+    end_us: int
+    ops: Tuple[int, ...]
+    ranks: Tuple[int, ...]
 
 
-def _subtract(
-    left: List[Tuple[datetime, datetime]],
-    right: List[Tuple[datetime, datetime]],
-) -> List[Tuple[datetime, datetime]]:
-    """Sorted disjoint intervals in ``left`` outside ``right`` (both sorted, disjoint, positive)."""
-    result: List[Tuple[datetime, datetime]] = []
-    j, count = 0, len(right)
-    for start, end in left:
-        cursor = start
-        while j < count and right[j][1] <= cursor:
-            j += 1
-        while j < count and right[j][0] < end:
-            if right[j][0] > cursor:
-                result.append((cursor, right[j][0]))
-            if right[j][1] >= end:
-                cursor = end
-                break
-            cursor = right[j][1]
-            j += 1
-        if cursor < end:
-            result.append((cursor, end))
-    return result
+class OccupancyCell(NamedTuple):
+    """One cell's 17 measures and counts (``measures``, the kernel row); detail cells also list their rows, the
+    conflicts of their calendar-clipped pieces and the overlaps of their whole reservation spans."""
+
+    measures: OccCellRow
+    details: Tuple[OccupancyDetail, ...]
+    calendar_conflicts: Tuple[ConflictSpan, ...]
+    reservation_overlaps: Tuple[ConflictSpan, ...]
 
 
-class ResourceIntervals:
-    """One resource's occupancy rows and independent operation demand segments."""
+class OccupancyBucket(NamedTuple):
+    """One shift bucket ``[start_us, end_us)``: a policy day's shift union, a known rest stretch, or a stretch of a
+    natural day with no proven coverage (``placeholder``). Buckets carry bounds only; their cells are window
+    queries."""
 
-    def __init__(
-        self,
-        rows: List[Tuple[datetime, datetime, Dict[str, Any]]],
-        *,
-        actual_row_refs: AbstractSet[OccupancyKey] = frozenset(),
-        planned_full_spans: Sequence[Tuple[datetime, datetime]] = (),
-    ):
-        self.rows = sorted(rows, key=_row_order)
-        self.starts = [row[0] for row in self.rows]
-        self.ends = sorted(row[1] for row in self.rows)
-        self.actual_row_refs = actual_row_refs
-        grouped = defaultdict(list)
-        actual_grouped = defaultdict(list)
-        actual_spans: List[Tuple[datetime, datetime]] = []
-        has_planned = False
-        for start, end, task in self.rows:
-            op_ref = task["operation_ref"]
-            key = occupancy_key(task)
-            span = (start, end)
-            grouped[op_ref].append(span)
-            if actual_row_refs and key in actual_row_refs:
-                actual_grouped[op_ref].append(span)
-                actual_spans.append(span)
-            else:
-                has_planned = True
-        self.operations = {ref: union_sorted(values) for ref, values in grouped.items()}
-        self.intervals = [item for values in self.operations.values() for item in values]
-        # 工作证据分别保留：已保存的现场实绩段（归并），以及归并前的整道计划预约完整未裁剪区间（供先判定后裁窗）。
-        self.actual_intervals = union_sorted(actual_spans)
-        self.planned_spans = tuple(planned_full_spans)
-        if len(actual_grouped) > 1:
-            # 同工序去重、跨工序逐段判冲突：任意时刻并发层数 = 活跃预约工序数 + (存在仅实绩活跃工序 ? 1 : 0)，
-            # 纯实绩段彼此重叠归并成单层实占包络不计冲突，但同一工序自身的预约段始终按预约独立参与冲突汇总。
-            if not has_planned:
-                self.conflict_intervals = self.actual_intervals
-            else:
-                mixed_refs = {ref for ref, spans in actual_grouped.items() if len(spans) < len(grouped[ref])}
-                planned_grouped: Dict[Any, List[Tuple[datetime, datetime]]] = defaultdict(list)
-                if mixed_refs:
-                    for start, end, task in self.rows:
-                        op_ref = task["operation_ref"]
-                        if op_ref in mixed_refs and occupancy_key(task) not in actual_row_refs:
-                            planned_grouped[op_ref].append((start, end))
-                planned_intervals: List[Tuple[datetime, datetime]] = []
-                actual_only_spans: List[Tuple[datetime, datetime]] = []
-                for ref, op_spans in self.operations.items():
-                    if ref not in actual_grouped:
-                        planned_intervals.extend(op_spans)
-                    elif ref not in planned_grouped:
-                        actual_only_spans.extend(op_spans)
-                    else:
-                        planned_spans = union_sorted(planned_grouped[ref])
-                        planned_intervals.extend(planned_spans)
-                        actual_only_spans.extend(_subtract(union_sorted(actual_grouped[ref]), planned_spans))
-                self.conflict_intervals = planned_intervals + union(actual_only_spans)
-        else:
-            self.conflict_intervals = self.intervals
-        self._tree = None
-        self._swept = None
-
-    @property
-    def swept(self):
-        if self._swept is None:
-            self._swept = segments(self.intervals)
-        return self._swept
-
-    def adopt_sweep(self, swept):
-        """Keep the identical sweep a utilization measurement already made of these intervals."""
-        self._swept = swept
-
-    def counts(self, start, end):
-        if start == end:
-            return 0, 0
-        tasks = bisect_left(self.starts, end) - bisect_right(self.ends, start)
-        operations = len({row[2]["operation_ref"] for row in self.overlapping(start, end)})
-        return tasks, operations
-
-    def overlapping(self, start, end):
-        if not self.rows or start == end:
-            return []
-        if self._tree is None:
-            self._tree = _OverlapNode(self.rows)
-        result = []
-        self._tree.query(start, end, result)
-        return result
+    start_us: int
+    end_us: int
+    group_day: int
+    placeholder: int
 
 
-class PeriodWorkEvidence(NamedTuple):
-    """One period's dual-signal work evidence hours:
-    - ``known_span_hours``: arrangement span on known calendar days;
-    - ``actual_hours``: saved actual fragments;
-    - ``actual_outside_hours``: saved actual fragments on known calendar days outside work windows (Signal A True);
-    - ``actual_unknown_hours``: saved actual fragments on unknown calendar days (Signal A None);
-    - ``zero_cap_true_hours``: whole planned reservations proven 0 work-window overlap inside known coverage (Signal B True);
-    - ``zero_cap_unknown_hours``: whole planned reservations with 0 known work-window overlap and incomplete coverage (Signal B None)."""
-    known_span_hours: float
-    actual_hours: float
-    actual_outside_hours: float
-    actual_unknown_hours: float
-    zero_cap_true_hours: float
-    zero_cap_unknown_hours: float
+class OccupancySegment(NamedTuple):
+    start_us: int
+    end_us: int
+    layers: int
 
 
-def _clip_to_window(start: datetime, end: datetime, low: datetime, high: datetime) -> Tuple[datetime, datetime]:
-    return max(start, low), min(end, high)
+class OccupancyConflictSegment(NamedTuple):
+    """A sub-segment of a block where more than one conflict layer overlaps the work windows: the block's layer
+    count and the operations whose union meets the sub-segment (ascending indexes)."""
+
+    start_us: int
+    end_us: int
+    layers: int
+    ops: Tuple[int, ...]
 
 
-def _whole_reservation_zero_capacity_spans(
-    planned_spans: Tuple[Tuple[datetime, datetime], ...],
-    *,
-    low: datetime,
-    high: datetime,
-    known_coverage: List[Tuple[datetime, datetime]],
-    windows: List[Tuple[datetime, datetime]],
-    extra_calendar: Optional[
-        Callable[[datetime, datetime], Tuple[List[Tuple[datetime, datetime]], List[Tuple[datetime, datetime]]]]
-    ] = None,
-) -> Tuple[List[Tuple[datetime, datetime]], List[Tuple[datetime, datetime]]]:
-    """先按相交计划预约的完整未裁剪区间核对归档冻结班表，再裁剪至请求显示窗 [low, high] 投影至日/周/小时格。"""
-    if not planned_spans:
-        return [], []
-    known_cov_idx = IntervalIndex.from_normalized(known_coverage)
-    windows_idx = IntervalIndex.from_normalized(windows)
-    points = sorted({pt for start, end in planned_spans for pt in (start, end)})
-    win_prefix = dict(zip(points, windows_idx.prefix_values_at_sorted(points)))
-    cov_prefix = dict(zip(points, known_cov_idx.prefix_values_at_sorted(points)))
-    confirmed: List[Tuple[datetime, datetime]] = []
-    unknown: List[Tuple[datetime, datetime]] = []
-    need_extra: List[Tuple[datetime, datetime]] = []
-    for start, end in planned_spans:
-        if win_prefix[end] - win_prefix[start] > 0:
-            continue
-        span_us = interval_microseconds(start, end)
-        cov_us = cov_prefix[end] - cov_prefix[start]
-        if cov_us == span_us:
-            confirmed.append(_clip_to_window(start, end, low, high))
-        elif start < low or end > high:
-            need_extra.append((start, end))
-        else:
-            unknown.append(_clip_to_window(start, end, low, high))
-    if need_extra:
-        if extra_calendar is None:
-            for start, end in need_extra:
-                unknown.append(_clip_to_window(start, end, low, high))
-        else:
-            left_min = min((s for s, _ in need_extra if s < low), default=None)
-            right_max = max((e for _, e in need_extra if e > high), default=None)
-            ext_cov: List[Tuple[datetime, datetime]] = list(known_coverage)
-            ext_win: List[Tuple[datetime, datetime]] = list(windows)
-            if left_min is not None:
-                l_cov, l_win = extra_calendar(left_min, low)
-                ext_cov.extend(l_cov)
-                ext_win.extend(l_win)
-            if right_max is not None:
-                r_cov, r_win = extra_calendar(high, right_max)
-                ext_cov.extend(r_cov)
-                ext_win.extend(r_win)
-            full_cov_idx = IntervalIndex(ext_cov)
-            full_win_idx = IntervalIndex(ext_win)
-            ext_points = sorted({pt for start, end in need_extra for pt in (start, end)})
-            ext_win_prefix = dict(zip(ext_points, full_win_idx.prefix_values_at_sorted(ext_points)))
-            ext_cov_prefix = dict(zip(ext_points, full_cov_idx.prefix_values_at_sorted(ext_points)))
-            for start, end in need_extra:
-                if ext_win_prefix[end] - ext_win_prefix[start] > 0:
-                    continue
-                span_us = interval_microseconds(start, end)
-                if ext_cov_prefix[end] - ext_cov_prefix[start] == span_us:
-                    confirmed.append(_clip_to_window(start, end, low, high))
-                else:
-                    unknown.append(_clip_to_window(start, end, low, high))
-    return union(confirmed), union(unknown)
+class OccupancySubject(NamedTuple):
+    segments: Tuple[OccupancySegment, ...]
+    segments_truncated: bool
+    conflict_segments: Tuple[OccupancyConflictSegment, ...]
+    day_cells: Tuple[OccDayCellRow, ...]
 
 
-class WorkEvidence:
-    """One resource's dual-signal arrangement & actual evidence against its calendar's known days and work windows,
-    indexed once in O(W + N log W) so any period reads its ``PeriodWorkEvidence``."""
+class OccupancyQueries:
+    """The occupancy bit of one frame. Subjects are named by kind and the frame directory's permanent key."""
 
-    def __init__(self, span, intervals: ResourceIntervals, known_coverage, windows, *, low: datetime, high: datetime,
-                 extra_calendar=None):
-        zero_cap_true, zero_cap_unknown = _whole_reservation_zero_capacity_spans(
-            intervals.planned_spans,
-            low=low,
-            high=high,
-            known_coverage=known_coverage,
-            windows=windows,
-            extra_calendar=extra_calendar,
+    def __init__(self, frame: ProjectFrame) -> None:
+        self.frame = frame
+        self._sources: List[OccSourceInputRow] = []
+        self._rows: List[OccRowInputRow] = []
+        self._subjects: Dict[Tuple[int, bool, int], int] = {}
+        self._subject_rows: List[OccSubjectInputRow] = []
+        self._queries: List[Tuple[int, OccQueryInputRow]] = []
+        self._order: List[int] = []
+
+    def source(self, start_us: int, end_excl_us: int, *, cross_window: bool) -> int:
+        self._sources.append(OccSourceInputRow(self.frame.window(start_us, end_excl_us), cross_window))
+        return len(self._sources) - 1
+
+    def row(self, source: int, arrangement: int, *, actual: bool, rank: int = 0, segment: int = 0) -> int:
+        """Register one positive occupancy row (an arrangement meeting the source window); returns its handle, the
+        ``row`` of its details."""
+        self._rows.append(OccRowInputRow(arrangement, source, actual, rank, segment))
+        return len(self._rows) - 1
+
+    def subject(self, source: int, kind: str, key: str, *, segments: bool = False, multi_only: bool = False,
+                conflict_segments: bool = False, day_cells: bool = False) -> int:
+        """One resource on one source; registering it again adds what the new call asks for (its segments stay
+        multi-operation only while every caller asking for segments wants only those)."""
+        operator = kind == "operator"
+        index = (self.frame.operators if operator else self.frame.machines)[key]
+        handle = self._subjects.setdefault((source, operator, index), len(self._subject_rows))
+        if handle == len(self._subject_rows):
+            self._subject_rows.append(OccSubjectInputRow(source, operator, index, segments, multi_only and segments,
+                                                         conflict_segments, day_cells))
+            return handle
+        row = self._subject_rows[handle]
+        self._subject_rows[handle] = row._replace(
+            need_segments=row.need_segments or segments,
+            segments_multi_only=(row.segments_multi_only or not row.need_segments) and (multi_only or not segments)
+            and (row.need_segments or segments),
+            need_conflict_segments=row.need_conflict_segments or conflict_segments,
+            need_day_cells=row.need_day_cells or day_cells,
         )
-        self._indexes = tuple(IntervalIndex.from_normalized(values) for values in (
-            intersection(span, known_coverage),
-            intervals.actual_intervals,
-            _subtract(intersection(intervals.actual_intervals, known_coverage), windows),
-            _subtract(intervals.actual_intervals, known_coverage),
-            zero_cap_true,
-            zero_cap_unknown,
-        ))
+        return handle
 
-    def between(self, low, high) -> PeriodWorkEvidence:
-        return PeriodWorkEvidence(*(index.hours_between(low, high) for index in self._indexes))
+    def window(self, subject: int, low_us: int, high_us: int, *, whole: bool = False, details: bool = False) -> int:
+        """One cell over ``[low_us, high_us]``; ``whole`` counts every row of the subject (the source window)."""
+        self._queries.append((subject, OccQueryInputRow(0, OCC_GRAIN_WINDOW, low_us, high_us, whole, details)))
+        return len(self._queries) - 1
 
-    def at_boundaries(self, boundaries):
-        """Each adjacent pair of the ordered ``boundaries``' evidence, from the same cumulative indexes as ``between``."""
-        points = tee(boundaries, len(self._indexes))
-        prefixes = zip(*(index.prefix_values_at_sorted(ordered) for index, ordered in zip(self._indexes, points)))
-        previous = next(prefixes)
-        for current in prefixes:
-            yield PeriodWorkEvidence(*((right - left) / HOUR_MICROSECONDS for left, right in zip(previous, current)))
-            previous = current
+    def shift(self, subject: int, low_us: int, high_us: int) -> int:
+        """The bounds of every shift bucket of ``[low_us, high_us]``."""
+        self._queries.append((subject, OccQueryInputRow(0, OCC_GRAIN_SHIFT, low_us, high_us, False, False)))
+        return len(self._queries) - 1
 
+    def submit(self) -> None:
+        """Set the occupancy bit: subjects in the kernel's canonical order (source, machines before operators,
+        resource index), queries naming them by that order."""
+        self._order = sorted(range(len(self._subject_rows)), key=lambda handle: self._subject_rows[handle][:3])
+        position = {handle: rank for rank, handle in enumerate(self._order)}
+        self.frame.add(
+            BIT_PLAN_OCCUPANCY, occ_sources=self._sources, occ_rows=self._rows,
+            occ_subjects=[self._subject_rows[handle] for handle in self._order],
+            occ_queries=[query._replace(subject_idx=position[subject]) for subject, query in self._queries],
+        )
 
-def sweep_conflict_spans(rows, start, end, *, actual_row_refs: AbstractSet[OccupancyKey]):
-    """Sweep active rows on native datetimes, merging contiguous identical conflict spans before DTO formatting."""
-    if len(rows) < 2:
-        return []
-    if actual_row_refs and all(occupancy_key(task) in actual_row_refs for _, _, task in rows):
-        return []
-    events = defaultdict(list)
-    for index, (low, high, task) in enumerate(rows):
-        is_planned = not actual_row_refs or occupancy_key(task) not in actual_row_refs
-        events[max(start, low)].append((True, index, task, is_planned))
-        events[min(end, high)].append((False, index, task, is_planned))
-    active, planned_count, previous, spans = {}, 0, None, []
-    for at in sorted(events):
-        if previous is not None and previous < at and planned_count > 0 and len(active) > 1:
-            operation_set = {task["operation_ref"] for task in active.values()}
-            if len(operation_set) > 1:
-                operations = sorted(operation_set)
-                row_refs = sorted({task["row_ref"] for task in active.values()})
-                if spans and spans[-1][1] == previous and spans[-1][2] == operations and spans[-1][3] == row_refs:
-                    spans[-1] = (spans[-1][0], at, operations, row_refs)
-                else:
-                    spans.append((previous, at, operations, row_refs))
-        for adding, index, task, is_planned in events[at]:
-            if adding:
-                active[index] = task
-                if is_planned:
-                    planned_count += 1
-            else:
-                active.pop(index)
-                if is_planned:
-                    planned_count -= 1
-        previous = at
-    return spans
+    def decode(self, response: ProjectResponse) -> "OccupancyResult":
+        """Cut the response in registration order; every table must be consumed exactly."""
+        reader = _Reader(response)
+        queries: List[Any] = []
+        for (_subject, query), facts in zip(self._queries, response.occ_query_facts):
+            if query.grain == OCC_GRAIN_WINDOW:
+                queries.append(reader.cell())
+                continue
+            queries.append([OccupancyBucket(*row) for row in reader.take("occ_buckets", facts.bucket_count)])
+        subjects: Dict[int, OccupancySubject] = {}
+        facts_by_position = response.occ_subject_facts
+        for rank, handle in enumerate(self._order):
+            facts = facts_by_position[rank]
+            segments = tuple(OccupancySegment(*row) for row in reader.take("occ_segments", facts.segment_count))
+            conflicts = tuple(
+                OccupancyConflictSegment(row.start_us, row.end_us, row.layers, reader.ops("occ_conflict_segment_ops",
+                                                                                          row.op_count))
+                for row in reader.take("occ_conflict_segments", facts.conflict_segment_count))
+            subjects[handle] = OccupancySubject(segments, facts.segments_truncated, conflicts, ())
+        for rank, handle in enumerate(self._order):
+            subjects[handle] = subjects[handle]._replace(
+                day_cells=tuple(reader.take("occ_day_cells", facts_by_position[rank].day_cell_count)))
+        reader.finish(len(self._queries), len(self._order))
+        return OccupancyResult(queries, subjects)
 
 
-def format_conflict_spans(spans):
-    return [
-        {"start": low.isoformat(), "end": high.isoformat(), "operation_refs": operations, "row_refs": row_refs}
-        for low, high, operations, row_refs in spans
-    ]
+class _Reader:
+    """Sequential cursors over the occupancy tables of one response."""
+
+    def __init__(self, response: ProjectResponse) -> None:
+        self.response = response
+        self._tables: Dict[str, Sequence[Any]] = {
+            "occ_cells": response.occ_cells,
+            "occ_day_cells": response.occ_day_cells,
+            "occ_buckets": response.occ_buckets,
+            "occ_details": response.occ_details,
+            "occ_spans": response.occ_spans,
+            "occ_span_ops": response.occ_span_ops,
+            "occ_span_row_ranks": response.occ_span_row_ranks,
+            "occ_segments": response.occ_segments,
+            "occ_conflict_segments": response.occ_conflict_segments,
+            "occ_conflict_segment_ops": response.occ_conflict_segment_ops,
+        }
+        self.cursor: Dict[str, int] = dict.fromkeys(self._tables, 0)
+
+    def take(self, table: str, count: int) -> Sequence[Any]:
+        start = self.cursor[table]
+        self.cursor[table] = start + count
+        return self._tables[table][start:start + count]
+
+    def ops(self, table: str, count: int) -> Tuple[int, ...]:
+        return tuple(row.op_idx for row in self.take(table, count))
+
+    def cell(self) -> OccupancyCell:
+        (measures,) = self.take("occ_cells", 1)
+        details = tuple(OccupancyDetail(*row) for row in self.take("occ_details", measures.detail_count))
+        spans: Dict[int, List[ConflictSpan]] = {OCC_SPAN_CALENDAR: [], OCC_SPAN_RESERVATION: []}
+        for row in self.take("occ_spans", measures.span_count):
+            spans[row.kind].append(ConflictSpan(
+                row.start_us, row.end_us, self.ops("occ_span_ops", row.op_count),
+                tuple(item.row_rank for item in self.take("occ_span_row_ranks", row.row_count))))
+        return OccupancyCell(measures, details, tuple(spans[OCC_SPAN_CALENDAR]), tuple(spans[OCC_SPAN_RESERVATION]))
+
+    def finish(self, queries: int, subjects: int) -> None:
+        response = self.response
+        if (len(response.occ_query_facts), len(response.occ_subject_facts)) != (queries, subjects) or any(
+                self.cursor[table] != len(rows) for table, rows in self._tables.items()):
+            raise KernelProtocolError("aps-solver 的计划占用响应行数与登记的查询对不上")
+
+
+class OccupancyResult:
+    """One frame's occupancy results, read by the handles registration returned."""
+
+    def __init__(self, queries: List[Any], subjects: Dict[int, OccupancySubject]) -> None:
+        self._queries, self._subjects = queries, subjects
+
+    def cell(self, query: int) -> OccupancyCell:
+        return self._queries[query]
+
+    def buckets(self, query: int) -> List[OccupancyBucket]:
+        return self._queries[query]
+
+    def subject(self, handle: int) -> OccupancySubject:
+        return self._subjects[handle]
+
+
+def format_conflict_spans(spans: Sequence[ConflictSpan], operation_refs: Sequence[str], row_refs: Sequence[str]):
+    """Conflict spans as public rows; ``operation_refs``/``row_refs`` name the indexes and ranks the frame used."""
+    return [{"start": us_to_iso(span.start_us), "end": us_to_iso(span.end_us),
+             "operation_refs": [operation_refs[op] for op in span.ops],
+             "row_refs": [row_refs[rank] for rank in span.ranks]} for span in spans]

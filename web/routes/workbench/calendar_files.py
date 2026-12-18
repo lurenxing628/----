@@ -124,7 +124,8 @@ def calendar_import_confirm(kind):
     calendar_kind(kind)
     body = preview_confirm_body(BODY, stale_ref=STALE_REF_MESSAGE, mismatch=CONFIRM_MISMATCH_MESSAGE)
     ref, operation = body["input"]["preview_ref"], kind + ".import"
-    outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
+    service = _service(kind)
+    outcome = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
         request_key=body["request_key"],
         action=operation,
         context_ref=ref,
@@ -133,8 +134,9 @@ def calendar_import_confirm(kind):
             PREVIEW_SCOPE, ref, operation, body["write_token"],
             expired_message=EXPIRED_MESSAGE, mismatch_message=IMPORT_MISMATCH_MESSAGE,
         ),
-        guard=lambda ticket: ticket.confirm_live(),
-        mutate=lambda preview: _service(kind).confirm_import(preview),
+        prefetch=lambda ticket: service.prepare_confirm(ticket.value),
+        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+        mutate=service.apply_confirm,
     )
     return json_response(outcome)
 

@@ -1,11 +1,11 @@
 """Latest twenty eligible completed operations, median and strict relative deviation."""
 
 from collections import Counter
-from decimal import Decimal
 from fractions import Fraction
 from statistics import median
 from typing import Any, Dict, Mapping, NamedTuple, Optional
 
+from core.models.duration import HOUR_US, us_to_hours
 from core.models.workbench_calibration import (
     MAX_SAMPLES,
     METHOD_VERSION,
@@ -14,13 +14,41 @@ from core.models.workbench_calibration import (
     issue,
 )
 
-from .samples import number, quantize
+from .samples import quantize, quantize_us
+
+#: 建议行里整数微秒的定额键与它们的公开小时键。
+_SUGGESTION_HOURS = {"old_unit_us": "old_unit_hours", "suggested_unit_us": "suggested_unit_hours"}
+#: 样本里整数微秒的单件工时键与它的公开小时键。
+_SAMPLE_HOURS = {"unit_us": "unit_hours"}
 
 
 class SampleSummary(NamedTuple):
-    public: Dict[str, Any]
-    suggested: Optional[Decimal]
+    """一组样本汇总进建议行的字段（建议定额是整数微秒 ``suggested_unit_us``），以及未量化的精确中位数小时。"""
+
+    fields: Dict[str, Any]
     raw_suggested: Optional[Fraction]
+
+
+def public_unit_hours(row: Mapping[str, Any], names: Mapping[str, str]) -> Dict[str, Any]:
+    """``row`` 的公开形状：``names`` 里整数微秒的定额键换成对应的小时键（``us_to_hours``，空值仍是空），
+    键序与其余值照原样。"""
+    public: Dict[str, Any] = {}
+    for key, value in row.items():
+        if key in names:
+            public[names[key]] = None if value is None else us_to_hours(value)
+        else:
+            public[key] = value
+    return public
+
+
+def public_suggestion(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """建议行对外：原定额 ``old_unit_hours`` 与建议定额 ``suggested_unit_hours`` 按小时给出。"""
+    return public_unit_hours(row, _SUGGESTION_HOURS)
+
+
+def public_sample(sample: Mapping[str, Any]) -> Dict[str, Any]:
+    """样本对外：单件工时 ``unit_hours`` 按小时给出；采用依据里存的是整数微秒 ``unit_us``。"""
+    return public_unit_hours(sample, _SAMPLE_HOURS)
 
 
 def calibration_method_spec() -> Dict[str, Any]:
@@ -68,17 +96,16 @@ def summarize_samples(samples, exact_unit_hours: Mapping[str, Fraction]) -> Samp
     selected, eligible_count = _select_recent(samples)
     values = [exact_unit_hours[row["sample_ref"]] for row in selected]
     raw_suggested = median(values) if len(values) >= MIN_SAMPLES else None
-    suggested = quantize(raw_suggested)
-    public = {
+    fields = {
         "sample_count": len(selected),
         "eligible_sample_count": eligible_count,
         "candidate_count": len(samples),
         "excluded_count": len(samples) - len(selected),
         "sample_refs": [row["sample_ref"] for row in selected],
-        "suggested_unit_hours": float(suggested) if suggested is not None else None,
+        "suggested_unit_us": quantize_us(raw_suggested) if raw_suggested is not None else None,
         "exclusion_reasons": _exclusion_counts(samples),
     }
-    return SampleSummary(public=public, suggested=suggested, raw_suggested=raw_suggested)
+    return SampleSummary(fields=fields, raw_suggested=raw_suggested)
 
 
 def _deviation(old: Optional[Fraction], raw_suggested: Optional[Fraction]):
@@ -90,11 +117,13 @@ def _deviation(old: Optional[Fraction], raw_suggested: Optional[Fraction]):
 
 
 def build_suggestion(template, summary: SampleSummary, *, generated_at):
-    public_summary = summary.public
-    old = number(template.old_unit_hours)
-    suggested = summary.suggested
+    """一道模板的建议行（定额是整数微秒，对外经 ``public_suggestion``）：原定额 ``Fraction(unit_us, HOUR_US)`` 与
+    未量化的中位数精确比较偏差。"""
+    summary_fields = summary.fields
+    old = None if template.old_unit_us is None else Fraction(template.old_unit_us, HOUR_US)
+    suggested_us = summary_fields["suggested_unit_us"]
     raw_suggested = summary.raw_suggested
-    eligible_count = public_summary["eligible_sample_count"]
+    eligible_count = summary_fields["eligible_sample_count"]
     reasons = []
     if template.source != "internal":
         # 先判模板来源资格：外协或来源未确认模板不参与自制加工工时校准，不生成「还差 N 条」差额提示。
@@ -109,9 +138,9 @@ def build_suggestion(template, summary: SampleSummary, *, generated_at):
     else:
         missing_sample_count = max(0, MIN_SAMPLES - eligible_count)
         shortfall_message = sample_shortfall_message(eligible_count)
-        if suggested is None:
+        if suggested_us is None:
             reasons.append(issue("insufficient_samples", shortfall_message))
-        if raw_suggested is not None and raw_suggested > 0 and suggested == 0:
+        if raw_suggested is not None and raw_suggested > 0 and suggested_us == 0:
             reasons.append(issue(
                 SUGGESTION_BELOW_PRECISION_CODE,
                 "建议单件工时的原始中位数大于 0，但按 3 位小数显示为 0。为避免把非零工时永久写成 0，本次不能采用；请核对工时和数量精度。",
@@ -121,10 +150,10 @@ def build_suggestion(template, summary: SampleSummary, *, generated_at):
             "part_ref": template.part_ref,
             "part_no": template.part_no, "part_name": template.part_name, "sequence": template.sequence,
             "operation_label": template.operation_label, "source": template.source,
-            "old_unit_hours": template.old_unit_hours, **public_summary,
+            "old_unit_us": template.old_unit_us, **summary_fields,
             "missing_sample_count": missing_sample_count,
             "sample_gap_message": shortfall_message,
-            "status": "suggested" if suggested is not None else "insufficient_data",
+            "status": "suggested" if suggested_us is not None else "insufficient_data",
             **_deviation(old, raw_suggested),
             "method_version": METHOD_VERSION, "generated_at": generated_at,
             "blocked_reasons": reasons}

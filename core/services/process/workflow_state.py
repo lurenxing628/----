@@ -49,11 +49,11 @@ def project_operation_confirmation(op_row: Mapping[str, Any]) -> Dict[str, Any]:
 
 def valid_hours(op: Mapping[str, Any], group: Optional[Mapping[str, Any]]) -> bool:
     if op["source"] == "internal":
-        return op["setup_hours"] is not None and op["unit_hours"] is not None
-    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_days 非空；逐序周期有值即可用。
+        return op["setup_us"] is not None and op["unit_us"] is not None
+    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空；逐序周期有值即可用。
     if group and group["merge_mode"] == "merged":
         return True
-    return op["ext_days"] is not None
+    return op["ext_us"] is not None
 
 
 def confirmation_stamp(now: datetime) -> str:

@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from core.errors import ValidationError
-from core.models.resource_capabilities import authorization_applies, has_work_type_qualification, skills_are_declared
+from core.models.resource_capabilities import has_work_type_qualification, skills_are_declared
 
 
 class OperatorQualificationError(ValidationError):
@@ -63,10 +63,3 @@ class OperatorQualificationService:
             qualifications[row["operator_id"]] = types if skills_are_declared(row["skills_declared"], bool(types)) else None
         return qualifications
 
-    @staticmethod
-    def eligible_links(rows: List[Dict[str, Any]], machine_capabilities: Dict[str, Set[str]], *,
-                       qualifications: Dict[str, Optional[Set[str]]]) -> List[Dict[str, Any]]:
-        """``rows`` 的设备都在 ``machine_capabilities``、人员都在 ``qualifications``（唯一调用方已筛到活人活机）；
-        留下人员有资格做该设备某个工种的授权。"""
-        return [row for row in rows
-                if authorization_applies(qualifications[row["operator_id"]], machine_capabilities[row["machine_id"]])]

@@ -24,7 +24,7 @@ LOG_FILE_CHOICES = ("aps_error.log", "aps.log", "launcher.log")
 MAX_ENTRIES = 200            # 页面单次最多条目
 TAIL_BLOCK_SIZE = 64 * 1024  # 尾读块步进
 MAX_ENTRY_BYTES = 256 * 1024  # 单条目内存硬上限：超长条目转「弃中段巡锚」，保头尾各半
-ENTRY_HUNT_BUDGET_BYTES = 4 * 1024 * 1024  # 巡锚 IO 预算：超预算放弃头半，按无锚点兜底
+ENTRY_HUNT_BUDGET_BYTES = 4 * 1024 * 1024  # 巡锚 IO 预算：超预算仍无锚点时只留尾半，作为无锚点条目并停止向前切分
 _ANCHOR_SPAN_WINDOW = 24     # 锚点字节模式长 21，跨块检测窗口取 24
 
 # 锚点匹配在 bytes 层——formatter 时间戳行首格式（logging.py 三 handler 同一 datefmt）
@@ -162,7 +162,7 @@ def _hunt_oversize_entry(f: BinaryIO, pos: int, buffer: bytes) -> Tuple[Tuple, i
 
     固定保留尾半，向前按块只为找条目起点锚点（每块仅留跨界窗口，中段即读即弃，
     内存恒 O(块)）；找到后回读头半——头行的时间戳/级别是排障关键，不能因超长丢失。
-    巡锚 IO 超 ENTRY_HUNT_BUDGET_BYTES 或到文件头仍无锚点：放弃头半，按无锚点兜底。
+    巡锚 IO 超 ENTRY_HUNT_BUDGET_BYTES 或到文件头仍无锚点：放弃头半，只把尾半作为无锚点条目返回。
     返回 (region, 新 pos, 新 buffer)。
     """
     half = MAX_ENTRY_BYTES // 2

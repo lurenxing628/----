@@ -1,14 +1,14 @@
 """Strict raw-row validation and exact-scope classification for candidate runs."""
 
 from collections import defaultdict
-from dataclasses import fields, replace
-from typing import AbstractSet, Any, Callable, Mapping, NoReturn, Optional, Tuple
+from dataclasses import fields
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NamedTuple, NoReturn, Optional, Tuple
 
-from core.algorithm_contracts.value_domains import INTERNAL
 from core.models.batch import Batch
 from core.models.batch_operation import BatchOperation
+from core.models.enums import SourceType
 from core.models.workbench_preflight import issue
-from core.models.workbench_run_compute import CandidateRunInputError
+from core.models.workbench_run_compute import CandidateRunInputError, fail
 from core.shared.stored_dates import stored_date
 
 from .candidate_projection import AdmittedDispositions, admit_disposition_rows
@@ -17,12 +17,8 @@ from .preflight_dependencies import link_chain, link_predecessors
 _SCHEDULED = ("eligible", "auto_assign_required")
 
 
-def fail(reason, message, **context) -> NoReturn:
-    raise CandidateRunInputError(reason, message, issues=[issue(reason, message, **context)])
-
-
 def batch_ready_date(row) -> Tuple[Optional[str], bool]:
-    """解析一次批次齐套日期：返回 ``(normalized_day, is_invalid)``，区分未填 ``(None, False)`` 与坏值 ``(None, True)``。"""
+    """解析一次批次齐套日期：返回 ``(存储日期原文, is_invalid)``，区分未填 ``(None, False)`` 与坏值 ``(None, True)``。"""
     raw = row["ready_date"]
     if raw is None:
         return None, False
@@ -30,22 +26,20 @@ def batch_ready_date(row) -> Tuple[Optional[str], bool]:
     return day, day is None
 
 
-def batch_model(row, *, parsed_ready_date: Tuple[Optional[str], bool]):
-    """``row`` is a stored batch: its primary/foreign keys and quantity are held by the Batches table constraints."""
+def batch_model(row, *, ready_date_invalid: bool):
+    """``row`` is a stored batch: its primary/foreign keys and quantity are held by the Batches table constraints.
+    ``ready_date_invalid`` is its ready date's verdict (``batch_ready_date``), judged once by the caller."""
     if row["due_date"] is not None and stored_date(row["due_date"]) is None:
         fail("invalid_batch_date", "有批次的交期或齐套日期填得不对，这次排产没有开始。请到批次管理按 2026-09-13 这样改好。", batch_id=row["batch_id"], field="due_date")
-    ready_day, ready_invalid = parsed_ready_date
-    if ready_invalid:
+    if ready_date_invalid:
         fail("invalid_batch_date", "有批次的交期或齐套日期填得不对，这次排产没有开始。请到批次管理按 2026-09-13 这样改好。", batch_id=row["batch_id"], field="ready_date")
-    values = {item.name: row[item.name] for item in fields(Batch)}
-    values["ready_date"] = ready_day
-    return Batch(**values)
+    return Batch(**{item.name: row[item.name] for item in fields(Batch)})
 
 
 def operation_model(row):
     """``row`` is a stored operation: its primary/foreign keys, sequence, ``op_type_name``, ``piece_id`` and numeric domains are held by the BatchOperations table constraints."""
-    if row["source"] == INTERNAL:
-        for key in ("setup_hours", "unit_hours"):
+    if row["source"] == SourceType.INTERNAL.value:
+        for key in ("setup_us", "unit_us"):
             if row[key] is None:
                 fail("hours_missing", "工序工时缺失，本次未开始排产。请到工艺资料补填。", op_id=row["id"], field=key)
     return BatchOperation(**{item.name: row[item.name] for item in fields(BatchOperation)})
@@ -106,10 +100,7 @@ def classify_rows(
         if op.id in continuation_ids:
             row["execution_disposition"] = "continuation"
         elif op.id in paused_ids:
-            fact = execution_facts[op.id]
             row["execution_disposition"] = "paused"
-            row["execution_release_at"] = fact.pause_release_at.isoformat()
-            row["slot_quantity"] = fact.slot_quantity
         if op.id in cycles:
             row["external_execution_cycle"] = cycles[op.id]
         rows.append(row)
@@ -125,8 +116,7 @@ def classify_rows(
         allow_all_seeded=allow_all_seeded,
     ):
         raise CandidateRunInputError("no_eligible_operations", "选定范围内没有可排的工序。请调整范围后重试。", issues=rows)
-    mutable, releases, execution_releases = _mutable_scope(operations, rows)
-    return rows, mutable, releases, execution_releases
+    return rows, _mutable_scope(operations, rows)
 
 
 def preflight_classification(
@@ -156,9 +146,7 @@ def preflight_classification(
                 else [issue("actuals_preserved", "已开工工序保留原安排。")]
             )
             release = None
-        elif op.id not in paused_ids and source["status"] == "protected" and (
-            op.id not in cycles or any(item["code"] == "actuals_preserved" for item in source["issues"])
-        ):
+        elif source["status"] == "protected" and op.id not in cycles:
             status = "blocked"
             reasons = [issue("execution_protection_unresolved", "这道工序已经有报工记录，这次排产保不住它的原安排，排产没有开始。请把它移出排产范围。")]
             release = None
@@ -182,10 +170,7 @@ def preflight_classification(
         if op.id in continuation_ids:
             row["execution_disposition"] = "continuation"
         elif op.id in paused_ids:
-            fact = execution_facts[op.id]
             row["execution_disposition"] = "paused"
-            row["execution_release_at"] = fact.pause_release_at.isoformat()
-            row["slot_quantity"] = fact.slot_quantity
         if op.id in cycles:
             row["external_execution_cycle"] = cycles[op.id]
         rows.append(row)
@@ -200,8 +185,7 @@ def preflight_classification(
         allow_all_seeded=allow_all_seeded,
     ):
         raise CandidateRunInputError("no_eligible_operations", "选定范围内没有可排的工序。请调整范围后重试。", issues=rows)
-    mutable, releases, execution_releases = _mutable_scope(operations, rows)
-    return rows, mutable, releases, execution_releases
+    return rows, _mutable_scope(operations, rows)
 
 
 def _disposition_mismatch() -> NoReturn:
@@ -224,18 +208,37 @@ def admitted_classification(operations, admitted: AdmittedDispositions, protecte
     if (admitted.by_id.keys() != {op.id for op in operations}
             or {row["op_id"] for row in rows if row["status"] == "protected"} != set(protected_ids)):
         _disposition_mismatch()
-    mutable, releases, execution_releases = _mutable_scope(operations, rows)
-    return rows, mutable, releases, execution_releases
+    return rows, _mutable_scope(operations, rows)
 
 
-def _mutable_scope(operations, rows):
+class SchedulingPreset(NamedTuple):
+    """一道参排工序这次排产保留的预设设备/人员：自动分配按资源缺口清掉的一侧为 None（``assignable_resource_ids``）。"""
+
+    kept_machine_id: Optional[str]
+    kept_operator_id: Optional[str]
+
+
+def _mutable_scope(
+    operations, rows,
+) -> Tuple[List[BatchOperation], Dict[int, SchedulingPreset], Dict[int, Tuple[str, ...]]]:
+    """参排工序（原始工序模型）、它们这次保留的预设资源，以及自制参排工序缺的资源名（只记有缺的）。"""
     scheduled = {row["op_id"]: row for row in rows if row["status"] in _SCHEDULED}
-    mutable = [_assignable_operation(op, scheduled[op.id]["issues"]) for op in operations if op.id in scheduled]
-    return (
-        mutable,
-        {op_id: row["material_ready_date"] for op_id, row in scheduled.items()},
-        {op_id: row.get("execution_release_at") for op_id, row in scheduled.items()},
-    )
+    mutable = [op for op in operations if op.id in scheduled]
+    presets: Dict[int, SchedulingPreset] = {}
+    missing_internal_resources: Dict[int, Tuple[str, ...]] = {}
+    for op in mutable:
+        preset = SchedulingPreset(*assignable_resource_ids(
+            op.machine_id, op.operator_id, {row["code"] for row in scheduled[op.id]["issues"]}
+        ))
+        presets[op.id] = preset
+        if op.source == SourceType.INTERNAL.value:
+            missing = tuple(
+                label for value, label in ((preset.kept_machine_id, "设备"), (preset.kept_operator_id, "人员"))
+                if value is None
+            )
+            if missing:
+                missing_internal_resources[op.id] = missing
+    return mutable, presets, missing_internal_resources
 
 
 def _link_dispositions(rows, batches, piece_scope):
@@ -303,31 +306,19 @@ def mutable_classification(checks, op, settings, ready_reasons, *, ready_day: Op
     return "eligible", []
 
 
-_OPERATOR_SELF_GAP_CODES = frozenset({
+_OPERATOR_GAP_CODES = frozenset({
     "operator_missing",
     "operator_skill_missing",
+    "machine_authorization_missing",
 })
 
 
 def assignable_resource_ids(machine_id, operator_id, gap_codes):
-    """按资源缺口码归约自动分配时保留的固定设备/人员。
-
-    先独立校验预设设备自身有效性、预设人员自身有效性，仅在两者均有效时再核验人机授权；
-    若预设设备无效而人员自身合格在岗，仅清除无效设备、保留有效预设人员进入单侧自动配对。
+    """按资源缺口码（``PreflightChecks.resources``）归约自动分配时保留的固定设备/人员：设备缺口清设备，人员缺口、
+    资格缺口或人机授权缺口清人员。授权缺口只在预设设备有效、预设人员在岗时才报，清人员后保留有效预设设备进入
+    单侧自动配对；预设设备无效而人员合格在岗时，只清设备、保留人员。
     """
-    if not gap_codes:
-        return machine_id, operator_id
     eff_machine = None if "machine_missing" in gap_codes else machine_id
-    eff_operator = None if gap_codes.intersection(_OPERATOR_SELF_GAP_CODES) else operator_id
-    if eff_machine is not None and eff_operator is not None and "machine_authorization_missing" in gap_codes:
-        eff_operator = None
+    eff_operator = None if gap_codes.intersection(_OPERATOR_GAP_CODES) else operator_id
     return eff_machine, eff_operator
 
-
-def _assignable_operation(op, gaps):
-    if not gaps:
-        return op
-    machine_id, operator_id = assignable_resource_ids(
-        op.machine_id, op.operator_id, {row["code"] for row in gaps}
-    )
-    return replace(op, machine_id=machine_id, operator_id=operator_id)

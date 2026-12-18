@@ -15,7 +15,6 @@ from core.models.workbench_terms import (
     DECISION_OPERATION_SORT_LABELS,
     DECISION_PREPARATION_SORT_LABELS,
     DECISION_PRESSURE_FILTER_LABELS,
-    DECISION_PROCESS_RECORD_KIND_LABELS,
     DECISION_PROCESS_SORT_LABELS,
     DECISION_RESOURCE_SORT_LABELS,
     DECISION_WORK_SCOPE_LABELS,
@@ -31,7 +30,7 @@ from core.services.workbench.facts.table_cells import percent_number
 
 from .decision_export_cells import baseline_ref
 
-#: 各明细页签导出的工作表名；资源时段按所选粒度出一张。计算过程分八张表，筛选页签写页面的页签名。
+#: 各明细页签导出的工作表名；资源时段按所选粒度出一张。计算过程分六张表，筛选页签写页面的页签名。
 DETAIL_TITLES = {"batches": "批次影响", "operations": "工序变化", "resources": "资源影响", "preparation": "准备需求",
                  "changeovers": "工种切换", "process": "计算过程"}
 PERIOD_TITLES = {"day": "资源逐日", "hour": "资源小时", "shift": "资源班次", "week": "资源逐周"}
@@ -46,8 +45,7 @@ _VALUE_LABELS = {"change_kind": DECISION_CHANGE_KIND_LABELS, "delivery_filter": 
                  "color_tier": PLAN_IMPACT_COLOR_TIER_LABELS,
                  "order": SORT_DIRECTION_LABELS, "resource_kind": DISPLAY_NAMES, "grain": DECISION_GRAIN_LABELS,
                  "pressure_filter": DECISION_PRESSURE_FILTER_LABELS, "work_scope": DECISION_WORK_SCOPE_LABELS,
-                 "allocation_state": DECISION_ALLOCATION_FILTER_LABELS, "event_side": DECISION_EVENT_SIDE_FILTER_LABELS,
-                 "record_kind": DECISION_PROCESS_RECORD_KIND_LABELS}
+                 "allocation_state": DECISION_ALLOCATION_FILTER_LABELS, "event_side": DECISION_EVENT_SIDE_FILTER_LABELS}
 _REFS = frozenset(("batch_ref", "resource_ref", "selected_batch_ref", "machine_ref", "process_candidate_ref"))
 _TIMES = frozenset(("display_start", "display_end", "bucket_start", "bucket_end"))
 
@@ -81,7 +79,7 @@ def _filter_value(section, filters, names, key):
     if key == "objective":
         return OBJECTIVE_SPECS[value].process_label
     if key == "sort":
-        return DECISION_PROCESS_SORT_LABELS[filters["record_kind"]][value] if section == "process" else _SORT_LABELS[section][value]
+        return DECISION_PROCESS_SORT_LABELS[value] if section == "process" else _SORT_LABELS[section][value]
     return _VALUE_LABELS[key][value]
 
 
@@ -130,8 +128,7 @@ def scope_rows(data, snapshot):
         objectives = "、".join(OBJECTIVE_SPECS[name].process_label for name in data["export_process"]["export_objectives"])
         entries += [("过程范围", "本轮共同计算；本次导出的优化方向：" + objectives),
                     ("过程工序统计范围", "已排工序成员数、排齐批次成员数和首次排齐标记，按评价范围统计；业务未安排工序见“整份对照：推荐与全部方案明细”导出里的“工序安排”“剩余需求”两张表。"),
-                    ("过程耗时单位", "共同总耗时、动作起止和实际耗时按毫秒；方向实际耗时和计入预算耗时按秒"),
-                    ("搜索动作与进步事件", "搜索动作记录动作编号、阶段、起止、耗时、评估数和改善方向；进步事件记录累计共同耗时、业务主值和评分。"),
-                    ("过程次数计算方式", "共同实际排程调用数、共同新增决策数、共同决策复用数、共同跳过执行次数、共同排程失败数、"
-                     "共同不同决策请求数分别统计")]
+                    ("过程计数方式", "进度、首次发现、评分改善与阶段起止都按排法计算序号记录；只有共同总耗时按毫秒记录"),
+                    ("进步事件", "进步事件记录排法计算序号、阶段、评价范围、业务主值和评分。"),
+                    ("排法计算次数", "排法计算预算次数按本次搜索深度给出；已用排法计算次数与复用排法计算次数分别统计")]
     return entries

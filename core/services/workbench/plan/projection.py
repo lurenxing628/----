@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
+from core.models.workbench_run_effort import hours_or_none
 from core.services.workbench.facts.zero_duration import point_event_dto
 from core.shared.local_datetime import us_to_iso
 from core.shared.strict_parse import wire_int
@@ -172,7 +173,7 @@ def _build_task_dto(
         "quantity_reason": row["quantity_reason"],
         "retention_reason": row["retention_reason"],
         "slot_quantity": None if effort is None else effort.get("slot_quantity"),
-        "required_standard_hours": None if effort is None else effort.get("required_standard_hours"),
+        "required_standard_hours": None if effort is None else hours_or_none(effort["required_standard_us"]),
         # 槽位与外协供应商名称取本行冻结的名称（试调采用的保留安排为建稿名、新槽为保存名）；同一资源在别的段上可以另有名称。
         "machine_ref": row["machine_ref"],
         "machine_label": row["machine_label"],

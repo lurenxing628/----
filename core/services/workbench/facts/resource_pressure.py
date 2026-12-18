@@ -16,11 +16,11 @@ def pressure_signal(ratio: Optional[Fraction], unknown: bool, threshold: Fractio
     return True if ratio is not None and ratio >= threshold else None if unknown else False
 
 
-def pressure_from_index(index, resource, calendar, *, include_days=True):
-    """Adapt the common result to the daily-pressure read protocol; each day is the canonical window row."""
-    window, days = index.window_with_days(resource, calendar) if include_days else (index.window(resource, calendar), [])
-    state = {"complete": "available", "not_applicable": "available", "partial": "partial", "unavailable": "unavailable"}[window["state"]]
-    return {"state": state, "days": days,
+def pressure_from_index(index, resource, calendar):
+    """Adapt one resource's whole-window fold to the daily-pressure read protocol."""
+    window = index.window(resource, calendar)
+    state = {"complete": "available", "partial": "partial", "unavailable": "unavailable"}[window["state"]]
+    return {"state": state,
             "peak_utilization": window["peak_utilization"],
             "reason": window["issues"][0]["code"] if window["issues"] else None,
             "zero_capacity_days": window["zero_capacity_days"], "unknown_days": window["unknown_days"],

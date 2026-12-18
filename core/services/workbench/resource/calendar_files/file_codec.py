@@ -4,7 +4,6 @@
 不静默截去时间。
 """
 
-import re
 from datetime import date, datetime, time
 
 from core.errors import ValidationError
@@ -21,8 +20,6 @@ from core.services.common.excel_cell_values import ClockWithHiddenDate, PartialC
 from core.services.common.excel_validators import parse_spreadsheet_date_cell
 from core.services.workbench.facts.file_headers import match_headers
 from core.services.workbench.facts.file_source import cell_filled, code_text, has_extra_columns, source_rows
-
-NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?\Z")
 
 
 def file_error(message, row=1, field="file"):
@@ -65,19 +62,6 @@ def read_clock(value, field="clock"):
     if type(value) is str:
         return value.strip()
     raise ValidationError("时刻必须填成 08:00 这样的 24 小时制，分钟到分为止。", field=field)
-
-
-def read_number(value, field):
-    if type(value) is float:
-        return value
-    try:
-        if type(value) is int:
-            return float(value)
-        if type(value) is str and NUMBER.match(value.strip()) is not None:
-            return float(value.strip())
-    except OverflowError as exc:
-        raise ValidationError("这一项必须填数字。", field=field) from exc
-    raise ValidationError("这一项必须填数字。", field=field)
 
 
 def _decode(value, fmt):

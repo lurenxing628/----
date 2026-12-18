@@ -1,7 +1,7 @@
 """Restore AJ's persisted DTOs exactly; no aggregation, coercion or defaults."""
 
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional
+from typing import Any, Dict, FrozenSet, Mapping, Optional
 
 from core.models.workbench_execution import (
     SNAPSHOT_KEYS,
@@ -9,15 +9,25 @@ from core.models.workbench_execution import (
     OperationOpenPause,
     ProductionReport,
 )
+from core.models.workbench_run_compute import fail
 from core.services.execution.ledger_reader import AdmittedExecutionProjections
-
-from .run_input_rows import fail
 
 
 @dataclass(frozen=True)
 class PreparedExecutionArchive:
     by_ref: Dict[str, Dict[str, Any]]
     plan_identity: Optional[Dict[str, Any]]
+
+    def resource_refs(self) -> FrozenSet[str]:
+        """Every machine and operator the archived effective reports record (``projection_resource_refs`` of each
+        restored projection), read from the archived rows without restoring them."""
+        return frozenset(
+            ref
+            for row in self.by_ref.values()
+            for report in row["reports"]
+            for ref in (report["actual_machine_ref"], report["actual_operator_ref"])
+            if ref is not None
+        )
 
 
 def _exact_fields(value, cls) -> None:

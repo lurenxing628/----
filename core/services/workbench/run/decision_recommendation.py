@@ -21,18 +21,20 @@ RECOMMENDATION_VERSION = "decision-recommendation-v1"
 
 
 def supporting_delivery_batch_refs(batch_deltas, direction, metric):
-    """Select up to 3 comparable common-delivery batches moving in ``direction`` for ``metric``."""
+    """Select up to 3 comparable common-delivery batches moving in ``direction`` for ``metric``. Each of
+    ``batch_deltas`` is ``(batch_ref, change_kinds, delay_delta)``: only the sign of the delay change is read, so it
+    is the impact bill's microseconds or the public hours alike."""
     if direction not in ("better", "worse"):
         return []
     result = []
-    for ref, delta in batch_deltas:
-        if "unknown" in delta["change_kinds"]:
+    for ref, change_kinds, delay_delta in batch_deltas:
+        if "unknown" in change_kinds:
             continue
         if metric == "total_tardiness_hours":
-            number = delta["delay_delta_hours"]
-        elif "new_overdue" in delta["change_kinds"]:
+            number = delay_delta
+        elif "new_overdue" in change_kinds:
             number = 1
-        elif "relieved_overdue" in delta["change_kinds"]:
+        elif "relieved_overdue" in change_kinds:
             number = -1
         else:
             number = 0
@@ -68,19 +70,22 @@ class RecommendationSupport:
         return self.source.changeovers.events(self._side(side))
 
     def _changeover_bounds(self, side, operation_refs):
-        """Each arranged operation's saved task bounds on ``side``, read by point lookup."""
-        source = self.source
-        saved = source.repo.side_operation_bounds_us(source.run["run_ref"], source.side_key(self._side(side)), operation_refs)
-        return {ref: us_bounds(pair) for ref, pair in saved.items()}
+        """Each changeover's next operation's drill bounds on ``side``: its occupied row's in the side's saved
+        occupancy, as the changeover details give them (``DecisionChangeovers``)."""
+        occupancy = self.source.side_occupancy(self._side(side))
+        return {ref: occupancy.row(ref)["bounds"] for ref in operation_refs}
 
     def batches(self, direction, metric):
         if direction not in ("better", "worse"):
             return []
         source, key = self.source, self.key
         if self._batches is None:
-            common_refs = source.completion.common(key)["common_completed_batch_refs"]
+            common_refs = source.completion.common_refs(key)
             impacts = source.impacts_by_batch_refs(key, common_refs)
-            self._batches = [(ref, impacts[ref]["details"]) for ref in common_refs]
+            self._batches = [
+                (ref, impacts[ref]["details"]["change_kinds"], impacts[ref]["details"]["delay_delta_us"])
+                for ref in common_refs
+            ]
         return [batch_support(source, key, ref) for ref in supporting_delivery_batch_refs(self._batches, direction, metric)]
 
     def operations(self, metric):
@@ -90,9 +95,8 @@ class RecommendationSupport:
         if source.computation_key(key) == source.computation_key("reference"):
             return []
         # Saved operation comparison rows supporting the ``WorkbenchPlanImpacts`` change metrics.
-        rows = source.repo.supporting_operation_refs(source.run["run_ref"], source.side_key("reference"), key, metric=metric)
         result = []
-        for ref, selected, arr_json in rows:
+        for ref, selected, arr_json in source.supporting_operation_rows(key, metric):
             arr = read_stored_json(arr_json, dict)
             result.append(
                 operation_support(

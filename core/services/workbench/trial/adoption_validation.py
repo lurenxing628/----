@@ -1,38 +1,43 @@
-"""Revalidate exact saved arrangements against current production in one snapshot."""
+"""Revalidate exact saved arrangements against current production: read in one short read transaction and sealed
+(Phase 1), checked with no transaction open (Phase 2)."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, NamedTuple, Tuple
+from typing import Any, Callable, Dict, NamedTuple, Tuple
 
 from core.errors import AppError
 from core.models.content import StoredJsonCorrupt
+from core.models.schedule_arrangement import ValidatedSchedulePayload
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_adoption import CandidateAdoptionBlocked, adoption_business_rejection
 from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked, TrialAdoptionEvidence
-from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
 from core.services.workbench.facts.candidate_projection import baseline_capture
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.trial_policy import admitted_draft_scalars
 from core.services.workbench.facts.trial_scenario_archive import (
-    bind_scenario_resources,
+    SavedTrialScenario,
     bind_scenario_without_resources,
     load_scenario_scalar_header,
     scenario_issue_refs,
+    with_scenario_resources,
 )
 from core.services.workbench.plan.official_persistence import (
     AdoptionLabels,
     build_task_snapshot,
     build_work_snapshot,
 )
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
+from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
+from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
 from .adoptable_work import check_trial_adoptable_work
-from .adoption_gates import VerifiedAdoptionPlan, admit_adoption_capture, bind_admitted_capture, verify_adoption_gates
+from .adoption_gates import VerifiedAdoptionPlan, bind_admitted_capture, early_adoption_gate, verify_adoption_gates
 from .arrangements import TrialLabels, is_new_slot
-from .facts import live_context
+from .facts import materialize_trial_checks, project_live, read_live_context
 from .impacts import load_trial_impact_summary
 from .materials import run_window
 from .validation import TrialValidator
@@ -59,8 +64,8 @@ class TrialAdoptionPreview(NamedTuple):
     impact_summary: Dict[str, int]
 
     @property
-    def outcome(self) -> Any:
-        return self.plan.outcome
+    def payload(self) -> ValidatedSchedulePayload:
+        return self.plan.payload
 
     @property
     def draft_ref(self) -> str:
@@ -94,64 +99,93 @@ def adoption_error_boundary():
         raise TrialAdoptionBlocked("scenario_constraint_unproven", "试调方案的现场数据、编号或约束资料不完整，没有执行正式采用。") from exc
 
 
-def _validate_trial_adoption(conn, scenario_ref, *, evaluated_at: datetime) -> _ValidatedTrialAdoption:
-    """Validate a saved scenario for adoption in the caller's read snapshot, never reading ``resources_json``: the
-    early gate (``admit_adoption_capture``) answers before any scenario snapshot, row or whole admission is read."""
-    try:
-        repo, scalar_header = load_scenario_scalar_header(conn, scenario_ref)
-        latest_head = repo.latest_official_head()
-        capture = admit_adoption_capture(conn, admitted_draft_scalars(repo, scalar_header["draft_ref"]), latest_head)
-        header = {**scalar_header, **repo.scenario_snapshot_archive(scenario_ref)}
-        scenario = bind_scenario_without_resources(repo, header)
-    except StoredJsonCorrupt as exc:
-        raise TrialAdoptionBlocked("trial_snapshot_invalid", _SCENARIO_CORRUPT) from exc
+class _LoadedTrialAdoption(NamedTuple):
+    """A saved scenario without its resources and its sealed live read (``read_live_context``, one
+    ``LivePreflightFacts.open``), as its read transaction read them."""
+
+    scenario: SavedTrialScenario
+    read: Dict[str, Any]
+
+
+def _read_trial_adoption(conn, scenario_ref, *, clock: Callable[[], datetime]) -> _LoadedTrialAdoption:
+    """Read a saved scenario for adoption in the caller's read transaction, as one managed live read sealed when this
+    returns (``LivePreflightFacts.open``), never reading ``resources_json``: the early gate (``early_adoption_gate``)
+    answers before any scenario snapshot, row, whole admission or the execution ledger is read, and a rejection on the
+    way leaves that read sealed with no write stamp. The check's moment is ``clock`` sampled once after the first
+    read."""
+    with LivePreflightFacts.open(conn) as facts:
+        try:
+            repo, scalar_header = load_scenario_scalar_header(conn, scenario_ref)
+            evaluated_at = clock()
+            latest_head = WorkbenchActiveScopeRepository(conn).latest_official_head()
+            early_adoption_gate(facts, admitted_draft_scalars(repo, scalar_header["draft_ref"]), latest_head)
+            header = {**scalar_header, **repo.scenario_snapshot_archive(scenario_ref)}
+            scenario = bind_scenario_without_resources(repo, header)
+        except StoredJsonCorrupt as exc:
+            raise TrialAdoptionBlocked("trial_snapshot_invalid", _SCENARIO_CORRUPT) from exc
+        admission = scenario.head["admission"]
+        bind_admitted_capture(facts, admission, scenario.origin, latest_head)
+        read = read_live_context(facts, scenario.origin, baseline=admission["baseline"], evaluated_at=evaluated_at)
+        materialize_trial_checks(facts.capture, scenario.rows)
+    return _LoadedTrialAdoption(scenario, read)
+
+
+def _check_trial_adoption(scenario_ref, loaded: _LoadedTrialAdoption) -> _ValidatedTrialAdoption:
+    """Check a saved scenario its read transaction read and sealed, with no transaction open."""
+    scenario, read = loaded
+    live = project_live(read)
     admission = scenario.head["admission"]
-    bind_admitted_capture(conn, capture, admission, scenario.origin, latest_head["version"])
     baseline = admission["baseline"]
-    with ledger_read_snapshot(conn) as ledger:
-        live = live_context(conn, scenario.origin, capture, ledger=ledger, baseline=baseline, evaluated_at=evaluated_at)
-        evaluation = _scenario_validator(admission, scenario.rows, live).evaluate()
-        plan = verify_adoption_gates(admission, scenario.origin, scenario.rows, live, evaluation, saved_scenario=scenario.saved)
-        check_trial_adoptable_work(
-            plan.prepared, plan.outcome, plan.deferred_reasons, live, adopted_effort=scenario.saved["operation_effort"]
-        )
-        head = scenario.head
-        binding = {"scenario_ref": scenario_ref, "draft_ref": head["draft_ref"],
-                   "scenario_revision": head["scenario_revision"],
-                   "baseline_ref": baseline["plan_ref"], "baseline_version": baseline["version"]}
-        return _ValidatedTrialAdoption(scenario, baseline, {"binding": binding}, plan, evaluation.issues)
+    evaluation = _scenario_validator(admission, scenario.rows, live).evaluate()
+    plan = verify_adoption_gates(admission, scenario.origin, scenario.rows, live, evaluation, saved_scenario=scenario.saved)
+    check_trial_adoptable_work(
+        plan.prepared, plan.payload, plan.deferred_reasons, live, adopted_effort=scenario.saved["operation_effort"]
+    )
+    head = scenario.head
+    binding = {"scenario_ref": scenario_ref, "draft_ref": head["draft_ref"],
+               "scenario_revision": head["scenario_revision"],
+               "baseline_ref": baseline["plan_ref"], "baseline_version": baseline["version"]}
+    return _ValidatedTrialAdoption(scenario, baseline, {"binding": binding}, plan, evaluation.issues)
 
 
-def validate_trial_adoption_preview(conn, scenario_ref, *, evaluated_at: datetime) -> TrialAdoptionPreview:
+def validate_trial_adoption_preview(conn, scenario_ref, *, clock: Callable[[], datetime]) -> TrialAdoptionPreview:
     """Validate a saved scenario for adoption without reading ``resources_json`` or building commit payloads."""
     with adoption_error_boundary():
         with candidate_read_snapshot(conn):
-            validated = _validate_trial_adoption(conn, scenario_ref, evaluated_at=evaluated_at)
+            loaded = _read_trial_adoption(conn, scenario_ref, clock=clock)
             impact_summary = load_trial_impact_summary(
-                conn, validated.scenario.head["admission"], scenario_ref=scenario_ref
+                conn, loaded.scenario.head["admission"], scenario_ref=scenario_ref
             )
-            return TrialAdoptionPreview(
-                validated.scenario,
-                validated.baseline,
-                validated.snapshot,
-                validated.plan,
-                validated.warnings,
-                impact_summary,
-            )
+        validated = _check_trial_adoption(scenario_ref, loaded)
+        return TrialAdoptionPreview(
+            validated.scenario,
+            validated.baseline,
+            validated.snapshot,
+            validated.plan,
+            validated.warnings,
+            impact_summary,
+        )
 
 
-def validate_trial_adoption(conn, scenario_ref, *, evaluated_at: datetime) -> TrialAdoptionEvidence:
+def validate_trial_adoption(conn, scenario_ref, *, clock: Callable[[], datetime]) -> Tuple[TrialAdoptionEvidence, Any]:
+    """The checked adoption evidence of a saved scenario and the ``write_stamp`` of the read transaction its facts were
+    read in. Its save-time resources are read only once every gate passed, at that same stamp
+    (``LivePreflightFacts.read_at_stamp``)."""
     with adoption_error_boundary():
         with candidate_read_snapshot(conn):
-            preview = _validate_trial_adoption(conn, scenario_ref, evaluated_at=evaluated_at)
-            try:
-                scenario = bind_scenario_resources(conn, preview.scenario)
-            except StoredJsonCorrupt as exc:
-                raise TrialAdoptionBlocked("trial_snapshot_invalid", _SCENARIO_CORRUPT) from exc
-            return assemble_adoption_evidence(
-                scenario_ref=scenario_ref, scenario=scenario, baseline=preview.baseline,
-                snapshot=preview.snapshot, plan=preview.plan,
-            )
+            loaded = _read_trial_adoption(conn, scenario_ref, clock=clock)
+        validated = _check_trial_adoption(scenario_ref, loaded)
+        preflight = loaded.read["preflight_facts"]
+        raw = preflight.read_at_stamp(lambda: WorkbenchTrialRepository(conn).scenario_resources_json(scenario_ref))
+        try:
+            scenario = with_scenario_resources(validated.scenario, raw)
+        except StoredJsonCorrupt as exc:
+            raise TrialAdoptionBlocked("trial_snapshot_invalid", _SCENARIO_CORRUPT) from exc
+        evidence = assemble_adoption_evidence(
+            scenario_ref=scenario_ref, scenario=scenario, baseline=validated.baseline,
+            snapshot=validated.snapshot, plan=validated.plan, evaluated_at=loaded.read["evaluated_at"],
+        )
+        return evidence, preflight.stamp
 
 
 def _adopted_operation_effort(effort, origin):
@@ -161,7 +195,7 @@ def _adopted_operation_effort(effort, origin):
     return dict(effort, items=[item for item in effort["items"] if item["operation_ref"] in origin.participating_refs])
 
 
-def _provenance_and_snapshots(scenario_ref, scenario, labels, outcome, prepared, deferred_reasons):
+def _provenance_and_snapshots(scenario_ref, scenario, labels, payload, prepared, deferred_reasons):
     """Build official provenance and task/work snapshots for kept rows and deferred operations: each row's slot is
     named by its role (``is_new_slot``), a new slot by the save-time names, any other by the draft admission's."""
     saved, head, rows, origin = scenario.saved, scenario.head, scenario.rows, scenario.origin
@@ -178,7 +212,7 @@ def _provenance_and_snapshots(scenario_ref, scenario, labels, outcome, prepared,
     }
     rows_by_op_id = {item["original"]["operation"]["id"]: item for item in rows}
     task_snapshots = {}
-    for sched_row in outcome.validated_payload.schedule_rows:
+    for sched_row in payload.schedule_rows:
         trial_row = rows_by_op_id[sched_row.op_id]
         orig, ref, current = trial_row["original"], trial_row["operation_ref"], trial_row["current"]
         new_slot = is_new_slot(current)
@@ -204,23 +238,23 @@ def _provenance_and_snapshots(scenario_ref, scenario, labels, outcome, prepared,
 
 
 def assemble_adoption_evidence(
-    *, scenario_ref, scenario, baseline, snapshot, plan: VerifiedAdoptionPlan
+    *, scenario_ref, scenario, baseline, snapshot, plan: VerifiedAdoptionPlan, evaluated_at: datetime
 ) -> TrialAdoptionEvidence:
     """Assemble commit-only adoption evidence (provenance, snapshots, labels) after all gates pass."""
     labels = TrialLabels.saved(scenario.origin, scenario.resources)
     provenance, task_snapshots = _provenance_and_snapshots(
-        scenario_ref, scenario, labels, plan.outcome, plan.prepared, plan.deferred_reasons
+        scenario_ref, scenario, labels, plan.payload, plan.prepared, plan.deferred_reasons
     )
     return TrialAdoptionEvidence(
         scenario=scenario, baseline=baseline, snapshot=snapshot,
-        prepared=plan.prepared, outcome=plan.outcome, run_window=run_window(scenario.origin.source),
+        prepared=plan.prepared, payload=plan.payload, run_window=run_window(scenario.origin.source),
         provenance=provenance, task_snapshots=task_snapshots, deferred_reasons=plan.deferred_reasons,
-        adoption_labels=_adoption_labels(scenario), labels=labels,
+        adoption_labels=_adoption_labels(scenario), labels=labels, evaluated_at=evaluated_at,
     )
 
 
 def _adoption_labels(scenario) -> AdoptionLabels:
-    """The draft admission's operation names and batch heads for ``persist_official_plan_in_tx``."""
+    """The draft admission's operation names and batch heads for ``prepare_official_plan``."""
     return {
         "operation_names": {op_id: row["op_type_name"] for op_id, row in scenario.origin.admission_operations.items()},
         "batches": {

@@ -8,9 +8,9 @@ from core.models.enums import RetentionReason
 from core.models.workbench_preflight import HoldWindowSpec, default_hold_window, window_label, window_text
 from core.models.workbench_trial import issue, same_arrangement
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-from core.services.scheduler.run.freeze_window import DISABLED_BY_CONFIG, NOT_HELD
 from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
 from core.services.workbench.facts.trial_origin import BATCH_WITHDRAWN, IDENTITY_CHANGED
+from core.services.workbench.run.freeze_window import NOT_HELD
 from core.services.workbench.run.input_runtime import RetainedArrangements, retained_from_plan_rows
 from core.services.workbench.run.schedule_row_constraints import PLANNED, batch_operation_label
 
@@ -84,7 +84,7 @@ def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> R
         )
     if hold_bounds is None:
         if not pinned_batch_ids:
-            return RetainedArrangements(freeze=DISABLED_BY_CONFIG)
+            return RetainedArrangements(freeze=NOT_HELD)
         window_basis = None
     else:
         window_basis = live["origin"].window_basis
@@ -105,7 +105,7 @@ def prepare_frozen_arrangements(active_rows, live, *, hold: HoldWindowSpec) -> R
     return retained_from_plan_rows(
         operations=operations,
         operation_refs=facts.operation_refs,
-        execution_projections=facts.execution_projections,
+        execution_projections=facts.execution.by_ref,
         closed_out_op_ids=closed_out_op_ids,
         pinned_batch_ids=pinned_batch_ids,
         pin_rows_by_op_id=live["chassis"].plan_rows,

@@ -30,13 +30,8 @@ class ProcessHoursFileOperations:
         located, group_updates = applied
         results, affected = [], set()
         op_changes = []
-        touched_parts = {group["part_no"] for group, _days in group_updates}
-        for row, operation in located:
-            op_diff = {
-                ("ext_days" if field == "external_days" else field): change["after"]
-                for field, change in row["changes"].items()
-                if field != "group_total_days"
-            }
+        touched_parts = {group["part_no"] for group, _total_us in group_updates}
+        for row, operation, op_diff in located:
             if op_diff:
                 op_changes.append((operation["id"], op_diff))
                 touched_parts.add(operation["part_no"])

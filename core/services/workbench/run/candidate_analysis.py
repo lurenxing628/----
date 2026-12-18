@@ -10,7 +10,7 @@ from core.services.workbench.facts.decision_metrics import (
     metric_delta,
     unavailable_operation_change_metrics,
 )
-from core.services.workbench.facts.delivery_projection import delivery_summary, known_delivery_batch_refs
+from core.services.workbench.facts.delivery_projection import known_delivery_batch_refs
 
 from .candidate_comparison import (
     analysis_source,
@@ -56,20 +56,21 @@ def read_candidate_analysis(conn, candidate_ref, *, bind_snapshot, require_scope
         refs = source.batch_refs
         before = source.delivery("reference")
         after = source.delivery_detail(candidate_ref)
-        batches, _, _, comparable_by_ref = delivery_rows(source, before, after, refs)
-        old_summary, new_summary = delivery_summary(before), delivery_summary(after)
-        old_metrics, metrics = delivery_metrics(before, old_summary), delivery_metrics(after, new_summary)
-        deltas = _delivery_metric_deltas(((before, old_summary), (after, new_summary)),
-                                         comparable=all(comparable_by_ref.values()))
+        batches, _, _, comparable_by_ref = delivery_rows(before, after, source.impacts_by_batch_refs(candidate_ref, refs), refs)
         rows = comparison_rows(source)
         changes, operations = _operation_changes(source, rows)
         _, baseline = comparison_metadata(source, rows)
-        data = {"candidate_ref": candidate_ref, "run_ref": source.run["run_ref"],
-                "baseline": baseline, "batch_count": len(refs), "batches": batches,
-                "metrics": {**metrics, **changes}, "before_metrics": old_metrics,
-                "delivery_metric_deltas": deltas,
-                "operations": operations,
-                "basis": {"scope": "full_candidate_and_full_admission_baseline", "batch_scope": "admission_selected_batches",
-                          "operation_identity": "permanent_operation_reference", "comparison": "candidate_minus_admission_official",
-                          "recommendation": None}}
-        return data, snapshot
+        # 两侧都是整轮受理批次：交付汇总就是各自归档时内核算好的那份（``side_delivery_summary``），不再发帧。
+        old_summary, new_summary = source.side_delivery_summary("reference"), source.side_delivery_summary(candidate_ref)
+    old_metrics, metrics = delivery_metrics(before, old_summary), delivery_metrics(after, new_summary)
+    deltas = _delivery_metric_deltas(((before, old_summary), (after, new_summary)),
+                                     comparable=all(comparable_by_ref.values()))
+    data = {"candidate_ref": candidate_ref, "run_ref": source.run["run_ref"],
+            "baseline": baseline, "batch_count": len(refs), "batches": batches,
+            "metrics": {**metrics, **changes}, "before_metrics": old_metrics,
+            "delivery_metric_deltas": deltas,
+            "operations": operations,
+            "basis": {"scope": "full_candidate_and_full_admission_baseline", "batch_scope": "admission_selected_batches",
+                      "operation_identity": "permanent_operation_reference", "comparison": "candidate_minus_admission_official",
+                      "recommendation": None}}
+    return data, snapshot

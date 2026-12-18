@@ -67,11 +67,10 @@ def _decode(kind, value, field, fmt):
         value = decode_code_list(value, field)
     elif field in ENUM_CODES[kind]:
         value = _decode_enum(kind, value, field)
-    # 导出的 XLSX 把数字写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样按数字读。
-    if field in NUMERIC_FIELDS and (fmt == "csv" or type(value) is str):
-        if type(value) is not str or NUMBER.fullmatch(value) is None:
-            raise ValidationError("这个格子只能填数字，不能带单位、是或否、千分位逗号，没有导入。请改成纯数字。", field=field)
-        value = float(value)
+    # 导出的 XLSX 把数字写成文本格（保住全部有效数字），所以 XLSX 里的文本数字和 CSV 一样只认纯数字写法；原文不转浮点，
+    # 由文件准入按十进制精确换成整数微秒。
+    if field in NUMERIC_FIELDS and type(value) is str and NUMBER.fullmatch(value) is None:
+        raise ValidationError("这个格子只能填数字，不能带单位、是或否、千分位逗号，没有导入。请改成纯数字。", field=field)
     return value
 
 

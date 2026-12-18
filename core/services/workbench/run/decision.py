@@ -1,5 +1,7 @@
 """All same-run candidates under one admission archive and one viewing reference."""
 
+from typing import AbstractSet, NamedTuple, Optional
+
 from core.models.enums import PlanImpactReferenceKind
 from core.services.workbench.facts.decision_metrics import (
     COVERAGE_MEMBER_FIELDS,
@@ -11,10 +13,11 @@ from core.services.workbench.facts.decision_metrics import (
 )
 from core.services.workbench.facts.decision_read_models import ALL_RESOURCE_METRIC_KEYS
 from core.services.workbench.facts.plan_impacts import impact_attribution
+from core.services.workbench.facts.preparation_projection import public_preparation_metric
 
 from .decision_recommendation import recommendation
-from .decision_session import decision_read, decision_snapshot_scope
-from .decision_source import AdmittedDecisionQuery
+from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
+from .decision_source import STABILITY_METRIC_KEYS, AdmittedDecisionQuery
 
 CORE_METRIC_KEYS = (
     "expected_operation_count", "scheduled_operation_count", "unplanned_operation_count", "deferred_operation_count",
@@ -36,31 +39,22 @@ def operation_change_metrics_from_sql(source, candidate_ref):
             for key, column in (("changed_operation_count", "changed"), ("machine_change_count", "machines"))}
 
 
-def read_run_decision(
-    conn,
-    run_ref,
-    *,
-    bind_snapshot,
-    admitted_query: AdmittedDecisionQuery,
-):
-    return _read_projection(conn, run_ref, decision_overview, bind_snapshot, admitted_query)
+def load_run_decision(conn, run_ref, *, bind_snapshot, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
+    source, snapshot = _bound_source(conn, run_ref, bind_snapshot, admitted_query)
+    materialize_overview(source)
+    return sealed_load(source, snapshot, decision_overview)
 
 
-def read_run_decision_summary(
-    conn,
-    run_ref,
-    *,
-    bind_snapshot,
-    admitted_query: AdmittedDecisionQuery,
-):
-    return _read_projection(conn, run_ref, decision_summary, bind_snapshot, admitted_query)
+def load_run_decision_summary(conn, run_ref, *, bind_snapshot, admitted_query: AdmittedDecisionQuery) -> DecisionLoad:
+    source, snapshot = _bound_source(conn, run_ref, bind_snapshot, admitted_query)
+    materialize_summary(source)
+    return sealed_load(source, snapshot, decision_summary)
 
 
-def _read_projection(conn, run_ref, projection, bind_snapshot, admitted_query: AdmittedDecisionQuery):
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        source.preload_official()
-        snapshot = bind_snapshot(decision_snapshot_scope(source), source.state())
-        return projection(source), snapshot
+def _bound_source(conn, run_ref, bind_snapshot, admitted_query: AdmittedDecisionQuery):
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    source.preload_official()
+    return source, bind_snapshot(decision_snapshot_scope(source), source.state())
 
 
 def _core_candidates(source, *, include_evaluations: bool = True):
@@ -70,18 +64,92 @@ def _core_candidates(source, *, include_evaluations: bool = True):
     ]
 
 
-def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
-    names = {source.computation_key(key) for key in keys}
+class _MetricNeeds(NamedTuple):
+    """What one enrichment measures beyond the saved core metrics."""
+
+    wanted: Optional[AbstractSet[str]]
+    resource_keys: AbstractSet[str]
+    preparation: bool
+    changeovers: bool
+    changes: bool
+
+
+def _metric_needs(metric_keys) -> _MetricNeeds:
+    """What enriching ``metric_keys`` (None: every metric) measures."""
     wanted = None if metric_keys is None else set(metric_keys)
     definitions = METRIC_DEFINITIONS_BY_KEY if wanted is not None else {}
-    resource_keys = ALL_RESOURCE_METRIC_KEYS if wanted is None else (wanted & ALL_RESOURCE_METRIC_KEYS)
-    need_resources = bool(resource_keys)
-    need_preparation = wanted is None or any(
-        definitions[key]["source"] == "runtime_operation_effort" for key in wanted if key in definitions
+    return _MetricNeeds(
+        wanted,
+        ALL_RESOURCE_METRIC_KEYS if wanted is None else (wanted & ALL_RESOURCE_METRIC_KEYS),
+        wanted is None or any(
+            definitions[key]["source"] == "runtime_operation_effort" for key in wanted if key in definitions
+        ),
+        wanted is None or bool({"type_changeover_count", "changed_machine_count"} & wanted),
+        wanted is None or bool({"changed_operation_count", "machine_change_count"} & wanted),
     )
-    need_changeovers = wanted is None or bool({"type_changeover_count", "changed_machine_count"} & wanted)
-    need_changes = wanted is None or bool({"changed_operation_count", "machine_change_count"} & wanted)
-    if need_resources:
+
+
+def materialize_enriched(source, keys, *, metric_keys=None) -> None:
+    """Read what ``_enriched_candidates`` and ``_enriched_reference`` measure ``keys`` from."""
+    needs = _metric_needs(metric_keys)
+    if needs.resource_keys:
+        source.resources.materialize(keys)
+    for key in keys:
+        if needs.preparation:
+            source.materialize_projection(key, "preparation")
+        if needs.changeovers:
+            source.materialize_changeovers(key)
+    if needs.changes:
+        for candidate_ref in {source.computation_key(key) for key in keys} - {"reference"}:
+            source.pair_impact_aggregate(candidate_ref)
+
+
+def _materialize_deltas(source) -> None:
+    """Read each candidate's delivery comparability its delivery deltas read (``_compute_deltas``)."""
+    for row in source.rows:
+        source.pair_impact_aggregate(row["candidate_ref"])
+
+
+def materialize_recommendation(source) -> None:
+    """Read what ``recommendation`` reads for the saved recommended candidate beyond its enriched metrics: its
+    completion, the common completed cohort with its impacts, the operations backing its stability differences and
+    both sides' resource windows (a resource difference names its resources from them)."""
+    key = source.basis["selected_candidate_ref"]
+    if key is None:
+        return
+    source.materialize_projection(key, "completion")
+    if source.baseline["state"] != "available":
+        return
+    # 先读共同排齐批次的影响行：部分共同排齐时逐批可比性直接取自它们（``pair_comparable_by_refs``）。
+    source.impacts_by_batch_refs(key, source.completion.common_refs(key))
+    source.completion.materialize_common(key)
+    if source.computation_key(key) != source.computation_key("reference"):
+        for metric in STABILITY_METRIC_KEYS:
+            source.supporting_operation_rows(key, metric)
+    source.resources.materialize_windows(["reference", key])
+
+
+def materialize_overview(source) -> None:
+    """Read what ``decision_overview`` projects beyond the saved summaries."""
+    materialize_enriched(source, ["reference"] + [row["candidate_ref"] for row in source.rows])
+    _materialize_deltas(source)
+    materialize_recommendation(source)
+
+
+def materialize_summary(source) -> None:
+    """Read what ``decision_summary`` projects beyond the saved summaries."""
+    _materialize_deltas(source)
+    selected = source.basis["selected_candidate_ref"]
+    if selected is not None:
+        materialize_enriched(source, [selected, "reference"])
+        materialize_recommendation(source)
+
+
+def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
+    names = {source.computation_key(key) for key in keys}
+    needs = _metric_needs(metric_keys)
+    resource_keys = needs.resource_keys
+    if resource_keys:
         source.resources.prepare_keys(keys, metric_keys=resource_keys)
     result = {}
     for candidate in candidates:
@@ -89,20 +157,20 @@ def _enriched_candidates(source, candidates, keys, *, metric_keys=None):
         if key not in names:
             continue
         candidate = {**candidate, "metrics": dict(candidate["metrics"]), "coverage": dict(candidate["coverage"])}
-        if need_resources:
+        if resource_keys:
             candidate["metrics"].update(source.resources.metrics(key, keys=resource_keys))
             candidate["coverage"]["resources"] = (
                 source.resources.overview_coverage(key)
-                if wanted is None
+                if needs.wanted is None
                 else {kind: source.resources.summary(key, kind) for kind in ("machine", "operator")}
             )
-        if need_preparation:
+        if needs.preparation:
             candidate["metrics"].update(source.preparation.metrics(key))
-            if wanted is None:
+            if needs.wanted is None:
                 candidate["coverage"]["preparation"] = source.preparation.public_coverage(key)
-        if need_changeovers:
+        if needs.changeovers:
             candidate["metrics"].update(source.changeovers.metrics(key))
-        if need_changes:
+        if needs.changes:
             candidate["metrics"].update(operation_change_metrics_from_sql(source, key))
         result[key] = candidate
     return result
@@ -205,8 +273,12 @@ def _set_deltas(source, candidates, previous, definitions):
 
 
 def _public_metrics(values):
+    """The metrics' public shape: member reference lists stripped; the preparation metrics' whole microseconds become
+    hours here once (``public_preparation_metric``)."""
     return {
-        key: {field: value for field, value in item.items() if field not in COVERAGE_MEMBER_FIELDS}
+        key: public_preparation_metric(item)
+        if METRIC_DEFINITIONS_BY_KEY[key]["source"] == "runtime_operation_effort"
+        else {field: value for field, value in item.items() if field not in COVERAGE_MEMBER_FIELDS}
         for key, item in values.items()
     }
 
@@ -303,7 +375,6 @@ def decision_summary(source):
         recommended["deltas"] = _compute_deltas(
             source, recommended, full_previous, extra_definitions, existing=selected["deltas"],
         )
-        recommended["metrics"] = _public_metrics(recommended["metrics"])
         recommendation_candidates = [recommended]
     return _overview_data(source, candidates, core_previous, core_coverage,
                           definitions, recommendation_candidates)

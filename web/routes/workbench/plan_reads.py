@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Any, Callable, Dict, Hashable, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Hashable, Mapping, Optional, Tuple
 
 from flask import current_app, g, request, send_file
 
@@ -31,7 +31,7 @@ from core.services.workbench.facts.source_revisions import (
     read_source_revisions,
 )
 from core.services.workbench.plan.export import write_plan_export
-from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.services.workbench.plan.queries import PlanReadLoad, WorkbenchPlanQueryService
 from core.services.workbench.plan.read_context import PlanReadContext
 from web.api_responses import (
     encode_json_bytes,
@@ -94,7 +94,7 @@ def _cached_plan_read(
     params_key: Hashable,
     *,
     token: Optional[str],
-    compute_fn: Callable[[WorkbenchPlanQueryService, PlanReadContext], Dict[str, Any]],
+    load_fn: Callable[[WorkbenchPlanQueryService, PlanReadContext], PlanReadLoad],
 ):
     as_of_text = current_snapshot_time().isoformat(timespec="seconds") if token is None else ""
     cache = get_read_cache(current_app)
@@ -102,12 +102,6 @@ def _cached_plan_read(
     probe_key = _plan_cache_key(projection_id, probe_state, params_key)
     admitted: Optional[Tuple[Tuple[str, Tuple[str, bytes]], Dict[str, Any]]] = None
     reader = WorkbenchPlanQueryService(g.db, current_app.logger)
-    actual_key_box: List[Hashable] = [probe_key]
-
-    def read_actual_key(ctx: PlanReadContext) -> Hashable:
-        key = _plan_cache_key(projection_id, ctx.state, params_key)
-        actual_key_box[0] = key
-        return key
 
     admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
     if token is not None:
@@ -120,10 +114,10 @@ def _cached_plan_read(
 
         admit_binding = _admit_binding
 
-    def compute(
+    def load(
         ctx: PlanReadContext,
         publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
-    ) -> Tuple[Dict[str, Any], str, Tuple[str, bytes]]:
+    ) -> Tuple[PlanReadLoad, str, Tuple[str, bytes]]:
         nonlocal admitted
         scope_text = content_text(scope.scope())
         state_fp = fact_value(ctx.state)
@@ -134,11 +128,17 @@ def _cached_plan_read(
             try:
                 admitted = (binding_fact, rebind_read_facts_text(scope_text, state_fp, token))
             except WorkbenchCommandRejected as exc:
-                raise PrivateRequestAbort(exc, binding_fact=binding_fact, actual_key=actual_key_box[0]) from None
-            return compute_fn(reader, ctx), scope_text, state_fp
-        data = compute_fn(reader, ctx)
+                raise PrivateRequestAbort(exc) from None
+            return load_fn(reader, ctx), scope_text, state_fp
+        loaded = load_fn(reader, ctx)
         publish_binding(binding_fact)
-        return data, scope_text, state_fp
+        return loaded, scope_text, state_fp
+
+    def project(
+        loaded: Tuple[PlanReadLoad, str, Tuple[str, bytes]],
+    ) -> Tuple[Dict[str, Any], str, Tuple[str, bytes]]:
+        facts, scope_text, state_fp = loaded
+        return facts.project(), scope_text, state_fp
 
     def encode(raw: Tuple[Dict[str, Any], str, Tuple[str, bytes]]) -> CachedValue[_CachedPlanEntry]:
         data, scope_text, state_fp = raw
@@ -157,8 +157,9 @@ def _cached_plan_read(
         probe_key,
         slot_budget=PLAN_READ_SLOTS,
         open_snapshot=reader.read_snapshot,
-        read_actual_key=read_actual_key,
-        compute=compute,
+        read_actual_key=lambda ctx: _plan_cache_key(projection_id, ctx.state, params_key),
+        load=load,
+        project=project,
         encode=encode,
         admit_binding=admit_binding,
     )
@@ -231,7 +232,7 @@ def plan_workspace(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end),
         token=token,
-        compute_fn=lambda reader, context: reader.workspace(context, scope)[0],
+        load_fn=lambda reader, context: reader.workspace(context, scope),
     )
 
 
@@ -253,7 +254,7 @@ def plan_baseline(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end, page, size),
         token=token,
-        compute_fn=lambda reader, context: reader.baseline_comparison(context, scope, page=page, size=size)[0],
+        load_fn=lambda reader, context: reader.baseline_comparison(context, scope, page=page, size=size),
     )
 
 
@@ -275,7 +276,7 @@ def plan_tasks(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end, page, size),
         token=token,
-        compute_fn=lambda reader, context: reader.tasks_page(context, scope, page=page, size=size)[0],
+        load_fn=lambda reader, context: reader.tasks_page(context, scope, page=page, size=size),
     )
 
 
@@ -291,7 +292,7 @@ def plan_gantt_graph(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end),
         token=token,
-        compute_fn=lambda reader, context: reader.gantt_graph(context, scope)[0],
+        load_fn=lambda reader, context: reader.gantt_graph(context, scope),
     )
 
 
@@ -307,7 +308,7 @@ def plan_capacity(plan_ref):
         scope,
         (scope.plan_ref, scope.range_start, scope.range_end),
         token=token,
-        compute_fn=lambda reader, context: reader.capacity_projections(context, scope)[0],
+        load_fn=lambda reader, context: reader.capacity_projections(context, scope),
     )
 
 
@@ -323,8 +324,8 @@ def plan_export(plan_ref):
         with reader.read_snapshot() as context:
             context.resolve(scope.plan_ref)
             snapshot = rebind_read_snapshot(scope.scope(), context.state, token)
-            data, _ = reader.export_workspace(context, scope)
-    # 读事务和读额度都已释放：流式预算和生成文件只用已读出的计划，不再占着读锁。
+            loaded = reader.export_workspace(context, scope)
+        data = loaded.project()
     download = write_plan_export(data, snapshot, fmt)
     response = send_file(BytesIO(download.content), mimetype=download.mime_type, as_attachment=True,
                          download_name=download.filename, max_age=0)

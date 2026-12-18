@@ -4,11 +4,11 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple, overload
 
-from core.algorithm_contracts.changeover_events import ARRANGEMENTS_UNAVAILABLE_MESSAGE
 from core.models.content import read_stored_json
+from core.models.duration import us_to_hours
 from core.models.enums import RUN_RESULT_STATE_VALUES, RUN_TERMINAL_STATES
+from core.models.workbench_changeover import ARRANGEMENTS_UNAVAILABLE_MESSAGE
 from core.models.workbench_run_candidate import MAX_COLLECTION_BYTES, local_time, reference
-from core.services.capacity.plan_calendar_intervals import HOUR_MICROSECONDS, hours_microseconds
 from core.shared.local_datetime import us_to_datetime
 
 from .arrangement_segments import (
@@ -23,7 +23,7 @@ from .candidate_values import bounded_size, corrupt
 from .decision_metrics import RESOURCE_METRICS, metric_value, ratio_difference
 from .resource_intervals import KINDS, OccupancyKey, occupancy_key
 from .resource_projection import RESOURCE_METRIC_VERSION
-from .resource_summary import HOUR_FIELDS, resource_metric_known
+from .resource_summary import HOUR_FIELDS, resource_metric_known, us_key
 from .run_history_projection import failure_reason, job_clocks
 
 OPERATION_MEMBERS = frozenset(("operation_refs", "admission_operation_refs", "expected_operation_refs",
@@ -41,7 +41,7 @@ ZERO_AVAILABLE_CAPACITY_REASON = {"code": "zero_available_capacity", "message": 
 DELTA_FIELDS = ("available_hours", "occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours",
                 "utilization_ratio", "demand_ratio", "peak_utilization", "span_occupied_hours", "span_summed_hours",
                 "span_overlap_hours", "overlap_span_hours")
-_RATIO_NUMERATORS = {"utilization_ratio": "occupied_hours", "demand_ratio": "summed_load_hours"}
+_RATIO_NUMERATORS = {"utilization_ratio": "occupied_us", "demand_ratio": "summed_load_us"}
 
 
 def resource_ratio_deltas(before: Mapping[str, Any], after: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -54,7 +54,7 @@ def resource_ratio_deltas(before: Mapping[str, Any], after: Mapping[str, Any]) -
         state = "not_applicable" if idle else "unavailable" if reference is None or selected is None else "comparable"
         num = _RATIO_NUMERATORS.get(field)
         value = (None if state != "comparable" else
-                 ratio_difference(after[num], after["available_hours"], before[num], before["available_hours"])
+                 ratio_difference(after[num], after["available_us"], before[num], before["available_us"])
                  if num is not None else selected - reference)
         result[field] = {"value": value, "state": state, "direction": "equal" if value == 0 else "neutral",
                          "reference_value": reference, "selected_value": selected,
@@ -67,7 +67,7 @@ def compared_resources(before: Mapping[str, Any], after: Mapping[str, Any], fiel
     """Both sides of one resource window, period or kind summary, sharing one exact ratio-difference calculation."""
     metric_deltas = resource_ratio_deltas(before, after)
     deltas = {key: metric_deltas[key]["value"] if key in metric_deltas else None if before[key] is None or after[key] is None
-              else (hours_microseconds(after[key]) - hours_microseconds(before[key])) / HOUR_MICROSECONDS
+              else us_to_hours(after[us_key(key)] - before[us_key(key)])
               if key in HOUR_FIELDS else after[key] - before[key] for key in fields}
     if extra_metric_deltas:
         metric_deltas.update(extra_metric_deltas)
@@ -112,8 +112,11 @@ def build_resource_metrics_from_summaries(
                                 scope="fixed_resource_window", reason=reason, metric_version=RESOURCE_METRIC_VERSION, member_unit=kind)
             item.update(covered_resource_refs=known_refs, issues=summary["issues"],
                         unknown_workload_count=summary["unknown_workload_count"])
+            if field in HOUR_FIELDS:
+                item["value_us"] = summary[us_key(field)]
             if field == "utilization_ratio":
-                item.update(numerator_hours=summary["numerator_hours"], denominator_hours=summary["denominator_hours"])
+                item.update({name: summary[name] for name in (
+                    "numerator_hours", "denominator_hours", "numerator_us", "denominator_us")})
             result[prefix + field] = item
     return result
 

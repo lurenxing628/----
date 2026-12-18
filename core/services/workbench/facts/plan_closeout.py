@@ -4,17 +4,31 @@
 最新正式版本的在用底盘（``ProductionFactsCapture.active_chassis_scope``），退出过的批次不再回到后续范围。
 """
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, cast
+from typing import (
+    AbstractSet,
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    cast,
+)
 
 from core.models.workbench_execution import ExecutionProjection
+from core.models.workbench_run_compute import fail
 from core.services.workbench.facts.version_archive import ActiveChassis
 
 from .export_cells import local_time_text
 from .preflight_checks import ExternalContextVerdicts
-from .run_input_rows import fail
 
 #: 已整批结案、退出当前正式计划的批次又被勾进排产时的阻断。
 EXITED_BATCH_CODE = "batch_already_closed_out"
@@ -25,9 +39,17 @@ MERGED_CYCLE_SPLIT_CODE = "external_cycle_actuals_differ"
 
 @dataclass(frozen=True)
 class MergedExternalCycleSplit:
+    """一个已报成员起止不一致的合并外协组：``(batch_id, group_ref, piece_id)`` 是它的周期身份。"""
+
     batch_id: str
+    group_ref: str
+    piece_id: Optional[str]
     # (op_id, seq, first_actual_start, confirmed_finish_if_complete_else_None), sorted by seq
     members: Tuple[Tuple[int, int, Optional[str], Optional[str]], ...]
+
+    @property
+    def group_identity(self) -> Tuple[str, str, Optional[str]]:
+        return self.batch_id, self.group_ref, self.piece_id
 
 
 @dataclass(frozen=True)
@@ -74,6 +96,52 @@ def _projection_endpoints(projection: Any) -> Optional[Tuple[Optional[str], Opti
     return start, confirmed
 
 
+def multi_external_batch_ids(operations: Iterable[Mapping[str, Any]], *, batch_ids: AbstractSet[str]) -> FrozenSet[str]:
+    """``batch_ids`` 里有至少两道外协工序的批次：只有它们可能有至少两名成员的合并外协组（``merged_group_batch_ids``），
+    只读工序行。"""
+    counts = Counter(op["batch_id"] for op in operations if op["source"] == "external" and op["batch_id"] in batch_ids)
+    return frozenset(batch_id for batch_id, count in counts.items() if count >= 2)
+
+
+def _merged_external_members(
+    operations: Iterable[Mapping[str, Any]],
+    context_verdicts: ExternalContextVerdicts,
+    batches_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    batch_ids: AbstractSet[str],
+) -> Iterator[Tuple[Tuple[str, str, Optional[str]], Mapping[str, Any]]]:
+    """``batch_ids`` 里合并外协组的成员与它的周期身份 ``(batch_id, group_ref, piece_id)``：外协工序的冻结周期记录成立
+    （``context_verdicts``）且是合并组的才算成员。合并外协周期分裂（``split_merged_external_cycles``）与可能分裂的批次
+    （``merged_group_batch_ids``）按这一份成员口径分组。"""
+    for op in operations:
+        if op["source"] != "external":
+            continue
+        batch_id = op["batch_id"]
+        if batch_id not in batch_ids:
+            continue
+        context, _problem = context_verdicts.verdict(
+            op["id"], part_no=batches_by_id[batch_id]["part_no"], sequence=op["seq"]
+        )
+        if context is None or context["merge_mode"] != "merged":
+            continue
+        yield (batch_id, context["group_ref"], op["piece_id"]), op
+
+
+def merged_group_batch_ids(
+    operations: Iterable[Mapping[str, Any]],
+    context_verdicts: ExternalContextVerdicts,
+    batches_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    batch_ids: AbstractSet[str],
+) -> FrozenSet[str]:
+    """``batch_ids`` 里有至少两名成员的合并外协组的批次：合并外协周期分裂（``split_merged_external_cycles``）只可能
+    落在它们上面，它比较的成员是这里成员中有报工端点的那些。"""
+    sizes = Counter(identity for identity, _op in _merged_external_members(
+        operations, context_verdicts, batches_by_id, batch_ids=batch_ids
+    ))
+    return frozenset(batch_id for (batch_id, _group_ref, _piece_id), size in sizes.items() if size >= 2)
+
+
 def split_merged_external_cycles(
     operations: Iterable[Mapping[str, Any]],
     context_verdicts: ExternalContextVerdicts,
@@ -83,36 +151,22 @@ def split_merged_external_cycles(
     *,
     batch_ids: AbstractSet[str],
 ) -> Tuple[MergedExternalCycleSplit, ...]:
-    """按完整工序闭包检出合并外协组内已报成员起止端点不一致的冲突组。
+    """按完整工序闭包检出合并外协组内已报成员起止端点不一致的冲突组：``batches_by_id`` 含 ``batch_ids`` 的批次行，
+    ``projections`` 覆盖它们的全部工序（``closeout_exited_and_splits`` 已按结案闭包核过）。
 
-    ``context_verdicts`` 是调用方事实快照的外协记录结论（``PreflightFacts`` / ``GenerationFacts`` 的
-    ``context_verdicts``），记录不成立的工序不进组。同组仅一道完工而其余未报工时不判冲突；部分报工
-    （started/partial）的已知 ``first_actual_start`` 参与比较，但单笔结束时间不视为整道工序 ``confirmed_finish``。
+    ``context_verdicts`` 是调用方事实快照的外协记录结论（``PreflightFactsView`` / ``GenerationFacts`` 的
+    ``context_verdicts``），记录不成立的工序不进组（``_merged_external_members``）。同组仅一道完工而其余未报工时不判
+    冲突；部分报工（started/partial）的已知 ``first_actual_start`` 参与比较，但单笔结束时间不视为整道工序
+    ``confirmed_finish``。
     """
-    grouped: Dict[Tuple[str, Any, Optional[str]], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(list)
-    for op in operations:
-        if op["source"] != "external":
-            continue
-        batch_id = op["batch_id"]
-        if batch_id not in batch_ids:
-            continue
-        batch = batches_by_id.get(batch_id)
-        if batch is None:
-            continue
-        context, _problem = context_verdicts.verdict(op["id"], part_no=batch["part_no"], sequence=op["seq"])
-        if context is None or context["merge_mode"] != "merged":
-            continue
-        ref = operation_refs[op["id"]]
-        if ref not in projections:
-            continue
-        endpoints = _projection_endpoints(projections[ref])
+    grouped: Dict[Tuple[str, str, Optional[str]], List[Tuple[int, int, Optional[str], Optional[str]]]] = defaultdict(list)
+    for identity, op in _merged_external_members(operations, context_verdicts, batches_by_id, batch_ids=batch_ids):
+        endpoints = _projection_endpoints(projections[operation_refs[op["id"]]])
         if endpoints is None:
             continue
-        grouped[(batch_id, context["group_ref"], op["piece_id"])].append(
-            (op["id"], op["seq"], endpoints[0], endpoints[1])
-        )
+        grouped[identity].append((op["id"], op["seq"], endpoints[0], endpoints[1]))
     splits: List[MergedExternalCycleSplit] = []
-    for (batch_id, _group_ref, _piece_id), members in grouped.items():
+    for (batch_id, group_ref, piece_id), members in grouped.items():
         if len(members) < 2:
             continue
         starts = {start for _, _, start, _ in members if start is not None}
@@ -120,10 +174,7 @@ def split_merged_external_cycles(
         if len(starts) > 1 or len(finishes) > 1:
             ordered = tuple(sorted(members, key=lambda item: (item[1], item[0])))
             splits.append(
-                MergedExternalCycleSplit(
-                    batch_id=batch_id,
-                    members=ordered,
-                )
+                MergedExternalCycleSplit(batch_id=batch_id, group_ref=group_ref, piece_id=piece_id, members=ordered)
             )
     splits.sort(key=lambda item: (item.batch_id, item.members[0][1], item.members[0][0]))
     return tuple(splits)
@@ -204,15 +255,17 @@ def closeout_operation_refs(
 def exited_plan_batch_ids(
     projections_by_batch: Mapping[str, Sequence[ExecutionProjection]],
     *,
-    chassis: ActiveChassis,
+    baseline_version: int,
+    chassis_batch_ids: AbstractSet[str],
 ) -> FrozenSet[str]:
-    """已在先前正式版本合法结案退出当前正式计划（``chassis`` 所属版本）的批次。"""
-    if chassis.version <= 0:
+    """已在先前正式版本合法结案退出当前正式计划（``baseline_version``，0 表示还没有正式版）的批次：整批台账完工，却不在
+    这一版的在用底盘批次 ``chassis_batch_ids`` 里。"""
+    if baseline_version <= 0:
         return frozenset()
     return frozenset(
         batch_id
         for batch_id, projections in projections_by_batch.items()
-        if batch_id not in chassis.batch_ids and batch_execution_complete(projections)
+        if batch_id not in chassis_batch_ids and batch_execution_complete(projections)
     )
 
 
@@ -286,9 +339,10 @@ def active_official_op_ids(chassis: ActiveChassis, closed_out: AbstractSet[str])
 def closeout_exited_and_splits(
     operations: Iterable[Mapping],
     operation_refs: Mapping[int, str],
-    chassis: ActiveChassis,
     projections: Mapping[str, ExecutionProjection],
     *,
+    baseline_version: int,
+    chassis_batch_ids: AbstractSet[str],
     context_verdicts: ExternalContextVerdicts,
     batches_by_id: Mapping[str, Mapping[str, Any]],
     closeout_by_batch: Mapping[str, Sequence[int]],
@@ -298,7 +352,8 @@ def closeout_exited_and_splits(
     Set[str],
     Tuple[MergedExternalCycleSplit, ...],
 ]:
-    """整理结案闭包内各批的台账投影、先前已合法退出正式计划的批次、待检查批次与合并外协周期分裂。"""
+    """整理结案闭包内各批的台账投影、先前已合法退出正式计划（``baseline_version`` 的在用底盘批次
+    ``chassis_batch_ids``，``exited_plan_batch_ids``）的批次、待检查批次与合并外协周期分裂。"""
     projections_by_batch: Dict[str, List[ExecutionProjection]] = {}
     for batch_id, op_ids in closeout_by_batch.items():
         batch_projections: List[ExecutionProjection] = []
@@ -312,7 +367,9 @@ def closeout_exited_and_splits(
                 )
             batch_projections.append(projection)
         projections_by_batch[batch_id] = batch_projections
-    already_exited = exited_plan_batch_ids(projections_by_batch, chassis=chassis)
+    already_exited = exited_plan_batch_ids(
+        projections_by_batch, baseline_version=baseline_version, chassis_batch_ids=chassis_batch_ids
+    )
     candidate_batch_ids = set(closeout_by_batch) - already_exited
     splits = (
         split_merged_external_cycles(
@@ -345,13 +402,14 @@ def official_scope(
     ``chassis`` 是上一版正式计划的在用底盘（``active_chassis_scope``），``closeout_by_batch`` 由调用方经
     ``closeout_scope(operations, selected_batch_ids, chassis.batch_ids)``
     一次性算出传入，``projections`` 必须覆盖其全部工序；``context_verdicts`` 是调用方事实快照的外协记录结论
-    （``PreflightFacts.context_verdicts`` / ``GenerationFacts.context_verdicts``）。
+    （``PreflightFactsView.context_verdicts`` / ``GenerationFacts.context_verdicts``）。
     """
     projections_by_batch, already_exited, candidate_batch_ids, splits = closeout_exited_and_splits(
         operations,
         operation_refs,
-        chassis,
         projections,
+        baseline_version=chassis.version,
+        chassis_batch_ids=chassis.batch_ids,
         context_verdicts=context_verdicts,
         batches_by_id=batches_by_id,
         closeout_by_batch=closeout_by_batch,

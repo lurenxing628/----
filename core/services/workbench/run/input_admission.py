@@ -31,7 +31,7 @@ def prepare_candidate_admission(*, prepared: PreparedPreflight) -> PreparedAdmis
             selection=prepared.selection,
             evaluated_at=prepared.evaluated_at,
             config_snapshot=prepared.config_snapshot,
-            baseline=prepared.baseline,
+            baseline_version=prepared.baseline_version,
             held=prepared.held_arrangements,
             preflight=prepared,
         )

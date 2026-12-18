@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, Callable, Dict, List, Tuple, TypeVar
 
 from core.infrastructure.transaction import TransactionManager
@@ -20,8 +20,6 @@ Bound = TypeVar("Bound")
 
 
 def plain(value):
-    if isinstance(value, (date, datetime)):
-        return value.isoformat()
     if isinstance(value, dict):
         return {key: plain(item) for key, item in value.items()}
     if isinstance(value, list):

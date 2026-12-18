@@ -26,15 +26,16 @@ class CandidateTrialSource:
     saved_run: RunArchive
 
     @classmethod
-    def from_stored(cls, conn, document: Mapping[str, Any]) -> "CandidateTrialSource":
-        """Read a stored candidate trial source from its run archive (input and GenerationFacts only, without
-        loading the candidate artifact, its tasks or sibling candidates)."""
+    def from_stored(cls, store: CandidateStore, document: Mapping[str, Any]) -> "CandidateTrialSource":
+        """Read a stored candidate trial source from its run archive through the caller's request-local ``store``
+        (input and GenerationFacts only, without loading the candidate artifact, its tasks or sibling candidates):
+        readers sharing one store read and admit one run's archive once."""
         run_ref = document.get("run_ref")
         candidate_ref = document["identity"].get("candidate_ref")
         if type(run_ref) is not str or not run_ref or type(candidate_ref) is not str or not candidate_ref:
             reject("trial_snapshot_invalid", _TRIAL_FACTS_INVALID)
         # 候选运行记录自身的损坏与超限由读取方如实报出，不改说成草稿损坏。
-        return cls(document, load_saved_run_archive(CandidateStore(conn), run_ref))
+        return cls(document, load_saved_run_archive(store, run_ref))
 
     @property
     def run_ref(self) -> str:

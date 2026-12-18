@@ -1,20 +1,23 @@
 """Coordinate the saved resource view and summary in one archived read scope."""
 
-from typing import Optional
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, Callable, Dict, Optional, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.local_datetime import LocalWindow
 
-from .decision import decision_summary
+from .decision import decision_summary, materialize_summary
 from .decision_queries import parse_page
 from .decision_resources import (
     AdmittedResourceFilters,
     admit_resource_filters,
+    materialize_resource_details,
     parse_heatmap_size,
     resource_details,
     resource_view,
 )
-from .decision_session import decision_read, decision_snapshot_scope
+from .decision_session import decision_snapshot_scope, decision_source
 from .decision_source import AdmittedDecisionQuery
 
 
@@ -59,7 +62,32 @@ def normalize_saved_resource_view(
     return value, effective_display, None, True
 
 
-def read_resource_workspace(
+@dataclass(frozen=True)
+class ResourceWorkspaceLoad:
+    """The summary and its saved resource view read in one snapshot, both bound before either projects: the effective
+    saved view, both bindings and the resource view's own error (a stale resource token or an invalid view stays
+    beside the summary), with their projections over the sealed source."""
+
+    effective: Dict[str, Any]
+    snapshot: Any
+    resource_snapshot: Any
+    dropped_token: bool
+    error: Optional[WorkbenchCommandRejected]
+    _summary: Callable[[], Dict[str, Any]]
+    _resource: Optional[Callable[[], Dict[str, Any]]]
+
+    def project(self) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[WorkbenchCommandRejected]]:
+        """The summary, the resource view (None when not shown) and the resource view's error."""
+        summary = self._summary()
+        if self._resource is None:
+            return summary, None, self.error
+        try:
+            return summary, self._resource(), self.error
+        except WorkbenchCommandRejected as exc:
+            return summary, None, exc
+
+
+def load_resource_workspace(
     conn,
     run_ref,
     *,
@@ -68,72 +96,66 @@ def read_resource_workspace(
     admitted_query: AdmittedDecisionQuery,
     resource_token,
     bind_snapshot,
-):
-    """The summary and its saved resource view, both bound before either is projected.
-
-    ``bind_snapshot(scope, state, resource)`` binds the summary and, when the resource view is shown,
+) -> ResourceWorkspaceLoad:
+    """``bind_snapshot(scope, state, resource)`` binds the summary and, when the resource view is shown,
     ``resource`` = (its filters, its effective token). It returns
-    ``(snapshot, resource_snapshot, resource_error, load_resource)``; a resource view whose own token is
-    stale stays an independent error beside the summary.
+    ``(snapshot, resource_snapshot, resource_error, load_resource)``.
     """
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        source.preload_official()
-        effective, effective_display, effective_token, dropped_token = normalize_saved_resource_view(
-            saved_view,
-            source,
-            display_window=admitted_filters.display_window,
-            resource_token=resource_token,
-        )
-        working_filters = (
-            admitted_filters.filters
-            if effective is saved_view
-            else {
-                **admitted_filters.filters,
-                "resource_ref": effective.get("resource_ref"),
-                "display_start": effective.get("display_start"),
-                "display_end": effective.get("display_end"),
-            }
-        )
-        focus_window = (
-            (effective_display.start, effective_display.end)
-            if effective_display is not None
-            else source.window_bounds
-        )
-        view, error = None, None
-        if source.selected is not None:
-            try:
-                working_filters, view = resource_view(
-                    working_filters,
-                    focus_window,
-                    heatmap_page=effective["heatmap_page"],
-                    heatmap_size=effective["heatmap_size"],
-                )
-            except WorkbenchCommandRejected as exc:
-                error = exc
-        snapshot, resource_snapshot, bind_error, load_resource = bind_snapshot(
-            decision_snapshot_scope(source),
-            source.state(),
-            (working_filters, effective_token) if view is not None else None,
-        )
-        if bind_error is not None:
-            error = bind_error
-        summary = decision_summary(source)
-        result = None
-        if load_resource:
-            try:
-                selected_resource = (
-                    source.resources.resource(working_filters["resource_ref"], working_filters["resource_kind"])
-                    if working_filters["resource_ref"] is not None
-                    else None
-                )
-                result = resource_details(
-                    source,
-                    working_filters,
-                    view,
-                    selected_resource=selected_resource,
-                    page=effective["page"],
-                    size=effective["size"],
-                )
-            except WorkbenchCommandRejected as exc:
-                error = exc
-        return summary, result, effective, error, snapshot, resource_snapshot, dropped_token
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    source.preload_official()
+    effective, effective_display, effective_token, dropped_token = normalize_saved_resource_view(
+        saved_view,
+        source,
+        display_window=admitted_filters.display_window,
+        resource_token=resource_token,
+    )
+    working_filters = (
+        admitted_filters.filters
+        if effective is saved_view
+        else {
+            **admitted_filters.filters,
+            "resource_ref": effective.get("resource_ref"),
+            "display_start": effective.get("display_start"),
+            "display_end": effective.get("display_end"),
+        }
+    )
+    focus_window = (
+        (effective_display.start, effective_display.end)
+        if effective_display is not None
+        else source.window_bounds
+    )
+    view, error = None, None
+    if source.selected is not None:
+        try:
+            working_filters, view = resource_view(
+                working_filters,
+                focus_window,
+                heatmap_page=effective["heatmap_page"],
+                heatmap_size=effective["heatmap_size"],
+            )
+        except WorkbenchCommandRejected as exc:
+            error = exc
+    snapshot, resource_snapshot, bind_error, load_resource = bind_snapshot(
+        decision_snapshot_scope(source),
+        source.state(),
+        (working_filters, effective_token) if view is not None else None,
+    )
+    if bind_error is not None:
+        error = bind_error
+    materialize_summary(source)
+    resource = None
+    if load_resource:
+        try:
+            selected_resource = (
+                source.resources.resource(working_filters["resource_ref"], working_filters["resource_kind"])
+                if working_filters["resource_ref"] is not None
+                else None
+            )
+            materialize_resource_details(source, working_filters, selected_resource)
+            resource = partial(resource_details, source, working_filters, view, selected_resource=selected_resource,
+                               page=effective["page"], size=effective["size"])
+        except WorkbenchCommandRejected as exc:
+            error = exc
+    source.seal()
+    return ResourceWorkspaceLoad(effective, snapshot, resource_snapshot, dropped_token, error,
+                                 partial(decision_summary, source), resource)

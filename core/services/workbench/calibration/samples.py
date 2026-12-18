@@ -3,9 +3,10 @@
 from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
-from typing import Any, Dict, Optional, Tuple, overload
+from typing import Any, Dict, Optional, Tuple
 
 from core.models.content import content_text
+from core.models.duration import HOUR_US
 from core.models.hours import HourTotals, public_hours, stored_exact_hours, sum_hours
 from core.models.target_quantity import target_quantity
 from core.models.workbench_calibration import MAX_SAMPLES, CalibrationLineage, issue
@@ -14,34 +15,30 @@ from core.services.execution import projection as execution_projection
 from core.services.scheduler.template_lineage_query import lineage_problems
 
 # 报工工时合计由 core.models.hours 精确求和；除法结果（单件工时、建议定额、偏差百分比）在精确有理数
-# Fraction 域计算，再统一按 3 位小数四舍五入。
+# Fraction 域计算：样本单件工时与建议定额按 0.001 小时量化成整数微秒（``quantize_us``），偏差百分比按 3 位小数
+# 四舍五入（``quantize``）；模板定额是整数微秒，以 Fraction(unit_us, HOUR_US) 参与比较。
+
+#: 单件工时与建议单件定额的量化步长：0.001 小时。
+QUANTUM_US = HOUR_US // 1000
 
 
-def number(value) -> Optional[Fraction]:
-    """读单个存储的模板工时；报工工时与合计值不经过这里。"""
-    return None if value is None else Fraction(Decimal(str(value)))
-
-
-@overload
-def quantize(value: Fraction) -> Decimal:
-    ...
-
-
-@overload
-def quantize(value: None) -> None:
-    ...
-
-
-def quantize(value: Optional[Fraction]) -> Optional[Decimal]:
-    """把精确有理数结果按 3 位小数四舍五入（ROUND_HALF_UP），None 原样返回。"""
-    if value is None:
-        return None
+def _round_thousandths(value: Fraction) -> int:
+    """``value × 1000`` 按绝对值四舍五入（ROUND_HALF_UP）成整数，保留符号。"""
     scaled = abs(value) * 1000
     q_int, rem = divmod(scaled.numerator, scaled.denominator)
     if rem * 2 >= scaled.denominator:
         q_int += 1
-    signed = q_int if value >= 0 else -q_int
-    return Decimal(signed).scaleb(-3)
+    return q_int if value >= 0 else -q_int
+
+
+def quantize(value: Fraction) -> Decimal:
+    """把精确有理数结果按 3 位小数四舍五入（ROUND_HALF_UP）。"""
+    return Decimal(_round_thousandths(value)).scaleb(-3)
+
+
+def quantize_us(hours: Fraction) -> int:
+    """精确小时数按 0.001 小时（``QUANTUM_US`` 微秒）四舍五入成整数微秒，与 ``quantize`` 同一舍入。"""
+    return _round_thousandths(hours) * QUANTUM_US
 
 
 def _lineage_reasons(lineage, template, *, has_reports: bool, operation_source: str):
@@ -82,12 +79,11 @@ def _processing_metrics(
         if total_hours is not None and known_completed_quantity
         else None
     )
-    ratio = quantize(exact_ratio)
     values = {
         "completed_quantity": known_completed_quantity,
         "unknown_record_count": unknown_record_count,
         "effective_processing_hours": public_hours(total_hours),
-        "unit_hours": float(ratio) if ratio is not None else None,
+        "unit_us": quantize_us(exact_ratio) if exact_ratio is not None else None,
         "processing_hours_applicable": hours_applicable,
     }
     return values, reasons, exact_ratio

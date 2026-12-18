@@ -238,7 +238,7 @@ class FieldWorkspaceService:
             task_ref=row['task_ref'],
             histories=facts['reports'].get(ref, {}),
             voids=facts['voids'],
-            closed_out=ref in self.ledger.closed_out_operation_refs(facts),
+            closed_out=ref in self.ledger.closed_out_operation_refs(ws_scope.ledger_scope, facts),
             writable=writable,
         )
         reports = execution['reports'] + [item['report'] for item in execution['voided_reports']]

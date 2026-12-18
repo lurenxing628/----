@@ -1,7 +1,9 @@
-"""One decision read session: the archived source under one read snapshot and its binding scope."""
+"""One decision read: the archived source under its caller's read snapshot, its binding scope and the sealed load
+its projection runs from once the snapshot closes."""
 
-from contextlib import contextmanager
-from typing import Any, Dict, Iterator, Mapping, Optional, Tuple
+from dataclasses import dataclass
+from functools import partial
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
 from core.models.enums import RUN_TERMINAL_STATES
 from core.services.workbench.facts.candidate_store import CandidateStore
@@ -16,20 +18,33 @@ def read_run_version(conn, run_ref: str) -> Tuple[Optional[Tuple[Any, ...]], boo
     return version, version is not None and version[1] in RUN_TERMINAL_STATES
 
 
-@contextmanager
-def decision_read(
-    conn,
-    run_ref,
-    *,
-    admitted_query: AdmittedDecisionQuery,
-) -> Iterator[DecisionSource]:
-    """One read snapshot's decision source.
+def decision_source(conn, run_ref, *, admitted_query: AdmittedDecisionQuery) -> DecisionSource:
+    """A decision view's source under the read snapshot its caller holds (``candidate_read_snapshot``): no view
+    opens a snapshot of its own. The route checks the fields its request fixes against a continuation's token
+    before the read (``known_decision_fields``); the view then reads only what its binding compares and its own
+    admission checks (the run's head, saved decision header, context, memberships and candidate summaries, the
+    official projection an official comparison's ``state()`` names, a named batch, resource or machine), binds its
+    snapshot (``bind_snapshot``) and only after that materializes the wide archives its projection measures: the
+    candidates' saved tasks, the admitted calendar and the run's saved historical work."""
+    return DecisionSource(CandidateStore(conn), run_ref, admitted_query=admitted_query)
 
-    Every decision read prepares this source and binds its snapshot token before projecting from it.
-    """
-    store = CandidateStore(conn)
-    with store.snapshot():
-        yield DecisionSource(store, run_ref, admitted_query=admitted_query)
+
+@dataclass(frozen=True)
+class DecisionLoad:
+    """One decision view read inside its snapshot: the binding it issued and its projection over the sealed source,
+    run after the snapshot closes without a query (``project``)."""
+
+    snapshot: Any
+    _projection: Callable[[], Any]
+
+    def project(self) -> Any:
+        return self._projection()
+
+
+def sealed_load(source: DecisionSource, snapshot, projection: Callable[..., Any], *args, **kwargs) -> DecisionLoad:
+    """Seal ``source`` once the view's read step took out everything ``projection(source, *args, **kwargs)`` reads."""
+    source.seal()
+    return DecisionLoad(snapshot, partial(projection, source, *args, **kwargs))
 
 
 def decision_snapshot_scope(source, **view):

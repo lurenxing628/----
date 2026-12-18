@@ -31,30 +31,20 @@ from .candidate_artifact import admit_artifact
 from .candidate_facts import admit_generation_facts
 from .candidate_tasks import decode_candidate_task_row
 from .candidate_values import bounded_size, corrupt
+from .decision_selection import check_selection_facts
 from .run_history_projection import admitted_run_input
 from .run_input_readonly import candidate_read_snapshot
 
 _CANDIDATE_IDENTITY_STATUSES = frozenset(("completed", "partial"))
 
-_CAPTURE_JSON_FIELDS = (
-    ("normalized_input_json", "normalized_input_bytes"),
-    ("execution_json", "execution_bytes"),
-    ("revisions_json", "revisions_bytes"),
-    ("conditions_archive_json", "conditions_archive_bytes"),
-)
+_CAPTURE_BYTE_FIELDS = ("normalized_input_bytes", "execution_bytes", "revisions_bytes", "conditions_archive_bytes")
 
 
 def decode_capture_row(run_ref: str, row: Mapping[str, Any]) -> Dict[str, Any]:
-    """One read boundary for a job row's four immutable archive documents: check each byte budget, then decode."""
-    for json_key, byte_key in _CAPTURE_JSON_FIELDS:
-        if byte_key in row:
-            size = row[byte_key]
-        else:
-            raw = row[json_key]
-            if type(raw) is not str:
-                corrupt()
-            size = len(raw.encode("utf-8"))
-        bounded_size(size, MAX_FACT_BYTES)
+    """One read boundary for a job row's four immutable archive documents (``JOB_CAPTURE_COLUMNS``): check each stored
+    byte count against its budget, then decode."""
+    for byte_key in _CAPTURE_BYTE_FIELDS:
+        bounded_size(row[byte_key], MAX_FACT_BYTES)
     return {
         "run_ref": run_ref,
         "input": admitted_run_input(read_stored_json(row["normalized_input_json"], dict)),
@@ -116,11 +106,11 @@ def _receipt_record(state, raw) -> RunReceipt:
             or any(type(items) is not list for items in operation_effort["by_candidate"].values())
         ):
             corrupt()
+        check_selection_facts(body["selection"])
         return PersistedReceipt(
             state,
             candidates,
             body["selection"],
-            body["summary"],
             operation_effort,
             candidates_by_ref=candidates_by_ref,
         )

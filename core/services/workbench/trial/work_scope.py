@@ -96,7 +96,7 @@ class CurrentDelivery(NamedTuple):
 
 class TrialLiveWork:
     """One check's comparison of the trial's source work (``TrialOrigin``, the rows' original anchors) with this
-    transaction's live production (``trial.facts.live_context``), built once by ``TrialValidator`` and read by the
+    transaction's live production (``trial.facts.project_live``), built once by ``TrialValidator`` and read by the
     protection, the current side's delivery (``TrialEvaluation.live_work``) and the adoption.
 
     Each part is judged by permanent refs against the source's own batches (``TrialOrigin.batches``, never the heads
@@ -122,7 +122,7 @@ class TrialLiveWork:
         Judged once per source batch on this check, a broken batch included: the current side's delivery and the
         adoption ask the same question.
 
-        A source batch still under its permanent ref is one of the trial's batches whose closeout ``live_context``
+        A source batch still under its permanent ref is one of the trial's batches whose closeout ``project_live``
         judged, so its live operations are its group of that closeout (``live["closeout_by_batch"]``); a live batch
         whose operations were all deleted has no group there."""
         if batch_ref not in self._identities:

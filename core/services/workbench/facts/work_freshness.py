@@ -7,9 +7,9 @@ Shared by candidate adoption, trial adoption and preflight run admission so non-
 from __future__ import annotations
 
 from operator import attrgetter, itemgetter
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
-from core.models.content import same
+from core.models.content import content_text, same
 from core.models.workbench_execution import ExecutionProjection
 from core.services.workbench.facts.version_archive import withdrawn_batch_refs
 
@@ -32,9 +32,9 @@ OP_WORK_FIELDS = (
     "machine_id",
     "operator_id",
     "supplier_id",
-    "setup_hours",
-    "unit_hours",
-    "ext_days",
+    "setup_us",
+    "unit_us",
+    "ext_us",
 )
 #: 当前侧完工测算读的字段（启用齐套检查时含齐套日期）：未复核批头齐套与复核模式分阶段物料齐套均由
 #: TrialValidator（PreflightChecks.operation_readiness -> _blocked_delivery_batches）唯一裁定，
@@ -73,7 +73,7 @@ EXTERNAL_CONTEXT_WORK_FIELDS = (
     "start_sequence",
     "end_sequence",
     "merge_mode",
-    "total_days",
+    "total_us",
     "supplier_id",
     "group_ref",
     "template_operation_ref",
@@ -99,97 +99,98 @@ def same_operation_entity_refs(
     )
 
 
-def _same_indexed_rows(
-    left_rows: Mapping[Any, Mapping[str, Any]],
-    right_rows: Mapping[Any, Mapping[str, Any]],
-    fields: Sequence[str],
-) -> bool:
-    if left_rows.keys() != right_rows.keys():
-        return False
-    return all(same_work_fields(left_rows[key], right_rows[key], fields) for key in left_rows)
+def _work_values(row: Mapping[str, Any], fields: Sequence[str]) -> List[Any]:
+    return [row[key] for key in fields]
 
 
-def _baseline_version(source) -> Optional[int]:
-    histories = source.table("ScheduleHistory")
-    if not histories:
-        return None
-    return max(row["version"] for row in histories)
+def work_scope_text(
+    source,
+    *,
+    baseline_version: Optional[int],
+    batch_refs: Iterable[str],
+    assigned_resources: Iterable[Tuple[str, str]],
+    ready_check: bool,
+) -> Optional[str]:
+    """``source`` 里这份排产工作范围的规范文本：所选批次（``batch_refs``）在最新正式版（``baseline_version``，调用方
+    读快照里已定的版本号，没有正式版时为 None）里的撤出状态、批次工作字段、
+    完整工序集合与工序工作字段及永久编号、外协冻结上下文、工序点名实体与参与资源（``assigned_resources``）的永久编号。
+
+    两份来源的文本相等，即排产工作没有变；展示名、备注、修订号与时间戳不进文本。所选批次或它的工序在 ``source`` 里
+    缺了永久身份或行、参与资源缺了永久编号时没有文本（``None``）。"""
+    selected_batch_refs = sorted(set(batch_refs))
+    batch_fields = batch_work_fields(ready_check=ready_check)
+    withdrawn = (
+        []
+        if baseline_version is None
+        else sorted(withdrawn_batch_refs(source.table("ScheduleBatchWithdrawals"), baseline_version)
+                    & set(selected_batch_refs))
+    )
+    batches_by_id = source.index("Batches", "batch_id")
+    batch_ids_by_ref = source.batch_ids_by_ref
+    batches, batch_ids = [], set()
+    for batch_ref in selected_batch_refs:
+        batch_id = batch_ids_by_ref.get(batch_ref)
+        if batch_id is None or batch_id not in batches_by_id:
+            return None
+        batches.append([batch_ref, _work_values(batches_by_id[batch_id], batch_fields)])
+        batch_ids.add(batch_id)
+    operation_refs = source.operation_refs
+    entity_refs = source.entity_refs
+    ops = sorted((row for row in source.table("BatchOperations") if row["batch_id"] in batch_ids),
+                 key=itemgetter("id"))
+    operations = []
+    for op in ops:
+        operation_ref = operation_refs.get(op["id"])
+        if operation_ref is None:
+            return None
+        operations.append([
+            operation_ref,
+            _work_values(op, OP_WORK_FIELDS),
+            [None if op[column] is None else entity_refs.get((kind, op[column])) for kind, column in OP_ENTITY_FIELDS],
+        ])
+    op_ids = {op["id"] for op in ops}
+    contexts = sorted(
+        (_work_values(row, EXTERNAL_CONTEXT_WORK_FIELDS)
+         for row in source.table("BatchExternalContexts") if row["operation_id"] in op_ids),
+        key=itemgetter(0),
+    )
+    resources = []
+    for kind, key in sorted(set(assigned_resources)):
+        resource_ref = entity_refs.get((kind, key))
+        if resource_ref is None:
+            return None
+        resources.append([kind, key, resource_ref])
+    return content_text({
+        "baseline_version": baseline_version,
+        "withdrawn_batch_refs": withdrawn,
+        "batches": batches,
+        "operations": operations,
+        "external_contexts": contexts,
+        "resources": resources,
+    })
 
 
 def same_work_scope(
     archived,
     live,
     *,
+    baseline_version: Optional[int],
     batch_refs: Iterable[str],
     assigned_resources: Iterable[Tuple[str, str]],
     ready_check: bool,
 ) -> bool:
     """Whether ``live`` still holds the exact participating batches, complete operation sets, work fields,
-    withdrawal state, external contexts and resource permanent identities of ``archived``."""
-    selected_batch_refs = frozenset(batch_refs)
-    batch_fields = batch_work_fields(ready_check=ready_check)
-
-    baseline_version = _baseline_version(archived)
-    if baseline_version is not None:
-        archived_withdrawn = withdrawn_batch_refs(archived.table("ScheduleBatchWithdrawals"), baseline_version)
-        live_withdrawn = withdrawn_batch_refs(live.table("ScheduleBatchWithdrawals"), baseline_version)
-        if (archived_withdrawn & selected_batch_refs) != (live_withdrawn & selected_batch_refs):
-            return False
-
-    archived_batches = archived.index("Batches", "batch_id")
-    live_batches = live.index("Batches", "batch_id")
-    batch_ids = set()
-    for batch_ref in selected_batch_refs:
-        archived_id = archived.batch_ids_by_ref.get(batch_ref)
-        live_id = live.batch_ids_by_ref.get(batch_ref)
-        if (
-            archived_id is None
-            or live_id != archived_id
-            or archived_id not in archived_batches
-            or live_id not in live_batches
-            or not same_work_fields(archived_batches[archived_id], live_batches[live_id], batch_fields)
-        ):
-            return False
-        batch_ids.add(archived_id)
-
-    archived_ops = {row["id"]: row for row in archived.table("BatchOperations") if row["batch_id"] in batch_ids}
-    live_ops = {row["id"]: row for row in live.table("BatchOperations") if row["batch_id"] in batch_ids}
-    archived_op_identities = {op_id: archived.operation_refs.get(op_id) for op_id in archived_ops}
-    live_op_identities = {op_id: live.operation_refs.get(op_id) for op_id in live_ops}
-    if (
-        archived_op_identities != live_op_identities
-        or any(ref is None for ref in archived_op_identities.values())
-    ):
-        return False
-
-    if not _same_indexed_rows(archived_ops, live_ops, OP_WORK_FIELDS):
-        return False
-
-    op_ids = archived_ops.keys()
-    archived_contexts = {
-        row["operation_id"]: row
-        for row in archived.table("BatchExternalContexts")
-        if row["operation_id"] in op_ids
-    }
-    live_contexts = {
-        row["operation_id"]: row
-        for row in live.table("BatchExternalContexts")
-        if row["operation_id"] in op_ids
-    }
-    if not _same_indexed_rows(archived_contexts, live_contexts, EXTERNAL_CONTEXT_WORK_FIELDS):
-        return False
-
-    archived_entity_refs = archived.entity_refs
-    live_entity_refs = live.entity_refs
-    if not all(same_operation_entity_refs(op, archived_entity_refs, live_entity_refs) for op in archived_ops.values()):
-        return False
-
-    for kind, key in assigned_resources:
-        archived_ref = archived_entity_refs.get((kind, key))
-        if archived_ref is None or live_entity_refs.get((kind, key)) != archived_ref:
-            return False
-
-    return True
+    withdrawal state, external contexts and resource permanent identities of ``archived`` (``work_scope_text``), both
+    read against the one official ``baseline_version`` the caller already found equal on both sides."""
+    batch_refs, assigned_resources = tuple(batch_refs), tuple(assigned_resources)
+    archived_text = work_scope_text(
+        archived, baseline_version=baseline_version, batch_refs=batch_refs, assigned_resources=assigned_resources,
+        ready_check=ready_check,
+    )
+    return archived_text is not None and archived_text == work_scope_text(
+        live, baseline_version=baseline_version, batch_refs=batch_refs, assigned_resources=assigned_resources,
+        ready_check=ready_check,
+    )
 
 
 def _nullable_sort_key(values: Tuple[Any, ...]) -> Tuple[Tuple[bool, Any], ...]:

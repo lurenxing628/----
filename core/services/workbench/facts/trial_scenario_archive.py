@@ -3,12 +3,13 @@
 from dataclasses import dataclass, replace
 from typing import Tuple
 
+from core.models.schedule_arrangement import ValidatedScheduleRow
 from core.models.workbench_trial import reference
 from core.models.workbench_trial_codec import load_object
 from core.models.workbench_trial_scenario_archive import validate_scenario_resources
-from core.services.scheduler.run.schedule_payload_contract import ValidatedScheduleRow
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
+from .candidate_store import CandidateStore
 from .trial_origin import IDENTITY_CHANGED, TrialOrigin
 from .trial_policy import (
     load_draft_admission_head,
@@ -39,40 +40,45 @@ def load_scenario_scalar_header(conn, scenario_ref) -> Tuple[WorkbenchTrialRepos
     return repo, require_scenario_scalar_header(repo, scenario_ref)
 
 
-def _bind_scenario(repo, header, *, include_resources: bool) -> SavedTrialScenario:
+def _bind_scenario(repo, header, *, view: bool, store: CandidateStore) -> SavedTrialScenario:
+    """The scenario ``header`` names, bound to its draft in the caller's read transaction: its view (``view``) reads
+    its save-time resources and names its original side; a check (adoption, decision history) reads neither. A
+    candidate base reads its run archive through ``store`` (``load_draft_source``)."""
     head = load_draft_admission_head(repo, header["draft_ref"])
-    if include_resources:
+    if view:
         saved, rows, resources = load_scenario_with_resources(repo, header["scenario_ref"])
     else:
         saved, rows = load_scenario_without_resources(repo, header["scenario_ref"], header=header)
         resources = {}
-    source = load_draft_source(repo.conn, head)
+    source = load_draft_source(store, head, rows, names=view)
     scenario_head = dict(head, scenario_revision=header["revision"])
     origin = TrialOrigin.saved(scenario_head["admission"], rows, source)
     return SavedTrialScenario(saved, scenario_head, rows, resources, origin)
 
 
-def load_verified_scenario(conn, scenario_ref) -> SavedTrialScenario:
-    """A saved scenario bound to its draft (reads SQL-measured ``resources_bytes``, skipping ``resources_json``)."""
+def load_verified_scenario_for_store(store: CandidateStore, scenario_ref) -> SavedTrialScenario:
+    """A saved scenario bound to its draft (reads SQL-measured ``resources_bytes``, skipping ``resources_json``) on the
+    connection of the caller's request-local ``store``: a candidate base's run archive is the one ``store`` reads for
+    every reader of that run in the request (``HistoryReader``)."""
     reference(scenario_ref)
-    repo = WorkbenchTrialRepository(conn)
+    repo = WorkbenchTrialRepository(store.conn)
     header = require_scenario_header_without_resources(repo, scenario_ref)
-    return _bind_scenario(repo, header, include_resources=False)
+    return _bind_scenario(repo, header, view=False, store=store)
 
 
 def bind_verified_scenario(repo, header) -> SavedTrialScenario:
     """The scenario ``header`` names, with its draft admission head, source, save-time resources and its own rows."""
-    return _bind_scenario(repo, header, include_resources=True)
+    return _bind_scenario(repo, header, view=True, store=CandidateStore(repo.conn))
 
 
 def bind_scenario_without_resources(repo, header) -> SavedTrialScenario:
     """The scenario ``header`` names, bound to its draft without fetching or decoding ``resources_json``."""
-    return _bind_scenario(repo, header, include_resources=False)
+    return _bind_scenario(repo, header, view=False, store=CandidateStore(repo.conn))
 
 
-def bind_scenario_resources(conn, scenario: SavedTrialScenario) -> SavedTrialScenario:
-    """Load and validate save-time ``resources_json`` of an admitted scenario after adoption gates pass."""
-    raw = WorkbenchTrialRepository(conn).scenario_resources_json(scenario.saved["scenario_ref"])
+def with_scenario_resources(scenario: SavedTrialScenario, raw: str) -> SavedTrialScenario:
+    """An admitted scenario with its save-time resources: ``raw`` is its ``resources_json`` text, read once its
+    adoption gates passed (``WorkbenchTrialRepository.scenario_resources_json``) and decoded here, after that read."""
     return replace(scenario, resources=validate_scenario_resources(load_object(raw)))
 
 

@@ -1,11 +1,14 @@
-"""Snapshot-local route dependencies and final execution facts for one report command."""
+"""Snapshot-local route dependencies and final execution facts for one report command.
+
+Routes and the ledger facts of their operations are read on first use inside the ledger read snapshot; a batch checked
+after the snapshot closes reads them inside it first (``read_routes``)."""
 
 from collections import defaultdict
 
+from core.models.external_context import require_context
 from core.models.workbench_execution_input import MAX_OPERATIONS, reject
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.services.execution.ledger_reader import project_loaded_fact_map
-from core.services.scheduler.contracts.external_context import require_context
 from core.services.workbench.facts.piece_scope import batch_piece_work
 from data.repositories.batch_external_context_repo import BatchExternalContextRepository
 from data.repositories.workbench_report_validation_repo import WorkbenchReportValidationRepository
@@ -54,6 +57,7 @@ class ReportDependencies:
         over, and the projections of dependencies read later join the same mapping."""
         self.ledger_scope = ledger_scope
         self.repo = WorkbenchReportValidationRepository(ledger_scope.conn)
+        self._route_rows = {}
         self.routes = {}
         self.projected = projected
         self.merged = {}
@@ -62,10 +66,31 @@ class ReportDependencies:
         self._relative_scope = None
         self._relative_rows = {}
 
+    def _read_route(self, batch_id):
+        """``batch_id``'s route rows, in ``(seq, id)`` order, and the external contexts of its outsourced operations,
+        read once."""
+        if batch_id not in self._route_rows:
+            rows = self.repo.batch_operation_rows(batch_id)
+            external = [row["id"] for row in rows if row["source"] == "external"]
+            contexts = BatchExternalContextRepository(self.ledger_scope.conn).for_operations(external) if external else []
+            self._route_rows[batch_id] = rows, contexts
+        return self._route_rows[batch_id]
+
+    def read_routes(self, operations):
+        """Read now, inside the ledger read snapshot, the routes of the batches of ``operations`` (operation rows the
+        caller already loaded) and the ledger facts of every other operation on them: every dependency a check of
+        reports on ``operations`` can look up afterwards (``prepare``)."""
+        loaded = {operation["operation_ref"] for operation in operations}
+        routes = [self._read_route(batch_id)[0] for batch_id in dict.fromkeys(row["batch_id"] for row in operations)]
+        refs = sorted({row["operation_ref"] for rows in routes for row in rows} - loaded)
+        reader = self.ledger_scope.reader
+        for start in range(0, len(refs), MAX_OPERATIONS):
+            reader.load(self.ledger_scope, refs[start:start + MAX_OPERATIONS])
+
     def _route(self, batch_id):
         if batch_id in self.routes:
             return self.routes[batch_id]
-        rows = self.repo.batch_operation_rows(batch_id)
+        rows, contexts = self._read_route(batch_id)
         refs = {row["id"]: row["operation_ref"] for row in rows}
         # 按 (seq, id) 行序建图：前序工序的顺序号更小，键序即拓扑序，报工核对可单趟正向遍历。
         predecessors = _predecessors(rows)
@@ -74,15 +99,13 @@ class ReportDependencies:
         for ref, values in parents.items():
             for prior in values:
                 children[prior].append(ref)
-        self._merged_contexts(rows)
+        self._merged_contexts(rows, contexts)
         self.routes[batch_id] = parents, children
         return parents, children
 
-    def _merged_contexts(self, rows):
+    def _merged_contexts(self, rows, contexts):
         external = {row["id"]: row for row in rows if row["source"] == "external"}
-        if not external:
-            return
-        for context in BatchExternalContextRepository(self.ledger_scope.conn).for_operations(external):
+        for context in contexts:
             if context["merge_mode"] != "merged":
                 continue
             op = external[context["operation_id"]]

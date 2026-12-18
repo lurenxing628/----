@@ -1,13 +1,19 @@
-"""One command session for adopting a validated plan into the official schedule."""
+"""One command session for adopting a validated plan into the official schedule.
 
-import getpass
+An adoption reads its facts in a short read transaction, validates them and prepares the whole official plan with no
+transaction open (``prefetch``), and only writes it under BEGIN IMMEDIATE (``write``), in the shared two-attempt
+protocol of ``WorkbenchCommandService.execute_prepared_prefetched``.
+"""
+
 import threading
 from datetime import datetime
-from typing import Any, Callable, Dict, Protocol, Sequence, Type
+from typing import Any, Callable, Dict, Protocol, Sequence, Tuple, Type, TypeVar
 
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.schedule_arrangement import ValidatedSchedulePayload
+from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench import messages
+from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.commands import (
     AdmittedTicket,
     WorkbenchCommandService,
@@ -15,6 +21,7 @@ from core.services.workbench.commands import (
 )
 
 _ADOPTION_LOCK = threading.Lock()
+_PreparedT = TypeVar("_PreparedT")
 
 
 class AdoptionEvidence(Protocol):
@@ -27,7 +34,7 @@ class AdoptionEvidence(Protocol):
     def snapshot(self) -> Dict[str, Any]: ...
 
     @property
-    def outcome(self) -> Any: ...
+    def payload(self) -> ValidatedSchedulePayload: ...
 
 
 class AdoptionCommandHost:
@@ -56,8 +63,11 @@ class AdoptionCommandHost:
             raise self._blocked_error(self._disabled_code, messages.UNAVAILABLE)
 
     def _prepare_preview(self, context_ref, validate):
+        """``validate(conn, context_ref, clock=...)`` reads in its own short read transaction, samples ``clock`` once
+        after its first read and validates with no transaction open; a read at its stamp that meets a newer commit
+        reruns the whole check once (``run_with_stamp_retry``)."""
         self._enabled()
-        return validate(self.conn, context_ref, evaluated_at=self.clock())
+        return run_with_stamp_retry(lambda: validate(self.conn, context_ref, clock=self.clock))
 
     def _preview_result(
         self, context_ref, evidence: AdoptionEvidence, *, warnings: Sequence[Dict[str, Any]]
@@ -65,12 +75,25 @@ class AdoptionCommandHost:
         issues = list(warnings)
         return {
             "baseline": {"plan_ref": evidence.baseline["plan_ref"], "version": evidence.baseline["version"]},
-            "task_count": len(evidence.outcome.validated_payload.schedule_rows),
+            "task_count": len(evidence.payload.schedule_rows),
             "validation": {"status": "warning" if issues else "valid", "can_adopt": True, "issues": issues},
             "write_context": self.context_factory(context_ref, [self._action], evidence.snapshot),
         }
 
-    def _execute_adoption(self, context_ref, write_token, request_key, intent, *, validate, persist):
+    def _execute_adoption(
+        self,
+        context_ref,
+        write_token,
+        request_key,
+        intent,
+        *,
+        prefetch: Callable[[Any], Tuple[_PreparedT, Any]],
+        write: Callable[[_PreparedT], WorkbenchCommandOutcome],
+    ):
+        """``prefetch(ticket)`` reads the adoption's facts in a short read transaction (sampling ``self.clock`` once
+        after its first read), then with no transaction open validates them, confirms ``ticket``'s snapshot and prepares
+        the official plan and its history digests, returning ``(prepared, write_stamp)``. ``write(prepared)`` only
+        writes, under the write lock that re-checks the ticket is still live."""
         prepared_intent = admit_command_intent(
             action=self._action, context_ref=context_ref, normalized_input=intent
         )
@@ -90,21 +113,12 @@ class AdoptionCommandHost:
         if not isinstance(admitted, AdmittedTicket):
             return admitted
 
-        def guard(ticket):
+        def confirm_in_lock(ticket, _facts_changed):
             ticket.confirm_live()
-            adopted_at = self.clock()
-            evidence = validate(self.conn, context_ref, ticket.confirm_snapshot, evaluated_at=adopted_at)
-            return evidence, adopted_at
-
-        def mutate(guarded):
-            evidence, adopted_at = guarded
-            # The adoption time is read once here; validation, the plan head, its log and the history entry all share it.
-            return persist(self.conn, evidence, intent, request_key, application_operator=getpass.getuser(),
-                           adopted_at=adopted_at)
 
         # Short adoption requests share one mutex; never wait behind a long run.
         # BEGIN IMMEDIATE still serializes writers on independent connections, and the commit looks the receipt up
-        # again under it before guarding.
+        # again under it before confirming the ticket.
         with _ADOPTION_LOCK:
             if not RUN_SCHEDULE_LOCK.acquire(blocking=False):
                 # A concurrent request with the same request_key may have committed just before a worker took
@@ -114,12 +128,13 @@ class AdoptionCommandHost:
                     return replayed
                 raise WorkbenchCommandRejected("scheduling_busy", self._busy_message)
             try:
-                return self.commands.execute_prepared(
+                return self.commands.execute_prepared_prefetched(
                     request_key=request_key,
                     intent=prepared_intent,
                     admitted_ticket=admitted,
-                    guard=guard,
-                    mutate=mutate,
+                    prefetch=prefetch,
+                    confirm_in_lock=confirm_in_lock,
+                    mutate=write,
                 )
             finally:
                 RUN_SCHEDULE_LOCK.release()

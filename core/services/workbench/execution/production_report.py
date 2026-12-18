@@ -1,15 +1,20 @@
-"""Ordinary report commands: one outer transaction and one immutable receipt."""
+"""Ordinary report commands: one outer transaction and one immutable receipt.
+
+A report form is prepared inside its write transaction; a report file is read inside a short read transaction and
+prepared after it (``read_file_batch`` then ``prepare_file_batch``), its write transaction only writing it."""
 
 import getpass
 import re
+from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence
+from functools import partial
+from typing import AbstractSet, Any, Callable, ContextManager, Dict, FrozenSet, List, Mapping, Optional, Sequence
 
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import reject
 from core.services.execution.ledger_reader import ExecutionLedgerReadScope
-from core.services.workbench.command_prefetch import write_stamp
+from core.services.workbench.command_prefetch import read_at_stamp
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.execution_projection import ExecutionContextFactory
 
@@ -18,12 +23,36 @@ from .production_report_commit import commit_prepared_reports
 from .production_report_dependencies import ReportDependencies
 from .production_report_prepare import (
     PreparedReportBatch,
+    ReportBatchReads,
     normalize_items,
     prepare_admitted_report,
     prepare_report_batch,
+    read_report_batch,
 )
-from .production_report_validation import admit_report_target
+from .production_report_resources import ReportResourceValidator
+from .production_report_validation import admit_report_target, read_now
 from .production_report_void import WorkbenchReportVoidService
+
+
+@dataclass(frozen=True)
+class ReadReportFileBatch:
+    """Report-file rows with every fact preparing them reads, read inside one ledger read snapshot
+    (``WorkbenchProductionReportService.read_file_batch``); ``prepare_file_batch`` prepares them after it closes.
+    ``evaluated_at`` is the clock reading taken inside that snapshot, after its first read: the rows are checked at
+    it, while their recording time is stamped at commit."""
+
+    ledger_scope: ExecutionLedgerReadScope
+    items: List[Dict[str, Any]]
+    operation_refs: List[str]
+    before: Dict[str, Any]
+    closed_out: FrozenSet[str]
+    reads: ReportBatchReads
+    preloaded_by_number: Dict[str, Any]
+    supplement_targets: Sequence[Optional[str]]
+    generated_report_nos: AbstractSet[str]
+    parsed_times: Dict[str, datetime]
+    before_projections: Mapping[str, ExecutionProjection]
+    evaluated_at: datetime
 
 
 class WorkbenchProductionReportService:
@@ -48,7 +77,7 @@ class WorkbenchProductionReportService:
     def _void_service(self):
         return WorkbenchReportVoidService(self.ledger, self.commands, self.actor_provider, self.clock)
 
-    def prepare_batch_in_scope(
+    def read_file_batch(
         self,
         ledger_scope: ExecutionLedgerReadScope,
         items,
@@ -59,23 +88,41 @@ class WorkbenchProductionReportService:
         generated_report_nos: AbstractSet[str],
         parsed_times: Dict[str, datetime],
         before_projections: Mapping[str, ExecutionProjection],
-        collect_preview_deltas: bool = False,
-    ) -> PreparedReportBatch:
-        """Normalize report-file ``items`` (whose refs are tasks of ``task_operation_refs``), load their operations'
-        facts in ``ledger_scope`` and prepare them there (``prepare_loaded_batch``)."""
+    ) -> ReadReportFileBatch:
+        """Inside ``ledger_scope``'s read snapshot: normalize report-file ``items`` (whose refs are tasks of
+        ``task_operation_refs``) and read their operations' facts, which of them closed out, and everything checking
+        them reads (``read_report_batch``); the clock is read there too, once the snapshot is pinned."""
         normalized = normalize_items(items, parsed_times=parsed_times)
         operation_refs = [task_operation_refs[item["ref"]] for item in normalized]
-        return self.prepare_loaded_batch(
-            ledger_scope,
-            normalized,
-            operation_refs=operation_refs,
-            before=self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs))),
-            preloaded_by_number=preloaded_by_number,
-            supplement_targets=supplement_targets,
-            generated_report_nos=generated_report_nos,
-            parsed_times=parsed_times,
+        before = self.ledger.load(ledger_scope, list(dict.fromkeys(operation_refs)))
+        evaluated_at = self.clock()
+        closed_out = self.ledger.closed_out_operation_refs(ledger_scope, before)
+        reads = read_report_batch(ledger_scope, normalized, operation_refs=operation_refs, before=before,
+                                  closed_out=closed_out, supplement_targets=supplement_targets)
+        return ReadReportFileBatch(ledger_scope, normalized, operation_refs, before, closed_out, reads,
+                                   preloaded_by_number, supplement_targets, generated_report_nos, parsed_times,
+                                   before_projections, evaluated_at)
+
+    def prepare_file_batch(self, read: ReadReportFileBatch, *, collect_preview_deltas: bool = False) -> PreparedReportBatch:
+        """Prepare report-file rows ``read_file_batch`` read, after its read snapshot closed, at its ``evaluated_at``."""
+        return prepare_report_batch(
+            self.ledger,
+            read.ledger_scope,
+            read.items,
+            self._actor(),
+            operation_refs=read.operation_refs,
+            before=read.before,
+            closed_out=read.closed_out,
+            parsed_times=read.parsed_times,
+            now=read.evaluated_at,
+            preloaded_by_number=read.preloaded_by_number,
+            supplement_targets=read.supplement_targets,
+            generated_report_nos=read.generated_report_nos,
             from_file=True,
-            before_projections=before_projections,
+            resources=read.reads.resources,
+            dependencies=read.reads.dependencies,
+            read_later=partial(read_at_stamp, read.ledger_scope.conn, read.reads.stamp),
+            before_projections=read.before_projections,
             collect_preview_deltas=collect_preview_deltas,
         )
 
@@ -86,23 +133,18 @@ class WorkbenchProductionReportService:
         *,
         operation_refs: Sequence[str],
         before: Dict[str, Any],
-        preloaded_by_number: Dict[str, Any],
-        supplement_targets: Sequence[Optional[str]],
-        generated_report_nos: AbstractSet[str],
         parsed_times: Dict[str, datetime],
-        from_file: bool,
-        dependencies: Optional[ReportDependencies] = None,
-        before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
-        collect_preview_deltas: bool = False,
+        dependencies: Optional[ReportDependencies],
+        now: datetime,
     ) -> PreparedReportBatch:
-        """Prepare report ``items`` on facts the caller already loaded, without loading them again.
+        """Prepare an outsourcing arrival's new completion reports ``items`` inside ``ledger_scope``'s read snapshot
+        on facts the caller already loaded, without loading them again; what the check needs besides is read on first
+        use. Their operations are external: they name no machine or operator to preload and check.
 
-        ``items`` passed ``normalize_items`` (with ``parsed_times``); ``operation_refs`` and ``supplement_targets``
-        align with them row by row (a row that is not a file supplement has ``None``). ``before`` is
-        ``self.ledger.load`` of those operations in ``ledger_scope``, with history; a caller may snapshot it for its
-        write ticket before preparing. ``preloaded_by_number`` holds report headers already read by number (this
-        preparation adds the batch's new numbers to it), ``generated_report_nos`` the numbers a file import
-        generated for blank cells, and ``from_file`` records whether the request entered through report file import."""
+        ``items`` passed ``normalize_items`` (with ``parsed_times``) and ``operation_refs`` aligns with them row by row.
+        ``before`` is ``self.ledger.load`` of those operations in ``ledger_scope``, with history; a caller may snapshot
+        it for its write ticket before preparing. ``dependencies`` hands over the routes the caller already read, if any.
+        ``now`` is the arrival's own judgment time, the one clock reading its preview or confirmation took."""
         return prepare_report_batch(
             self.ledger,
             ledger_scope,
@@ -110,16 +152,16 @@ class WorkbenchProductionReportService:
             self._actor(),
             operation_refs=operation_refs,
             before=before,
-            closed_out=self.ledger.closed_out_operation_refs(before),
+            closed_out=self.ledger.closed_out_operation_refs(ledger_scope, before),
             parsed_times=parsed_times,
-            clock=self.clock,
-            preloaded_by_number=preloaded_by_number,
-            supplement_targets=supplement_targets,
-            generated_report_nos=generated_report_nos,
-            from_file=from_file,
+            now=now,
+            preloaded_by_number={},
+            supplement_targets=[None] * len(items),
+            generated_report_nos=frozenset(),
+            from_file=False,
+            resources=ReportResourceValidator(self.conn),
             dependencies=dependencies,
-            before_projections=before_projections,
-            collect_preview_deltas=collect_preview_deltas,
+            read_later=read_now,
         )
 
     def execute(self, action, ref, payload, *, request_key, admit_context):
@@ -146,7 +188,7 @@ class WorkbenchProductionReportService:
                         row_number=1,
                     )
                 before_facts = self.ledger.load(ledger_scope, [operation_ref])
-                closed_out = self.ledger.closed_out_operation_refs(before_facts)
+                closed_out = self.ledger.closed_out_operation_refs(ledger_scope, before_facts)
                 report_no = item["payload"].get("report_no") if action == "create" else None
                 by_number = self.ledger.repo.report_headers({report_no}) if report_no else {}
                 # ① 404 与 ② 不可逆永久禁令（结案批次禁止新增、已撤销报工禁止补齐/更正/原单号导入）先于事实核票；
@@ -165,7 +207,7 @@ class WorkbenchProductionReportService:
                     before=before_facts,
                     closed_out=closed_out,
                     parsed_times=parsed_times,
-                    clock=self.clock,
+                    now=self.clock(),
                 )
 
         return self.commands.execute(
@@ -183,13 +225,25 @@ class WorkbenchProductionReportService:
         if not isinstance(ref, str) or re.fullmatch(r"[A-Za-z0-9_-]{32,48}", ref) is None:
             reject("本页数据已过期，请刷新后重试。", status=400)
 
-    def execute_import(self, preview_ref, *, request_key, admit_preview, load_items, admission, read_snapshot):
+    def execute_import(
+        self,
+        preview_ref,
+        *,
+        request_key,
+        admit_preview,
+        read_items: Callable[[Any, Any], ReadReportFileBatch],
+        prepare_items: Callable[[ReadReportFileBatch], PreparedReportBatch],
+        admission: Callable[[], ContextManager],
+        read_snapshot: Callable[[], ContextManager],
+    ):
         """Replay before admitting the retained preview, with the same intent hash.
 
-        ``admit_preview()`` resolves and validates the preview ticket once in Step 0 before prefetch or write lock;
-        ``load_items(scope, value)`` consumes that admitted value directly without re-resolving the token registry.
-        Facts are reused only while the write stamp is unchanged; permanent refs are assigned during preparation,
-        while recording times are stamped at commit.
+        ``admit_preview()`` resolves and validates the preview ticket once in Step 0 before prefetch or write lock.
+        Inside the read slot ``admission()``, ``read_items(scope, value)`` reads the file's rows in one read snapshot
+        (``read_snapshot()``) from that admitted value without re-resolving the token registry, and
+        ``prepare_items(read)`` prepares them after it; the write lock re-checks only that the ticket is live and
+        commits while the database is unchanged since the read. Permanent refs are assigned during preparation, while
+        recording times are stamped at commit.
         """
         self._batch_context(preview_ref)
         intent = {"preview_ref": preview_ref}
@@ -197,15 +251,8 @@ class WorkbenchProductionReportService:
         def prefetch(ticket):
             with admission():
                 with read_snapshot() as scope:
-                    return load_items(scope, ticket.value), write_stamp(self.conn)
-
-        def reload_items(value):
-            with read_snapshot() as scope:
-                return load_items(scope, value)
-
-        def guard(prefetched, ticket):
-            value = ticket.confirm_live()
-            return prefetched.current(lambda: reload_items(value))
+                    read = read_items(scope, ticket.value)
+                return prepare_items(read), read.reads.stamp
 
         return self.commands.execute_prefetched(
             request_key=request_key,
@@ -214,7 +261,7 @@ class WorkbenchProductionReportService:
             normalized_input=intent,
             admit_ticket=admit_preview,
             prefetch=prefetch,
-            guard=guard,
+            confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
             mutate=self._mutate(request_key),
         )
 

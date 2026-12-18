@@ -145,13 +145,11 @@ def process_match_op_types_preview():
     binding = resolve_read_snapshot(body["snapshot_ref"])
     page_request, query_scope = collection_scope(body["scope"], body.get("page_size", 20))
     reader = WorkbenchProcessQueryService(g.db, current_app.logger)
+    service = WorkbenchProcessOpTypeMatchService(g.db)
     with reader.read_snapshot() as scope:
         snapshot = rebind_read_snapshot(query_scope, scope.state_fingerprint(), body["snapshot_ref"], binding=binding)
-        preview = WorkbenchProcessOpTypeMatchService(g.db).preview_match(
-            body["refs"], scope=page_request, read_scope=scope
-        )
-        result = action_preview(preview, MATCH_OP_TYPES_ACTION)
-    return query_success(result, snapshot)
+        reads = service.read_preview(body["refs"], scope=page_request, read_scope=scope)
+    return query_success(action_preview(service.plan_preview(reads), MATCH_OP_TYPES_ACTION), snapshot)
 
 
 @api_endpoint
@@ -162,11 +160,9 @@ def process_match_op_types_confirm():
 
     def prefetch(ticket):
         with TransactionManager(g.db).transaction():
-            return service.prepare_confirm(ticket.value), write_stamp(g.db)
-
-    def guard(prefetched, ticket):
-        preview = ticket.confirm_live()
-        return prefetched.current(lambda: service.prepare_confirm(preview))
+            reads = service.read_confirm(ticket.value)
+            stamp = write_stamp(g.db)
+        return service.check_confirm(ticket.value, reads), stamp
 
     result = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
         request_key=body["request_key"],
@@ -175,7 +171,7 @@ def process_match_op_types_confirm():
         normalized_input=body["input"],
         admit_ticket=lambda: admit_preview(ref, MATCH_OP_TYPES_OPERATION, body["write_token"]),
         prefetch=prefetch,
-        guard=guard,
+        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
         mutate=lambda checked: service.apply_confirm(*checked, now=wall_clock(current_app)()),
     )
     return json_response(result)

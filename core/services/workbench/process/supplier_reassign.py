@@ -10,7 +10,7 @@ preview_reassign(refs, *, from_supplier_ref, to_supplier_ref, scope) -> Supplier
 confirm_reassign(preview, *, now) -> WorkbenchCommandOutcome
     Runs inside the host's BEGIN IMMEDIATE transaction, recomputes current facts and compares the
     entire preview document via preview.check_current, updates eligible merged groups (preserving
-    total_days) and standalone outsourced operations (preserving ext_days), and settles workflow
+    total_us) and standalone outsourced operations (preserving ext_us), and settles workflow
     confirmation stamps once for every actually updated part. Existing batches and their frozen
     BatchExternalContexts are never touched. The first response, the stored receipt and every replay carry the
     same scalar facts: the preview summary counts and how many parts and operations were reassigned.
@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, Union
 
+from core.models.duration import us_to_days
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_identity import WorkbenchEntityIdentity
 from core.models.workbench_process_supplier_reassign import (
@@ -263,7 +264,7 @@ class WorkbenchProcessSupplierReassignService:
             row["op_type_id"] for row in catalog["WorkbenchSupplierOpTypes"] if row["supplier_id"] == to_id
         }
         to_name: str = to_supplier["name"]
-        to_default_days = to_supplier["default_days"]
+        to_default_days = us_to_days(to_supplier["default_ext_us"])
         op_type_names = {row["op_type_id"]: row["name"] for row in catalog["OpTypes"]}
 
         rows: List[Dict[str, Any]] = []
@@ -316,7 +317,7 @@ class WorkbenchProcessSupplierReassignService:
                             start_sequence=group["start_seq"],
                             end_sequence=group["end_seq"],
                             op_type_label=group_labels,
-                            kept_days=group["total_days"],
+                            kept_days=us_to_days(group["total_us"]),
                             new_supplier_default_days=to_default_days,
                             result=result_kind,
                             reason=reason,
@@ -344,7 +345,7 @@ class WorkbenchProcessSupplierReassignService:
                         start_sequence=None,
                         end_sequence=None,
                         op_type_label=label,
-                        kept_days=op["ext_days"],
+                        kept_days=None if op["ext_us"] is None else us_to_days(op["ext_us"]),
                         new_supplier_default_days=to_default_days,
                         result=result_kind,
                         reason=reason,

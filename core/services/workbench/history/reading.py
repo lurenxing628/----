@@ -1,16 +1,24 @@
-"""Request-local reads of original history sources inside one read snapshot."""
+"""Request-local reads of original history sources inside one read snapshot.
+
+A history read takes out every source its projection reads in its read step (``history.queries``), then seals the
+reader: the projection runs after the snapshot closes and any further query raises."""
 
 from datetime import datetime
 from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Tuple, Union
 
-from core.algorithm_contracts.changeover_events import ChangeoverPhysicalKey, ChangeoverScan
+from core.models.workbench_changeover import ChangeoverPhysicalKey
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.facts.candidate_read_source import CandidateReadSource, SavedRun, load_saved_run
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import validate_candidate_tasks
 from core.services.workbench.facts.candidate_values import corrupt
+from core.services.workbench.facts.changeover_scans import ChangeoverScan, ChangeoverScans
 from core.services.workbench.facts.decision_read_models import decode_model
-from core.services.workbench.facts.trial_scenario_archive import load_verified_scenario, saved_effective_members
+from core.services.workbench.facts.resource_projection import OccupancyBudget
+from core.services.workbench.facts.trial_scenario_archive import (
+    load_verified_scenario_for_store,
+    saved_effective_members,
+)
 from core.services.workbench.history_entries.conditions import (
     prepare_history_condition_side,
     prepare_history_condition_source,
@@ -28,10 +36,15 @@ from core.services.workbench.run.decision import decision_history_candidate
 from core.services.workbench.run.decision_source import AdmittedDecisionQuery, DecisionRunFacts, DecisionSource
 from core.services.workbench.run.schedule_row_constraints import TrialIntervals
 from core.services.workbench.trial.constraints import build_archived_trial_intervals
-from core.services.workbench.trial.occupancy import UnarrangedActuals, admission_actuals
-from core.services.workbench.trial.preparation import current_window_changeovers, saved_scenario_execution
+from core.services.workbench.trial.impacts import load_trial_impacts
+from core.services.workbench.trial.occupancy import admission_actuals
+from core.services.workbench.trial.preparation import current_changeover_input, saved_scenario_execution
 from core.shared.local_datetime import LocalWindow
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
+
+_SEALED_MESSAGE = (
+    "历史读快照已关闭，投影阶段不能再查数据库。请在历史读取步骤（读快照内，HistoryReader.seal 之前）先取出这项来源。"
+)
 
 
 def _condition_key(packet):
@@ -47,15 +60,13 @@ def _condition_key(packet):
 class TrialCurrentSide(NamedTuple):
     """A saved scenario's current side, restored once per request as the scenario read restores it: the rows still
     effective at its save (``active_rows``, their refs ``active_refs``) with the effective members, the save-time
-    execution and the rows settled over it and over the continuation tails its save settled them on, and the valid
-    historical work those rows hold no row of (``actuals``, ``trial.occupancy.admission_actuals``)."""
+    execution and the rows settled over it and over the continuation tails its save settled them on."""
 
     active_rows: List[Dict[str, Any]]
     active_refs: FrozenSet[str]
     effective_refs: FrozenSet[str]
     execution: Mapping[str, Dict[str, Any]]
     intervals: TrialIntervals
-    actuals: Tuple[UnarrangedActuals, ...]
 
 
 def _cached(cache, key, load):
@@ -78,16 +89,21 @@ def _translate_missing_source(load):
 
 
 class HistoryReader:
-    """Load only requested entries; repeated adoption events share their source."""
+    """Load only requested entries; repeated adoption events share their source. Every changeover scan the request's
+    read step registers (a run candidate's through its decision source, a trial's current side here) shares one
+    batch: the projection's first scan sends them all to the kernel in one frame. Every resource index the request
+    measures (each run window's decision source, each trial's metrics) keeps its cells in one ``occupancy_budget``."""
 
     def __init__(self, conn, *, common_window: Optional[LocalWindow]):
         if not conn.in_transaction:
             raise RuntimeError("History sources require the caller's read transaction")
-        self.conn = conn
+        self._conn, self._sealed = conn, False
         self.common_window = common_window
-        self.store = CandidateStore(conn)
-        self.run_repo = WorkbenchRunRepository(conn)
+        self._store = CandidateStore(conn)
+        self._run_repo = WorkbenchRunRepository(conn)
         self._runs = {}
+        self._admission_models = {}
+        self._trial_impacts = {}
         self._admitted_batches = {}
         self._candidates = {}
         self._scenarios = {}
@@ -99,9 +115,44 @@ class HistoryReader:
         self._condition_sources = {}
         self._condition_sides = {}
         self._trial_sides: Dict[str, TrialCurrentSide] = {}
-        self._trial_scans: Dict[Tuple[str, LocalWindow], ChangeoverScan] = {}
+        self._changeover_scans = ChangeoverScans()
+        self.occupancy_budget = OccupancyBudget()
         self._window_bounds: Dict[Tuple[datetime, int], LocalWindow] = {}
         self.history_metrics_cache = {}
+
+    def _unsealed(self, value):
+        if self._sealed:
+            raise RuntimeError(_SEALED_MESSAGE)
+        return value
+
+    @property
+    def conn(self):
+        return self._unsealed(self._conn)
+
+    @property
+    def store(self) -> CandidateStore:
+        return self._unsealed(self._store)
+
+    @property
+    def run_repo(self) -> WorkbenchRunRepository:
+        return self._unsealed(self._run_repo)
+
+    def seal(self) -> None:
+        """Close this request's history reads with its read snapshot: every source the read step took out stays
+        readable for the projection, any further query (its own or a decision source's) raises."""
+        self._sealed = True
+        for source in self._sources.values():
+            source.seal()
+
+    def admission_model(self, run_ref):
+        """The run's decision read model context and memberships, decoded once per request."""
+        return _cached(self._admission_models, run_ref, lambda: decode_model(
+            self.run_repo.decision_read_model(run_ref, ("context", "memberships")), ("context", "memberships")))
+
+    def trial_impacts(self, packet: TrialPacket):
+        """The saved scenario's persisted plan impacts (``load_trial_impacts``), read once per request."""
+        return _cached(self._trial_impacts, packet.ref, lambda: load_trial_impacts(
+            self.conn, packet.head["admission"], scenario_ref=packet.saved["scenario_ref"]))
 
     def window_bounds(self, packet: HistoryPacket, resource_window_days: int) -> LocalWindow:
         if self.common_window is not None:
@@ -130,6 +181,14 @@ class HistoryReader:
         consulted = frozenset() if window is None else self._consulted(before, window) | self._consulted(after, window)
         return self._condition_side(before, window, consulted), self._condition_side(after, window, consulted)
 
+    def materialize_condition_pair(self, before, after, window: Optional[LocalWindow]) -> None:
+        """Register what ``condition_pair`` scans over ``window``: each saved side's changeover scan."""
+        if window is None:
+            return
+        for packet in (before, after):
+            if isinstance(packet, TrialPacket) or isinstance(packet, RunPacket) and packet.candidate is not None:
+                self.materialize_changeover_scan(packet, window)
+
     def _consulted(self, packet, window: LocalWindow) -> FrozenSet[ChangeoverPhysicalKey]:
         if isinstance(packet, TrialPacket) or isinstance(packet, RunPacket) and packet.candidate is not None:
             return self.changeover_scan(packet, window).consulted_keys
@@ -155,23 +214,33 @@ class HistoryReader:
                 build_archived_trial_intervals(
                     packet.rows, origin, saved=packet.saved, execution=execution, active_refs=active_refs
                 ),
-                admission_actuals(origin, active_refs),
             )
         return self._trial_sides[packet.ref]
 
+    def _trial_changeover_handle(self, packet: TrialPacket, window: LocalWindow) -> int:
+        """A trial's current side scanned over ``window``, its members the operations of the rows still effective at
+        its save (``current_changeover_input``), after the valid historical work those rows hold no row of
+        (``trial.occupancy.admission_actuals``), read when the scan is first registered."""
+        side = self.trial_side(packet)
+        return self._changeover_scans.register(
+            ("trial", packet.ref),
+            lambda: current_changeover_input(side.active_rows, packet.origin, trial_intervals=side.intervals,
+                                             actuals=admission_actuals(packet.origin, side.active_refs)),
+            scope=side.active_refs, window=(window.start, window.end))
+
+    def materialize_changeover_scan(self, packet: Union[RunPacket, TrialPacket], window: LocalWindow) -> None:
+        """Register ``changeover_scan`` of ``packet`` over ``window`` in the request's changeover batch."""
+        if isinstance(packet, RunPacket):
+            self.run_source(packet.ref, packet.candidate_ref, window=window).materialize_changeovers(packet.candidate_ref)
+        else:
+            self._trial_changeover_handle(packet, window)
+
     def changeover_scan(self, packet: Union[RunPacket, TrialPacket], window: LocalWindow) -> ChangeoverScan:
         """A saved side's one actual changeover scan over ``window``, shared by its metrics and conditions: a run
-        candidate's (``DecisionChangeovers.scan``), a trial's current side (``current_window_changeovers``)."""
+        candidate's (``DecisionChangeovers.scan``), a trial's current side (``_trial_changeover_handle``)."""
         if isinstance(packet, RunPacket):
             return self.run_source(packet.ref, packet.candidate_ref, window=window).changeovers.scan(packet.candidate_ref)
-        key = (packet.ref, window)
-        if key not in self._trial_scans:
-            side = self.trial_side(packet)
-            self._trial_scans[key] = current_window_changeovers(
-                side.active_rows, packet.origin, active_refs=side.active_refs, start=window.start, end=window.end,
-                trial_intervals=side.intervals, actuals=side.actuals,
-            )
-        return self._trial_scans[key]
+        return self._changeover_scans.scan(self._trial_changeover_handle(packet, window))
 
     def _admitted(self, run_ref):
         """The run's admitted batches by permanent ref, as its decision read model's scope saved them."""
@@ -217,11 +286,10 @@ class HistoryReader:
 
     def _build_metric_packet(self, descriptor) -> HistoryPacket:
         refs, kind, ref = self._descriptor_identity(descriptor)
-        entry_ref = descriptor["entry_ref"]
         candidate_ref = refs["candidate_ref"]
         if kind == "trial" or candidate_ref is None:
-            packet = self._read_resolved(entry_ref, refs, kind, ref)
-            self._entries[entry_ref] = packet
+            packet = self._read_resolved(refs, kind, ref)
+            self._entries[descriptor["entry_ref"]] = packet
             return packet
         # A run's catalog entry joins its stored input, admitted there (catalog.admitted_run_input).
         run_input = descriptor["run_input"]
@@ -240,27 +308,27 @@ class HistoryReader:
 
     def _read(self, descriptor) -> Union[RunPacket, TrialPacket]:
         refs, kind, ref = self._descriptor_identity(descriptor)
-        return self._read_resolved(descriptor["entry_ref"], refs, kind, ref)
+        return self._read_resolved(refs, kind, ref)
 
-    def _read_resolved(self, entry_ref, refs, kind, ref) -> Union[RunPacket, TrialPacket]:
+    def _read_resolved(self, refs, kind, ref) -> Union[RunPacket, TrialPacket]:
         if kind == "run":
-            return _translate_missing_source(lambda: self._read_run(ref, entry_ref, refs["candidate_ref"]))
-        return _translate_missing_source(lambda: self._read_trial(ref, entry_ref))
+            return _translate_missing_source(lambda: self._read_run(ref, refs["candidate_ref"]))
+        return _translate_missing_source(lambda: self._read_trial(ref))
 
-    def _read_run(self, ref, entry_ref, candidate_ref) -> RunPacket:
+    def _read_run(self, ref, candidate_ref) -> RunPacket:
         saved = self._run(ref)
         if candidate_ref is None:
-            return RunPacket(ref, entry_ref, saved.capture, saved.facts, saved.receipt, None, None)
+            return RunPacket(ref, saved.capture, saved.facts, saved.receipt, None, None)
         source = self._candidate(ref, candidate_ref)
-        return RunPacket(ref, entry_ref, saved.capture, saved.facts, saved.receipt, source.candidate, source.raw_tasks)
+        return RunPacket(ref, saved.capture, saved.facts, saved.receipt, source.candidate, source.raw_tasks)
 
-    def _read_trial(self, ref, entry_ref) -> TrialPacket:
+    def _read_trial(self, ref) -> TrialPacket:
         source = _cached(
             self._scenarios,
             ref,
-            lambda: load_verified_scenario(self.conn, ref),
+            lambda: load_verified_scenario_for_store(self.store, ref),
         )
-        return TrialPacket(ref, entry_ref, source.saved, source.head, source.rows, source.origin)
+        return TrialPacket(ref, source.saved, source.head, source.rows, source.origin)
 
     def source_state(self, descriptor):
         refs, kind, ref = self._descriptor_identity(descriptor)
@@ -292,6 +360,8 @@ class HistoryReader:
                     run_ref,
                     admitted_query=admitted,
                     run_facts=_cached(self._decision_runs, run_ref, lambda: DecisionRunFacts(self.store, run_ref)),
+                    changeover_scans=self._changeover_scans,
+                    occupancy_budget=self.occupancy_budget,
                 )
             )
             if candidate_ref is not None and source.selected is None:

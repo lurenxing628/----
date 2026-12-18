@@ -163,6 +163,7 @@ class WorkbenchResourceFileService:
             return row, None
         row["business_code"] = code
         identity = identities.get(code)
+        raw = None
         try:
             if identity is None:
                 # 新编号还没有任何关联，关联数是真实的 0；没写编号的行认不出是哪一条，保持未知。
@@ -187,6 +188,7 @@ class WorkbenchResourceFileService:
                 values,
                 row["before"],
                 category,
+                stored=raw,
                 errored_fields=errored_fields,
                 stripped_label=file_labels.get(source["row"]),
             )
@@ -216,7 +218,7 @@ class WorkbenchResourceFileService:
             row["result"] = "new"
             return
         row["changes"] = {key: {"before": before[key], "after": row["after"][key]} for key in WRITABLE[self.kind]
-                          if key in row["after"] and not same_value(before[key], row["after"][key], key)}
+                          if key in row["after"] and not same_value(before[key], row["after"][key])}
         if self.kind == "operator" and row["after"]["skills_declared"] != before["skills_declared"]:
             row["changes"]["skills_declared"] = {"before": before["skills_declared"], "after": row["after"]["skills_declared"]}
         row["result"] = "update" if row["changes"] else "unchanged"

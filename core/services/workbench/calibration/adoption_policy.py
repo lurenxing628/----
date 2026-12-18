@@ -24,14 +24,15 @@ def require_template(repo, template_operation_ref):
     return template, cal_template
 
 
-def adopt_checked_quota(repo, template, value, *, now: datetime):
-    """Use the shared current-template hours writer in the adoption transaction, then settle workflow stamps."""
-    changed = ProcessTemplateHours(repo.conn).revise_current(template, {"unit_hours": value})
+def adopt_checked_quota(repo, template, unit_us: int, *, now: datetime):
+    """Use the shared current-template hours writer in the adoption transaction to set the template's unit time to
+    ``unit_us`` microseconds, then settle workflow stamps."""
+    changed = ProcessTemplateHours(repo.conn).revise_current(template, {"unit_us": unit_us})
     settled = settle_part_workflows(repo.conn, [template["part_no"]], now=now)
     revision = template["template_revision"] + int(changed)
     return {
         **template,
-        "unit_hours": value,
+        "unit_us": unit_us,
         "template_revision": revision,
         "hours_confirmed_at": settled[template["part_no"]].operations[template["id"]]["hours_confirmed_at"],
     }

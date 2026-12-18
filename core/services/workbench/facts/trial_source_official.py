@@ -10,18 +10,19 @@ from core.models.workbench_preflight import HoldWindowSpec, RunDates, admit_run_
 
 
 class PublishedVersion:
-    """What one official version published that a trial reads, read on first use: each plan row's machine and operator
-    names (``Schedule.machine_label`` / ``operator_label``, by the row's ``task_ref``; ``rows`` gives every plan row's
-    ``task_ref`` and both labels) and each internal execution seed's frozen report segments (``frozen_segments`` gives
-    ``HistoryDocuments.frozen_segments``): the periods and permanent resource refs that seed occupied and the machine
-    and operator names they recorded. A plan row records the name its adopted source held and a frozen segment the
-    name at publication, so one version may hold one resource under two names: each name is read where the version
-    recorded it, never through one version-wide table. The version's own segments are its seeds' occupancy as
-    published, whatever its reports became since."""
+    """What one official version published that a trial reads, held as its read transaction already read it, never
+    read from the database again: each plan row's machine and operator names (``Schedule.machine_label`` /
+    ``operator_label``, by the row's ``task_ref``; ``rows`` gives every plan row's ``task_ref`` and both labels) and
+    each internal execution seed's frozen report segments (``frozen_segments`` gives them by operation ref as
+    ``history_documents.gantt_graph_frozen_segments`` reads them, decoded on first use from text already read): the
+    periods and permanent resource refs that seed occupied and the machine and operator names they recorded. A plan
+    row records the name its adopted source held and a frozen segment the name at publication, so one version may hold
+    one resource under two names: each name is read where the version recorded it, never through one version-wide
+    table. The version's own segments are its seeds' occupancy as published, whatever its reports became since."""
 
     def __init__(
         self,
-        rows: Callable[[], Iterable[Mapping[str, Any]]],
+        rows: Sequence[Mapping[str, Any]],
         frozen_segments: Callable[[], Mapping[str, Sequence[Mapping[str, Any]]]],
     ):
         self._rows, self._frozen_segments = rows, frozen_segments
@@ -31,12 +32,12 @@ class PublishedVersion:
         """The official plan a draft admission captured (``production_capture.official_baseline``): its plan rows (a
         stored admission's archived ``Schedule`` rows, ``trial_policy.admit_draft_header``) and frozen segments are
         already in the admission, so nothing is read or decoded again."""
-        return cls(lambda: baseline["rows"], lambda: baseline["frozen_segments"])
+        return cls(baseline["rows"], lambda: baseline["frozen_segments"])
 
     @cached_property
     def _row_names(self) -> Dict[Tuple[str, str], Optional[str]]:
         return {
-            (row["task_ref"], kind): row[kind + "_label"] for row in self._rows() for kind in ("machine", "operator")
+            (row["task_ref"], kind): row[kind + "_label"] for row in self._rows for kind in ("machine", "operator")
         }
 
     @cached_property
@@ -76,6 +77,18 @@ class PublishedVersion:
         return self._seeds[operation_ref][1][(kind, ref)]
 
 
+def settles_seed_segments(original: Mapping[str, Any]) -> bool:
+    """Whether a trial row's original side occupies its version's frozen seed segments (``PublishedVersion.
+    seed_segments``, read where ``trial.constraints._original_side`` settles it): an internal execution seed whose
+    original arrangement has a positive length. Only such a row needs the version's frozen segments."""
+    arrangement = original["arrangement"]
+    return (
+        original["source_basis_kind"] == "execution_seed"
+        and original["operation"]["source"] == "internal"
+        and arrangement["start"] != arrangement["end"]
+    )
+
+
 @dataclass(frozen=True)
 class OfficialTrialSource:
     """An official plan base as its draft stores it (``trial/base._plan_capture``): the slot types and suppliers it
@@ -89,8 +102,9 @@ class OfficialTrialSource:
     hold window), not a whole run input: ``dates`` and ``hold_spec`` are that policy's run window, admitted once
     (``admit_run_window``) when the source is built (``of``). ``published`` is what the version published
     (``PublishedVersion``: its resource names and its execution seeds' frozen segments): a stored draft based on the plan
-    its admission captured takes it from that plan (``from_baseline``), one based on an older plan reads it from that
-    version's permanent archive, so a draft stores none of its own."""
+    its admission captured takes it from that plan (``from_baseline``), one based on an older plan reads what its
+    reading uses from that version's permanent archive in the same read transaction
+    (``trial_policy.load_draft_source``), so a draft stores none of its own."""
 
     document: Dict[str, Any]
     dates: RunDates

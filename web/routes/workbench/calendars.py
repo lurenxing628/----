@@ -11,6 +11,8 @@ This prototype edits the global calendar only (LEG-056/057); no owner identifier
 or personal-calendar writes are accepted. Existing personal/shift rules survive.
 Short-lived contexts are not entity identities. Absent dates have entity/ref=null;
 the first actual save allocates a permanent reference through existing triggers.
+Reads close their read transaction before projecting; writes run ``execute_prefetched``: facts are read in a short
+read transaction, the write is prepared outside any transaction and only written under the write lock.
 """
 
 from flask import current_app, g, request
@@ -58,11 +60,13 @@ def _day_subject(day):
 def calendar_month():
     values, token = _month_input(), request.args.get("snapshot_ref")
     as_of, read_binding = read_snapshot_time(token)
+    domain = _service()
     with TransactionManager(g.db).transaction():
         revisions = read_source_revisions(g.db, CALENDAR_SOURCE_KEYS)
         snapshot = bind_read_snapshot({"kind": "calendar", **values}, revisions, token, as_of=as_of,
                                       binding=read_binding)
-        month = _service().month(**values, as_of=as_of)
+        reading = domain.month_reading(**values)
+    month = domain.month(reading, as_of=as_of)
     days = []
     for day in month["days"]:
         state = calendar_snapshot(day)
@@ -79,21 +83,23 @@ def calendar_day_command(action):
     body = subject_command_body("日历")
     domain = _service()
     payload = domain.normalize(action, body["input"])
-    subject, command = _day_subject(payload["date"]), "calendar." + action
+    subject, command, day = _day_subject(payload["date"]), "calendar." + action, payload["date"]
 
-    def guard(ticket):
-        state = domain.snapshot(payload["date"])
-        ticket.confirm(state)
-        return state
+    def prefetch(ticket):
+        facts, stamp = domain.read_facts(day, day)
+        before = domain.day_state(facts, day)
+        ticket.confirm_snapshot(before)
+        return domain.prepare_day(action, payload, facts, before), stamp
 
-    outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
+    outcome = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
         request_key=body["request_key"],
         action=command,
         context_ref=subject,
         normalized_input=calendar_command_json(payload),
         admit_ticket=lambda: admit_write_context(body["write_token"], subject, command),
-        guard=guard,
-        mutate=lambda state: domain.apply_checked(action, payload, state),
+        prefetch=prefetch,
+        confirm_in_lock=lambda ticket, _facts_changed: ticket.confirm_live(),
+        mutate=domain.write_day,
     )
     return json_response(outcome)
 
@@ -154,15 +160,19 @@ def calendar_range_confirm():
         validate_preview_confirmation(body["write_token"], ref)
         return preview
 
+    def confirm_in_lock(preview, _facts_changed):
+        confirm_preview_live(preview)
+
     try:
-        outcome = WorkbenchCommandService(g.db, current_app.logger).execute(
+        outcome = WorkbenchCommandService(g.db, current_app.logger).execute_prefetched(
             request_key=body["request_key"],
             action="calendar.confirm",
             context_ref=ref,
             normalized_input=payload,
             admit_ticket=admit_ticket,
-            guard=confirm_preview_live,
-            mutate=domain.confirm,
+            prefetch=domain.prepare_range_confirm,
+            confirm_in_lock=confirm_in_lock,
+            mutate=domain.write_range,
         )
     except WorkbenchCommandRejected as exc:
         if exc.status < 500:

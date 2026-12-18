@@ -1,125 +1,172 @@
-"""Real selected-plan calendars under the caller's SQLite read snapshot.
+"""Real selected-plan calendars, read under the caller's SQLite read snapshot and projected by the solver after it closes.
 
 Machine basis is global_calendar_machine_availability: global shift windows,
 machine state and machine downtime only. It is NOT a staffed scheduling promise.
-Personnel use personal calendar overrides and OperatorShiftCalendar. Work-type,
+Personnel use personal calendar overrides and their shift profile. Work-type,
 skill and authorization checks belong to occupancy task issues, never to machine
-capacity. Unlike old gantt_resource_load's noon sample, all windows are intersected
-with the exact half-open Scope, including yesterday's night tail. Normal/urgent
-permissions and efficiency remain explicit; no assumed 20-hour capacity.
+capacity. All windows are intersected with the exact half-open Scope, including
+yesterday's night tail. Normal/urgent permissions and efficiency remain explicit;
+no assumed 20-hour capacity.
 
-Returns (public DTO, private snapshot facts). Only the DTO may be serialized.
+``read_plan_calendar`` reads the bounded raw facts inside the snapshot. The plan read's frame owner then lists the
+read's resources in its ``ProjectFrame``, sets ``facts_calendar_encoder(read.rows)`` as its calendar, registers the
+global and resource projections with ``plan_calendar_queries`` and, after its single kernel call,
+``plan_calendar_dto`` returns (public DTO, private snapshot facts) without SQL. Only the DTO may be serialized.
 No transaction ownership, plan selection, identity allocation or database writes.
 Dense evaluation is capped at 3660 dates / 40000 resource-date cells / 50000 raw
 facts; sparse enormous spans return explicit unavailable, never a shortened range.
 """
 
-from core.services.capacity.plan_calendar_io import CalendarFacts, ProjectionLimit
-from core.services.capacity.plan_calendar_limits import MAX_CALENDAR_DATES, MAX_POLICY_CELLS
-from core.services.capacity.plan_calendar_windows import (
-    policy_projection,
-    project_resource_calendars,
-    public_global_projection,
-    public_resource_projection,
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+from core.models.duration import us_to_hours
+from core.services.workbench.facts.calendar_days import (
+    BASES,
+    CalendarDayQueries,
+    CalendarDayResult,
+    WindowProjection,
+    epoch_date,
+    public_piece,
+    public_span,
     unavailable,
 )
-from core.services.scheduler.calendar.engine import CalendarEngine
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_facts
+from core.services.workbench.facts.calendar_facts import (
+    CalendarFacts,
+    ProjectionLimit,
+    calendar_read_limit,
+    calendar_read_span,
+)
 
-from .calendar_context import public_resource
+from .calendar_context import SelectedPlanContext, public_resource
 from .occupancy import VersionOccupancy, merge_occupancy_resources, occupancy_resource_ids
 from .occupancy_constraints import recorded_op_type_refs
 
 
-def _resource_projections(engine, facts, ids, bounds, global_calendar, resources):
-    first, last, start, end = bounds
-    private, public = {"machine": {}, "operator": {}}, []
-    for kind, key, raw, item in project_resource_calendars(
-        engine, facts, ids, first, last, start, end, global_calendar=global_calendar
-    ):
-        item.update(public_resource(kind, key, resources, raw))
-        private[kind][key] = item
-        public.append(item)
-    return public, private
+@dataclass(frozen=True)
+class PlanCalendarRead:
+    """The calendar facts one selection read: the resources it covers, and either the raw fact rows or the limit
+    code that made the calendar unavailable."""
+
+    ids: Dict[str, List[str]]
+    limit: Optional[str]
+    rows: Optional[Dict[str, List[Dict[str, Any]]]]
 
 
-def _unavailable_result(scope, time_scope, code, *, version_occupancy: VersionOccupancy, merged_resources):
+def read_plan_calendar(conn, *, selected: SelectedPlanContext, occupancy: VersionOccupancy) -> PlanCalendarRead:
+    """``occupancy`` is this version's frozen occupancy segments of ``selected.rows``
+    (``PlanReadContext.version_occupancy``); reads nothing past a range, cell or fact limit."""
+    rows = selected.rows
+    start, end = selected.window.start, selected.window.end
+    span = calendar_read_span(selected.window)
+    ids = occupancy_resource_ids(rows, selected.window, occupancy)
+    limit = calendar_read_limit(span.natural_days, span.policy_days, ids)
+    if limit is not None:
+        return PlanCalendarRead(ids, limit, None)
+    reader = CalendarFacts(conn)
+    try:
+        reader.calendar(span.first_policy_date.isoformat(), span.last_policy_date.isoformat(), ids["operator"])
+        reader.resources(ids["machine"], ids["operator"], recorded_op_type_refs(rows), start, end)
+    except ProjectionLimit as exc:
+        return PlanCalendarRead(ids, str(exc), None)
+    return PlanCalendarRead(ids, None, reader.rows)
+
+
+@dataclass(frozen=True)
+class PlanCalendarQueries:
+    """The projections ``plan_calendar_queries`` registered: the global calendar's handle and, per resource of the
+    read, its record with its projection handle (None for a resource without a record, which has no query)."""
+
+    global_handle: int
+    resources: List[Tuple[str, str, Optional[Tuple[Dict[str, Any], int]]]]
+
+
+def plan_calendar_queries(days: CalendarDayQueries, read: PlanCalendarRead, *,
+                          selected: SelectedPlanContext) -> Optional[PlanCalendarQueries]:
+    """Register the global calendar and each recorded resource of ``read`` over the selected window in the frame of
+    ``days``; nothing when the calendar was not read."""
+    if read.rows is None:
+        return None
+    bounds = selected.window.bounds_us
+    global_handle = days.projection("global", None, *bounds)
+    resources = []
+    for kind in ("machine", "operator"):
+        records = {row[kind + "_id"]: row for row in read.rows[kind + "s"]}
+        for key in read.ids[kind]:
+            raw = records.get(key)
+            resources.append((kind, key, None if raw is None else (raw, days.projection(kind, key, *bounds))))
+    return PlanCalendarQueries(global_handle, resources)
+
+
+def _projected(basis: str, projection: WindowProjection, *, include_windows: bool) -> Dict[str, Any]:
+    """A whole-window calendar: available with exact measures when every natural day is known, its windows (a midnight
+    split rejoined) listed only when ``include_windows``; otherwise unavailable at the first unknown day."""
+    unknown = projection.first_unknown()
+    if unknown is not None:
+        return unavailable(basis, "calendar_invalid", policy_date=epoch_date(unknown.day).isoformat())
+    windows = [public_piece(piece) for piece in projection.merged_pieces()] if include_windows else []
+    return {"state": "available", "basis": basis, "windows": windows, "issues": [], **projection.totals().hours()}
+
+
+def _has_windows(projection: WindowProjection) -> bool:
+    """Whether a known window calendar has any shift piece or downtime (counted even when pieces were not asked for)."""
+    return projection.complete and any(day.piece_count or day.downtime_count for day in projection.days)
+
+
+def _unavailable_result(scope, time_scope, code, *, merged_resources):
     global_cal = unavailable("global_calendar", code)
     dto = {"state": "unavailable", "plan_ref": scope.plan_ref, "time_scope": time_scope,
            "global": global_cal, "resources": None,
            "issues": global_cal["issues"], "windows_complete": False}
-    return dto, {
-        "reason": code,
-        "sources": None,
-        "resources": None,
-        "engine": None,
-        "version_occupancy": version_occupancy,
-        "merged_resources": merged_resources,
-    }
+    return dto, {"reason": code, "resources": None, "merged_resources": merged_resources}
 
 
-def project_plan_calendar(
-    conn,
+def plan_calendar_dto(
+    read: PlanCalendarRead,
+    queries: Optional[PlanCalendarQueries],
+    result: CalendarDayResult,
     *,
     scope,
     resources,
-    selected,
+    selected: SelectedPlanContext,
     occupancy: VersionOccupancy,
     include_windows: bool,
 ):
-    """selected/resources must already belong to the plan, selected in this transaction; ``occupancy`` is this version's
-    frozen occupancy segments of ``selected.rows`` (``PlanReadContext.version_occupancy``)."""
-    rows, time_scope = selected.rows, selected.time_scope
-    start, end = selected.window.start, selected.window.end
-    first, last, dates = selected.calendar_days
+    """``queries`` are ``plan_calendar_queries`` of the same ``read``/``selected`` and ``result`` the frame's calendar-day
+    result (``CalendarDayQueries.decode`` of its response), its pieces requested exactly when ``include_windows``.
+    Resources must already belong to the plan selected in that snapshot. Returns (public DTO, private facts): the
+    facts name each resource's public calendar row by its lookup key, for the occupancy of the same frame."""
+    time_scope = selected.time_scope
     merged_resources = merge_occupancy_resources(resources, occupancy)
-    ids = occupancy_resource_ids(rows, start, end, occupancy)
-    if dates > MAX_CALENDAR_DATES:
-        return _unavailable_result(
-            scope, time_scope, "calendar_range_limit",
-            version_occupancy=occupancy, merged_resources=merged_resources,
-        )
-    if dates * (1 + sum(len(value) for value in ids.values())) > MAX_POLICY_CELLS:
-        return _unavailable_result(
-            scope, time_scope, "calendar_cell_limit",
-            version_occupancy=occupancy, merged_resources=merged_resources,
-        )
-    reader = CalendarFacts(conn)
-    try:
-        reader.calendar(first.isoformat(), last.isoformat(), ids["operator"])
-        reader.resources(ids["machine"], ids["operator"], recorded_op_type_refs(rows), start, end)
-    except ProjectionLimit as exc:
-        return _unavailable_result(
-            scope, time_scope, str(exc),
-            version_occupancy=occupancy, merged_resources=merged_resources,
-        )
-    engine = CalendarEngine(calendar_inputs_from_facts(reader.rows))
-    global_calendar = policy_projection(engine, first, last, start, end)
-    public, private = _resource_projections(
-        engine, reader.rows, ids, (first, last, start, end), global_calendar, merged_resources
-    )
-    states = [global_calendar["state"]] + [item["state"] for item in public]
+    if queries is None:
+        return _unavailable_result(scope, time_scope, read.limit, merged_resources=merged_resources)
+    projection = result.projection(queries.global_handle)
+    global_dto = _projected(BASES["global"], projection, include_windows=include_windows)
+    has_windows = _has_windows(projection)
+    by_key: Dict[str, Dict[str, Any]] = {"machine": {}, "operator": {}}
+    public = []
+    for kind, key, recorded in queries.resources:
+        raw: Optional[Dict[str, Any]] = None
+        if recorded is None:
+            item = unavailable(BASES[kind], "resource_missing")
+        else:
+            raw, handle = recorded
+            projection = result.projection(handle)
+            item = {**_projected(BASES[kind], projection, include_windows=include_windows), "status": raw["status"]}
+            if item["state"] == "available":
+                scope_us, available_us = projection.downtime_totals()
+                item.update(downtime_windows=[public_span(low, high) for low, high in projection.merged_downtimes()]
+                            if include_windows else [],
+                            downtime_scope_hours=us_to_hours(scope_us), downtime_available_hours=us_to_hours(available_us))
+            has_windows = has_windows or _has_windows(projection)
+        item.update(public_resource(kind, key, merged_resources, raw))
+        by_key[kind][key] = item
+        public.append(item)
+    states = [global_dto["state"]] + [item["state"] for item in public]
     state = "available" if all(item == "available" for item in states) else "unavailable" if all(
         item == "unavailable" for item in states) else "partial"
-    wired = {}
-    global_dto = public_global_projection(global_calendar, wired, include_windows=include_windows)
-    public_dto = [public_resource_projection(item, wired, include_windows=include_windows) for item in public]
-    if include_windows:
-        windows_complete = state != "unavailable"
-    else:
-        has_windows = bool(global_calendar.get("windows")) or any(
-            bool(item.get("windows")) or bool(item.get("downtime_windows")) for item in public
-        )
-        windows_complete = not has_windows and state != "unavailable"
+    windows_complete = state != "unavailable" and (include_windows or not has_windows)
     dto = {"state": state, "plan_ref": scope.plan_ref, "time_scope": time_scope,
-           "global": global_dto, "resources": public_dto, "issues": [],
+           "global": global_dto, "resources": public, "issues": [],
            "windows_complete": windows_complete}
-    facts = {
-        "reason": None,
-        "sources": reader.rows,
-        "resources": private,
-        "engine": engine,
-        "version_occupancy": occupancy,
-        "merged_resources": merged_resources,
-    }
-    return dto, facts
+    return dto, {"reason": None, "resources": by_key, "merged_resources": merged_resources}

@@ -2,7 +2,13 @@
 
 The import preflight takes no page read ticket: its targets do not depend on the page's filters or version. It binds
 the current official plan's state (``FieldWorkspaceService.prepare_read`` of the unfiltered scope) into the retained
-preflight, and confirming checks that state again after replaying by the original request key."""
+preflight, and confirming checks that state again after replaying by the original request key. Both read the file's
+targets and every fact checking its rows needs inside one short read snapshot and check the rows after it closes,
+still inside the read slot; what the check itself turns out to need reads at that snapshot's write stamp. When the
+database moved past it, confirming reads and checks again under ``execute_prefetched`` and the preflight under
+``run_with_stamp_retry``; moved again, both return ``snapshot_stale``. The preflight checks the rows at the request's
+one clock reading, the time its response reports; confirming at a clock reading each round takes inside its read
+snapshot (``read_file_batch``)."""
 
 from datetime import datetime
 from io import BytesIO
@@ -14,6 +20,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_field_report_file import ROW_LIMIT
 from core.models.workbench_field_report_source import PreparedFieldReportSource
 from core.services.workbench import messages
+from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.execution.field_file_cohort import FieldFileCohortService
 from core.services.workbench.execution.field_report_files import ISSUE_LOCATORS, FieldReportFileService, report_issues
 from core.services.workbench.execution.field_report_files_codec import BYTE_LIMIT, MIME, decode_reports
@@ -51,7 +58,7 @@ def _import_state(reader, ws_scope):
 
 
 def _classify_and_targets(files, cohorts, ws_scope, source):
-    """读快照内共用的单次源行预分类与目标任务加载。"""
+    """读快照内共用的单次源行预分类与目标任务读取。"""
     classified = files.classify_source(source)
     targets = cohorts.targets(ws_scope.ledger_scope, task_refs=classified.task_refs,
                               blank_number_task_refs=classified.blank_number_task_refs)
@@ -63,19 +70,24 @@ def field_file_preview():
     shape = '请先选择一个文件，报工还没有写入。请点「选择文件」后再点「开始预检」。'
     read_upload_form(set(), transport=shape, shape=shape)
     content = request.files['file'].read(BYTE_LIMIT + 1)
-    # 文件先在读事务外解析，再在读快照内单次预分类并只读本文件实际待核对的目标任务。
+    # 文件先在读事务外解析，再在读快照内单次预分类、只读本文件实际待核对的目标任务与核对要读的事实，读快照结束后再核对。
     parsed_times: Dict[str, datetime] = {}
     decoded = decode_reports(content, parsed_times=parsed_times)
     source = PreparedFieldReportSource.build(decoded, parsed_times)
-    files = FieldReportFileService(g.db, production=WorkbenchProductionReportService(g.db, clock=wall_clock(current_app)))
+    as_of = current_snapshot_time()
+    files = FieldReportFileService(g.db, production=WorkbenchProductionReportService(g.db, clock=lambda: as_of))
     reader = FieldWorkspaceService(g.db, ledger=files.production.ledger)
     cohorts = FieldFileCohortService(reader.ledger)
-    as_of = current_snapshot_time()
-    with PLAN_READ_SLOTS.slot():
+
+    def preview_once():
         with reader.read_snapshot() as ws_scope:
             read_facts = _import_state(reader, ws_scope)
             classified, targets = _classify_and_targets(files, cohorts, ws_scope, source)
-            preview = files.preview_classified(ws_scope.ledger_scope, classified, targets)
+            reads = files.read_preview(ws_scope.ledger_scope, classified, targets)
+        return read_facts, classified, files.check_preview(reads)
+
+    with PLAN_READ_SLOTS.slot():
+        read_facts, classified, preview = run_with_stamp_retry(preview_once)
     document = {
         'read_state': read_facts,
         'can_confirm': preview['can_confirm'],
@@ -114,19 +126,20 @@ def field_file_confirm():
             raise WorkbenchCommandRejected('stale_write', '预检结果已过期，报工还没有写入，也没有替换任何内容。请点「重新预检」。')
         return ticket
 
-    def load_items(ws_scope, retained):
+    def read_items(ws_scope, retained):
         document, source = retained
         if _import_state(reader, ws_scope) != document['read_state']:
             raise WorkbenchCommandRejected('stale_write', '预检之后报工记录有变化，报工还没有写入。请点「重新预检」。')
         classified, targets = _classify_and_targets(files, cohorts, ws_scope, source)
-        return files.confirm_classified(ws_scope.ledger_scope, classified, targets)
+        return files.read_confirm(ws_scope.ledger_scope, classified, targets)
 
-    # 整份现场范围和文件复核在拿写锁前的读快照里做；写锁里库没变就直接沿用，只核对并写入报工。
+    # 整份现场范围与文件行在拿写锁前的读快照里读齐，读快照结束后再复核；写锁里库没变就直接写入报工。
     return json_response(service.execute_import(
         ref,
         request_key=body['request_key'],
         admit_preview=admit_preview,
-        load_items=load_items,
+        read_items=read_items,
+        prepare_items=files.check_confirm,
         admission=PLAN_READ_SLOTS.slot,
         read_snapshot=reader.read_snapshot,
     ))

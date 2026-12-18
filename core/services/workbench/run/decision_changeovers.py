@@ -1,7 +1,7 @@
 """The shared actual-type events under the decision's fixed next-start window."""
 
-from core.algorithm_contracts.changeover_events import ChangeoverScan
 from core.models.workbench_run_candidate import local_time
+from core.services.workbench.facts.changeover_scans import ChangeoverScan
 from core.services.workbench.facts.decision_metrics import (
     COVERAGE_MEMBER_FIELDS,
     METRIC_DEFINITIONS_BY_KEY,
@@ -81,15 +81,12 @@ def _sort_changeover_rows(rows, filters, *, tie_key):
 class DecisionChangeovers:
     def __init__(self, source):
         self.source = source
-        self._scans, self._events, self._metrics = {}, {}, {}
+        self._events, self._metrics = {}, {}
 
     def scan(self, key) -> ChangeoverScan:
-        """This side's changeovers under the decision's fixed window (``DecisionSource.changeover_scan``), sliced once
-        per computation key; every window, the default one included, reads the same saved sequences."""
-        key = self.source.computation_key(key)
-        if key not in self._scans:
-            self._scans[key] = self.source.changeover_scan(key)
-        return self._scans[key]
+        """This side's changeovers under the decision's fixed window (``DecisionSource.changeover_scan``): the
+        request's changeover batch scans each side and window once."""
+        return self.source.changeover_scan(self.source.computation_key(key))
 
     def events(self, key):
         key = self.source.computation_key(key)
@@ -282,6 +279,11 @@ class DecisionChangeovers:
         sorted_rows = _sort_changeover_rows(raw_rows, filters, tie_key=lambda item: item["_tie_key"])
         window_bounds = self.source.window_bounds
         return [self._materialize_overlap(row, window_bounds=window_bounds) for row in sorted_rows]
+
+    def materialize_export(self, filters) -> None:
+        """Register the changeover scan of each side ``filters`` names, the only scans ``export_items`` reads."""
+        for key, _side in self._filtered_sides(filters):
+            self.source.materialize_changeovers(key)
 
     def export_items(self, filters):
         """Every type event followed by every filtered arrangement overlap diagnostic for unified CSV/XLSX export."""

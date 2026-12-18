@@ -16,6 +16,7 @@ from werkzeug.serving import ThreadedWSGIServer
 from core.infrastructure.database import ensure_schema_on_connection, get_connection
 from core.infrastructure.logging import AppLogger, safe_log
 from core.infrastructure.maintenance_lock import MaintenanceWindowError, is_maintenance_window_active
+from core.infrastructure.runtime_paths import resolve_runtime_paths
 from web.api_responses import (
     failure as workbench_api_failure,
 )
@@ -41,7 +42,6 @@ from web.runtime_host import (
 from .app_config import config as _config_map
 from .json_provider import StrictJSONProvider
 from .launcher_observability import launcher_log_warning
-from .launcher_paths import resolve_runtime_paths
 from .launcher_shutdown import (
     RuntimeExitBackupManager,
     read_exit_backup_enabled,

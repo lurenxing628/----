@@ -3,22 +3,25 @@
 from typing import Any, Dict, Mapping, Optional
 
 from core.models.enums import OperationQuantityBasis, OperationRequirementRole, OperationSetupState, SourceType
-from core.models.hours import public_hours, sum_hours
+from core.models.workbench_run_effort import hours_or_none
 
 PREPARATION_METRIC_VERSION = "decision-preparation-v4"
 PREPARATION_METRICS = (
-    ("pending_setup_hours", "本次准备标准工时需求", "setup_standard_hours", "pending", False),
-    ("scheduled_setup_hours", "新安排准备标准工时", "setup_standard_hours", "scheduled", True),
-    ("unplanned_setup_hours", "其他未安排准备标准工时", "setup_standard_hours", "unplanned", False),
-    ("deferred_setup_hours", "缺料未安排准备标准工时", "setup_standard_hours", "deferred", False),
-    ("pending_processing_hours", "本次加工标准工时需求", "processing_standard_hours", "pending", False),
-    ("scheduled_processing_hours", "新安排加工标准工时", "processing_standard_hours", "scheduled", False),
-    ("unplanned_processing_hours", "其他未安排加工标准工时", "processing_standard_hours", "unplanned", False),
-    ("deferred_processing_hours", "缺料未安排加工标准工时", "processing_standard_hours", "deferred", False),
+    ("pending_setup_hours", "本次准备标准工时需求", "setup_standard_us", "pending", False),
+    ("scheduled_setup_hours", "新安排准备标准工时", "setup_standard_us", "scheduled", True),
+    ("unplanned_setup_hours", "其他未安排准备标准工时", "setup_standard_us", "unplanned", False),
+    ("deferred_setup_hours", "缺料未安排准备标准工时", "setup_standard_us", "deferred", False),
+    ("pending_processing_hours", "本次加工标准工时需求", "processing_standard_us", "pending", False),
+    ("scheduled_processing_hours", "新安排加工标准工时", "processing_standard_us", "scheduled", False),
+    ("unplanned_processing_hours", "其他未安排加工标准工时", "processing_standard_us", "unplanned", False),
+    ("deferred_processing_hours", "缺料未安排加工标准工时", "processing_standard_us", "deferred", False),
 )
-_FIELDS = ("source", "quantity_basis", "target_quantity", "execution_quantity_basis", "execution_target_quantity", "remaining_quantity",
-           "setup_standard_hours", "processing_standard_hours", "required_standard_hours", "setup_state", "requirement_role",
-           "external_cycle_days", "external_group_id", "external_merge_mode", "effort_basis")
+#: 每道工序的标准工时（整数微秒）与分角色汇总里它们的公开小时键：行、汇总与持久层都是整数微秒，公开出口换一次小时。
+_STANDARD_FIELDS = (("setup_standard_us", "setup_standard_hours"), ("processing_standard_us", "processing_standard_hours"),
+                    ("required_standard_us", "required_standard_hours"))
+#: 运行需求项照抄到工时账本行的字段；执行目标与剩余量取这一侧的执行投影（``_execution_fields``）。
+_FIELDS = ("source", "quantity_basis", "target_quantity", "setup_standard_us", "processing_standard_us", "required_standard_us",
+           "setup_state", "requirement_role", "external_cycle_us", "external_group_id", "external_merge_mode", "effort_basis")
 ALLOCATIONS = ("new_schedule", "unplanned", "deferred", "retained", "execution", "completed", "external", "unknown")
 _GROUPS = {"pending": ("new_schedule", "unplanned", "deferred", "unknown"), "scheduled": ("new_schedule", "unknown"),
            "unplanned": ("unplanned",), "deferred": ("deferred",)}
@@ -65,8 +68,8 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
     operation scope. Only an official plan's operation deleted before the run was admitted has none (``None``): the
     plan still names it, its execution at admission is unknown.
     """
-    standard = standard or {"basis": "archived_operation_standard", "setup_standard_hours": None, "unit_standard_hours": None,
-                            "target_quantity": None, "remaining_quantity": None, "standard_total_hours": None, "state": "unavailable",
+    standard = standard or {"basis": "archived_operation_standard", "setup_standard_us": None, "unit_standard_us": None,
+                            "target_quantity": None, "remaining_quantity": None, "standard_total_us": None, "state": "unavailable",
                             "reason": {"code": "standard_effort_missing", "message": "此来源未保存可核对的工序标准。"}}
     result: Dict[str, Any]
     if runtime is None:
@@ -92,10 +95,10 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
             ),
         )
     else:
-        result = {field: runtime.get(field) for field in _FIELDS}
+        result = {field: runtime[field] for field in _FIELDS}
         result.update(_execution_fields(execution))
         result["data_gaps"] = runtime["data_gaps"]
-        unknown = sum(result[field] is None for field in ("setup_standard_hours", "processing_standard_hours", "required_standard_hours"))
+        unknown = sum(result[field] is None for field, _key in _STANDARD_FIELDS)
         retained_continuation = (
             result["source"] != SourceType.EXTERNAL.value
             and unknown == 3
@@ -121,12 +124,14 @@ def project_operation_effort(runtime, standard, *, allocation_state, source, exe
 
 
 def metric_summary(rows, field, *, available=True):
-    """Exact standard hours of ``field`` over applicable ``rows``; rows in ``_NON_STANDARD_STATES`` do not enter
-    the standard-hours denominator, and any remaining row whose hours are None counts as unknown."""
+    """The standard work of ``field`` (whole microseconds per row) over applicable ``rows``, summed exactly: ``value``
+    and ``known_subtotal`` stay whole microseconds (``public_preparation_metrics`` publishes them in hours). Rows in
+    ``_NON_STANDARD_STATES`` do not enter the standard-work denominator, and any remaining row whose value is None
+    counts as unknown."""
     applicable = [row for row in rows if row["state"] not in _NON_STANDARD_STATES]
-    hours = sum_hours(row[field] for row in applicable)
-    total, unknown = len(applicable), hours.unknown
-    subtotal = 0 if hours.known is None else public_hours(hours.known)
+    known = [row[field] for row in applicable if row[field] is not None]
+    total, unknown = len(applicable), len(applicable) - len(known)
+    subtotal = sum(known)
     state = ("unavailable" if not available or unknown == total and unknown else
              "partial" if unknown else "not_applicable" if not applicable else "complete")
     reason = ({"code": "reference_required", "message": "此比较没有可用的基准需求。"} if not available else
@@ -150,7 +155,7 @@ def _pending(internal):
 
 
 def _demand(pending, *, available):
-    return metric_summary(pending, "required_standard_hours", available=available)
+    return metric_summary(pending, "required_standard_us", available=available)
 
 
 def _by_allocation(internal):
@@ -196,22 +201,23 @@ def preparation_summary(rows, *, available=True):
     for role in _ROLES:
         selected = [row for row in rows if row["requirement_role"] == role]
         standard_rows = [row for row in selected if row["source"] != SourceType.EXTERNAL.value]
-        roles[role] = {"count": len(selected), **{field: metric_summary(standard_rows, field, available=available)
-                      for field in ("setup_standard_hours", "processing_standard_hours", "required_standard_hours")}}
+        roles[role] = {"count": len(selected), **{key: metric_summary(standard_rows, field, available=available)
+                      for field, key in _STANDARD_FIELDS}}
     coverage = {name: [row["operation_ref"] for row in by_allocation[name]] for name in ALLOCATIONS}
     return {"metrics": _metrics(internal, pending, by_allocation, available=available), "role_totals": roles,
             "coverage": coverage, "demand": _demand(pending, available=available)}
 
 
 def preparation_demand(rows, *, available=True):
-    """The work still to arrange over ``rows``: the required standard hours of their pending internal operations
-    (``_pending``), as ``preparation_summary`` reports it."""
+    """The work still to arrange over ``rows``: the required standard work (whole microseconds) of their pending
+    internal operations (``_pending``), as ``preparation_summary`` reports it."""
     return _demand(_pending(_internal(rows)), available=available)
 
 
 def preparation_delta(selected, previous):
-    """Work demand over a different set of counted operations is a neutral change that keeps its actual difference;
-    the same set with a zero difference is equal."""
+    """``selected - previous`` of two preparation metrics in whole microseconds. Work demand over a different set of
+    counted operations is a neutral change that keeps its actual difference; the same set with a zero difference is
+    equal. ``public_preparation_delta`` publishes it in hours."""
     value, reference = selected["value"], previous["value"]
     same = (selected["total_count"] == previous["total_count"]
             and selected["covered_operation_refs"] == previous["covered_operation_refs"])
@@ -225,13 +231,33 @@ def preparation_delta(selected, previous):
 
 
 _COVERAGE_FIELDS = ("covered_batch_refs", "covered_operation_refs", "covered_resource_refs")
+#: 一项准备工时汇总与一项差值里以整数微秒保存的数：公开出口各换一次小时。
+_METRIC_US = ("value", "known_subtotal")
+_DELTA_US = ("value", "reference_value", "selected_value")
+
+
+def preparation_metric_hours(item):
+    """One preparation metric (``metric_summary``) with its whole microseconds in public hours, every other field as
+    it is, its member lists included."""
+    return {name: hours_or_none(value) if name in _METRIC_US else value for name, value in item.items()}
+
+
+def public_preparation_metric(item):
+    """One preparation metric's public shape: its member reference lists stripped, its whole microseconds in hours;
+    the scalar ``member_unit`` stays."""
+    return {name: hours_or_none(value) if name in _METRIC_US else value
+            for name, value in item.items() if name not in _COVERAGE_FIELDS}
 
 
 def public_preparation_metrics(values):
-    """Strip member reference lists at the public outlet; keep scalar member_unit."""
-    return {key: {name: value for name, value in item.items() if name not in _COVERAGE_FIELDS} for key, item in values.items()}
+    return {key: public_preparation_metric(item) for key, item in values.items()}
 
 
 def public_preparation_roles(roles):
-    return {role: {key: value if key == "count" else {field: number for field, number in value.items() if field not in _COVERAGE_FIELDS}
-                   for key, value in items.items()} for role, items in roles.items()}
+    return {role: {key: value if key == "count" else public_preparation_metric(value) for key, value in items.items()}
+            for role, items in roles.items()}
+
+
+def public_preparation_delta(delta):
+    """One preparation difference (``preparation_delta``) with its exact whole-microsecond numbers in public hours."""
+    return {name: hours_or_none(value) if name in _DELTA_US else value for name, value in delta.items()}

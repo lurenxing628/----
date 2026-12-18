@@ -1,10 +1,30 @@
-"""One display graph over captured process relations and the complete schedule."""
+"""One display graph over captured process relations and the complete schedule.
 
+The critical chain comes from one aps-solver ``project`` gantt projection: tasks, their in-graph process predecessors
+and every resource segment go in as integer microseconds and compact indexes, the chain's task indexes and edges come
+back and are mapped to task refs here."""
+
+from core.infrastructure.kernel_session import default_kernel_session
+from core.infrastructure.wire_codec import (
+    BIT_GANTT_GRAPH,
+    GANTT_EDGE_MACHINE,
+    GANTT_EDGE_OPERATOR,
+    GANTT_EDGE_PROCESS,
+    PROJECT_MODE_GANTT_CRITICAL_CHAIN,
+    GanttPredecessorInputRow,
+    GanttSegmentInputRow,
+    GanttTaskInputRow,
+    ProjectRequest,
+)
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
-from core.services.scheduler.gantt.critical_chain import compute_critical_chain_from_dependencies
+from core.shared.local_datetime import datetime_to_us
 
 from .arrangement_segments import arrangement_segments, frozen_history_segments
 from .piece_scope import build_piece_operation_work
+
+_EDGE_TYPES = {GANTT_EDGE_PROCESS: "process", GANTT_EDGE_MACHINE: "machine", GANTT_EDGE_OPERATOR: "operator"}
+#: 正式版节点上可选的冻结执行字段（``history_documents.FrozenNodeExecution``）：发布写入哪些，节点就带哪些。
+GANTT_NODE_EXECUTION_KEYS = ("entry_report_ref", "exit_report_ref", "pause_ref", "first_actual_start", "segments")
 
 
 def frozen_process_relations(operations, batches, refs):
@@ -20,12 +40,13 @@ def unavailable_graph(scope, reason):
             "critical_task_refs": [], "critical_edges": []}
 
 
-def _critical_edge_dto(edge):
-    dto = {"from_task_ref": edge["from"], "to_task_ref": edge["to"], "edge_type": edge["edge_type"]}
-    if "from_segment" in edge:
-        dto["from_segment"] = edge["from_segment"]
-    if "to_segment" in edge:
-        dto["to_segment"] = edge["to_segment"]
+def _critical_edge_dto(tasks, edge):
+    dto = {"from_task_ref": tasks[edge.from_task_idx]["task_ref"], "to_task_ref": tasks[edge.to_task_idx]["task_ref"],
+           "edge_type": _EDGE_TYPES[edge.edge_kind]}
+    if edge.has_from_segment:
+        dto["from_segment"] = edge.from_segment
+    if edge.has_to_segment:
+        dto["to_segment"] = edge.to_segment
     return dto
 
 
@@ -46,21 +67,75 @@ def _node_dto(task, predecessor_refs):
         },
         "predecessor_operation_refs": predecessor_refs,
     }
-    for key in ("basis_kind", "entry_report_ref", "exit_report_ref", "pause_ref", "segments"):
+    for key in ("basis_kind", *GANTT_NODE_EXECUTION_KEYS):
         if key in task:
             node[key] = task[key]
     return node
 
 
+def _resource_slot(indexes, resource):
+    """A segment's resource as ``(present, compact index)``: ``None`` and ``""`` occupy nothing; any other value is
+    one resource by exact equality (``" M1 "`` is not ``"M1"``), indexed in first-seen order."""
+    if resource is None or resource == "":
+        return False, 0
+    return True, indexes.setdefault(resource, len(indexes))
+
+
+def _critical_chain(tasks, relations, task_intervals):
+    """The kernel's critical chain over non-empty ``tasks``: chain task refs and edge DTOs. Every resource segment of a
+    task goes in, in order (segment numbers and the multi-segment flag count them all); equal-time ties break by the
+    permanent ``(operation_ref, task_ref)`` rank so adoption renaming task refs keeps the chain."""
+    by_operation = {task["operation_ref"]: idx for idx, task in enumerate(tasks)}
+    sort_ranks = [0] * len(tasks)
+    ranked = sorted(range(len(tasks)), key=lambda idx: (tasks[idx]["operation_ref"], tasks[idx]["task_ref"]))
+    for rank, idx in enumerate(ranked):
+        sort_ranks[idx] = rank
+    machines, operators = {}, {}
+    gantt_tasks, predecessors, segments = [], [], []
+    for idx, task in enumerate(tasks):
+        start, end = task_intervals[task["task_ref"]]
+        pred_offset = len(predecessors)
+        predecessors.extend(
+            GanttPredecessorInputRow(by_operation[parent])
+            for parent in relations[task["operation_ref"]] if parent in by_operation
+        )
+        raw_segments = task["resource_segments"]
+        gantt_tasks.append(GanttTaskInputRow(
+            datetime_to_us(start), datetime_to_us(end), sort_ranks[idx],
+            pred_offset, len(predecessors) - pred_offset, len(segments), len(raw_segments),
+        ))
+        for seg_start, seg_end, machine, operator in raw_segments:
+            has_machine, machine_idx = _resource_slot(machines, machine)
+            has_operator, operator_idx = _resource_slot(operators, operator)
+            segments.append(GanttSegmentInputRow(
+                datetime_to_us(seg_start), datetime_to_us(seg_end), has_machine, machine_idx, has_operator, operator_idx,
+            ))
+    response = default_kernel_session().project(ProjectRequest(
+        output_mask=BIT_GANTT_GRAPH,
+        mode=PROJECT_MODE_GANTT_CRITICAL_CHAIN,
+        need_hit_details=False,
+        max_intersections=0,
+        machine_count=len(machines),
+        operator_count=len(operators),
+        window_start_us=0,
+        window_end_excl_us=0,
+        downtimes=[],
+        tasks=[],
+        gantt_tasks=gantt_tasks,
+        gantt_predecessors=predecessors,
+        gantt_segments=segments,
+    ))
+    return ([tasks[row.task_idx]["task_ref"] for row in response.gantt_critical_tasks],
+            [_critical_edge_dto(tasks, edge) for edge in response.gantt_critical_edges])
+
+
 def build_gantt_graph(tasks, relations, *, scope, task_intervals):
-    by_operation = {task["operation_ref"]: task["task_ref"] for task in tasks}
-    previous = {task["task_ref"]: [by_operation[parent] for parent in relations[task["operation_ref"]]
-                                 if parent in by_operation] for task in tasks}
-    critical = compute_critical_chain_from_dependencies(tasks, previous, task_intervals=task_intervals)
+    """The available graph over ``tasks``; an empty schedule has no chain and sends no kernel frame."""
+    critical_task_refs, critical_edges = _critical_chain(tasks, relations, task_intervals) if tasks else ([], [])
     return {"state": "available", "reason": None, "scope": scope,
             "nodes": [_node_dto(task, relations[task["operation_ref"]]) for task in tasks],
-            "critical_task_refs": critical["ids"],
-            "critical_edges": [_critical_edge_dto(edge) for edge in critical["edges"]]}
+            "critical_task_refs": critical_task_refs,
+            "critical_edges": critical_edges}
 
 
 def gantt_graph_summary(scope, node_count, *, nodes_complete):

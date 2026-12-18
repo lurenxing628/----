@@ -10,14 +10,16 @@
 from dataclasses import dataclass
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, cast
 
+from core.errors import ValidationError
 from core.models.workbench_batch_material import material_row_key
 from core.models.workbench_template_lineage import SHARED_COLUMNS
 
 from .materials import repeated_material_positions
+from .template_generation import require_template_demand
 
 #: 批次能单独改的工序内容列（逐道改工序的准入与这里判“这道可能被手改过的项”共用）：自制工序改换型、单件工时，外协工序
 #: 改供应商、本序周期。合并外协段成员的供应商与周期跟整段走，逐道改时被拒，这里也就一项都不算。
-MANUAL_CONTENT = {"internal": ("setup_hours", "unit_hours"), "external": ("supplier_id", "ext_days")}
+MANUAL_CONTENT = {"internal": ("setup_us", "unit_us"), "external": ("supplier_id", "ext_us")}
 #: 待人选工序的两种选择：用新工艺、保留批次现状。
 CHOICES = ("use_template", "keep_batch")
 #: 确认后每道工序的处置：保留（批次现有工序原样留着）、按新工艺替换、新增、删除。待人选工序还没选时处置待定（``pending``），
@@ -30,7 +32,7 @@ class Segment(NamedTuple):
 
     group_ref: Optional[str]
     merge_mode: Optional[str]
-    total_days: Optional[float]
+    total_us: Optional[int]
     start_sequence: Optional[int]
     end_sequence: Optional[int]
     supplier_id: Optional[str]
@@ -188,9 +190,9 @@ class _Index:
     material_names: Dict[str, str]
 
 
-def plan_sync(facts, relations, batch_ref, prepared, selection) -> SyncPlan:
+def plan_sync(facts, relations, batch_ref, prepared, selection, *, quantity) -> SyncPlan:
     """``relations`` 是这一批的 ``index_relations``；``prepared`` 是零件现用模板工序准备好的行；``selection`` 是路由准入后的
-    ``{"choices", "materials"}``。"""
+    ``{"choices", "materials"}``；``quantity`` 是批次数量。"""
     operation_refs = facts["operation_refs"]
     origins = {row["operation_ref"]: row for row in facts["WorkbenchTemplateLineageOrigins"]}
     contexts = {row["operation_id"]: row for row in facts["BatchExternalContexts"]}
@@ -215,6 +217,7 @@ def plan_sync(facts, relations, batch_ref, prepared, selection) -> SyncPlan:
     moves = _material_moves(relations, batch_ref, index, selection["materials"], problems)
     problems.extend(_merged_segment_problems(steps))
     problems.extend(_material_position_problems(relations, index, moves))
+    problems.extend(_demand_problems(steps, quantity))
     return SyncPlan(steps, moves, problems, index.material_names)
 
 
@@ -281,6 +284,20 @@ def _merged_segment_problems(steps):
                 "merged_segment_split", "第 " + str(merged.start_sequence) + "～" + str(merged.end_sequence)
                 + " 道是一个合并外协段，" + "、".join(map(_describe, outside)) + "不在这一段里，会把这一段拆开。"
                 "请对这些工序改选用新工艺。"))
+    return problems
+
+
+def _demand_problems(steps, quantity):
+    """按模板新插入的工序（替换、新增与选用新工艺）按批次数量核对自制工序的总工时上限；保留、删除与还没选的工序不变，
+    不在这里核对。"""
+    problems = []
+    for step in steps:
+        if not step.uses_template:
+            continue
+        try:
+            require_template_demand([step.template.row], quantity)
+        except ValidationError as exc:
+            problems.append(_problem("hours_exceeded", exc.message))
     return problems
 
 

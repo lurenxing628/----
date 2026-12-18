@@ -1,12 +1,20 @@
-"""Facts a command computes in a read snapshot before taking the write lock.
+"""Write stamps for commands that read their facts before taking the write lock.
 
-Reused under the lock only while no connection has committed since: a long read
-then never runs inside BEGIN IMMEDIATE unless the database actually changed.
+A command reads its facts in a short read transaction and takes ``write_stamp`` there, computes with no SQLite
+transaction open, then commits under BEGIN IMMEDIATE only while the stamp is unchanged
+(``WorkbenchCommandService.execute_prefetched``). A further read that depends on that computation reads at the same
+stamp (``read_at_stamp``); nothing is ever recomputed under the write lock. A read-only entry that reads at its stamp
+runs through ``run_with_stamp_retry``.
 """
 
+from typing import Callable, TypeVar
+
 from core.infrastructure.connection_guards import data_version
+from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench import messages
+
+_ReadT = TypeVar("_ReadT")
 
 
 def write_stamp(conn):
@@ -21,20 +29,28 @@ def write_stamp(conn):
 
 
 class FactsChanged(WorkbenchCommandRejected):
-    """A guard found its prefetched facts stale; its write transaction is still empty and rolls back."""
+    """The database moved past a command's read stamp: its write transaction is still empty and rolls back."""
 
     def __init__(self):
         super().__init__("snapshot_stale", messages.STALE)
 
 
-class Prefetched:
-    def __init__(self, conn, value, stamp, final):
-        self.conn, self.value, self.stamp, self.final = conn, value, stamp, final
+def read_at_stamp(conn, stamp, reader: Callable[[], _ReadT]) -> _ReadT:
+    """在一个短读事务里补读：库仍停在 ``stamp``（第一阶段读事实时取的标记）才调 ``reader()``，否则抛 ``FactsChanged``。
 
-    def current(self, recompute):
-        """写锁里取值：库没变就沿用锁外的结果；变了先回到锁外重算，最后一次才在锁内重算。"""
-        if write_stamp(self.conn) == self.stamp:
-            return self.value
-        if not self.final:
+    ``reader`` 返回已读完的列表、字典或标量，不返回未耗尽的游标；退出读事务即释放读锁。"""
+    if conn.in_transaction:
+        raise RuntimeError("read_at_stamp requires no active transaction on the caller connection")
+    with TransactionManager(conn).transaction():
+        if write_stamp(conn) != stamp:
             raise FactsChanged()
-        return recompute()
+        return reader()
+
+
+def run_with_stamp_retry(operation: Callable[[], _ReadT]) -> _ReadT:
+    """只读入口（读页面、预检）的整轮读与计算：计算中的同戳补读撞上库已变（``FactsChanged``）时整轮重跑一次，
+    第二轮仍变就把 ``FactsChanged``（409 snapshot_stale）抛给调用方。写命令的两轮由 ``execute_prefetched`` 负责。"""
+    try:
+        return operation()
+    except FactsChanged:
+        return operation()

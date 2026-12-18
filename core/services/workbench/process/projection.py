@@ -1,5 +1,7 @@
-"""Truthful template projection from stored facts and settled workflow stamps."""
+"""Truthful template projection from stored facts and settled workflow stamps; stored microseconds are shown in
+hours (setup, unit) and natural days (cycles)."""
 
+from core.models.duration import us_to_days, us_to_hours
 from core.services.process.template_source import PENDING_CODES, SOURCE_MESSAGES
 
 #: The public code of each source issue whose public name differs from its diagnosis code.
@@ -67,28 +69,28 @@ def _number(value, label, issues):
     return value
 
 
-def _setup_and_unit_hours(row, source, issues):
+def _setup_and_unit_us(row, source, issues):
     if source != "internal":
-        return row["setup_hours"], row["unit_hours"]
+        return row["setup_us"], row["unit_us"]
     return (
-        _number(row["setup_hours"], "换型工时", issues),
-        _number(row["unit_hours"], "单件工时", issues),
+        _number(row["setup_us"], "换型工时", issues),
+        _number(row["unit_us"], "单件工时", issues),
     )
 
 
 def project_external_days(row, source, group, issues):
-    """The cycle an operation is scheduled by, shared between detail and route previews; ``group`` is the projection
-    of the part's own external group the operation belongs to, ``None`` when there is none."""
+    """The cycle in days an operation is scheduled by, shared between detail and route previews; ``group`` is the
+    projection of the part's own external group the operation belongs to, ``None`` when there is none."""
     if group is not None and group["issues"]:
         issues.append(issue("external_group_invalid", "关联的外协组规则不合法，这道工序仍用自己的周期。请核对外协组的起止序、成员和周期。"))
-    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_days 非空。
+    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空。
     group_cycle = (source == "external" and row["status"] == "active" and group is not None
                    and group["merge_mode"] == "merged" and not group["issues"])
     # The scheduler uses the merged total even when a historical member value exists.
     if group_cycle:
         return None, "group"
-    days = _number(row["ext_days"], "外协周期", issues) if source == "external" else row["ext_days"]
-    return days, "operation" if days is not None else None
+    ext_us = _number(row["ext_us"], "外协周期", issues) if source == "external" else row["ext_us"]
+    return (None, None) if ext_us is None else (us_to_days(ext_us), "operation")
 
 
 def project_operation(row, confirmation, source_facts, group, pending):
@@ -101,30 +103,34 @@ def project_operation(row, confirmation, source_facts, group, pending):
     if row["status"] == "active":
         issues = source_issue_rows(source_facts.issues(row, type_name=row["op_type_label"],
                                                        category=row["op_type_category"], group=source_facts.group_of(row)))
-        setup, unit = _setup_and_unit_hours(row, source, issues)
+        setup, unit = _setup_and_unit_us(row, source, issues)
         days, days_source = project_external_days(row, source, group, issues)
     else:
-        issues, setup, unit, days = [], row["setup_hours"], row["unit_hours"], row["ext_days"]
-        days_source = None if days is None else "operation"
+        issues, setup, unit = [], row["setup_us"], row["unit_us"]
+        days, days_source = (None, None) if row["ext_us"] is None else (us_to_days(row["ext_us"]), "operation")
     return {"ref": row["ref"], "sequence": row["seq"], "label": row["op_type_name"],
             "source": source, "op_type_ref": row["op_type_ref"], "op_type_label": row["op_type_label"],
             "op_type_category": row["op_type_category"],
             "supplier_ref": row["supplier_ref"], "supplier_label": row["supplier_label"],
             "external_group_ref": row["external_group_ref"],
-            "setup_hours": setup, "unit_hours": unit, "external_days": days, "external_days_source": days_source,
+            "setup_hours": None if setup is None else us_to_hours(setup),
+            "unit_hours": None if unit is None else us_to_hours(unit),
+            "external_days": days, "external_days_source": days_source,
             "status": row["status"], "issues": issues, "pending": pending,
             "confirmation": confirmation}
 
 
 def project_group(row, issue_codes):
     issues = [issue("external_" + code, "这个外协组" + SOURCE_MESSAGES[code]) for code in issue_codes]
-    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_days 非空且合法。
+    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空且合法。
     return {"ref": row["ref"], "start_sequence": row["start_seq"], "end_sequence": row["end_seq"],
-            "merge_mode": row["merge_mode"], "total_days": row["total_days"], "supplier_ref": row["supplier_ref"],
+            "merge_mode": row["merge_mode"],
+            "total_days": None if row["total_us"] is None else us_to_days(row["total_us"]),
+            "supplier_ref": row["supplier_ref"],
             "supplier_label": row["supplier_label"], "remark": row["remark"], "issues": issues}
 
 
-def project_created_group(sequences, supplier_label, total_days):
+def project_created_group(sequences, supplier_label, total_us):
     """A merged segment a save's defaults create (``group_defaults.default_segments``), as its preview shows it."""
     return {"start_sequence": sequences[0], "end_sequence": sequences[-1], "supplier_label": supplier_label,
-            "total_days": total_days}
+            "total_days": us_to_days(total_us)}

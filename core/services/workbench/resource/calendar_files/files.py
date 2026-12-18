@@ -15,9 +15,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, cast
 from core.errors import ValidationError
 from core.infrastructure.transaction import TransactionManager
 from core.models.calendar_period_columns import admit_period_columns, export_period_columns
-from core.models.calendar_periods import PeriodFacts, empty_period_facts
+from core.models.calendar_periods import PeriodFacts, PeriodFactsCache, empty_period_facts
+from core.models.duration import admit_efficiency_bp, bp_to_percent
 from core.models.workbench_action_values import AtomicActionPreview
-from core.models.workbench_calendar import check_efficiency_percent, operator_clock
+from core.models.workbench_calendar import operator_clock
 from core.models.workbench_calendar_file import (
     CLOCK_FIELDS,
     DATE_FIELDS,
@@ -48,12 +49,12 @@ from core.models.workbench_resource_action import (
 )
 from core.models.workbench_resource_file_source import PreparedImportSource
 from core.models.workbench_table_descriptor import WHITESPACE_ONLY_CELL_MESSAGE
-from core.services.scheduler.calendar.engine import CalendarEngine
+from core.services.workbench.command_prefetch import write_stamp
 from core.shared.stored_dates import stored_day
 
 from ..calendar_reading import is_working_row
-from ..calendars import WorkbenchCalendarService
-from .file_codec import read_calendar_file, read_clock, read_date, read_number
+from ..calendars import CalendarDayFacts, CalendarReading, WorkbenchCalendarService, builds_from_default
+from .file_codec import read_calendar_file, read_clock, read_date
 from .file_writer import number_text, percent_text
 
 DAY_TYPE_TEXT = {"workday": "工作日", "holiday": "假期"}
@@ -85,8 +86,8 @@ def schedulable_hours(row: Dict[str, Any], facts: PeriodFacts) -> float:
     return facts.hours if is_working_row(row, facts.periods) else 0
 
 
-#: 保存规则里补丁字段名（及领域层的效率字段）对应的文件列。
-_RULE_COLUMNS = {"allowNormal": "allow_normal", "allowUrgent": "allow_urgent", "效率": "efficiency"}
+#: 保存规则里补丁字段名对应的文件列。
+_RULE_COLUMNS = {"allowNormal": "allow_normal", "allowUrgent": "allow_urgent"}
 
 
 def file_error_field(field: str, values: Dict[str, Any]) -> str:
@@ -128,8 +129,30 @@ def check_calendar_file_span(start_day: date, end_day: date) -> None:
 
 
 @dataclass(frozen=True)
+class PreparedImportConfirm:
+    """日历文件确认在读事务外算好的结果：``writes`` 是要保存的日历行（文件不删日子），交给本服务写锁内的
+    ``apply_confirm`` 写库；``outcome`` 是写完回的回执。"""
+
+    writes: List[Any]
+    outcome: WorkbenchCommandOutcome
+
+
+def import_outcome(body: Dict[str, Any]) -> WorkbenchCommandOutcome:
+    """日历文件确认的回执：逐行是否写入（预检判为不变的行 unchanged，其余 committed）与预检汇总；全局与个人日历文件共用。"""
+    results = [{"row": row["row"], "business_code": row["business_code"],
+                "result": "unchanged" if row["result"] == "unchanged" else "committed"}
+               for row in body["rows"]]
+    changed = any(item["result"] == "committed" for item in results)
+    return WorkbenchCommandOutcome("committed" if changed else "unchanged",
+                                   {"rows": results, "summary": body["summary"]})
+
+
+@dataclass(frozen=True)
 class PreparedCalendarRow:
-    """单次文件静态准入产物：日期、时刻、效率、枚举、重复键与时段事实均在 _prepare_source 完成。"""
+    """单次文件静态准入产物：日期、时刻、效率、枚举、重复键与时段事实均在 _prepare_source 完成。
+
+    ``values`` 是预检逐行回显的取值，效率按百分数（``80.25``）；``ui_fields`` 是交给保存规则的界面字段，
+    效率是准入后的万分比（``8025``）。"""
 
     row: int
     reference_fields: Tuple[str, ...]
@@ -158,7 +181,7 @@ def prepare_static_calendar_rows(
     *,
     duplicate_subject: str,
 ) -> List[PreparedCalendarRow]:
-    staged: List[Tuple[Dict[str, Any], Tuple[str, ...], Optional[date], Dict[str, int]]] = []
+    staged: List[Tuple[Dict[str, Any], Tuple[str, ...], Optional[date], Dict[str, int], Dict[str, Any]]] = []
     seen: Dict[str, List[Dict[str, Any]]] = {}
     for source in source_rows:
         row = action_row(source["row"])
@@ -189,10 +212,11 @@ def prepare_static_calendar_rows(
                 reject_action_row(row, "这一项必须填写。", field=key)
         code = row_identity(kind, parsed)
         row["business_code"] = code
-        row["values"] = parsed
+        # 效率列准入成万分比交给保存规则，回显按百分数，与文件里填的同一口径。
+        row["values"] = {key: bp_to_percent(value) if key in NUMERIC[kind] else value for key, value in parsed.items()}
         if code is not None:
             seen.setdefault(code, []).append(row)
-        staged.append((row, ref_fields, parsed_day, clock_minutes))
+        staged.append((row, ref_fields, parsed_day, clock_minutes, parsed))
 
     for repeated in seen.values():
         if len(repeated) > 1:
@@ -207,23 +231,22 @@ def prepare_static_calendar_rows(
 
     prepared: List[PreparedCalendarRow] = []
     ui_map = UI_FIELDS[kind]
-    for row, ref_fields, parsed_day, clock_minutes in staged:
+    for row, ref_fields, parsed_day, clock_minutes, parsed in staged:
         errors = tuple(dict(err) for err in row["errors"])
-        parsed_values = row["values"]
-        ui_fields = {ui_map[key]: value for key, value in parsed_values.items() if key in ui_map}
+        ui_fields = {ui_map[key]: value for key, value in parsed.items() if key in ui_map}
         period_facts: Optional[PeriodFacts] = None
         period_error: Optional[Tuple[str, str]] = None
         if not errors:
             try:
-                period_facts = admit_period_columns(parsed_values, clock_minutes)
+                period_facts = admit_period_columns(parsed, clock_minutes)
             except ValidationError as exc:
-                period_error = (exc.message, file_error_field(exc.field, parsed_values))
+                period_error = (exc.message, file_error_field(exc.field, parsed))
         prepared.append(
             PreparedCalendarRow(
                 row=row["row"],
                 reference_fields=ref_fields,
                 business_code=row["business_code"],
-                values=parsed_values,
+                values=row["values"],
                 ui_fields=ui_fields,
                 parsed_day=parsed_day,
                 errors=errors,
@@ -255,28 +278,51 @@ class WorkbenchCalendarFileService:
         return self.preview_source(self._prepare_source(content, file_format=file_format, mode=mode))
 
     def preview_source(self, prepared: PreparedImportSource):
-        """按保留源重跑导入预检：文件不再读一遍，库里的现状在这次读事务里重新核对（剔错重检走这里）。"""
+        """按保留源重跑导入预检：文件不再读一遍，库里的现状在一个短读事务里读回、读事务外重新核对（剔错重检走这里）。"""
         with self.tx.transaction():
-            return self._preview_import(prepared)[0]
+            reading = self._read(prepared.parsed()[0])
+        return self._preview_import(prepared, reading)[0]
 
-    def _preview_import(self, prepared: PreparedImportSource):
+    def prepare_confirm(self, preview) -> Tuple[PreparedImportConfirm, Any]:
+        """确认的第一、二阶段：短读事务读回文件涉及日期的事实并取写入标记，读事务外按保留源重算预检、与原预检整批核对。"""
+        with self.tx.transaction():
+            reading = self._read(preview.source.parsed()[0])
+            stamp = write_stamp(self.conn)
+        current, calendars = self._preview_import(preview.source, reading)
+        body = preview.check_current(current)
+        writes = [calendars[row["row"]] for row in body["rows"] if row["result"] != "unchanged"]
+        return PreparedImportConfirm(writes, import_outcome(body)), stamp
+
+    def apply_confirm(self, prepared: PreparedImportConfirm) -> WorkbenchCommandOutcome:
+        """确认第三阶段：写锁内只写已核对的日历行（文件不删日子）；文件回执不回永久编号，不点查新编号。"""
+        self.calendar.write_days(prepared.writes, ())
+        return prepared.outcome
+
+    def _preview_import(self, prepared: PreparedImportSource, reading: Optional[CalendarReading]):
         request = prepared.request()
         specs, notices = prepared.parsed()
-        context = self.calendar._normalization_context()
-        rows = self._build_rows(specs, context=context)
+        rows = [materialize_prepared_row(spec) for spec in specs]
+        if reading is not None:
+            checked = []
+            for row, spec in zip(rows, specs):
+                if row_blocked(row):
+                    continue
+                if spec.period_error is not None:
+                    reject_action_row(row, spec.period_error[0], field=spec.period_error[1])
+                    continue
+                # 预检只签这一天存储里的事实（原行、永久编号、墓碑），不算页面用的生效投影：
+                # 借用默认时段的新建行由保存规则算出的 after 体现默认时段的变化。
+                before = self.calendar.stored_day(row["values"]["date"], reading.states)
+                checked.append((row, self._fields(spec), before))
+            # 只有按领域默认新建的日子要取全局策略日；一天都没有就不调内核。
+            facts = reading.facts([before["date"] for _row, fields, before in checked
+                                   if builds_from_default(fields, before["row"])])
+            for row, fields, before in checked:
+                self._classify(row, fields, before, facts)
         calendars = {row["row"]: row.pop("calendar") for row in rows if "calendar" in row}
         return AtomicActionPreview.build(
             self.kind + ".import", request, rows, notices, source=prepared
         ), calendars
-
-    def _build_rows(self, specs: Sequence[PreparedCalendarRow], *, context) -> List[Dict[str, Any]]:
-        rows = [materialize_prepared_row(spec) for spec in specs]
-        planned = [(row, spec.parsed_day) for row, spec in zip(rows, specs)]
-        states = self._load_states(planned)
-        projection = self.calendar.projection(states)
-        for row, spec in zip(rows, specs):
-            self._classify(row, spec, states, projection=projection, context=context)
-        return rows
 
     def _value(self, key: str, raw: Any) -> Any:
         if raw is None:
@@ -288,7 +334,7 @@ class WorkbenchCalendarFileService:
         if key in DATE_FIELDS[self.kind]:
             return read_date(raw, key)
         if key in NUMERIC[self.kind]:
-            return check_efficiency_percent(read_number(raw, key), field=key)
+            return admit_efficiency_bp(raw, field=key, scale="percent")
         if key in ENUMS:
             text = raw.strip() if type(raw) is str else raw
             if text not in ENUMS[key]:
@@ -302,41 +348,31 @@ class WorkbenchCalendarFileService:
             raise ValidationError(WHITESPACE_ONLY_CELL_MESSAGE, field=key)
         return text
 
-    def _load_states(
-        self, planned: Sequence[Tuple[Dict[str, Any], Optional[date]]]
-    ) -> Dict[str, Dict[str, Any]]:
-        """一次读回整段日期的状态，不逐行查库（roadmap 4.7）。"""
-        dated = [
-            (cast(date, day), row["values"]["date"])
-            for row, day in planned
-            if not row_blocked(row)
-        ]
+    def _read(self, specs: Sequence[PreparedCalendarRow]) -> Optional[CalendarReading]:
+        """在调用方读事务里一次读回文件里未阻断行整段日期的事实，不逐行查库（roadmap 4.7）；没有未阻断的行就不读。"""
+        dated = [(cast(date, spec.parsed_day), spec.values["date"]) for spec in specs if not spec.errors]
         if not dated:
-            return {}
+            return None
         start_day, start_iso = min(dated, key=lambda item: item[0])
         end_day, end_iso = max(dated, key=lambda item: item[0])
         check_calendar_file_span(start_day, end_day)
-        return self.calendar.range_states(start_iso, end_iso)
+        return self.calendar.read_range(start_iso, end_iso)
 
-    def _classify(self, row, spec: PreparedCalendarRow, states, *, projection: CalendarEngine, context) -> None:
-        if row_blocked(row):
-            return
-        # 预检只签这一天存储里的事实（原行、永久编号、墓碑），不算页面用的生效投影：
-        # 借用默认时段的新建行由下面保存规则算出的 after 体现默认时段的变化。
-        before = self.calendar.stored_day(row["values"]["date"], states)
-        if spec.period_error is not None:
-            reject_action_row(row, spec.period_error[0], field=spec.period_error[1])
-            return
+    @staticmethod
+    def _fields(spec: PreparedCalendarRow) -> Dict[str, Any]:
+        """一行交给保存规则的界面字段：文件填的各项，加上准入后的工作时段。"""
         fields = dict(spec.ui_fields)
         if spec.period_facts is not None:
             fields["periods"] = spec.period_facts
         elif fields.get("type") == "rest":
             # 假期留空工作时段按零工时，不沿用这一天原来的时段；填了时段就是 4.5 裁决保留的假期加班。
             fields["periods"] = empty_period_facts()
+        return fields
+
+    def _classify(self, row, fields: Dict[str, Any], before: Dict[str, Any], facts: CalendarDayFacts) -> None:
+        """未阻断的一行按保存规则算出保存后的行并分类；``before`` 是这一天存储里的事实（``stored_day``）。"""
         try:
-            model, after = self.calendar.proposed_row(
-                fields, before, context=context, projection=projection
-            )
+            model, after = self.calendar.proposed_row(fields, before, facts)
         except WorkbenchCommandRejected as exc:
             reject_action_row(row, str(exc), code=exc.code, field="date")
             return
@@ -345,8 +381,8 @@ class WorkbenchCalendarFileService:
             return
         row["expected"] = before
         row["input"], row["calendar"] = after, model
-        row["before"] = self._public(before["row"], engine=projection)
-        row["after"] = row["before"] if after == before["row"] else self._public(after, engine=projection)
+        row["before"] = self._public(before["row"], periods=facts.periods)
+        row["after"] = row["before"] if after == before["row"] else self._public(after, periods=facts.periods)
         row["action"] = "create" if before["row"] is None else "update"
         if before["row"] is None:
             # 只填日期、其余全空的行，对没配置过的天什么都不写（这天继续走默认规则）。
@@ -358,19 +394,18 @@ class WorkbenchCalendarFileService:
             row["changes"] = {key: {"before": row["before"][key], "after": row["after"][key]}
                               for key in writable if row["before"][key] != row["after"][key]}
             row["result"] = "update" if row["changes"] else "unchanged"
-        self._add_notes(row, after, engine=projection,
-                        defaulted_type=before["row"] is None and "type" not in spec.ui_fields)
+        self._add_notes(row, after, periods=facts.periods, defaulted_type=builds_from_default(fields, before["row"]))
 
-    def _add_notes(self, row, after, *, engine: CalendarEngine, defaulted_type: bool) -> None:
+    def _add_notes(self, row, after, *, periods: PeriodFactsCache, defaulted_type: bool) -> None:
         # 不写入的行不提醒、也不要求确认：原样再导一次已确认过的天，不必每次再勾一遍（与关系文件同一口径）。
         if after is None or row["result"] == "unchanged":
             return
-        facts = engine.period_entry_for_json(after["periods_json"])
-        periods, schedulable = facts.periods, is_working_row(after, facts.periods)
+        facts = periods.get(after["periods_json"])
+        schedulable = is_working_row(after, facts.periods)
         if after["day_type"] == "holiday" and schedulable:
             row["notes"].append("这一天是假期但安排了工时，能排产，日历页上这一天显示为可排产；" + EFFICIENCY_BLANK_RULE + "。")
             row["requires_confirmation"] = True
-        if periods and not schedulable:
+        if facts.periods and not schedulable:
             # 有工时却两项许可都是否，排产时一道工序也排不进来（roadmap 4.5 要求预检说清楚）。
             # 没登记过、类型留空而存成假期的只有按默认规则的周末，它两项默认为否，附上填写说明里那条周末规则；
             # 其余情况的否都是文件或原记录给的，只说补救办法。
@@ -378,39 +413,24 @@ class WorkbenchCalendarFileService:
             row["notes"].append("这一天安排了工时，但普通件和急件都不允许，实际一道工序也排不进来。"
                                 + (WEEKEND_DEFAULT_RULE if weekend_default else PERMISSION_REMEDY))
             row["requires_confirmation"] = True
-        zero_hours = zero_hour_workday_note(after, periods, "")
+        zero_hours = zero_hour_workday_note(after, facts.periods, "")
         if zero_hours is not None:
             row["notes"].append(zero_hours)
             row["requires_confirmation"] = True
 
     @staticmethod
-    def _public_row(row: Dict[str, Any], *, engine: CalendarEngine) -> Dict[str, Any]:
+    def _public_row(row: Dict[str, Any], *, periods: PeriodFactsCache) -> Dict[str, Any]:
         """把非空领域行翻成文件列口径，导出、预检对比、回导用的是同一份翻译。"""
-        facts = engine.period_entry_for_json(row["periods_json"])
+        facts = periods.get(row["periods_json"])
         return {"date": row["date"], "day_type": DAY_TYPE_TEXT[row["day_type"]],
                 "shift_hours": number_text(schedulable_hours(row, facts)),
-                "efficiency": percent_text(row["efficiency"]),
+                "efficiency": percent_text(row["efficiency_bp"]),
                 "allow_normal": YES_NO_TEXT[row["allow_normal"]], "allow_urgent": YES_NO_TEXT[row["allow_urgent"]],
                 "remark": row["remark"], **export_period_columns(facts.periods)}
 
     @classmethod
-    def _public(cls, row: Optional[Dict[str, Any]], *, engine: CalendarEngine) -> Optional[Dict[str, Any]]:
-        return None if row is None else cls._public_row(row, engine=engine)
-
-    def confirm_import(self, preview):
-        if not self.conn.in_transaction:
-            raise RuntimeError("日历文件导入确认必须在外层工作台写事务中执行。")
-        current, calendars = self._preview_import(preview.source)
-        body = preview.check_current(current)
-        changes = [(row["expected"], calendars[row["row"]], row["input"]) for row in body["rows"]
-                   if row["result"] != "unchanged"]
-        self.calendar.write_days(changes, include_refs=False)
-        results = [{"row": row["row"], "business_code": row["business_code"],
-                    "result": "unchanged" if row["result"] == "unchanged" else "committed"}
-                   for row in body["rows"]]
-        changed = any(item["result"] == "committed" for item in results)
-        return WorkbenchCommandOutcome("committed" if changed else "unchanged",
-                                       {"rows": results, "summary": body["summary"]})
+    def _public(cls, row: Optional[Dict[str, Any]], *, periods: PeriodFactsCache) -> Optional[Dict[str, Any]]:
+        return None if row is None else cls._public_row(row, periods=periods)
 
     # ---------- 导出 ----------
 
@@ -422,6 +442,6 @@ class WorkbenchCalendarFileService:
     def export_rows(self, *, start_date: str, end_date: str) -> List[Dict[str, Any]]:
         if not self.conn.in_transaction:
             raise RuntimeError("日历范围读取必须在快照事务中执行。")
-        # 导出只解析行上已存 periods_json，用无库输入的纯内存引擎复用同类时段缓存，不读默认时段表。
-        engine = CalendarEngine()
-        return [self._public_row(row, engine=engine) for row in self.calendar.readonly_rows(start_date, end_date)]
+        # 导出只解析行上已存 periods_json，同一份时段文本只解码一次，不读默认时段表。
+        periods = PeriodFactsCache()
+        return [self._public_row(row, periods=periods) for row in self.calendar.readonly_rows(start_date, end_date)]

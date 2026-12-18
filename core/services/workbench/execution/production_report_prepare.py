@@ -1,8 +1,14 @@
-"""In-memory batch simulation. No SQL writes, including preview and import checks."""
+"""In-memory batch simulation. No SQL writes, including preview and import checks.
+
+A batch prepared inside its ledger read snapshot reads what it checks on first use; a batch prepared after the
+snapshot closes reads it inside it first (``read_report_batch``) and passes those reads to ``prepare_report_batch``,
+whose few reads that depend on the check itself (frozen segments, pinned batches) then read at those reads' stamp.
+"""
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, Tuple
+from functools import partial
+from typing import AbstractSet, Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution import ExecutionProjection
@@ -18,6 +24,7 @@ from core.models.workbench_execution_input import (
     validate_actual_values,
 )
 from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
+from core.services.workbench.command_prefetch import write_stamp
 from core.shared.refs import new_ref
 
 from .pause_settlement import EMPTY_PAUSE_SETTLEMENT, PauseSettlement, settle_batch_pauses
@@ -31,10 +38,12 @@ from .production_report_resources import (
 )
 from .production_report_validation import (
     AdmittedReportTarget,
+    DeferredRead,
     admit_report_target,
     adopted_before_projection,
     execution_facts_changed,
     project_adopted_rows,
+    read_now,
     require_current_plan_task,
 )
 
@@ -202,12 +211,10 @@ def _resource_refs(
     for item, operation_ref, target_report_ref in zip(items, operation_refs, target_report_refs):
         if operation_ref in closed_out:
             continue
-        operation = operations.get(operation_ref)
-        if operation is None or operation["source"] == "external":
+        if operations[operation_ref]["source"] == "external":
             continue
         payload = item["payload"]
-        history = reports.get(operation_ref, {}).get(target_report_ref) if target_report_ref is not None else None
-        old_values = history[-1]["values"] if history else None
+        old_values = reports[operation_ref][target_report_ref][-1]["values"] if target_report_ref is not None else None
         for field in fields:
             value = payload[field] if field in payload else (old_values[field] if old_values is not None else None)
             if value:
@@ -215,22 +222,41 @@ def _resource_refs(
     return refs
 
 
-def _target_report_ref(
-    item: Mapping[str, Any],
-    operation_ref: str,
-    supplement_target: Optional[str],
-    preloaded_by_number: Mapping[str, Any],
-) -> Optional[str]:
-    if supplement_target is not None:
-        return supplement_target
-    if item["action"] != "create":
-        return item["ref"]
-    if item["payload"]["source"] == "excel":
-        report_no = item["payload"].get("report_no")
-        existing = preloaded_by_number.get(report_no) if report_no else None
-        if existing is not None and existing["operation_ref"] == operation_ref and not existing["voided"]:
-            return existing["report_ref"]
-    return None
+def _report_resources(conn, items, operation_refs, target_report_refs, before, closed_out) -> ReportResourceValidator:
+    """A validator with the resources the batch's rows name preloaded (``_resource_refs``)."""
+    resources = ReportResourceValidator(conn)
+    refs = _resource_refs(items, operation_refs, target_report_refs, before, closed_out)
+    if refs:
+        resources.preload(refs)
+    return resources
+
+
+class ReportBatchReads(NamedTuple):
+    """What checking a batch reads besides its ``before`` facts, read inside the ledger read snapshot: the resources
+    its rows name with their operators' skills and authorizations, its batches' routes with the ledger facts of
+    every operation on them, and the write stamp of that snapshot."""
+
+    resources: ReportResourceValidator
+    dependencies: ReportDependencies
+    stamp: Tuple[int, int]
+
+
+def read_report_batch(
+    ledger_scope,
+    items,
+    *,
+    operation_refs: Sequence[str],
+    before: Dict[str, Any],
+    closed_out: FrozenSet[str],
+    supplement_targets: Sequence[Optional[str]],
+) -> ReportBatchReads:
+    """Inside ``ledger_scope``'s read snapshot, read everything ``prepare_report_batch`` of these rows checks against,
+    so it can run after the snapshot closes; the arguments are the ones it will be called with."""
+    resources = _report_resources(ledger_scope.conn, items, operation_refs, supplement_targets, before, closed_out)
+    resources.read_operator_facts()
+    dependencies = ReportDependencies(ledger_scope, {})
+    dependencies.read_routes(list(before["operations"].values()))
+    return ReportBatchReads(resources, dependencies, write_stamp(ledger_scope.conn))
 
 
 class _BatchRows:
@@ -410,7 +436,8 @@ def _check(
     ledger_scope,
     batch: _BatchRows,
     *,
-    dependencies: Optional[ReportDependencies] = None,
+    dependencies: Optional[ReportDependencies],
+    read_later: DeferredRead,
 ) -> PauseSettlement:
     steps_by_op: Dict[str, List[BatchStep]] = {}
     for step in batch.steps:
@@ -429,32 +456,25 @@ def _check(
     ReportBatchCheck(
         ledger=ledger, ledger_scope=ledger_scope, before=batch.before, before_projections=before,
         parsed_times=batch.parsed_times, closed_out=batch.closed_out, dependencies=dependencies,
-        steps=batch.steps, states=states,
+        steps=batch.steps, states=states, read_later=read_later,
     ).run()
-    return settle_batch_pauses(ledger.progress_repo, facts, projections, fact_ops=fact_ops, steps_by_op=steps_by_op)
+    return settle_batch_pauses(lambda batch_ids: read_later(partial(ledger.progress_repo.pinned_batch_ids, batch_ids)),
+                               facts, projections, fact_ops=fact_ops, steps_by_op=steps_by_op)
 
 
 def _open_batch(
-    ledger,
-    items,
+    resources: ReportResourceValidator,
     actor,
     *,
-    operation_refs: Sequence[str],
-    target_report_refs: Sequence[Optional[str]],
     before: Dict[str, Any],
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
-    clock,
+    now: datetime,
     preloaded_by_number: Dict[str, Any],
     generated_report_nos: AbstractSet[str],
     preloaded_before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
     collect_preview_deltas: bool = False,
 ) -> _BatchRows:
-    resources = ReportResourceValidator(ledger.conn)
-    refs = _resource_refs(items, operation_refs, target_report_refs, before, closed_out)
-    if refs:
-        resources.preload(refs)
-    now = clock()
     if preloaded_before_projections:
         before_projections = {
             ref: (
@@ -485,10 +505,11 @@ def _finish_batch(
     ledger_scope,
     batch: _BatchRows,
     *,
-    dependencies: Optional[ReportDependencies] = None,
+    dependencies: Optional[ReportDependencies],
+    read_later: DeferredRead,
 ) -> PreparedReportBatch:
     settlement = (
-        _check(ledger, ledger_scope, batch, dependencies=dependencies)
+        _check(ledger, ledger_scope, batch, dependencies=dependencies, read_later=read_later)
         if batch.steps
         else EMPTY_PAUSE_SETTLEMENT
     )
@@ -510,19 +531,16 @@ def prepare_admitted_report(
     before: Dict[str, Any],
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
-    clock,
+    now: datetime,
 ) -> PreparedReportBatch:
     """Prepare one single-form report whose target was already admitted before ticket confirmation."""
     batch = _open_batch(
-        ledger,
-        [item],
+        _report_resources(ledger.conn, [item], [operation_ref], [target.report_ref], before, closed_out),
         actor,
-        operation_refs=[operation_ref],
-        target_report_refs=[target.report_ref],
         before=before,
         closed_out=closed_out,
         parsed_times=parsed_times,
-        clock=clock,
+        now=now,
         preloaded_by_number={},
         generated_report_nos=frozenset(),
     )
@@ -531,7 +549,7 @@ def prepare_admitted_report(
     except WorkbenchCommandRejected as exc:
         exc.row_number = 1
         raise
-    return _finish_batch(ledger, ledger_scope, batch)
+    return _finish_batch(ledger, ledger_scope, batch, dependencies=None, read_later=read_now)
 
 
 def prepare_report_batch(
@@ -544,31 +562,30 @@ def prepare_report_batch(
     before: Dict[str, Any],
     closed_out: FrozenSet[str],
     parsed_times: Dict[str, datetime],
-    clock,
+    now: datetime,
     preloaded_by_number: Dict[str, Any],
     supplement_targets: Sequence[Optional[str]],
     generated_report_nos: AbstractSet[str],
     from_file: bool,
-    dependencies: Optional[ReportDependencies] = None,
+    resources: ReportResourceValidator,
+    dependencies: Optional[ReportDependencies],
+    read_later: DeferredRead,
     before_projections: Optional[Mapping[str, ExecutionProjection]] = None,
     collect_preview_deltas: bool = False,
 ) -> PreparedReportBatch:
-    """Admit every normalized row in order, simulate its revision and check the whole batch; raises the first rejection."""
-    # 文件按单号补齐：早查已确认的同工序活跃补齐目标直接复用，未命中的走动态索引（含本批前序行新增的单号与别的工序单号）。
-    target_report_refs = [
-        _target_report_ref(item, operation_ref, supplement_target, preloaded_by_number)
-        for item, operation_ref, supplement_target in zip(items, operation_refs, supplement_targets)
-    ]
+    """Admit every normalized row in order at ``now``, simulate its revision and check the whole batch; raises the
+    first rejection.
+
+    The rows are checked on ``resources`` (and ``dependencies``, the routes already read, if any); what the check
+    itself turns out to need reads through ``read_later``: at the stamp of ``read_report_batch``'s reads once the read
+    snapshot has closed (``FactsChanged`` once the database moved), or right away inside it."""
     batch = _open_batch(
-        ledger,
-        items,
+        resources,
         actor,
-        operation_refs=operation_refs,
-        target_report_refs=target_report_refs,
         before=before,
         closed_out=closed_out,
         parsed_times=parsed_times,
-        clock=clock,
+        now=now,
         preloaded_by_number=preloaded_by_number,
         generated_report_nos=generated_report_nos,
         preloaded_before_projections=before_projections,
@@ -591,4 +608,4 @@ def prepare_report_batch(
         except WorkbenchCommandRejected as exc:
             exc.row_number = index
             raise
-    return _finish_batch(ledger, ledger_scope, batch, dependencies=dependencies)
+    return _finish_batch(ledger, ledger_scope, batch, dependencies=dependencies, read_later=read_later)

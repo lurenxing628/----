@@ -1,27 +1,19 @@
 """Verify directory claims and expose only admission-time public summaries and failure reasons."""
 
 import re
-from typing import Optional
+from typing import Any, Dict, Optional, Union, cast
 
-from core.errors import AppError
+from core.errors import AppError, ErrorCode
 from core.models.enums import RunState
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import AdmittedRunInput, check_stored_input
+from core.models.workbench_run_compute import CandidateRunInputError
 from core.models.workbench_run_history import inconsistent, local_datetime
 
 from .candidate_values import corrupt
 
 COMPUTATION_FAILED = "本次候选计算失败。请联系维护人员，再重新做排产检查。"
-# 原话指着检查页列出的缺项，排产记录里没有这份清单，改成能照做的说法。
-_FAILURE_GUIDES = {
-    "input_blocked": "排产资料还有缺项，这次排产没有开始。请重新做排产检查，按检查结果补齐后再排产。",
-    # 下面几条原话是旧排产页面的“冻结窗口”说法；工作台改说不重排时段，并给出能照做的出路。
-    "all_operations_frozen": "要重排的工序都因不重排时段保持原安排，没有可重排的工序，这次排产没有开始。"
-                             "请重新做排产检查，把不重排时段改短或不设。",
-}
 _HOLD_FAILURES = {
-    "execution_seed_conflict": "现场报工和不重排时段里要原样保留的原安排对不上，这次排产没有完成。"
-                               "请重新做排产检查，按检查结果处理后再排产。",
     "execution_completed_downstream_before_actual_finish": "要原样保留的安排排在同批已完工前道的实际完工之前，这次排产没有完成。"
                      "请重新做排产检查，按检查结果把不重排时段改短或不设，或到现场记录核对前道的实际完工时间。",
     "execution_continuation_downstream_before_eta": "后续工序的开工早于同批在制续占前道的预计完工时间，这次排产没有完成。"
@@ -30,18 +22,23 @@ _HOLD_FAILURES = {
 _CHINESE = re.compile(r"[\u4e00-\u9fff]")
 
 
-def hold_failure_message(exc: AppError) -> Optional[str]:
-    """要原样保留的原安排与现场报工对不上的失败（排产输入按 details["reason"] 报出）：返回工作台的说法；
-    其它失败返回 None。"""
-    # Any AppError may arrive here; only some carry details, and only the ones listed above a reason.
-    reason = None if exc.details is None else exc.details.get("reason")
-    return _HOLD_FAILURES[reason] if reason in _HOLD_FAILURES else None
+def business_failure(exc: Union[CandidateRunInputError, AppError]) -> Optional[Dict[str, str]]:
+    """确定性业务拒绝给用户看的失败说明 ``{"code", "message"}``；排产冲突以外的 ``AppError`` 不是业务拒绝，返回 None。
+
+    排产输入拒绝按它的原因码；排产冲突的原因在 ``details["reason"]``（每个抛出点都带）：要原样保留的原安排与现场报工
+    对不上的几种换成工作台的说法，其余照它的中文原话（没有中文原话时是计算失败的通用说明）。"""
+    if isinstance(exc, CandidateRunInputError):
+        return {"code": exc.reason, "message": _failure_message(str(exc))}
+    if exc.code != ErrorCode.SCHEDULE_CONFLICT:
+        return None
+    reason = cast(Dict[str, Any], exc.details)["reason"]
+    if reason in _HOLD_FAILURES:
+        return {"code": "candidate_input_invalid", "message": _HOLD_FAILURES[reason]}
+    return {"code": reason, "message": _failure_message(exc.message)}
 
 
-def failure_message(code, message):
-    """排产失败时给用户看的原因：写给用户的中文原因照原话；内部校验的英文原文只留在诊断里。"""
-    if code in _FAILURE_GUIDES:
-        return _FAILURE_GUIDES[code]
+def _failure_message(message):
+    """写给用户的中文原因照原话；内部校验的英文原文只留在诊断里。"""
     if type(message) is str and _CHINESE.search(message):
         return message
     return COMPUTATION_FAILED

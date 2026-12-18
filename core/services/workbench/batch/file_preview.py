@@ -14,6 +14,7 @@ from core.services.process.workflow_state import project_part_workflow
 from .facts import index_relations, require_deletable
 from .projection import active_entity_refs, entity_ref, stored_batch_fields
 from .service import PlanPartRegistry, batch_update_relation_need, resolve_batch_update
+from .template_generation import require_template_demand, templates_by_part
 
 # 原样回导时逐格比对的列：六个维护字段；批次号、计划号和图号另有规则。
 _COMPARED = tuple(header for header in HEADERS if HEADER_FIELDS[header] in FIELDS)
@@ -53,6 +54,11 @@ def file_batch_code(values) -> Optional[str]:
     if is_blank(part_no):
         raise ValidationError(_BLANK_PART_FOR_CODE, field="part_no")
     return resolve_batch_code(None, plan_code, part_no)
+
+
+def _quantity_error(code, quantity, exc: ValidationError) -> str:
+    """数量列超出工序总工时上限的行错误：点名批次号、这一行的数量与超限的那道工序（``exc`` 的文案）。"""
+    return f"批次“{code}”的数量 {quantity} 件：{exc.message}"
 
 
 def _identity_mismatch(code, label, stored, given):
@@ -135,6 +141,8 @@ class AdmittedImportBatch:
     full_ids: Tuple[str, ...]
     material_only_ids: Tuple[str, ...]
     plan_part_pairs: Tuple[Tuple[str, str], ...]
+    #: 新建行里零件工艺已齐（建好就按模板生成工序）的图号：预检按它们读现用模板，核对各行数量下的总工时上限。
+    template_part_nos: Tuple[str, ...]
 
 
 def admit_import_rows(
@@ -151,6 +159,7 @@ def admit_import_rows(
     full_ids: List[str] = []
     material_only_ids: List[str] = []
     plan_part_pairs: Set[Tuple[str, str]] = set()
+    template_part_nos: Set[str] = set()
 
     for item in parsed:
         row_no, code, plan_code, values = item["row"], item["business_code"], item["plan_code"], item["values"]
@@ -218,6 +227,8 @@ def admit_import_rows(
             part_no = source["图号"]
             if mode != "replace" and plan_code is not None:
                 plan_part_pairs.add((plan_code, part_no))
+            if project_part_workflow(parts[part_no])["ready"]:
+                template_part_nos.add(part_no)
             admitted.append(
                 AdmittedImportRow(
                     row_no, code, plan_code, "create",
@@ -246,6 +257,7 @@ def admit_import_rows(
         full_ids=tuple(full_ids),
         material_only_ids=tuple(material_only_ids),
         plan_part_pairs=tuple(sorted(plan_part_pairs)),
+        template_part_nos=tuple(sorted(template_part_nos)),
     )
 
 
@@ -257,6 +269,8 @@ class BatchImportPreview:
         self.refs = active_entity_refs(facts)
         self._relations_index = None
         self.existing = {row["batch_id"]: row for row in facts["Batches"]}
+        # 新建行要生成工序的零件的现用模板工序，与批头同一读快照读出（``AdmittedImportBatch.template_part_nos``）。
+        self.templates = templates_by_part(facts["PartOperations"])
         # 清除重导先删全部旧批次，新建行只和文件里其他行比计划号与图号。
         self.plan_parts = PlanPartRegistry({} if mode == "replace" else facts["plan_part_batches"])
 
@@ -305,12 +319,19 @@ class BatchImportPreview:
             row["action"] = item.outcome
             return row
         if item.outcome == "create":
-            assert item.part_no is not None and item.business_code is not None
+            assert item.part_no is not None and item.business_code is not None and item.fields is not None
             try:
                 self.plan_parts.require_available(item.plan_code, item.part_no)
             except BusinessError as exc:
                 row["errors"] = [exc.message]
                 return row
+            generates = project_part_workflow(self.parts[item.part_no])["ready"]
+            if generates:
+                try:
+                    require_template_demand(self.templates[item.part_no], item.fields["quantity"])
+                except ValidationError as exc:
+                    row["errors"] = [_quantity_error(item.business_code, item.fields["quantity"], exc)]
+                    return row
             self.plan_parts.reserve(item.plan_code, item.part_no, item.business_code)
             row["action"] = "create"
             row["input"] = {
@@ -319,7 +340,7 @@ class BatchImportPreview:
                 "part_ref": entity_ref(self.refs, "part", item.part_no),
                 "fields": item.fields,
             }
-            row["will_generate_operations"] = project_part_workflow(self.parts[item.part_no])["ready"]
+            row["will_generate_operations"] = generates
             return row
         assert item.batch is not None and item.fields is not None
         batch = item.batch
@@ -332,6 +353,9 @@ class BatchImportPreview:
             )
         except WorkbenchCommandRejected as exc:
             row["errors"] = [str(exc)]
+            return row
+        except ValidationError as exc:
+            row["errors"] = [_quantity_error(item.business_code, item.fields["quantity"], exc)]
             return row
         if not changes:
             row["action"] = "unchanged"

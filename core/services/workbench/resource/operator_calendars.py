@@ -17,7 +17,8 @@ from core.errors import ValidationError
 from core.infrastructure.transaction import in_transaction_context
 from core.infrastructure.workbench_metadata_schema import entity_key
 from core.models.calendar import OperatorCalendar
-from core.models.calendar_periods import PeriodFacts, decode_period_facts
+from core.models.calendar_periods import PeriodFacts, PeriodFactsCache, decode_period_facts
+from core.models.duration import bp_to_ratio
 from core.models.workbench_calendar import (
     calendar_date,
     calendar_domain_fields,
@@ -27,19 +28,18 @@ from core.models.workbench_calendar import (
 )
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.models.workbench_operator_calendar import normalize_operator_calendar_input
-from core.services.scheduler.calendar.admin import CalendarAdmin, CalendarNormalizationContext
-from core.services.scheduler.calendar.engine import CalendarEngine
-from core.services.workbench.facts.calendar_inputs import calendar_inputs_from_connection
 from data.repositories.workbench_calendar_query_repo import WorkbenchCalendarQueryRepository
 
+from .calendar_admin import CalendarAdmin, CalendarNormalizationContext, read_holiday_efficiency_value
+from .calendar_defaults import WorkbenchCalendarDefaultsService
 from .calendar_reading import is_working_row
 
-_PUBLIC_FIELDS = ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")
+#: 对外照原样给出的行字段；效率另按比值给出（``public_day``）。
+_PUBLIC_FIELDS = ("day_type", "allow_normal", "allow_urgent", "remark")
 
 
 def date_key(value: Any) -> str:
-    if type(value) is date:
-        return value.isoformat()
+    """存储个人日历行的日期原文须是日历日期规则认可的 ISO 日期，原样返回；读不出是存储冲突，不当作输入错误。"""
     try:
         return calendar_date(value)
     except ValidationError as exc:
@@ -52,16 +52,11 @@ class WorkbenchOperatorCalendarService:
         self.operator_code = operator_code
         self.logger = logger
         self._admin = CalendarAdmin(conn, logger=logger) if calendar_admin is None else calendar_admin
-        self._engine: Optional[CalendarEngine] = None
+        self._periods = PeriodFactsCache()
         self._query = WorkbenchCalendarQueryRepository(conn, logger=logger)
 
-    def _base_engine(self) -> CalendarEngine:
-        if self._engine is None:
-            self._engine = CalendarEngine(calendar_inputs_from_connection(self.conn, public_days=()))
-        return self._engine
-
     def _normalization_context(self) -> CalendarNormalizationContext:
-        return CalendarNormalizationContext(self.conn, logger=self.logger)
+        return CalendarNormalizationContext(read_holiday_efficiency_value(self.conn, self.logger))
 
     @staticmethod
     def normalize(action: str, payload: Any) -> Dict[str, Any]:
@@ -80,8 +75,7 @@ class WorkbenchOperatorCalendarService:
         """单人读取和文件批读共用同一条日期、永久编号与历史状态规则。"""
         rows: Dict[str, Dict[str, Any]] = {}
         for row in calendar_rows:
-            row["date"] = date_key(row["date"])
-            rows[row["date"]] = row
+            rows[date_key(row["date"])] = row
         histories: Dict[str, List[Dict[str, Any]]] = {}
         for identity in identities:
             day = date_key(identity["entity_key"].split(":", 1)[1])
@@ -109,10 +103,10 @@ class WorkbenchOperatorCalendarService:
                 "calendar_ref": identity["ref"] if identity else None}
 
     def _listed_state(self, raw: Dict[str, Any]) -> Dict[str, Any]:
-        """月历和范围预检列出的一天：单独设置过的行经引擎缓存解码一次时段，月合计和 public_day 共用这一份。"""
+        """月历和范围预检列出的一天：单独设置过的行经时段缓存解码一次时段，月合计和 public_day 共用这一份。"""
         row = raw["row"]
         return {**self._identified(raw),
-                "periods": None if row is None else self._base_engine().decoded_periods_for_json(row["periods_json"])}
+                "periods": None if row is None else self._periods.get(row["periods_json"]).period_dicts()}
 
     def _require_read_transaction(self) -> None:
         if not self.conn.in_transaction:
@@ -132,7 +126,7 @@ class WorkbenchOperatorCalendarService:
         """一个月的原始日历事实：年月和这个月每天的原始事实，不读默认时段、不解码时段、不做展示。
 
         月读的展示和写票、单日写保护核对的写票都从这一份算。年月由调用方边界准入：月读路由 ``_month_input``，
-        单日写保护取 ``calendar_date`` 归一后的日期。"""
+        单日写保护取 ``calendar_date`` 准入后的日期。"""
         return self._month_raw(year, month)[1]
 
     def month(self, year: int, month: int, *, as_of: datetime) -> Dict[str, Any]:
@@ -140,7 +134,7 @@ class WorkbenchOperatorCalendarService:
 
         ``facts`` 是展示所依据的 ``month_facts``，月读按它签写票。"""
         dates, facts = self._month_raw(year, month)
-        default_periods = self._base_engine().default_periods()
+        default_periods = WorkbenchCalendarDefaultsService(self.conn).snapshot().facts.period_dicts()
         today = as_of.date()
         days = []
         for day, raw in zip(dates, facts["days"]):
@@ -178,7 +172,7 @@ class WorkbenchOperatorCalendarService:
         payload: Dict[str, Any] = {"operator_id": self.operator_code, "date": before["date"]}
         if row is not None:
             payload.update({key: row[key] for key in
-                            ("day_type", "efficiency", "allow_normal", "allow_urgent", "remark")})
+                            ("day_type", "efficiency_bp", "allow_normal", "allow_urgent", "remark")})
         if row is None and patch["day_type"] == "workday" and "periods" not in patch:
             raise ValidationError("上班的日子必须填写工作时段。", field="periods")
         require_periods_when_rest_turns_work(before["date"], row, patch)
@@ -198,18 +192,18 @@ class WorkbenchOperatorCalendarService:
         before: Dict[str, Any],
         *,
         context: CalendarNormalizationContext,
-        projection: CalendarEngine,
+        periods: PeriodFactsCache,
     ) -> OperatorCalendar:
-        """以这一天的原行为基底再打补丁，没给的项保持原样，并复用和登记 ``projection`` 时段缓存。
+        """以这一天的原行为基底再打补丁，没给的项保持原样，并复用和登记 ``periods`` 时段缓存。
 
         新增上班的一天必须填工作时段（没有个人行的日子按班次或全局日历走，不替它套默认时段）；
         原来是假期的一天改成上班同样必须填。显式空数组表示明确零工时。
         """
         payload, facts = self._prepare_operator_payload(calendar_domain_fields(fields), before)
         if facts is not None:
-            projection.register_period_facts(facts)
+            periods.register(facts)
         elif before["row"] is not None:
-            projection.period_entry_for_json(payload["periods_json"])
+            periods.get(payload["periods_json"])
         return self._admin.build_operator_calendar_from_payload(payload, context=context)
 
     # ---------- 写 ----------
@@ -260,8 +254,6 @@ class WorkbenchOperatorCalendarService:
             repo.upsert_many(calendars)
         if deleted:
             repo.delete_many(deleted)
-        if calendars or deleted:
-            self._engine = None
         refs = self._query.created_refs("operator_calendar", created) if created else {}
         for outcome in results:
             if outcome.result == "committed" and outcome.data["calendar_ref"] is None:
@@ -323,9 +315,10 @@ class WorkbenchOperatorCalendarService:
 
     @staticmethod
     def public_day(state: Dict[str, Any]) -> Dict[str, Any]:
-        """对外投影：只暴露这一天的业务字段与是否单独设置，不暴露内部修订号以外的元数据。"""
+        """对外投影：只暴露这一天的业务字段与是否单独设置，不暴露内部修订号以外的元数据；效率是比值（0.8 即 80%）。"""
         row = state["row"]
+        fields: Dict[str, Any] = ({key: row[key] for key in _PUBLIC_FIELDS} if row is not None
+                                  else dict.fromkeys(_PUBLIC_FIELDS))
+        fields["efficiency"] = bp_to_ratio(row["efficiency_bp"]) if row is not None else None
         return {"date": state["date"], "explicit": state["explicit"],
-                "calendar_ref": state["calendar_ref"], "periods": state["periods"],
-                **({key: row[key] for key in _PUBLIC_FIELDS} if row is not None
-                   else {key: None for key in _PUBLIC_FIELDS})}
+                "calendar_ref": state["calendar_ref"], "periods": state["periods"], **fields}

@@ -6,8 +6,8 @@ from flask import request
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from core.errors import AppError, ErrorCode, app_error_http_status, error_response
+from core.shared.app_error_messages import build_user_visible_app_error_payload
 from web.error_boundary import (
-    build_user_visible_app_error_payload,
     render_error_template,
     wants_json_error_response,
 )

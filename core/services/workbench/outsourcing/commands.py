@@ -107,7 +107,7 @@ class WorkbenchOutsourcingCommandService:
             if synced:
                 dependencies = _require_one_period(ledger_scope, execution, target["operation_refs"])
                 reports = self._prepare_reports(
-                    ledger_scope, execution, target, record, payload, parsed_times, dependencies=dependencies
+                    ledger_scope, execution, target, record, payload, parsed_times, dependencies=dependencies, now=now
                 )
         return {
             "ref": None if creating else payload["outsourcing_ref"],
@@ -123,10 +123,11 @@ class WorkbenchOutsourcingCommandService:
             "subject": target["batch_ref"] if creating else payload["outsourcing_ref"],
         }
 
-    def _prepare_reports(self, ledger_scope, execution, target, record, payload, parsed_times, *, dependencies):
+    def _prepare_reports(self, ledger_scope, execution, target, record, payload, parsed_times, *, dependencies, now):
         """One completion report per member for this arrival: from the report start to the arrival, the arrived
-        pieces, under the receipt's declared operator. A rejection keeps the shared report preparation's code and
-        message and points at the sync choice, so the form can offer recording the logistics only."""
+        pieces, under the receipt's declared operator, checked at ``now``, the arrival's own judgment time. A rejection
+        keeps the shared report preparation's code and message and points at the sync choice, so the form can offer
+        recording the logistics only."""
         members = target["operation_refs"]
         report = {"actual_start": record.report_start, "actual_end": record.arrival_at,
                   "completed_quantity": record.arrival_quantity, "declared_operator": payload["declared_operator"]}
@@ -138,12 +139,9 @@ class WorkbenchOutsourcingCommandService:
                 items,
                 operation_refs=members,
                 before=execution,
-                preloaded_by_number={},
-                supplement_targets=[None] * len(members),
-                generated_report_nos=frozenset(),
                 parsed_times=parsed_times,
-                from_file=False,
                 dependencies=dependencies,
+                now=now,
             )
         except WorkbenchCommandRejected as exc:
             # 报工准备记的行号是成员在这批里的顺序，外协登记没有报工行可指。
@@ -197,11 +195,11 @@ class WorkbenchOutsourcingCommandService:
                 else None
             )
             ticket = admit_context(subject, "confirm")
-            return ticket, times
+            return ticket, times, now
 
         def guard(admitted):
-            ticket, times = admitted
-            prepared = self._prepare(normalized, parsed_times=parsed_times, now=self.now(), ticket=ticket, times=times)
+            ticket, times, now = admitted
+            prepared = self._prepare(normalized, parsed_times=parsed_times, now=now, ticket=ticket, times=times)
             actor = self.actor_provider()
             if type(actor) is not str or not actor.strip() or "\x00" in actor or len(actor) > 200:
                 raise RuntimeError("Actual local application operator is required")

@@ -1,14 +1,15 @@
 """Hold protected seeds to the split scope's precedence before resource selection or computation."""
 
-from core.algorithm_contracts.fixed_topology import topology_bounds, topology_pair_problem
-from core.services.workbench.facts.run_input_rows import fail
+from core.models.workbench_run_compute import fail
+
+from .fixed_topology import topology_bounds, topology_pair_problem
 
 
 def _reduce_seeded_ancestors(ancestors, seeds, groups):
     latest_unmerged = None
     by_group = {}
     for ancestor in ancestors:
-        group = groups[ancestor]
+        group = groups.get(ancestor)
         seed = seeds[ancestor]
         if group is None:
             if latest_unmerged is None or seed["end_time"] >= seeds[latest_unmerged]["end_time"]:
@@ -66,7 +67,7 @@ def validate_piece_seed_precedence(*, scope, groups, seed_results):
         ancestors = [
             ancestor
             for predecessor in work.predecessor_op_ids
-            for ancestor in seeded_ancestors_by_op.get(predecessor, ())
+            for ancestor in seeded_ancestors_by_op[predecessor]
         ]
         if work.op_id in seeds:
             expire_groups(ancestors, work.sequence)
@@ -86,11 +87,9 @@ def validate_piece_seed_precedence(*, scope, groups, seed_results):
 def _validate_seed_pair(left_id, right_id, previous, current, groups):
     """同一合并外协组的保留种子核完整周期相等，异组只核前道完工不晚于后道开工。"""
     problem = topology_pair_problem(
-        topology_bounds(first_actual_start=None, interval=(previous["start_time"], previous["end_time"]),
-                        finish_basis="protected"),
-        topology_bounds(first_actual_start=None, interval=(current["start_time"], current["end_time"]),
-                        finish_basis="protected"),
-        previous_group=groups[left_id], current_group=groups[right_id],
+        topology_bounds(first_actual_start=None, interval=(previous["start_time"], previous["end_time"])),
+        topology_bounds(first_actual_start=None, interval=(current["start_time"], current["end_time"])),
+        previous_group=groups.get(left_id), current_group=groups.get(right_id),
     )
     if problem == "merged_group_split":
         fail("piece_merged_group_split", "同一个外协合并分组里，保持原安排的工序时段不一致，这次排产没有开始。请到现场记录核对后重试。")

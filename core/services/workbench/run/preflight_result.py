@@ -16,6 +16,7 @@ _FIELD_GAP_CODES = frozenset({
     "op_type_missing",
     "source_category_mismatch",
     "hours_missing",
+    "hours_exceeded",
     "supplier_missing",
     "supplier_skill_missing",
     "external_context_invalid",
@@ -29,21 +30,20 @@ _FIELD_GAP_CODES = frozenset({
 # 排产检查与运行确认预览原因汇总的唯一权威中文分类标题（按 code 区分，避免不同原因码落成同句泛称）。
 _REASON_SUMMARY_TITLES = {
     # 工序级阻断与提醒
-    "operation_blocked": "缺少必填资料",
+    "operation_blocked": "工序资料缺项或超出范围",
     "execution_review_required": "已有报工记录待核对",
+    "execution_ledger_requires_reconciliation": "合并外协组报工记录待核对",
     "wip_eta_expired": "在制工序预计完工已过，请到现场填预计完工或登记暂停",
     "paused_remaining_quantity_unknown": "暂停工序剩余数量未知，请到现场补齐报工数量",
     "locked_before_run_start": "保留安排早于排产开始日期",
     "locked_predecessor_finish_conflict": "保留安排与同批工序前后顺序冲突",
-    "locked_resource_invalid": "保留安排的设备、人员或工序资料无效",
+    "locked_resource_invalid": "保留安排的工序资料或资源资格无效",
     "locked_before_ready_date": "保留安排早于批次齐套日期",
-    "locked_material_late": "保留安排早于物料到齐日期",
+    "locked_material_late": "保留安排不满足物料齐套条件",
     "locked_downtime_conflict": "保留安排或在制续占与设备停机冲突",
-    "locked_calendar_conflict": "保留安排与当前班表或工时设置不一致",
+    "locked_calendar_conflict": "保留安排与当前班表或人员效率不一致",
     "locked_calendar_unproven": "保留安排按当前工作日历无法计算完工时间",
-    "locked_point_conflict": "保留零工时安排在当前日历下不能成立",
-    "locked_external_resource_conflict": "外协保留安排占用了本厂设备或人员",
-    "locked_external_cycle_conflict": "外协保留安排与当前外协周期不一致",
+    "locked_point_conflict": "保留零工时安排在当前日历下该时刻不可开工",
     "locked_operation_excluded": "保留安排按当前条件被跳过，无法保留",
     "locked_execution_resource_overlap": "保留安排或在制续占与实际生产占用重叠",
     "external_cycle_locked_conflict": "保留安排与合并外协组实际周期不一致",
@@ -51,10 +51,8 @@ _REASON_SUMMARY_TITLES = {
     "execution_resource_interval_unknown": "涉及范围外未确认占用时段的设备或人员",
     "auto_assign_missing_machine_pool": "缺少支持该工种的已启用设备",
     "auto_assign_no_operator_combination": "缺少具备资格且获授权的在岗设备人员组合",
-    "capacity_window_insufficient": "当前日期范围名义产能可能不足",
     "execution_resource_unknown": "实际报工缺少可识别的设备或人员编号",
-    "execution_continuation_downstream_before_eta": "后道实际开工早于前道在制预计完工",
-    "execution_completed_downstream_before_actual_finish": "后道实际开工早于前道实际完工",
+    "execution_continuation_downstream_before_eta": "后道固定开始时间早于前道在制预计完工",
     "mandatory_seed_predecessor_skipped": "已有固定后道依赖的前道工序被跳过",
     "predecessor_window_blocked_by_fixed_successor": "前道无法在固定后道开工前完工",
     "predecessor_window_paused_successor_warning": "前道晚于已暂停后道实际开工，排产将跳过该链",
@@ -133,31 +131,13 @@ def _is_active_protected_row(row, active_official_op_ids) -> bool:
     )
 
 
-def _row_disposition_target(row):
-    return {
-        "operation_ref": row["operation_ref"],
-        "operation_code": row["operation_code"],
-        "batch_ref": row["batch_ref"],
-        "batch_id": row["batch_id"],
-    }
-
-
 def result_blockers(rows, no_route):
+    """资料缺项的工序与没生成工艺的批次的阻断；已报工受保护工序的报工阻断（含报工数据无效）只由
+    ``preflight_reasons.active_seed_reasons`` 报。"""
     blockers = []
     for row in rows:
         if row["status"] == "blocked" and any(item["code"] in _FIELD_GAP_CODES for item in row["issues"]):
-            blockers.append(issue("operation_blocked", "这道工序有必填资料没填。请在下面的明细里补齐后重新检查。", operation_ref=row["operation_ref"], operation_code=row["operation_code"], batch_ref=row["batch_ref"]))
-        if (row["status"] == "protected" and not row.get("external_execution_cycle")
-                and row["execution"]["data_quality"] == "invalid"):
-            blockers.append(issue(
-                "execution_review_required",
-                "已开工工序的报工记录要先复核，暂时不能解除保护。请到现场记录核对。",
-                operation_ref=row["operation_ref"],
-                operation_code=row["operation_code"],
-                batch_ref=row["batch_ref"],
-                batch_id=row["batch_id"],
-                disposition_target=_row_disposition_target(row),
-            ))
+            blockers.append(issue("operation_blocked", "这道工序有资料没填或超出范围。请按下面的明细核对补齐后重新检查。", operation_ref=row["operation_ref"], operation_code=row["operation_code"], batch_ref=row["batch_ref"]))
     blockers.extend(issue("route_not_generated", "这批还没有生成工艺。请到批次管理按工艺模板生成工序。", batch_ref=row["ref"], batch_id=row["batch_id"]) for row in no_route)
     return blockers
 
@@ -225,11 +205,12 @@ def _public_task_row(row, *, blocked: bool, extra_blockers):
 
 
 def summarize(settings, batches, rows, no_route, unready, dependency_reasons, notes, hold, *, dates,
-              active_official_op_ids, selected_batch_refs, chassis_batch_refs, capacity_overview=None):
+              active_official_op_ids, selected_batch_refs, chassis_batch_refs, capacity_overview):
     """hold 是本次不重排时段 ((开始, 结束) 或 None, 来源 explicit/default)，原样写进 effective_config；
     dates 是 settings 准入时定型的排产日期范围（``AdmittedRunInput.dates``）；active_official_op_ids 是这次排产检查
-    判定的上一版正式计划活跃范围（``OfficialScopeResult.active_official_op_ids``）；selected_batch_refs 是扣除在用
-    底盘后的纯手选增补批次永久编号（升序），chassis_batch_refs 是自动带入的最新正式版存活底盘批次永久编号（升序）。"""
+    判定的上一版正式计划活跃范围（``OfficialScopeResult.active_official_op_ids``）；selected_batch_refs 是扣除在用底盘后的
+    纯手选增补批次永久编号（升序），chassis_batch_refs 是自动带入的最新正式版存活底盘批次永久编号（升序）；
+    capacity_overview 是名义产能概览，不算时为 None、结果里不带。"""
     blockers = result_blockers(rows, no_route) + dependency_reasons
     blockers_by_op_ref = defaultdict(list)
     for item in blockers:

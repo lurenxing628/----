@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from core.models.enums import TrialBaseKind
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -16,15 +16,46 @@ from core.services.workbench.facts.trial_policy import (
     read_refresh_draft_spec,
     read_scenario_replay_source,
 )
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.schedule_row_constraints import merged_external_group_key
+from data.repositories.workbench_preflight_facts_repo import WorkbenchActiveScopeRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
 from .base import prepare_base
+from .constraints import original_interval
+from .evaluate import Adjustment, EditedRow, replay_adjustments
+from .execution_anchors import ExecutionAnchors
+from .materials import ParsedBatchReadyDate
 from .protection import trial_operation_label
-from .validation import EditedRow, TrialEvaluation, TrialValidator
+from .validation import TrialEvaluation, TrialValidator
 
 _MISSING_IN_NEW_BASE = "新底稿中没有这道工序的排程行，原调整无法沿用。"
 _GROUP_SKIPPED = "同组有工序不能沿用。"
+
+
+class _Replay(NamedTuple):
+    """The net edits a new draft replays onto its base and where they came from (its ``derivation``)."""
+
+    kind: str
+    from_ref: str
+    from_name: str
+    net_edits: List[Dict[str, Any]]
+
+
+@dataclass(frozen=True)
+class LoadedBase:
+    """A new draft's base as its managed live read (Phase 1) read it: the admission, rows and live context
+    ``prepare_base`` built, the execution anchors, ready dates and source predecessors it resolved on the way, the net
+    edits to replay and the draft's name. Its check and replay (``prepare_draft``) read nothing more."""
+
+    admission: Dict[str, Any]
+    rows: List[Dict[str, Any]]
+    live: Dict[str, Any]
+    resolved_anchors: ExecutionAnchors
+    batch_ready_dates: Mapping[str, ParsedBatchReadyDate]
+    source_predecessors: Mapping[int, Sequence[str]]
+    replay: Optional[_Replay]
+    name: str
 
 
 @dataclass(frozen=True)
@@ -36,7 +67,7 @@ class PreparedDraft:
     live: Dict[str, Any]
     validator: TrialValidator
     edited: Mapping[str, EditedRow]
-    name: str = ""
+    name: str
 
     def evaluate(self) -> TrialEvaluation:
         return self.validator.evaluate(edited=self.edited)
@@ -51,21 +82,6 @@ class PreparedDraft:
             "derivation": self.admission["derivation"],
             "rows": [(row["source_row_ref"], row["current"]) for row in self.rows],
         }
-
-
-@dataclass(frozen=True)
-class _ReplayApplied:
-    old_row: Mapping[str, Any]
-    new_row: Dict[str, Any]
-    current: Dict[str, Any]
-    edited_row: EditedRow
-    group_key: Optional[Tuple[Any, Any, Any]]
-
-
-@dataclass(frozen=True)
-class _ReplaySkipped:
-    old_row: Mapping[str, Any]
-    reason: str
 
 
 def _draft_from_name(base_kind: str, spec: RefreshDraftSpec) -> str:
@@ -83,63 +99,69 @@ def replay_net_edits(
     from_ref: str,
     from_name: str,
 ) -> Tuple[Dict[str, Any], Dict[str, EditedRow]]:
-    """Replay every already-filtered net edit from ``old_rows`` onto ``new_rows`` through ``validator.adjusted``
-    (exact-start, non-cascading). Merged external groups are all-or-nothing: if any member cannot be replayed, every
-    member of that group stays untouched and is recorded as skipped."""
+    """Replay every already-filtered net edit from ``old_rows`` onto ``new_rows`` at its exact start on its resources,
+    without cascading: each row is admitted here (``TrialValidator.admit_adjustment``) and the admitted ones are
+    estimated in one kernel frame (``replay_adjustments``). Merged external groups are all-or-nothing: if any member
+    cannot be admitted, every member of that group stays untouched and is recorded as skipped, without an estimate
+    (an admitted external member's estimate is its cycle and always stands)."""
     # 净调已由来源读取筛出（``trial_policy``）；没有净调时不建新底稿索引，空结果照常由下面生成。
     new_by_op = {row["operation_ref"]: row for row in new_rows} if old_rows else {}
-    outcomes: List[Union[_ReplayApplied, _ReplaySkipped]] = []
     failed_groups: Set[Tuple[Any, Any, Any]] = set()
-
+    # 每条净调落成被拒理由，或它所属的合并外协组（不属于是 None）、准入好的调整与请求开工。
+    entries: List[Union[str, Tuple[Optional[Tuple[Any, Any, Any]], Adjustment, datetime]]] = []
     for old_row in old_rows:
         new_row = new_by_op.get(old_row["operation_ref"])
-        group_key = merged_external_group_key(new_row["original"] if new_row is not None else old_row["original"])
+        group = merged_external_group_key(new_row["original"] if new_row is not None else old_row["original"])
         if new_row is None:
-            if group_key is not None:
-                failed_groups.add(group_key)
-            outcomes.append(_ReplaySkipped(old_row, _MISSING_IN_NEW_BASE))
-            continue
-        old_current = old_row["current"]
-        try:
-            replayed_current, edited_row = validator.adjusted(
-                new_row,
-                start=parse_local_time(old_current["start"]),
-                machine_ref=old_current["machine_ref"],
-                operator_ref=old_current["operator_ref"],
-            )
-        except WorkbenchCommandRejected as exc:
-            if group_key is not None:
-                failed_groups.add(group_key)
-            outcomes.append(_ReplaySkipped(old_row, str(exc)))
+            reason = _MISSING_IN_NEW_BASE
         else:
-            outcomes.append(_ReplayApplied(old_row, new_row, replayed_current, edited_row, group_key))
+            old_current = old_row["current"]
+            start = parse_local_time(old_current["start"])
+            try:
+                adjustment = validator.admit_adjustment(
+                    new_row, machine_ref=old_current["machine_ref"], operator_ref=old_current["operator_ref"],
+                    start=start, original=original_interval(new_row),
+                )
+            except WorkbenchCommandRejected as exc:
+                reason = str(exc)
+            else:
+                entries.append((group, adjustment, start))
+                continue
+        if group is not None:
+            failed_groups.add(group)
+        entries.append(reason)
+    # 组里有成员沿用不了时，同组已准入的成员当场跳过；其余调整一帧估时，按原顺序取回结果。
+    slots: List[Union[str, Tuple[Adjustment, datetime]]] = []
+    for entry in entries:
+        if isinstance(entry, str):
+            slots.append(entry)
+        else:
+            group, adjustment, start = entry
+            slots.append(_GROUP_SKIPPED if group in failed_groups else (adjustment, start))
+    replayed = iter(replay_adjustments(validator, [slot for slot in slots if not isinstance(slot, str)]))
 
     carried = 0
     skipped: List[Dict[str, str]] = []
     edited: Dict[str, EditedRow] = {}
-    for item in outcomes:
-        if isinstance(item, _ReplaySkipped):
-            original = item.old_row["original"]
-            skipped.append(
-                {
-                    "operation_ref": item.old_row["operation_ref"],
-                    "label": trial_operation_label(original["batch"]["batch_id"], original["operation"]),
-                    "reason": item.reason,
-                }
-            )
-        elif item.group_key is not None and item.group_key in failed_groups:
-            original = item.old_row["original"]
-            skipped.append(
-                {
-                    "operation_ref": item.old_row["operation_ref"],
-                    "label": trial_operation_label(original["batch"]["batch_id"], original["operation"]),
-                    "reason": _GROUP_SKIPPED,
-                }
-            )
+    for old_row, slot in zip(old_rows, slots):
+        if isinstance(slot, str):
+            reason = slot
         else:
-            item.new_row["current"] = item.current
-            edited[item.new_row["row_ref"]] = item.edited_row
-            carried += 1
+            result = next(replayed)
+            if not isinstance(result, WorkbenchCommandRejected):
+                new_row = slot[0].row
+                new_row["current"], edited[new_row["row_ref"]] = result
+                carried += 1
+                continue
+            reason = str(result)
+        original = old_row["original"]
+        skipped.append(
+            {
+                "operation_ref": old_row["operation_ref"],
+                "label": trial_operation_label(original["batch"]["batch_id"], original["operation"]),
+                "reason": reason,
+            }
+        )
 
     return (
         {
@@ -153,51 +175,32 @@ def replay_net_edits(
     )
 
 
-def prepare_create_draft(
-    conn, intent: Dict[str, Any], *, latest: Mapping[str, Any], ledger, evaluated_at: datetime
-) -> PreparedDraft:
-    """Prepare a new draft from an official plan, a run candidate, or a saved trial scenario on top of ``latest``,
-    the newest official plan head the caller read in this transaction."""
+def load_create_base(
+    facts: LivePreflightFacts, intent: Dict[str, Any], *, latest: Mapping[str, Any], evaluated_at: datetime
+) -> LoadedBase:
+    """Read, in the caller's managed live read ``facts``, a new draft's base from an official plan, a run candidate, or
+    a saved trial scenario (its root base and net edits) on top of ``latest``, the newest official plan head the caller
+    read in this read transaction."""
     key, ref = next(iter(intent["base"].items()))
     if key == "scenario_ref":
-        root, from_name, net_edits = read_scenario_replay_source(WorkbenchTrialRepository(conn), ref)
-        replay_source: Optional[Tuple[str, List[Dict[str, Any]]]] = (from_name, net_edits)
+        root, from_name, net_edits = read_scenario_replay_source(WorkbenchTrialRepository(facts.conn), ref)
+        replay: Optional[_Replay] = _Replay("trial_scenario", ref, from_name, net_edits)
     else:
-        replay_source = None
+        replay = None
         root = intent["base"]
-    admission, rows, live, resolved_anchors, batch_ready_dates, source_preds = prepare_base(
-        conn, intent, root=root, latest=latest, ledger=ledger, evaluated_at=evaluated_at
-    )
-    validator = TrialValidator(
-        admission,
-        rows,
-        live,
-        resolved_anchors=resolved_anchors,
-        batch_ready_dates=batch_ready_dates,
-        predecessors_by_op_id=source_preds,
-    )
-    if replay_source is not None:
-        from_name, net_edits = replay_source
-        admission["derivation"], edited = replay_net_edits(
-            validator,
-            rows,
-            net_edits,
-            kind="trial_scenario",
-            from_ref=ref,
-            from_name=from_name,
-        )
-    else:
-        edited = {}
-    return PreparedDraft(admission, rows, live, validator, edited, name=intent["name"])
+    base = prepare_base(facts, intent, root=root, latest=latest, evaluated_at=evaluated_at)
+    return LoadedBase(*base, replay=replay, name=intent["name"])
 
 
-def admit_refresh_scalars(repo, draft_ref: str) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """Point-read the draft scalar header and latest official plan head, rejecting missing draft, absent official
-    plan, or direct candidate-rooted draft before reading any JSON archives or rows."""
+def admit_refresh_scalars(
+    repo: WorkbenchTrialRepository, active_scope: WorkbenchActiveScopeRepository, draft_ref: str
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Point-read the draft scalar header and the latest official plan head (once in this read snapshot), rejecting
+    missing draft, absent official plan, or direct candidate-rooted draft before reading any JSON archives or rows."""
     header = repo.draft_scalar_header(draft_ref)
     if header is None:
         reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
-    latest = repo.latest_official_head()
+    latest = active_scope.latest_official_head()
     if latest["version"] is None:
         reject("no_official_plan", "还没有正式计划，不能按现场刷新。", 409)
     if header["base_kind"] == TrialBaseKind.CANDIDATE_REF.value:
@@ -205,39 +208,46 @@ def admit_refresh_scalars(repo, draft_ref: str) -> Tuple[Dict[str, Any], Dict[st
     return header, latest
 
 
-def prepare_refresh_from_scalars(
-    conn,
+def load_refresh_base(
+    facts: LivePreflightFacts,
     repo,
     header: Mapping[str, Any],
     latest: Mapping[str, Any],
     *,
-    ledger,
     evaluated_at: datetime,
-) -> PreparedDraft:
-    """Prepare a refreshed draft of ``header`` on top of ``latest`` official plan; its admitted input
-    (``admission["input"]``) is the refresh's base and the draft's own scope."""
+) -> LoadedBase:
+    """Read, in the caller's managed live read ``facts``, the refreshed base of ``header`` on top of ``latest`` official
+    plan and the draft's net edits; its admitted input (``admission["input"]``) is the refresh's base and the draft's
+    own scope."""
     spec = read_refresh_draft_spec(repo, header)
     intent = {"base": {"plan_ref": latest["plan_ref"]}, "scope": spec.scope}
-    admission, rows, live, resolved_anchors, batch_ready_dates, source_preds = prepare_base(
-        conn, intent, root=intent["base"], latest=latest, ledger=ledger, evaluated_at=evaluated_at
-    )
+    base = prepare_base(facts, intent, root=intent["base"], latest=latest, evaluated_at=evaluated_at)
+    replay = _Replay("refresh", header["draft_ref"], _draft_from_name(header["base_kind"], spec), spec.net_edits)
+    return LoadedBase(*base, replay=replay, name=header["name"])
+
+
+def prepare_draft(base: LoadedBase) -> PreparedDraft:
+    """Check ``base`` (read and sealed in its read transaction) and replay its net edits, with no transaction open."""
     validator = TrialValidator(
-        admission,
-        rows,
-        live,
-        resolved_anchors=resolved_anchors,
-        batch_ready_dates=batch_ready_dates,
-        predecessors_by_op_id=source_preds,
+        base.admission,
+        base.rows,
+        base.live,
+        resolved_anchors=base.resolved_anchors,
+        batch_ready_dates=base.batch_ready_dates,
+        predecessors_by_op_id=base.source_predecessors,
     )
-    admission["derivation"], edited = replay_net_edits(
-        validator,
-        rows,
-        spec.net_edits,
-        kind="refresh",
-        from_ref=header["draft_ref"],
-        from_name=_draft_from_name(header["base_kind"], spec),
-    )
-    return PreparedDraft(admission, rows, live, validator, edited, name=header["name"])
+    if base.replay is None:
+        edited: Dict[str, EditedRow] = {}
+    else:
+        base.admission["derivation"], edited = replay_net_edits(
+            validator,
+            base.rows,
+            base.replay.net_edits,
+            kind=base.replay.kind,
+            from_ref=base.replay.from_ref,
+            from_name=base.replay.from_name,
+        )
+    return PreparedDraft(base.admission, base.rows, base.live, validator, edited, name=base.name)
 
 
 def _issue_subject(batch_id: str, operation: Mapping[str, Any]) -> Dict[str, Any]:

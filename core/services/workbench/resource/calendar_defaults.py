@@ -12,7 +12,6 @@ from core.models.calendar_periods import (
     decode_period_facts,
 )
 from core.models.workbench_command import WorkbenchCommandOutcome
-from core.services.scheduler.calendar.defaults import validate_default_periods
 from data.repositories.calendar_defaults_repo import CalendarDefaultsRepository
 
 
@@ -46,10 +45,11 @@ class WorkbenchCalendarDefaultsService:
         return AdmittedCalendarDefaults(facts=facts, command_input={"periods": facts.period_dicts()})
 
     def snapshot(self) -> CalendarDefaultsSnapshot:
+        """库里没有这一行时用内置默认时段；已存的默认时段由唯一写入口 ``normalize`` 保证至少一段。"""
         row = self.repo.get()
-        facts = BUILTIN_DEFAULT_PERIOD_FACTS if row is None else decode_period_facts(row["periods_json"])
-        validate_default_periods(facts.periods)
-        return CalendarDefaultsSnapshot(row=row, facts=facts)
+        if row is None:
+            return CalendarDefaultsSnapshot(row=None, facts=BUILTIN_DEFAULT_PERIOD_FACTS)
+        return CalendarDefaultsSnapshot(row=row, facts=decode_period_facts(row["periods_json"]))
 
     def apply_checked(self, admitted: AdmittedCalendarDefaults, current: CalendarDefaultsSnapshot):
         if not self.conn.in_transaction or not in_transaction_context(self.conn):

@@ -4,9 +4,9 @@ import math
 from collections import defaultdict
 from typing import Any, Dict, Mapping, Sequence
 
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_run_effort import days_or_none, hours_or_none, public_effort_ledger
 from core.models.workbench_trial import ACTIONS, draft_write_snapshot, same_baseline_version
-from core.services.workbench.facts.delivery_projection import delivery_summary
+from core.services.workbench.facts.delivery_projection import delivery_summaries
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.trial_origin import (
     BATCH_WITHDRAWN,
@@ -19,7 +19,7 @@ from core.services.workbench.facts.zero_duration import point_event_dto
 from .arrangements import TrialLabels, is_new_slot, trial_row_change
 from .capacity import trial_capacity
 from .delivery import current_delivery, delivery_sides
-from .effort import operation_effort_ledger, slot_hours_result
+from .effort import WorkRejection, operation_effort_ledger, public_duration, slot_hours_result
 from .impacts import (
     build_trial_impacts,
     impact_color_summary,
@@ -53,10 +53,11 @@ def _baseline_freshness(admission_baseline: Mapping[str, Any], live_baseline: Ma
 
 
 def tasks_projection(
-    rows, draft_ref, evaluation, live, *, row_changed, after_efforts, closed_reasons, labels: TrialLabels,
+    rows, draft_ref, evaluation, live, *, row_changes, after_efforts, closed_reasons, labels: TrialLabels,
 ):
     """A draft's tasks: ``evaluation`` is the check of these rows (``TrialEvaluation``); every task also says why the
     draft takes no edit (``closed_reasons``: its ``draft_closed`` once discarded), after the task's own reasons.
+    ``row_changes`` are the rows' changes the batch impacts counted (``trial_operation_summaries``), by row ref;
     ``labels`` name each side's slots and segments (``TrialLabels``)."""
     by_operation = {row["operation_ref"]: row["task_ref"] for row in rows}
     by_task = _task_issue_index(evaluation.issues)
@@ -88,7 +89,7 @@ def tasks_projection(
             locked=bool(blocked),
             due_batch=delivery_batches[row["original"]["batch_ref"]],
             due=origin.delivery_dues[row["original"]["batch_ref"]],
-            changed=row_changed[row["row_ref"]],
+            change=row_changes[row["row_ref"]],
             hours_result=hours_result,
             labels=labels,
         )
@@ -131,14 +132,15 @@ def scenario_tasks(saved, rows, origin, *, trial_intervals, active_refs, effecti
             effort_item=saved_efforts.get(op_ref),
             point_proven=settled.original.witness is not None or settled.current.witness is not None,
             is_effective=op_ref in effective_refs,
+            prepared_slot_work=None,
         )
-        changed, _ = trial_row_change(row, participating)
         task = _task_projection(row, settled, saved["draft_ref"], by_operation, by_task,
                                 source_task_ref=row["draft_task_ref"], source_row_ref=row["draft_row_ref"],
                                 op_type_ref=_op_type_ref(origin, op_ref), locked=stored["locked"],
                                 due_batch=origin.delivery_batches[row["original"]["batch_ref"]],
                                 due=origin.delivery_dues[row["original"]["batch_ref"]],
-                                changed=changed, hours_result=hours_result, labels=labels)
+                                change=trial_row_change(row, settled, participating, origin=origin),
+                                hours_result=hours_result, labels=labels)
         task["edit_context"] = scenario_edit_context(row["task_ref"], left[row["row_ref"]])
         tasks.append(task)
     return tasks
@@ -191,23 +193,23 @@ def _task_issue_index(issues):
 
 
 def _task_projection(row, settled, draft_ref, by_operation, by_task, *, source_task_ref, source_row_ref,
-                     op_type_ref, locked, due_batch, due, changed, hours_result, labels):
+                     op_type_ref, locked, due_batch, due, change, hours_result, labels):
     """One trial row as a task: everything but its edit context comes from the row, its settled facts (``settled``,
     ``TrialRowFacts``: both sides' witnesses, its timepoint execution, its selected current arrangement and the current
     side's occupied segments), its draft and these facts; its priority from the head its batch shows (``due_batch``,
     ``TrialOrigin.delivery_batches``) and its due date as that head's due parsed once (``due``,
-    ``TrialOrigin.delivery_dues``), as the batch's impact bill shows them. Only a row of a member taking part and
-    still effective can have ``changed=True``; a closed-out row keeps its arrangement as background, and a row out of
-    the trial's effective scope shows its pre-replay base. Its original side names what its source published (an
-    external row's supplier too) and carries that side's arrangement ref (``row["source_row_ref"]``, the one the
+    ``TrialOrigin.delivery_dues``), as the batch's impact bill shows them. Its change (``change``,
+    ``TrialOperationChange``) is the one its batch's impacts count; a closed-out row keeps its arrangement as
+    background, and a row out of the trial's effective scope shows its pre-replay base. Its original side names what
+    its source published (an external row's supplier too) and carries that side's arrangement ref (``row["source_row_ref"]``, the one the
     original side's changeover and overlap events name); its current slot names what holds it (``labels``)."""
     original, current = row["original"], settled.arrangement
     op, batch = original["operation"], original["batch"]
     orig_witness, witness = settled.original.witness, settled.current.witness
-    if isinstance(hours_result, WorkbenchCommandRejected):
+    if isinstance(hours_result, WorkRejection):
         hours, duration_reason = _unknown_hours(original, hours_result)
     else:
-        hours, duration_reason = hours_result, None
+        hours, duration_reason = public_duration(hours_result), None
     orig_arr = original["arrangement"]
     if orig_witness is not None:
         orig_at = orig_witness.at.isoformat()
@@ -238,7 +240,8 @@ def _task_projection(row, settled, draft_ref, by_operation, by_task, *, source_t
         "occupancy": _occupancy(settled.current),
         "original": original_dto,
         "hours": hours, "duration_reason": duration_reason,
-        "changed": changed,
+        "changed": change.changed, "change_kind": change.change_kind,
+        "machine_change_pending": change.machine_change_pending,
         "predecessor_refs": [by_operation[ref] for ref in original["predecessor_operation_refs"] if ref in by_operation],
         "predecessor_operation_refs": original["predecessor_operation_refs"],
         "execution_at_creation": original["execution"],
@@ -262,7 +265,7 @@ def _task_projection(row, settled, draft_ref, by_operation, by_task, *, source_t
             task["external_group"] = {
                 "group_ref": ext_group["group_ref"],
                 "merge_mode": ext_group["merge_mode"],
-                "total_days": ext_group["total_days"],
+                "total_days": days_or_none(ext_group["total_us"]),
             }
     # Only a current side its check settled as a proven point event shows as one (``TrialSide.witness``); an unproven
     # zero-length row, or a completed anchor whose reports no longer are that zero-length completion, stays a plain
@@ -280,30 +283,31 @@ def _occupancy(side):
             for start, end, machine, operator in sorted(side.history_segments + side.segments, key=lambda seg: seg[:2])]
 
 
-def _unknown_hours(original, exc: WorkbenchCommandRejected):
+def _unknown_hours(original, rejection: WorkRejection):
     op = original["operation"]
-    return {"setup_hours": _public_value(op["setup_hours"]), "unit_hours": _public_value(op["unit_hours"]),
-            "total_hours": None, "quantity": None, "basis": "unknown"}, {"code": exc.code, "message": str(exc)}
+    hours = {"setup_hours": hours_or_none(op["setup_us"]), "unit_hours": hours_or_none(op["unit_us"]),
+             "total_hours": None, "quantity": None, "basis": "unknown"}
+    return hours, {"code": rejection.code, "message": rejection.message}
 
 
 def resources_projection(live, *, option_rows):
-    tables = live["facts"]["tables"]
+    capture = live["capture"]
     refs = live["preflight_facts"].refs
     result: Dict[str, Any] = {
         "machines": [
             {"ref": refs["machine", row["machine_id"]], "business_code": row["machine_id"],
              "label": row["name"], "status": row["status"]}
-            for row in tables["Machines"]
+            for row in capture.table("Machines")
         ],
         "operators": [
             {"ref": refs["operator", row["operator_id"]], "business_code": row["operator_id"],
              "label": row["name"], "status": row["status"]}
-            for row in tables["Operators"]
+            for row in capture.table("Operators")
         ],
         "authorizations": [
             {"machine_ref": refs["machine", row["machine_id"]],
              "operator_ref": refs["operator", row["operator_id"]]}
-            for row in tables["OperatorMachine"]
+            for row in capture.table("OperatorMachine")
         ],
     }
     if option_rows is None:
@@ -349,7 +353,7 @@ def scenario_resources_snapshot(live, public):
         **public,
         "op_types": [
             {"ref": refs["op_type", row["op_type_id"]], "name": row["name"]}
-            for row in live["facts"]["tables"]["OpTypes"]
+            for row in live["capture"].table("OpTypes")
         ],
     }
 
@@ -363,23 +367,32 @@ def comparison(evaluation, rows, origin, *, live_execution, closed_out_unarrange
     """The delivery comparison totals and batch-level impacts of every source batch (``TrialOrigin.delivery_batches``):
     the source side over all of them, the current side's totals over the batches still worked at this check
     (``current_delivery``). Each side's delivery is ``delivery_sides``'s."""
-    before, after = delivery_sides(
+    delivery = delivery_sides(
         rows, origin, evaluation=evaluation, live_execution=live_execution,
         closed_out_unarranged_refs=closed_out_unarranged_refs,
     )
-    classified_impacts = build_trial_impacts(op_summaries_by_ref, before, after, origin)
-    return comparison_from_impacts(classified_impacts), classified_impacts
+    classified_impacts = build_trial_impacts(op_summaries_by_ref, delivery, origin)
+    return _comparison(delivery.before_summary, delivery.after_summary, classified_impacts), classified_impacts
 
 
 def comparison_from_impacts(persisted_impacts: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
-    """Build delivery & edit-count comparison dict from live classified draft impacts or persisted
-    ``WorkbenchPlanImpacts`` rows."""
+    """The comparison rebuilt from persisted ``WorkbenchPlanImpacts`` rows, both sides summarized over the delivery
+    rows they saved (``delivery_summaries``)."""
+    before, after = delivery_summaries(
+        [row["details"]["before"] for row in persisted_impacts],
+        [row["details"]["after"] for row in persisted_impacts if row["details"]["after"] is not None],
+    )
+    return _comparison(before, after, persisted_impacts)
+
+
+def _comparison(before_summary, after_summary, impacts: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """The delivery & edit-count comparison of a trial's impacts, each side's delivery summarized."""
     return {
         "basis": "draft_original",
-        **current_delivery(row["details"]["after"] for row in persisted_impacts if row["details"]["after"] is not None),
-        "before_delivery_summary": delivery_summary([row["details"]["before"] for row in persisted_impacts]),
-        "changed_operations": sum(row["details"]["op_changed"] for row in persisted_impacts),
-        "moved_operations": sum(row["machine_change_count"] for row in persisted_impacts),
+        **current_delivery(after_summary),
+        "before_delivery_summary": before_summary,
+        "changed_operations": sum(row["details"]["op_changed"] for row in impacts),
+        "moved_operations": sum(row["machine_change_count"] for row in impacts),
     }
 
 
@@ -426,9 +439,10 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     closed_out_unarranged = effective_closed_out_unarranged_refs(
         contexts, evaluation.effective_refs, live["execution"]
     )
-    op_summaries_by_ref, row_changed = trial_operation_summaries(
+    op_summaries_by_ref, row_changes = trial_operation_summaries(
         rows, participating_refs=origin.participating_refs, contexts=contexts,
         effective_refs=evaluation.effective_refs, closed_out_unarranged_refs=closed_out_unarranged,
+        trial_rows=trial_intervals.rows, origin=origin,
     )
     unplanned = unplanned_operations(
         contexts, evaluation.unarranged_issues, closed_out_unarranged_refs=closed_out_unarranged
@@ -447,7 +461,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     # 现场，``scenario_resources_snapshot``）。
     labels = TrialLabels.live(origin, live["capture"])
     tasks = tasks_projection(
-        rows, ref, evaluation, live, row_changed=row_changed, after_efforts=after_efforts,
+        rows, ref, evaluation, live, row_changes=row_changes, after_efforts=after_efforts,
         closed_reasons=closed, labels=labels,
     )
     pairs, preparation = preparation_projection(admission, before_efforts, after_efforts,
@@ -486,7 +500,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
             "unplanned_operations": unplanned, "scope_complete": not unplanned,
             "validation_at_last_write": head["validation"],
             "resources": resources,
-            "operation_effort": ledger,
+            "operation_effort": public_effort_ledger(ledger),
             "comparison": compared,
             "impacts": [project_trial_impact_row(item) for item in classified_impacts],
             "impact_summary": impact_color_summary(classified_impacts),

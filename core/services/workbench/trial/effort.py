@@ -1,20 +1,141 @@
-"""Saved trial requirement lineage; geometry never manufactures runtime work."""
+"""Saved trial requirement lineage and each row's standard work; geometry never manufactures runtime work."""
 
-from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple, Union
+from typing import AbstractSet, Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 
-from core.algorithm_contracts.operation_effort import RUNTIME_REQUIREMENT_BASIS
-from core.algorithm_runtime.operation_effort import continuation_operation_effort
-from core.models.enums import OperationRequirementRole, OperationSetupState, SourceType
-from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.duration import us_to_days, us_to_hours
+from core.models.enums import OperationEffortBasis, OperationRequirementRole, OperationSetupState, SourceType
+from core.models.target_quantity import target_quantity
+from core.models.workbench_run_effort import OperationEffort
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
 from core.services.workbench.facts.candidate_facts import operation_type_identity
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
 from core.services.workbench.facts.trial_origin import invalid_trial_snapshot
+from core.services.workbench.run.input_effort import (
+    continuation_operation_effort,
+    external_operation_effort,
+    inherited_runtime_data_gaps,
+    internal_operation_effort,
+)
+from core.shared.strict_parse import is_stored_number
 
 from .arrangements import is_new_slot
-from .calendar import effective_slot_quantity, prepare_slot_work, row_duration_result
+
+
+class WorkRejection(NamedTuple):
+    """工时准备、原工时与槽位工时判定的轻量拒绝值（码、文案），只读核对与投影层全程按纯值传递，不造异常栈帧；
+    变成命令拒绝时一律是 422（``TrialValidator.admit_adjustment``）。"""
+
+    code: str
+    message: str
+
+
+def original_duration(original, *, effort, point_proven) -> Union[Dict[str, Any], WorkRejection]:
+    """The source's own requirement of ``original``'s work, whichever side reads it, in whole microseconds: an
+    external operation's calendar cycle, an internal one's standard work over its source-time target (``effort``,
+    ``prepare_slot_work``). Zero standard work stands only with a proven point event, else it is rejected
+    (``WorkRejection``). ``public_duration`` publishes it.
+
+    ``point_proven``: the caller holds a valid point witness of the row (``TrialSide.witness``). The task projection
+    passes either side's, the original arrangement's or a current completed point that still stands; a reservation's
+    estimate (``TrialValidator.draft_row_work``) and an edit (``TrialValidator.admit_adjustment``) pass the original
+    side's.
+    """
+    op = original["operation"]
+    if op["source"] == "external":
+        return {"basis": "calendar_days", "cycle_us": effort.external_cycle_us, "total_us": None, "quantity": None}
+    quantity = effort.target_quantity
+    total = effort.required_standard_us
+    if total == 0 and not point_proven:
+        return WorkRejection("zero_or_invalid_duration", "零工时工序的归档依据缺失。")
+    return {"basis": "effective_processing_hours", "setup_us": op["setup_us"],
+            "unit_us": op["unit_us"], "quantity": quantity, "total_us": total}
+
+
+def public_duration(duration: Mapping[str, Any]) -> Dict[str, Any]:
+    """``original_duration``'s published shape: an external cycle in days, internal work in hours."""
+    if duration["basis"] == "calendar_days":
+        return {"basis": "calendar_days", "days": us_to_days(duration["cycle_us"]), "total_hours": None, "quantity": None}
+    return {"basis": duration["basis"], "setup_hours": us_to_hours(duration["setup_us"]),
+            "unit_hours": us_to_hours(duration["unit_us"]), "quantity": duration["quantity"],
+            "total_hours": us_to_hours(duration["total_us"])}
+
+
+def effective_slot_quantity(original: Mapping[str, Any], slot_quantity: Optional[int]) -> Optional[int]:
+    """Normalized slot quantity key within one trial evaluation: external rows ignore slot_quantity (None);
+    internal rows resolve None to the admitted source target quantity while preserving explicit 0."""
+    if original["operation"]["source"] == "external":
+        return None
+    return original["execution"]["target_quantity"] if slot_quantity is None else slot_quantity
+
+
+def prepare_slot_work(
+    original, *, execution: Mapping[str, Any], slot_quantity: Optional[int],
+) -> Union[OperationEffort, WorkRejection]:
+    """The operation-local standard requirement of ``original``'s work on one settled slot quantity, or the
+    rejection (``WorkRejection``) of a source target or work it cannot be built on.
+
+    ``execution`` is the current execution projection (supplying ``target_quantity``/``target_basis``/
+    ``remaining_quantity``); ``slot_quantity`` is the slot quantity ``effective_slot_quantity`` settled for this
+    timepoint (None for an external row): a check's cache (``SlotWorkCache``) settles it once for its key, a reopened
+    scenario (``slot_hours_result``) for its single preparation.
+    """
+    op = original["operation"]
+    target = _original_target(op, original["batch"], original["execution"])
+    if isinstance(target, WorkRejection):
+        return target
+    basis, quantity = target
+    remaining = execution["remaining_quantity"]
+    if op["source"] == "external":
+        result = external_operation_effort(
+            stored_batch_operation(op), target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+            external_context=original["external_group"],
+            execution_target_quantity=execution["target_quantity"], execution_quantity_basis=execution["target_basis"],
+        )
+        if result.external_cycle_us is None:
+            return WorkRejection("external_duration_unknown", "原外协周期缺失或无效，不能推测完工时间。")
+        return result
+    # 不是外协就是自制：活表 BatchOperations.source 有值域 CHECK，草稿原始行读入时按同一值域准入。
+    if not is_stored_number(op["setup_us"], integer=True) or not is_stored_number(op["unit_us"], integer=True):
+        return WorkRejection("hours_missing", "原准备工时或单件工时缺失。")
+    return internal_operation_effort(
+        stored_batch_operation(op), target_quantity=quantity, quantity_basis=basis, remaining_quantity=remaining,
+        slot_quantity=slot_quantity,
+        execution_target_quantity=execution["target_quantity"], execution_quantity_basis=execution["target_basis"],
+    )
+
+
+class SlotWorkCache:
+    """一次核对（一个 ``TrialValidator``）里每行在每个计件量上的标准工作，按 ``(row_ref, effective_slot_quantity)``
+    只准备一次（``prepare_slot_work``）：核对内一行的原工序与时点执行不变（有效行读现场执行，退出有效范围的行读建稿冻结
+    的执行）。拖动与重放的准入、草稿核对的估时、任务投影与需求账本都从这里取；准备不成的记下它的拒绝值
+    （``WorkRejection``）原样交回。重开已存方案每行只准备一次，不经缓存（``slot_hours_result``）。"""
+
+    def __init__(self) -> None:
+        self._prepared: Dict[Tuple[str, Optional[int]], Union[OperationEffort, WorkRejection]] = {}
+
+    def prepare(
+        self, row, *, execution: Mapping[str, Any], slot_quantity: Optional[int],
+    ) -> Union[OperationEffort, WorkRejection]:
+        """``row`` 在 ``slot_quantity``（None 是来源目标量）上的标准工作，或它准备不成的拒绝值。"""
+        effective_qty = effective_slot_quantity(row["original"], slot_quantity)
+        key = (row["row_ref"], effective_qty)
+        prepared = self._prepared.get(key)
+        if prepared is None:
+            prepared = prepare_slot_work(row["original"], execution=execution, slot_quantity=effective_qty)
+            self._prepared[key] = prepared
+        return prepared
+
+
+def _original_target(op, batch, execution) -> Union[Tuple[str, int], WorkRejection]:
+    """这道工序自己的分件或批次目标 ``(依据, 目标量)``，建稿准入的目标量与依据就是它；不是时为拒绝值。"""
+    quantity = execution["target_quantity"]
+    basis, target = target_quantity(op["piece_id"], batch["quantity"])
+    if not is_stored_number(quantity, integer=True) or quantity != target or execution["target_basis"] != basis:
+        return WorkRejection("piece_quantity_unknown" if basis == "piece" else "quantity_unknown",
+                             "原分件或批次目标量缺失。")
+    return basis, target
 
 
 def member_execution(
@@ -46,44 +167,33 @@ def _apply_execution(
         updates["setup_state"] = (
             OperationSetupState.EXTERNAL.value if external else OperationSetupState.ALREADY_COMPLETED.value
         )
-        if is_valid_completed_execution(execution):
-            updates["data_gaps"] = []
-    elif retained or value["setup_state"] == OperationSetupState.ALREADY_COMPLETED.value:
-        if retained:
-            updates["requirement_role"] = (
-                OperationRequirementRole.RETAINED.value
-                if state_name == "unreported"
-                else OperationRequirementRole.EXECUTION.value
-            )
+    elif retained:
+        updates["requirement_role"] = (
+            OperationRequirementRole.RETAINED.value
+            if state_name == "unreported"
+            else OperationRequirementRole.EXECUTION.value
+        )
         if external:
             setup_state = OperationSetupState.EXTERNAL.value
-        elif value["setup_standard_hours"] is None:
+        elif value["setup_standard_us"] is None:
             setup_state = OperationSetupState.UNKNOWN.value
         elif state_name != "unreported":
             setup_state = OperationSetupState.RETAINED_IN_EXECUTION.value
         else:
             setup_state = OperationSetupState.PENDING.value
         updates["setup_state"] = setup_state
+    updates["data_gaps"] = list(inherited_runtime_data_gaps(
+        source=value["source"], role=updates.get("requirement_role", value["requirement_role"]),
+        required_standard_us=value["required_standard_us"], external_cycle_us=value["external_cycle_us"], saved=value,
+    ))
     return dict(value, **updates)
 
 
-def _paused_effort(
-    row,
-    execution: Mapping[str, Any],
-    slot_quantity: Optional[int],
-    prepared_slot_work: Mapping[Tuple[str, Optional[int]], Any],
-):
-    """暂停余段按当前执行投影与剩余件数生成 ``new_schedule`` 账本项；原工时缺失时返回 None。"""
-    cached = prepared_slot_work.get((row["row_ref"], effective_slot_quantity(row["original"], slot_quantity)))
-    if cached is not None:
-        if isinstance(cached, WorkbenchCommandRejected):
-            return None
-        _, _, effort = cached
-    else:
-        try:
-            _, _, effort = prepare_slot_work(row["original"], execution=execution, slot_quantity=slot_quantity)
-        except WorkbenchCommandRejected:
-            return None
+def _paused_effort(row, execution: Mapping[str, Any], slot_quantity: Optional[int], prepared_slot_work: SlotWorkCache):
+    """暂停余段按当前执行投影与剩余件数生成 ``new_schedule`` 账本项；工时准备不成（``WorkRejection``）时返回 None。"""
+    effort = prepared_slot_work.prepare(row, execution=execution, slot_quantity=slot_quantity)
+    if isinstance(effort, WorkRejection):
+        return None
     return dict(effort.to_dict(), operation_ref=row["operation_ref"])
 
 
@@ -100,9 +210,9 @@ def _closed_out_unarranged(value, execution):
         updates["data_gaps"] = []
     if not external:
         updates.update(
-            setup_standard_hours=0.0,
-            processing_standard_hours=0.0,
-            required_standard_hours=0.0,
+            setup_standard_us=0,
+            processing_standard_us=0,
+            required_standard_us=0,
         )
     return dict(value, **updates)
 
@@ -147,7 +257,7 @@ def operation_effort_ledger(
     effective_refs,
     dispositions: Mapping[int, ExecutionFact],
     live_execution: Mapping[str, Mapping[str, Any]],
-    prepared_slot_work: Mapping[Tuple[str, Optional[int]], Any],
+    prepared_slot_work: SlotWorkCache,
 ) -> Optional[Dict[str, Any]]:
     """Collect source records or actual committed slot records, once per trial operation.
 
@@ -172,7 +282,7 @@ def operation_effort_ledger(
     current = (
         saved_operation_efforts(
             {
-                "effort_basis": RUNTIME_REQUIREMENT_BASIS,
+                "effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value,
                 "items": [trial_rows[row["operation_ref"]].arrangement["operation_effort"] for row in slots],
             },
             identities={row["operation_ref"]: row["original"]["operation"]["id"] for row in slots},
@@ -207,7 +317,7 @@ def operation_effort_ledger(
             items.append(value)
     if admission["source"]["operation_effort"] is None and not items:
         return None
-    return {"effort_basis": RUNTIME_REQUIREMENT_BASIS, "items": items}
+    return {"effort_basis": OperationEffortBasis.RUNTIME_REQUIREMENT_V1.value, "items": items}
 
 
 def _row_effort(row, execution, held, *, current, before_efforts, prepared_slot_work) -> Optional[Dict[str, Any]]:
@@ -238,24 +348,24 @@ def slot_hours_result(
     effort_item: Optional[Mapping[str, Any]],
     point_proven: bool,
     is_effective: bool,
-    prepared_slot_work: Optional[Mapping[Tuple[str, Optional[int]], Any]] = None,
-) -> Union[Dict[str, Any], WorkbenchCommandRejected]:
-    """Single source of truth for one trial row's displayed duration across live drafts and saved scenarios."""
+    prepared_slot_work: Optional[SlotWorkCache],
+) -> Union[Dict[str, Any], WorkRejection]:
+    """Single source of truth for one trial row's displayed duration across live drafts and saved scenarios: its
+    duration (``original_duration``) on the slot quantity its ledger item or its open pause settles, or the rejection
+    (``WorkRejection``) that says why it is unknown. A draft's tasks reuse its check's work preparation
+    (``prepared_slot_work``); a reopened scenario passes None and prepares each row's work directly, once."""
     slot_quantity: Optional[int] = None if effort_item is None else effort_item["slot_quantity"]
     if slot_quantity is None and is_effective and execution["open_pause"] is not None:
         slot_quantity = execution["remaining_quantity"]
-    prepared = (
-        None
-        if prepared_slot_work is None
-        else prepared_slot_work.get((row["row_ref"], effective_slot_quantity(row["original"], slot_quantity)))
-    )
-    return row_duration_result(
-        row["original"],
-        execution=execution,
-        slot_quantity=slot_quantity,
-        point_proven=point_proven,
-        prepared=prepared,
-    )
+    if prepared_slot_work is None:
+        effort = prepare_slot_work(
+            row["original"], execution=execution, slot_quantity=effective_slot_quantity(row["original"], slot_quantity)
+        )
+    else:
+        effort = prepared_slot_work.prepare(row, execution=execution, slot_quantity=slot_quantity)
+    if isinstance(effort, WorkRejection):
+        return effort
+    return original_duration(row["original"], effort=effort, point_proven=point_proven)
 
 
 def slot_operation_types(rows, refs, work_types):

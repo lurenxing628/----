@@ -14,7 +14,8 @@ outsourcing catalogs only when a route or a choice it shows needs them; a list f
 an operation waits for a supplier; a detail from both, which also show which suppliers can take each op type. The scope
 reads each catalog tier, the op types or the outsourcing catalogs, at most once, and which suppliers can take each op
 type (``availability``) once from them. A dictionary rename thus never changes a template row, and a read that read no
-dictionary binds none of them."""
+dictionary binds none of them. A command that plans routes after its read snapshot closes reads them inside it once
+(``ProcessFactScope.route_reads``), into rows that plan and fingerprint with no connection (``ProcessRouteReads``)."""
 
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import hashlib
 from collections import defaultdict
 from dataclasses import dataclass, field
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple, Union
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -96,6 +97,53 @@ def _judged_rows(raw: ProcessRawFacts, op_types: ReferenceCatalog,
     return operations, groups
 
 
+def _bound_state(revisions: Dict[str, int], bound: Tuple[str, ...],
+                 shared_dictionaries: Union[bool, Dict[str, Any]]) -> Dict[str, Any]:
+    """The JSON value a fingerprint reads before any closure text: the ``bound`` revisions, plus the shared dictionary
+    rows and identities themselves when ``shared_dictionaries`` is a ``dict``."""
+    state: Dict[str, Any] = {"revisions": {key: revisions[key] for key in bound}}
+    if isinstance(shared_dictionaries, dict):
+        state["shared_references"] = shared_dictionaries
+    return state
+
+
+def _closure_text(targets: Tuple[str, ...], raw: ProcessRawFacts) -> bytes:
+    """The closure's rows as a fingerprint binds them: a requested code with no part as ``None``, so creating that part
+    makes the fingerprint stale."""
+    parts: Dict[str, Any] = dict.fromkeys(targets)
+    parts.update((row["part_no"], row) for row in raw.parts)
+    return content_text({"parts": parts, "operations": raw.operations, "groups": raw.groups}).encode("utf-8")
+
+
+def _digest(state: Dict[str, Any], closure_text: Optional[bytes]) -> str:
+    """The 32-hex-digit blake2b digest of ``state`` read as one JSON value and then a closure's text, so the two never
+    run into each other."""
+    digest = hashlib.blake2b(content_text(state).encode("utf-8"), digest_size=16)
+    if closure_text is not None:
+        digest.update(closure_text)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class ProcessRouteReads:
+    """The closure of some parts with both shared-dictionary tiers, read inside one snapshot
+    (``ProcessFactScope.route_reads``): route plans over it and its fingerprint need no connection afterwards."""
+
+    targets: Tuple[str, ...]
+    raw: ProcessRawFacts
+    op_types: ReferenceCatalog
+    outsourcing: ReferenceCatalog
+
+    def route_facts(self) -> ProcessRouteFacts:
+        return ProcessRouteFacts(self.raw, self.op_types, lambda: self.outsourcing,
+                                 SupplierAvailability(lambda: self.outsourcing.references))
+
+    def state_fingerprint(self, *, shared_references: Union[Literal[False], Dict[str, Any]]) -> str:
+        """``ProcessFactScope.state_fingerprint(shared_dictionaries=shared_references)`` of a scope reading this
+        closure: the shared dictionary rows and identities its plans read (``False``: none) and the closure's rows."""
+        return _digest(_bound_state({}, (), shared_references), _closure_text(self.targets, self.raw))
+
+
 @dataclass
 class ProcessFactScope:
     reader: WorkbenchProcessQueryService
@@ -137,27 +185,11 @@ class ProcessFactScope:
         referenced dictionary rows and identities. The digest reads the bound revisions and shared references as one
         JSON value and then the closure's text, so the two never run into each other."""
         if self.targets is None:
-            bound = revision_keys
-        else:
-            bound = PROCESS_SHARED_DICTIONARY_KEYS if shared_dictionaries is True else ()
-        state: Dict[str, Any] = {"revisions": {key: self.revisions[key] for key in bound}}
-        if isinstance(shared_dictionaries, dict):
-            state["shared_references"] = shared_dictionaries
-        digest = hashlib.blake2b(content_text(state).encode("utf-8"), digest_size=16)
-        if self.targets is not None:
-            digest.update(self._closure_text(self.targets))
-        return digest.hexdigest()
-
-    def _closure_text(self, targets: Tuple[str, ...]) -> bytes:
-        """The closure's rows as a fingerprint binds them, serialized the first time one does: a requested code with
-        no part as ``None``, so creating that part makes the fingerprint stale."""
+            return _digest(_bound_state(self.revisions, revision_keys, shared_dictionaries), None)
         if self.closure_text is None:
-            raw = self.raw_facts()
-            parts: Dict[str, Any] = dict.fromkeys(targets)
-            parts.update((row["part_no"], row) for row in raw.parts)
-            closure = {"parts": parts, "operations": raw.operations, "groups": raw.groups}
-            self.closure_text = content_text(closure).encode("utf-8")
-        return self.closure_text
+            self.closure_text = _closure_text(self.targets, self.raw_facts())
+        bound = PROCESS_SHARED_DICTIONARY_KEYS if shared_dictionaries is True else ()
+        return _digest(_bound_state(self.revisions, bound, shared_dictionaries), self.closure_text)
 
     def raw_facts(self) -> ProcessRawFacts:
         """The template rows this scope reads, once: the closure of ``targets`` with bounded queries, or the whole
@@ -173,6 +205,11 @@ class ProcessFactScope:
         """The template rows of the closure of the part ``codes``, read now under this snapshot with bounded queries:
         a whole-catalog scope reads just the parts a selection names this way."""
         return ProcessRawFacts(*self.repo.part_closure(codes))
+
+    def route_reads(self, codes: Tuple[str, ...]) -> ProcessRouteReads:
+        """The closure of the part ``codes`` and both shared-dictionary tiers, read now under this snapshot, for route
+        plans made after it closes."""
+        return ProcessRouteReads(codes, self.closure_facts(codes), self.op_type_catalog(), self.outsourcing_catalog())
 
     def op_type_catalog(self) -> ReferenceCatalog:
         """The OpTypes rows and the identities naming op types, read once."""

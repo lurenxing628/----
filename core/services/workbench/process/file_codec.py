@@ -18,11 +18,13 @@ No import cap applies to exports. Missing keys and empty strings emit blanks;
 None emits \\N. Literal leading backslashes are doubled. CSV prefixes every
 nonempty cell with one reversible apostrophe. XLSX explicitly types text,
 including decimal numbers to preserve precision. Source exports use Chinese.
-Hours/days decode to finite floats; sequence/group bounds to exact positive
-safe integers 1..2**53-1 (text digits or safe XLSX integers, matching
-positive_count_check). Null legality, hour/cycle value
-ranges (the stage-input rules) and group/source/name assertions belong to the
-domain; this codec never fills absent fields.
+Hours/days keep their written value (plain decimal text or an XLSX number cell,
+never TRUE/FALSE), unconverted, for the domain's exact decimal admission to
+microseconds; sequence/group bounds decode to exact positive safe integers
+1..2**53-1 (text digits or safe XLSX integers, matching positive_count_check).
+Null legality, finiteness and hour/cycle value ranges (the stage-input rules)
+and group/source/name assertions belong to the domain; this codec never fills
+absent fields.
 """
 
 from core.errors import ValidationError

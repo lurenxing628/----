@@ -5,7 +5,7 @@ run input, or the material policy an official plan recorded when it was adopted.
 """
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from core.models.workbench_preflight import AdmittedRunInput, RunDates
@@ -15,27 +15,20 @@ from core.shared.stored_dates import stored_day
 
 @dataclass(frozen=True)
 class ParsedBatchReadyDate:
-    """原试调批次齐套日的单次定型结果：供待料窗口、行级时间约束与采用输入共用。"""
+    """原试调批次齐套日的单次定型结果：当天零点供待料窗口与行级时间约束，无效标记供基础问题与采用输入共用。"""
 
-    day_text: Optional[str]
     start_at: Optional[datetime]
     invalid: bool
 
-    @property
-    def admission_pair(self) -> Tuple[Optional[str], bool]:
-        return self.day_text, self.invalid
-
 
 def parse_batch_ready_date(raw: Any) -> ParsedBatchReadyDate:
+    """存储齐套日原文：未填是 ``(None, False)``，规范日期带当天零点，其余写法记为无效。"""
     if raw is None:
-        return ParsedBatchReadyDate(None, None, False)
-    if isinstance(raw, date) and not isinstance(raw, datetime):
-        return ParsedBatchReadyDate(raw.isoformat(), datetime(raw.year, raw.month, raw.day), False)
-    if type(raw) is str:
-        day = stored_day(raw)
-        if day is not None:
-            return ParsedBatchReadyDate(raw, datetime(day.year, day.month, day.day), False)
-    return ParsedBatchReadyDate(None, None, True)
+        return ParsedBatchReadyDate(None, False)
+    day = stored_day(raw)
+    if day is None:
+        return ParsedBatchReadyDate(None, True)
+    return ParsedBatchReadyDate(datetime(day.year, day.month, day.day), False)
 
 
 def parse_trial_batch_ready_dates(rows: Sequence[Mapping[str, Any]]) -> Dict[str, ParsedBatchReadyDate]:

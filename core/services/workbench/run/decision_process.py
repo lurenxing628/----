@@ -8,28 +8,18 @@ from core.services.workbench.facts.unified_process import (
 )
 from core.shared.pagination import page_dict
 
-from .decision_session import decision_read, decision_snapshot_scope
+from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 
-def normalize_process_filters(*, process_candidate_ref=None, objective=None, record_kind="attempts", sort=None, order="asc"):
-    sorts = {"attempts": ("rank", "elapsed_ms"), "progress": ("elapsed_ms", "event_index", "primary_value")}
-    if record_kind not in sorts:
-        reject("invalid_input", "请选择搜索动作或进步事件。", 422)
-    sort = sort or sorts[record_kind][0]
-    if sort not in sorts[record_kind] or order not in ("asc", "desc"):
+def normalize_process_filters(*, process_candidate_ref=None, objective=None, sort="seq", order="asc"):
+    """The process view lists one direction's saved progress points, by decode sequence or by primary value."""
+    if sort not in ("seq", "primary_value") or order not in ("asc", "desc"):
         reject("invalid_input", "过程排序条件无效，请重新选择。", 422)
     if process_candidate_ref is not None:
         reference(process_candidate_ref)
     return {"section": "process", "process_candidate_ref": process_candidate_ref, "objective": objective,
-            "record_kind": record_kind, "sort": sort, "order": order}
-
-
-def _prepare_source_process(source, process):
-    strategy_winner_reasons = (
-        None if source.basis["strategy_cards"] is None else source.basis["objective_winner_reasons"]
-    )
-    return prepare_unified_process(process, strategy_winner_reasons=strategy_winner_reasons)
+            "sort": sort, "order": order}
 
 
 def _shared_projection(source, process, anchor, objective, *, shared):
@@ -40,16 +30,18 @@ def _shared_projection(source, process, anchor, objective, *, shared):
     )
 
 
-def _shared_ordered(rows, filters):
-    # The existing rank/event_index query keys select actual action/event order.
-    actions = filters["record_kind"] == "attempts"
-    key = {"rank": "action_id", "event_index": "source_event_id"}.get(filters["sort"], filters["sort"])
-    identity = "action_id" if actions else "source_event_id"
-    ordered = sorted(rows, key=lambda row: row[identity])
-    known = [row for row in ordered if row[key] is not None]
-    unknown = [row for row in ordered if row[key] is None]
-    known.sort(key=lambda row: row[key], reverse=filters["order"] == "desc")
-    return known + unknown
+def _ordered_points(points, filters):
+    """One direction's saved points by the chosen key. They are saved in ascending decode sequence order (the solver's
+    process contract), so the default ascending ``seq`` view is the saved list itself; a run scores every point of one
+    direction alike, so their primary values are all known or all unknown, and all unknown keep the saved order. The
+    sort is stable: the events one decode sequence number carries (such as the first valid result and the final record
+    of one decode) keep their saved order in either direction."""
+    key, descending = filters["sort"], filters["order"] == "desc"
+    if key == "seq" and not descending:
+        return points
+    if key == "primary_value" and all(point["primary_value"] is None for point in points):
+        return points
+    return sorted(points, key=lambda point: point[key], reverse=descending)
 
 
 def resolve_process_filters(source, filters):
@@ -70,12 +62,11 @@ def process_details(source, filters, *, page: int = 1, size: int = 20):
     """One page of the resolved view's records projected from the saved process."""
     offset = (page - 1) * size
     process = source.saved_process
-    shared = _prepare_source_process(source, process)
-    saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"], shared=shared)
-    rows = _shared_ordered(saved["actions"] if filters["record_kind"] == "attempts" else saved["progress"]["points"], filters)
-    screen = {key: value for key, value in saved.items() if key != "actions"}
+    saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"],
+                               shared=prepare_unified_process(process))
+    rows = _ordered_points(saved["progress"]["points"], filters)
     return {"run_ref": source.run["run_ref"], "capture_ref": source.run["run_ref"], "scope": source.scope, "baseline": source.baseline,
-            **screen, "items": rows[offset:offset + size],
+            **saved, "items": rows[offset:offset + size],
             "page": page_dict(page, size, len(rows), has_more=offset + size < len(rows)), "filters": filters}
 
 
@@ -85,20 +76,16 @@ def process_export_records(source, filters, *, include_all_objectives):
     filters are the exported process view's resolved filters.
     """
     process = source.saved_process
-    shared = _prepare_source_process(source, process)
+    shared = prepare_unified_process(process)
     saved = _shared_projection(source, process, filters["process_candidate_ref"], filters["objective"], shared=shared)
-    actions_filters = filters if filters["record_kind"] == "attempts" else {**filters, "record_kind": "attempts", "sort": "rank"}
-    progress_filters = filters if filters["record_kind"] == "progress" else {**filters, "record_kind": "progress", "sort": "elapsed_ms"}
-    selected = {**saved,
-        "actions": _shared_ordered(saved["actions"], actions_filters),
-        "progress": {**saved["progress"], "points": _shared_ordered(saved["progress"]["points"], progress_filters)}}
+    selected = {**saved, "progress": {**saved["progress"], "points": _ordered_points(saved["progress"]["points"], filters)}}
     return {"process": process,
             "shared": shared,
             "export_objectives": process["target_objectives"] if include_all_objectives else [filters["objective"]],
             "projected": selected}
 
 
-def read_process_details(
+def load_process_details(
     conn,
     run_ref,
     *,
@@ -107,8 +94,9 @@ def read_process_details(
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
     size: int = 20,
-):
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        filters = resolve_process_filters(source, filters)
-        snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
-        return process_details(source, filters, page=page, size=size), snapshot
+) -> DecisionLoad:
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    filters = resolve_process_filters(source, filters)
+    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
+    _ = source.saved_process
+    return sealed_load(source, snapshot, process_details, filters, page=page, size=size)

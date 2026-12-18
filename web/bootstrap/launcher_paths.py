@@ -3,8 +3,9 @@ from __future__ import annotations
 import getpass
 import os
 import sys
-from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
+
+from core.infrastructure.runtime_paths import is_portable_runtime, resolve_runtime_paths
 
 from .launcher_observability import RUNTIME_ERROR_FILE, launcher_log_warning
 
@@ -12,28 +13,6 @@ RUNTIME_CONTRACT_VERSION = 1
 RUNTIME_SHUTDOWN_PATH = "/system/runtime/shutdown"
 RUNTIME_LOCK_FILE = "aps_runtime.lock"
 RUNTIME_DB_LOCK_SUFFIX = ".lock"
-PORTABLE_MARKER_FILE = "aps-portable.txt"
-
-
-@dataclass(frozen=True)
-class RuntimePaths:
-    data_root: str
-    database_path: str
-    log_dir: str
-    backup_dir: str
-    excel_template_dir: str
-
-
-def is_portable_runtime(base_dir: str) -> bool:
-    """随交付目录携带的标记优先于外部账户环境变量。"""
-    return os.path.isfile(os.path.join(base_dir, PORTABLE_MARKER_FILE))
-
-
-def _normalize_abs_dir(path: Optional[str]) -> str:
-    raw = str(path or "").strip()
-    if not raw:
-        return ""
-    return os.path.abspath(raw)
 
 
 def _compose_runtime_owner(user: str, domain: str) -> str:
@@ -52,29 +31,6 @@ def current_runtime_owner() -> str:
             user = ""
     domain = str(os.environ.get("USERDOMAIN") or os.environ.get("COMPUTERNAME") or "").strip()
     return _compose_runtime_owner(user, domain)
-
-
-def resolve_runtime_paths(base_dir: str) -> RuntimePaths:
-    """单次判定便携态与数据根目录，返回应用运行所需的一组一致路径。"""
-    if is_portable_runtime(base_dir):
-        data_root = os.path.abspath(os.path.join(base_dir, "user-data"))
-        return RuntimePaths(
-            data_root=data_root,
-            database_path=os.path.join(data_root, "db", "aps.db"),
-            log_dir=os.path.join(data_root, "logs"),
-            backup_dir=os.path.join(data_root, "backups"),
-            excel_template_dir=os.path.join(data_root, "templates_excel"),
-        )
-    data_root = _normalize_abs_dir(os.environ.get("APS_SHARED_DATA_ROOT")) or os.path.abspath(base_dir)
-    explicit_db_path = os.environ.get("APS_DB_PATH")
-    explicit_log_dir = _normalize_abs_dir(os.environ.get("APS_LOG_DIR"))
-    return RuntimePaths(
-        data_root=data_root,
-        database_path=explicit_db_path or os.path.join(data_root, "db", "aps.db"),
-        log_dir=explicit_log_dir or os.path.join(data_root, "logs"),
-        backup_dir=os.environ.get("APS_BACKUP_DIR") or os.path.join(data_root, "backups"),
-        excel_template_dir=os.environ.get("APS_EXCEL_TEMPLATE_DIR") or os.path.join(data_root, "templates_excel"),
-    )
 
 
 def resolve_prelaunch_log_dir(runtime_dir: str) -> str:

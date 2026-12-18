@@ -41,6 +41,7 @@ _MOUNT_LOCK = threading.Lock()
 _MISSING = object()
 
 _CtxT = TypeVar("_CtxT")
+_LoadedT = TypeVar("_LoadedT")
 _RawT = TypeVar("_RawT")
 _ValT = TypeVar("_ValT")
 
@@ -61,19 +62,12 @@ def _key_size_bytes(key: Any) -> int:
 
 
 class PrivateRequestAbort(Exception):
-    """Signal a request-private abort (e.g. stale snapshot token) without poisoning same-wave waiters."""
+    """Signal a request-private abort (e.g. stale snapshot token) without poisoning same-wave waiters: they retry under
+    the binding the leader published and the key it read."""
 
-    def __init__(
-        self,
-        exc: BaseException,
-        *,
-        binding_fact: Any,
-        actual_key: Optional[Hashable] = None,
-    ) -> None:
+    def __init__(self, exc: BaseException) -> None:
         super().__init__()
         self.exc = exc
-        self.binding_fact = binding_fact
-        self.actual_key = actual_key
 
 
 @dataclass(frozen=True)
@@ -284,10 +278,13 @@ class WorkbenchReadCache:
         slot_budget: ReadBudget,
         open_snapshot: Callable[[], ContextManager[_CtxT]],
         read_actual_key: Callable[[_CtxT], Hashable],
-        compute: Callable[[_CtxT, Callable[[Any], None]], _RawT],
+        load: Callable[[_CtxT, Callable[[Any], None]], _LoadedT],
+        project: Callable[[_LoadedT], _RawT],
         encode: Callable[[_RawT], CachedValue[_ValT]],
         admit_binding: Optional[Callable[[Any], None]] = None,
     ) -> _ValT:
+        """``load`` reads and materializes its facts inside ``open_snapshot()``; ``project`` turns them into the
+        response with the snapshot closed but the read slot held; ``encode`` runs after the slot is released."""
         while True:
             with self._lock:
                 hit = self._get_lru_locked(probe_key)
@@ -318,6 +315,7 @@ class WorkbenchReadCache:
             actual_key: Hashable = probe_key
             wait_flight: Optional[_Flight] = None
             lru_hit: Any = _MISSING
+            loaded: Any = _MISSING
             raw_result: Any = _MISSING
             published_binding: Any = None
 
@@ -343,7 +341,9 @@ class WorkbenchReadCache:
                                         self._inflight[actual_key] = actual_flight
                                         claimed.append((actual_key, actual_flight))
                         if lru_hit is _MISSING and wait_flight is None:
-                            raw_result = compute(ctx, publish_binding)
+                            loaded = load(ctx, publish_binding)
+                    if loaded is not _MISSING:
+                        raw_result = project(loaded)
 
                 if lru_hit is not _MISSING:
                     self._finish_flights(claimed, value=lru_hit, actual_key=actual_key)
@@ -388,8 +388,8 @@ class WorkbenchReadCache:
                 self._finish_flights(
                     claimed,
                     aborted=True,
-                    binding_fact=abort.binding_fact,
-                    actual_key=abort.actual_key,
+                    binding_fact=published_binding,
+                    actual_key=actual_key,
                 )
                 raise abort.exc from None
             except BaseException as exc:

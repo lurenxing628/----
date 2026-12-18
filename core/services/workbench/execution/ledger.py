@@ -10,8 +10,8 @@ from core.services.execution.ledger_reader import (
     ReportEventLimit,
     project_loaded_operation,
 )
+from core.services.execution.plan_identity import current_execution_plan
 from core.services.execution.projection import correction_view
-from core.services.scheduler.execution.execution_plan_identity import current_execution_plan
 
 
 def resource_collections(rows):

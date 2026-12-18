@@ -4,15 +4,19 @@ from typing import Any
 
 from .candidate_tasks import operation_labels
 from .operation_effort_evidence import archived_standard_effort
-from .preparation_projection import operation_allocation, preparation_summary, project_operation_effort
+from .preparation_projection import operation_allocation, project_operation_effort
 
 
-def admission_operation_standards(facts, operation_refs, run_ref):
-    result = {}
-    for ref in operation_refs:
-        result[ref] = {**archived_standard_effort(facts.operation(ref), facts.execution[ref]),
-                       "evidence_source": {"kind": "admission", "run_ref": run_ref}}
-    return result
+def admission_standard_efforts(facts, operation_refs):
+    """Each admitted operation's archived work standard (``archived_standard_effort``), derived once for every reader of
+    it: the run's operation catalog and its admission evidence (``admission_operation_standards``)."""
+    return {ref: archived_standard_effort(facts.operation(ref), facts.execution[ref]) for ref in operation_refs}
+
+
+def admission_operation_standards(standard_efforts, run_ref):
+    """``standard_efforts`` (``admission_standard_efforts``) as the admission evidence of ``run_ref``."""
+    return {ref: {**effort, "evidence_source": {"kind": "admission", "run_ref": run_ref}}
+            for ref, effort in standard_efforts.items()}
 
 
 def project_decision_preparation_row(facts, operation_ref, task, operation_efforts, *, run_ref,
@@ -47,17 +51,17 @@ def project_decision_preparation_row(facts, operation_ref, task, operation_effor
     return row
 
 
-def project_decision_preparation(facts, operation_refs, operation_efforts, arrangements, *, run_ref,
-                                 available, deferred_refs, official=None, standards=None, closed_out_refs=()):
-    """Return the common per-operation rows and their full-admission summary; ``arrangements`` maps each operation
-    to its one arranged task (``decision_read_models.by_operation``)."""
+def project_decision_preparation_rows(facts, operation_refs, operation_efforts, arrangements, *, run_ref,
+                                      available, deferred_refs, official=None, standards=None, closed_out_refs=()):
+    """The common per-operation rows of ``operation_refs`` on one side, whose full-admission summary a caller that
+    needs one takes over them (``preparation_summary``); ``arrangements`` maps each operation to its one arranged task
+    (``decision_read_models.by_operation``)."""
     refs, deferred, closed_out = list(operation_refs), set(deferred_refs), set(closed_out_refs)
     if standards is None and official is None:
-        standards = admission_operation_standards(facts, refs, run_ref)
-    rows = [project_decision_preparation_row(facts, ref, arrangements.get(ref), operation_efforts,
+        standards = admission_operation_standards(admission_standard_efforts(facts, refs), run_ref)
+    return [project_decision_preparation_row(facts, ref, arrangements.get(ref), operation_efforts,
         run_ref=run_ref, available=available, deferred_refs=deferred, official=official, standards=standards,
         closed_out=ref in closed_out) for ref in refs]
-    return {"rows": rows, "summary": preparation_summary(rows, available=available)}
 
 
 def preparation_summary_work_items(facts, rows, disposition, *, available=True):

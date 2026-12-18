@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from core.models.duration import us_to_days
 from core.models.enums import MERGE_MODE_LABELS, OP_TYPE_CATEGORY_LABELS, RESOURCE_STATUS_LABELS
 from core.models.resource_capabilities import machine_type_index, skills_are_declared, supports_source
 from core.models.workbench_resource_status import SPECIAL_INACTIVE_REASONS, reasoned_resource_state, table_status_label
@@ -45,7 +46,7 @@ def add_resources(graph: MasterOverviewGraph):
                 _material(graph, entity, row)
             if domain == "supplier":
                 # 默认周期由表约束定为必填且在 (0, 36500] 天。
-                graph.field(entity, "默认周期（天）", row["default_days"], "Suppliers.default_days")
+                graph.field(entity, "默认周期（天）", us_to_days(row["default_ext_us"]), "Suppliers.default_ext_us")
 
 
 def _status(graph: MasterOverviewGraph, entity, row, domain, table):

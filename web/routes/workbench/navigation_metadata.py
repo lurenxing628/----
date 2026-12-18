@@ -131,14 +131,15 @@ NAVIGATION_RULES = {
                excludes={"read_view": ["entity_ref", "batch_ref", "focus", "batchIds"],
                          "create_part_ref": ["entity_ref", "batch_ref", "read_view"]},
                sidebar=("read_view",))]},
-    # 排产检查侧栏回到页面自己的排产输入草稿；从批次带来的排产范围和单批定位是 entry。
+    # 排产检查侧栏回到页面自己的排产输入草稿；从批次带来的排产范围和单批定位是 entry。当次搜索深度（search_depth_tier）
+    # 也是 entry：改期重排与明确的返回链带回这次草稿的档位，侧栏回来与全新进入只按长期偏好和运行配置的默认档位。
     "run": {"url": True, "restore": [
         _state(_CANDIDATE_FIELDS, name="candidate", when={"has": ["run_ref"]}, requires=_CANDIDATE_REQUIRES, sidebar=_CANDIDATE_SIDEBAR),
         _state(("batch_refs", "start_date", "end_date", "ready_check", "material_strategy", "missing_resource_policy",
-                "completed_policy", "hold_window", "time_budget_seconds", "scope", "entity_ref", _RETURN), name="preflight",
+                "completed_policy", "hold_window", "search_depth_tier", "scope", "entity_ref", _RETURN), name="preflight",
                excludes={"scope": ["batch_refs", "entity_ref"], "entity_ref": ["batch_refs"]},
                sidebar=("batch_refs", "start_date", "end_date", "ready_check", "material_strategy", "missing_resource_policy",
-                        "completed_policy", "hold_window", "time_budget_seconds")),
+                        "completed_policy", "hold_window")),
     ]},
     "analysis": {"url": True, "restore": _PLAN_CENTER},
     "gantt": {"url": True, "restore": _PLAN_CENTER},

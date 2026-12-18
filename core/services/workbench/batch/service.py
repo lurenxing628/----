@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Set, Tuple
 
 from core.errors import BusinessError, ErrorCode, ValidationError
 from core.models.batch import Batch
+from core.models.duration import total_internal_demand_us
 from core.models.workbench_batch import normalize_batch_fields, resolve_batch_code, text
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from data.repositories.batch_material_repo import BatchMaterialRepository
@@ -67,11 +68,23 @@ def resolve_batch_update(
     return resolve_batch_material_readiness_update(fields, batch, relations())
 
 
+def require_quantity_demand(operations: Sequence[Mapping[str, Any]], quantity: int) -> None:
+    """批次数量改成 ``quantity``（单条与文件改量、撤销拆批归回）时，本批整批自制工序按新数量核对总工时上限，超限按数量
+    拒收。整批工序的目标数量就是批次数量；分件工序每件目标 1 件，不随批次数量变；缺工时的工序走缺填规则。"""
+    for op in operations:
+        if op["piece_id"] is None and op["source"] == "internal" and op["setup_us"] is not None and op["unit_us"] is not None:
+            total_internal_demand_us(
+                op["setup_us"], op["unit_us"], quantity, field="fields.quantity",
+                subject="第 " + str(op["seq"]) + " 道（" + op["op_type_name"] + "）",
+            )
+
+
 def _quantity_material_readiness_update(
     fields: Mapping[str, Any],
     batch: Mapping[str, Any],
     relations: Mapping[str, Any],
 ) -> Tuple[Dict[str, Any], bool]:
+    require_quantity_demand(relations["operations"], fields["quantity"])
     has_materials = bool(relations["materials"])
     if has_materials and "ready_status" in fields and fields["ready_status"] != "no":
         raise WorkbenchCommandRejected(

@@ -1,6 +1,7 @@
 """Self-contained permanent candidate catalog and full-scope workspace service."""
 
 from core.models.workbench_run_candidate import blocked_reasons, reference, reject
+from core.models.workbench_run_effort import public_operation_effort
 from core.services.workbench.facts.candidate_delivery import candidate_delivery_risks
 from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
@@ -94,7 +95,9 @@ class WorkbenchRunCandidateQueryService:
         return saved, candidate, snapshot
 
     def workspace(self, scope, *, bind_snapshot, continuation: bool):
-        """No UI paging: every persisted task in the exact requested scope is returned."""
+        """No UI paging: every persisted task in the exact requested scope is returned. The read snapshot takes out
+        everything stored the workspace shows; the projection, the kernel's critical chain included, runs after it
+        closes (``_workspace``)."""
         with self.store.snapshot():
             saved, candidate, snapshot = self._load_scoped_candidate(
                 scope, bind_snapshot=bind_snapshot, continuation=continuation
@@ -102,7 +105,8 @@ class WorkbenchRunCandidateQueryService:
             source = CandidateReadSource.of(
                 saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
             )
-            return self._workspace(source, scope), snapshot
+            candidate_dto = saved_candidate_catalog(self.store, candidate)
+        return _workspace(source, scope, candidate_dto=candidate_dto), snapshot
 
     def export_workspace(self, scope, *, bind_snapshot):
         """Lightweight candidate export read: bind snapshot first, push single-batch and/or narrow-window filters to SQLite."""
@@ -151,38 +155,39 @@ class WorkbenchRunCandidateQueryService:
             }
             return data, snapshot
 
-    def _workspace(self, source, scope):
-        tasks, unplanned = scope_workspace_tasks(source, scope)
-        if tasks or unplanned:
-            effort = source.operation_effort_projection
-            tasks = [dict(row, operation_effort=effort[row["operation_ref"]]) for row in tasks]
-            unplanned = [dict(row, operation_effort=effort[row["operation_ref"]]) for row in unplanned]
-        delivery = candidate_delivery_risks(source.candidate, source.facts, source.tasks, scope,
-                                            source.capture["input"].settings, tasks, unplanned,
-                                            intervals=source.task_intervals,
-                                            closed_out_ids=source.closed_out_op_ids,
-                                            deferred_reasons=source.material_deferred_reasons)
-        candidate_dto = saved_candidate_catalog(self.store, source.candidate)
-        business_fields = business_candidate_fields(source.candidate["artifact"])
-        return {"candidate": candidate_dto,
-                "generation": _generation(source, business_fields=business_fields),
-                "tasks": tasks, "task_count": len(tasks),
-                "gantt_graph": source.gantt_graph,
-                "tasks_complete": True, "candidate_task_count": source.candidate["task_count"],
-                "candidate_span": candidate_interval_span(source.raw_tasks, source.task_intervals, source.facts),
-                "task_span": task_span(tasks),
-                "unplanned_operations": unplanned,
-                "unplanned_operation_count": len(unplanned),
-                "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end,
-                               "interval": "half_open_overlap", "time_basis": "factory_local",
-                               "unplanned_policy": "included_without_time_interval"},
-                "batch_ref": scope.batch_ref,
-                "blocked_reasons": blocked_reasons(), "delivery_risks": delivery}
+
+def _workspace(source, scope, *, candidate_dto):
+    """The candidate workspace projected from a source read in a closed snapshot, with no store at hand."""
+    tasks, unplanned = scope_workspace_tasks(source, scope)
+    if tasks or unplanned:
+        effort = source.operation_effort_projection
+        tasks = [dict(row, operation_effort=public_operation_effort(effort[row["operation_ref"]])) for row in tasks]
+        unplanned = [dict(row, operation_effort=public_operation_effort(effort[row["operation_ref"]])) for row in unplanned]
+    delivery = candidate_delivery_risks(source.candidate, source.facts, source.tasks, scope,
+                                        source.capture["input"].settings, tasks, unplanned,
+                                        intervals=source.task_intervals,
+                                        closed_out_ids=source.closed_out_op_ids,
+                                        deferred_reasons=source.material_deferred_reasons)
+    business_fields = business_candidate_fields(source.candidate["artifact"])
+    return {"candidate": candidate_dto,
+            "generation": _generation(source, business_fields=business_fields),
+            "tasks": tasks, "task_count": len(tasks),
+            "gantt_graph": source.gantt_graph,
+            "tasks_complete": True, "candidate_task_count": source.candidate["task_count"],
+            "candidate_span": candidate_interval_span(source.raw_tasks, source.task_intervals, source.facts),
+            "task_span": task_span(tasks),
+            "unplanned_operations": unplanned,
+            "unplanned_operation_count": len(unplanned),
+            "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end,
+                           "interval": "half_open_overlap", "time_basis": "factory_local",
+                           "unplanned_policy": "included_without_time_interval"},
+            "batch_ref": scope.batch_ref,
+            "blocked_reasons": blocked_reasons(), "delivery_risks": delivery}
 
 
 def _generation(source, *, business_fields):
     run, settings = source.run, source.capture["input"].settings
-    values = {**scope_input_values(settings), "time_budget_seconds": settings["time_budget_seconds"]}
+    values = {**scope_input_values(settings), "search_depth_tier": settings["search_depth_tier"]}
     return {"run_ref": run["run_ref"], "accepted_at": run["accepted_at"], "finished_at": run["finished_at"],
             "metadata_basis": "captured_at_run_admission", "execution_basis": "captured_at_run_admission",
             "input": values, "algorithm": algorithm_facts(source.candidate["artifact"], business_fields=business_fields),

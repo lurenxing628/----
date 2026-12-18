@@ -4,8 +4,9 @@ from, by a read-only proposal and one guarded atomic command computed the same w
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
+from core.errors import ValidationError
 from core.models.workbench_batch import object_fields
-from core.models.workbench_command import WorkbenchCommandOutcome
+from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.material.stage_availability import MaterialReadiness
 from data.repositories.batch_material_repo import BatchMaterialRepository
 from data.repositories.batch_material_stage_repo import BatchMaterialStageRepository
@@ -13,7 +14,7 @@ from data.repositories.batch_material_stage_repo import BatchMaterialStageReposi
 from .facts import index_relations, require_unsplittable, split_parent_id, unsplit_facts
 from .materials import reduce_material_readiness
 from .scope import BatchFactScope
-from .service import BatchChange, WorkbenchBatchService
+from .service import BatchChange, WorkbenchBatchService, require_quantity_demand
 
 
 def normalize_unsplit(payload):
@@ -107,6 +108,12 @@ class WorkbenchQuantityUnsplitService:
         require_unsplittable(own, unsplit)
         parent_code = split_parent_id(card["batch_id"], own["quantity_splits"])
         parent = next(row for row in facts["Batches"] if row["batch_id"] == parent_code)
+        quantity = parent["quantity"] + card["quantity"]
+        try:
+            require_quantity_demand(relations[parent_code]["operations"], quantity)
+        except ValidationError as exc:
+            raise WorkbenchCommandRejected(
+                "constraint_conflict", f"撤销拆批后原批“{parent_code}”是 {quantity} 件，{exc.message}") from exc
         readiness = MaterialReadiness.from_tables(facts)
         merged = [_merged(group, readiness, parent["quantity"], card["quantity"])
                   for group in _material_groups(own, relations[parent_code], unsplit.stage_targets)]
@@ -118,8 +125,7 @@ class WorkbenchQuantityUnsplitService:
             ready_status = parent["ready_status"]
         parent_ref = next(row["ref"] for row in facts["WorkbenchEntityRefs"]
                           if row["kind"] == "batch" and row["active"] and row["entity_key"] == parent_code)
-        return _Unsplit(facts, card, own, parent, parent_ref, parent["quantity"] + card["quantity"], merged, ready_status,
-                        readiness, unsplit.names)
+        return _Unsplit(facts, card, own, parent, parent_ref, quantity, merged, ready_status, readiness, unsplit.names)
 
     def plan(self, scope: BatchFactScope, ref):
         """撤销预检：归回的数量、父批归回后落库的齐套标记 ``parent_ready_status`` 与详情、列表届时显示的有效齐套

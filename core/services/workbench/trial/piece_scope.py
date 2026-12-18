@@ -13,7 +13,7 @@ from core.services.workbench.facts.preflight_dependencies import material_deferr
 
 if TYPE_CHECKING:
     from core.services.workbench.facts.preflight_checks import PreflightChecks
-    from core.services.workbench.run.preflight_facts import PreflightFacts
+    from core.services.workbench.run.preflight_facts import LivePreflightFacts
 
 
 def split_batch_work(
@@ -66,7 +66,7 @@ def evaluate_trial_piece_scope(
     Those batches are the participating ones (``TrialOrigin.participating_batch_refs``) with a member taking part still
     effective (``effective_refs``) that are still the live batch under their permanent ref, a whole batch deferred
     without a trial row included; each counts its live quantity and its whole live operation list (its group of the
-    closeout ``live_context`` judged, ``live["closeout_by_batch"]``), so a batch arranged only up to its common work
+    closeout ``project_live`` judged, ``live["closeout_by_batch"]``), so a batch arranged only up to its common work
     still has its split stages checked. Only a split batch (one with a piece operation) is checked, each on its own:
     its structure, then the work its rows (``rows``, the participating rows at that check) leave out that a stage plan
     does not still leave waiting for material on the day ``readiness_end_for`` judges it by
@@ -74,7 +74,7 @@ def evaluate_trial_piece_scope(
     work; without an issue the work is the split batches' with the plain batches selected with them, whose scope the
     adoption builds (``TrialPieceWork.scope``)."""
     origin = live["origin"]
-    facts: PreflightFacts = live["preflight_facts"]
+    facts: LivePreflightFacts = live["preflight_facts"]
     batches = live["capture"].index("Batches", "batch_id")
     operations = live["capture"].index("BatchOperations", "id")
     closeout_by_batch = live["closeout_by_batch"]
@@ -125,7 +125,7 @@ def _incomplete_batches(rows, expected, live, operations, settings, readiness_en
     still leaves waiting for material."""
     missing = expected.keys() - {row["original"]["operation"]["id"] for row in rows}
     if missing and settings["material_strategy"] == "stage":
-        facts: PreflightFacts = live["preflight_facts"]
+        facts: LivePreflightFacts = live["preflight_facts"]
         checks: PreflightChecks = facts.checks()
         batches = live["capture"].index("Batches", "batch_id")
         deferred = []

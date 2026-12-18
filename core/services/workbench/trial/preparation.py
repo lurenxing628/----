@@ -1,17 +1,18 @@
 """Trial projections read the same saved requirement and changeover facts."""
 
-from datetime import datetime
 from itertools import chain
 from typing import AbstractSet, Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple, Union
 
-from core.algorithm_contracts.changeover_events import (
-    CHANGEOVER_METRIC_VERSION,
-    ChangeoverArrangement,
-    ChangeoverScan,
-    scan_changeovers,
-)
 from core.models.enums import OperationRequirementRole
+from core.models.workbench_changeover import CHANGEOVER_METRIC_VERSION, ChangeoverArrangement
+from core.models.workbench_run_effort import public_operation_effort
 from core.services.workbench.facts.candidate_facts import operation_type_ref
+from core.services.workbench.facts.changeover_scans import (
+    ChangeoverInput,
+    ChangeoverScan,
+    changeover_input,
+    scan_changeover_inputs,
+)
 from core.services.workbench.facts.changeovers import (
     internal_actual_occupancies,
     unarranged_actual_arrangements,
@@ -104,12 +105,12 @@ def _side_effort(
         value.update(
             state="complete",
             data_gaps=[],
-            setup_standard_hours=0.0,
-            processing_standard_hours=0.0,
-            required_standard_hours=0.0,
+            setup_standard_us=0,
+            processing_standard_us=0,
+            required_standard_us=0,
         )
     elif not is_before and runtime is None and context["arranged"]:
-        # 仅在来源无需求账本且当前非续占/非暂停余段时按执行态兜底角色（续占与暂停余段已由 operation_effort_ledger 建账）。
+        # 当前需求账本没有这道已排工序的记录（续占与暂停余段已由 operation_effort_ledger 建账，不走这里）：需求角色取自当前执行态。
         state_name = exec_for_project["execution_state"]
         role = (
             OperationRequirementRole.COMPLETED.value if state_name == "complete"
@@ -163,11 +164,12 @@ def preparation_projection(
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """The immutable source and the explicit current ledger remain distinct: ``before`` is the source's requirement
     ledger and ``after`` the current one, each already admitted with member ``op_id`` checks. Every member has both
-    sides plus ``counted_in_after`` / ``frozen_reason``; the source total counts all members while the current total
+    sides (published in hours, ``public_operation_effort``) plus ``counted_in_after`` / ``frozen_reason``; the source total counts all members while the current total
     counts only ``effective_refs``. A row's current side reads the execution its check settled it over
     (``TrialRowFacts.execution`` in ``trial_rows``), a member without a row its own (``member_execution``). Effective
     closed-out unarranged members still complete at this timepoint (omitted from both ``tasks`` and
-    ``unplanned_operations``) are returned under ``closed_out_operations``. The summary's ``deltas`` are the decision
+    ``unplanned_operations``) are returned under ``closed_out_operations``. Both sides' summaries add the rows' whole
+    microseconds and publish hours once (``public_preparation_metrics``); the summary's ``deltas`` are the decision
     overview's preparation differences (``metric_delta``), each keeping the reason of the side missing its value."""
     pairs, summary_rows, closed_out_operations = {}, {"before": [], "after": []}, []
     origin = public_source_identity(admission["source"])
@@ -194,9 +196,10 @@ def preparation_projection(
             value = _side_effort(
                 name, ref, context, records, evidence, exec_for_project=exec_for_project, standard=standard
             )
-            pair[name] = value
+            pair[name] = public_operation_effort(value)
             if name == "before" or is_effective:
-                summary_rows[name].append(dict(value, operation_ref=ref, arranged=context["arranged"]))
+                value.update(operation_ref=ref, arranged=context["arranged"])
+                summary_rows[name].append(value)
         pairs[ref] = pair
         if ref in closed_out_unarranged_refs:
             closed_out_operations.append({
@@ -218,7 +221,7 @@ def preparation_projection(
 class _TypeIdentities:
     """A current-side reading that names nothing and builds no name index: each arrangement's type and resource
     identity alone. History window metrics count changeovers by type and machine identity
-    (``current_window_changeovers``)."""
+    (``current_changeover_input``)."""
 
     def __init__(self, origin):
         self.origin = origin
@@ -284,7 +287,6 @@ def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineN
                     type_label=type_label,
                     start=seg_start,
                     end=seg_end,
-                    source=source,
                     sort_key=(row["operation_ref"], base_row_ref, idx),
                 )
             )
@@ -301,7 +303,6 @@ def _side_changeover_arrangements(rows, labels: _Labels, machine_name: _MachineN
                     type_label=type_label,
                     start=seg_start,
                     end=seg_end,
-                    source=source,
                     sort_key=(row["operation_ref"], base_row_ref, idx if is_actual else -1),
                 )
             )
@@ -329,7 +330,6 @@ def _unarranged_changeover_arrangements(actuals: Tuple[UnarrangedActuals, ...], 
                     type_label=type_label,
                     start=seg_start,
                     end=seg_end,
-                    source="internal",
                     sort_key=(actual.operation_ref, "", idx),
                 )
             )
@@ -362,28 +362,20 @@ def _current_changeover_arrangements(active_rows, labels: _Labels, *, trial_inte
     )
 
 
-def current_window_changeovers(
+def current_changeover_input(
     active_rows,
     origin,
     *,
-    active_refs: AbstractSet[str],
-    start: datetime,
-    end: datetime,
     trial_intervals,
     actuals: Tuple[UnarrangedActuals, ...],
-) -> ChangeoverScan:
-    """The current side's changeover scan in ``[start, end)`` for history window metrics: the members are the
-    operations of ``active_rows`` (``active_refs``); the valid historical work (completed, WIP, or paused truncated
-    positive segments) they hold no row of (``actuals``) only precedes. The metrics only count, so the arrangements
-    carry their type and machine identities and no name (``_TypeIdentities``)."""
-    return scan_changeovers(
-        _current_changeover_arrangements(
-            active_rows, _TypeIdentities(origin), trial_intervals=trial_intervals, actuals=actuals
-        ),
-        start=start,
-        end=end,
-        next_operation_refs=active_refs,
-    )
+) -> ChangeoverInput:
+    """The current side's arrangements a history window's changeover scan reads (its members are the operations of
+    ``active_rows``): the valid historical work (completed, WIP, or paused truncated positive segments) they hold no
+    row of (``actuals``) only precedes. The metrics only count, so the arrangements carry their type and machine
+    identities and no name (``_TypeIdentities``)."""
+    return changeover_input(list(_current_changeover_arrangements(
+        active_rows, _TypeIdentities(origin), trial_intervals=trial_intervals, actuals=actuals
+    )))
 
 
 def trial_changeovers(
@@ -403,18 +395,12 @@ def trial_changeovers(
     operation was deleted or replaced since never claims a machine there, after the valid historical work (completed,
     WIP, or paused truncated positive segments) they hold no row of (``actuals``, ``occupancy.admission_actuals``). A
     switch between two works no row holds never counts."""
-    before = scan_changeovers(
-        chain(
-            _side_changeover_arrangements(
-                rows, labels, _original_machine(labels), current=False, trial_intervals=trial_intervals
-            ),
-            _source_unarranged_arrangements(labels.source, arranged_refs),
-        ),
-        next_operation_refs=arranged_refs,
-    )
-    after = scan_changeovers(
-        _current_changeover_arrangements(active_rows, labels, trial_intervals=trial_intervals, actuals=actuals),
-        next_operation_refs=active_refs,
+    original = _side_changeover_arrangements(
+        rows, labels, _original_machine(labels), current=False, trial_intervals=trial_intervals
+    ) + _source_unarranged_arrangements(labels.source, arranged_refs)
+    current = list(_current_changeover_arrangements(active_rows, labels, trial_intervals=trial_intervals, actuals=actuals))
+    before, after = scan_changeover_inputs(
+        [(changeover_input(original), arranged_refs), (changeover_input(current), active_refs)]
     )
     return before, after
 

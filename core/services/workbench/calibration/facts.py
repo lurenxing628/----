@@ -40,7 +40,7 @@ def to_calibration_template(row) -> CalibrationTemplate:
         row["seq"],
         row["op_type_name"],
         source,
-        row["unit_hours"],
+        row["unit_us"],
     )
 
 

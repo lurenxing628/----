@@ -1,21 +1,27 @@
 """Read-only dashboard comparisons from one immutable decision source."""
 
-from typing import Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from core.models.enums import PlanImpactTargetKind
 from core.models.workbench_run_analysis import operation_change
 from core.models.workbench_run_baseline import RunBaselineComparison, baseline_reason
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.common_completed_delivery import (
+    common_completed_delivery_over,
+    common_completed_refs,
+    empty_common_completed_delivery,
+)
 from core.services.workbench.facts.decision_metrics import metric_value, unavailable_operation_change_metrics
 from core.services.workbench.facts.decision_read_models import task_bounds
-from core.services.workbench.facts.delivery_projection import delivery_summary
+from core.services.workbench.facts.delivery_projection import delivery_summaries
 from core.services.workbench.facts.plan_impacts import projected_machine_change_count
 from core.shared.local_datetime import LocalWindow
 
 from .candidate_baseline import COMPARISON_TIME_POLICY, candidate_interval, pair_in_time
 from .candidate_metrics import resource_comparison
 from .candidate_tradeoffs import candidate_tradeoffs
+from .decision_impact import impact_public_hours
 from .decision_source import AdmittedDecisionQuery, DecisionSource
 
 
@@ -114,19 +120,11 @@ def analysis_state(source):
             "candidate_ref": source.selected_ref, "official_sources": source.official_summary["source_states"]}
 
 
-def delivery_rows(source, before, after, refs):
-    """Each selected batch's delivery pair backed by persisted ``WorkbenchPlanImpacts``."""
+def delivery_rows(before, after, impacts, refs):
+    """Each selected batch's delivery pair backed by its persisted ``WorkbenchPlanImpacts`` row (``impacts``)."""
     old, new = ({row["batch_ref"]: row for row in rows} for rows in (before, after))
     if not set(refs) <= set(old) or not set(refs) <= set(new):
         reject("candidate_comparison_incomplete", "缺少排产时的批次数据，暂时无法比较。", 500)
-    ref_kind, ref_ref = source.impact_reference()
-    impacts = source.impacts_repo.impacts_by_batch_refs(
-        target_kind=PlanImpactTargetKind.RUN_CANDIDATE.value,
-        target_ref=source.selected_ref,
-        reference_kind=ref_kind,
-        reference_ref=ref_ref,
-        batch_refs=refs,
-    )
     if not set(refs) <= set(impacts):
         reject("candidate_comparison_incomplete", "缺少排产时的批次影响记录，暂时无法比较。", 500)
     result, comparable_by_ref = [], {}
@@ -136,6 +134,7 @@ def delivery_rows(source, before, after, refs):
             reject("candidate_comparison_inconsistent", "候选方案与对比基准的批次资料不一致，请重新排产。", 500)
         impact = impacts[ref]
         details = impact["details"]
+        hours = impact_public_hours(impact)
         comparable_by_ref[ref] = details["comparable"]
         result.append({
             "batch_ref": ref,
@@ -143,13 +142,13 @@ def delivery_rows(source, before, after, refs):
             "part_label": current["part_label"],
             "before": previous,
             "after": current,
-            "finish_delta_hours": impact["shift_hours"],
-            "delay_delta_hours": details["delay_delta_hours"],
+            "finish_delta_hours": hours["shift_hours"],
+            "delay_delta_hours": hours["delay_delta_hours"],
             "delivery_comparable": details["comparable"],
             "change_kinds": details["change_kinds"],
             "color_tier": impact["color_tier"],
-            "shift_hours": impact["shift_hours"],
-            "slack_hours": impact["slack_hours"],
+            "shift_hours": hours["shift_hours"],
+            "slack_hours": hours["slack_hours"],
             "machine_change_count": projected_machine_change_count(impact),
             "is_pinned": bool(impact["is_pinned"]),
             "still_overdue": details["still_overdue"],
@@ -201,16 +200,49 @@ def _changeover_cost(scan):
     return {"value": scan.count, "reason": scan.reason}
 
 
-def _projection(source, scope, refs):
+@dataclass(frozen=True)
+class ComparisonReads:
+    """What the comparison projects, read inside the snapshot: both sides' saved deliveries of the compared batches
+    (the reference is always the admission official plan, ``analysis_source``, whose delivery rows its archive holds)
+    and, when those are the run's whole admission, both sides' delivery summaries archived with them
+    (``side_delivery_summary``, reference first), their persisted impact rows, the run's calendar archive and the
+    comparison's resource catalog."""
+
+    before_delivery: List[Dict[str, Any]]
+    after_delivery: List[Dict[str, Any]]
+    whole_summaries: Optional[Tuple[Dict[str, Any], Dict[str, Any]]]
+    impacts: Dict[str, Dict[str, Any]]
+    calendar_archive: Dict[str, Any]
+    resource_catalog: List[Dict[str, Any]]
+
+
+def read_comparison(source, scope, refs: Sequence[str]) -> ComparisonReads:
+    """Inside the snapshot: the bounded reads of the comparison of ``refs`` (``ComparisonReads``), and each side's saved
+    arrangements, occupancy and changeover sequence, which ``source`` caches for the projection after the snapshot
+    closes. The selected candidate's catalog is already in its summary the source loaded (``saved_candidate_catalog``),
+    projected once after the snapshot."""
     if scope.batch_ref is None:
         before_delivery, after_delivery = source.delivery("reference"), source.delivery_detail(source.selected_ref)
     else:
+        # 两侧每个受理批次都有交付行（``side_deliveries``），候选侧还存了一行逐批详情。
         before_by_ref = source.side_deliveries("reference", refs)
-        before_delivery = [before_by_ref[ref] for ref in refs if ref in before_by_ref]
-        # 候选侧每个受理批次都存了一行逐批详情。
+        before_delivery = [before_by_ref[ref] for ref in refs]
         after_by_ref = source.side_delivery_details(source.selected_ref, refs)
         after_delivery = [after_by_ref[ref] for ref in refs]
-    batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(source, before_delivery, after_delivery, refs)
+    whole_summaries = ((source.side_delivery_summary("reference"), source.side_delivery_summary(source.selected_ref))
+                       if frozenset(refs) == frozenset(source.batch_refs) else None)
+    impacts = source.impacts_by_batch_refs(source.selected_ref, refs)
+    for key in ("reference", source.selected_ref):
+        source.analysis_tasks(key)
+        source.side_occupancy(key)
+        source.materialize_changeovers(key, batch_refs=frozenset(refs))
+    return ComparisonReads(before_delivery, after_delivery, whole_summaries, impacts, source.calendar_archive,
+                           source.resource_catalog)
+
+
+def _projection(source, scope, refs, reads: ComparisonReads):
+    before_delivery, after_delivery = reads.before_delivery, reads.after_delivery
+    batches, before_by_ref, after_by_ref, comparable_by_ref = delivery_rows(before_delivery, after_delivery, reads.impacts, refs)
     rows = comparison_rows(source, batch_refs=None if scope.batch_ref is None else refs)
     generation, baseline = comparison_metadata(source, rows, scope)
     start, end = source.window_bounds
@@ -220,7 +252,7 @@ def _projection(source, scope, refs):
     after_occ, after_occ_intervals, after_actual_refs = source.resource_occupancy(source.selected_ref, batch_refs=refs)
     resources, resource_common, resource_metrics, resource_windows = resource_comparison(
         before_occ, after_occ, start, end, baseline["available"],
-        source.resource_catalog, calendar_archive=source.calendar_archive,
+        reads.resource_catalog, calendar_archive=reads.calendar_archive,
         task_intervals=after_occ_intervals, reference_task_intervals=before_occ_intervals,
         actual_occupancy_refs=after_actual_refs, reference_actual_occupancy_refs=before_actual_refs,
     )
@@ -229,18 +261,37 @@ def _projection(source, scope, refs):
     machine_changes, machine_change_metrics, machine_change_evidence = _machine_changes(
         source, rows, batch_ref=scope.batch_ref)
     missing_resources = sum(source.unplaced_occupancy_count(key, frozenset(refs)) for key in ("reference", source.selected_ref))
+    # 比较批次与取舍用的共同排齐集合各要两侧汇总：比较批次是整轮受理范围时取归档汇总，否则是单个批次、现算这一对；
+    # 共同排齐集合是比较批次的子集，为空没有可汇总的批次，等长即同一范围、复用比较批次那对，只有整轮的真子集现算。
+    # 两处现算不会同时发生：一次比较至多现算一对汇总。
+    if reads.whole_summaries is None:
+        before_summary, after_summary = delivery_summaries([before_by_ref[ref] for ref in refs],
+                                                           [after_by_ref[ref] for ref in refs])
+    else:
+        before_summary, after_summary = reads.whole_summaries
+    common_refs = common_completed_refs(before_by_ref, after_by_ref)
+    if not common_refs:
+        common = empty_common_completed_delivery()
+    else:
+        if len(common_refs) == len(refs):
+            common_before, common_after = before_summary, after_summary
+        else:
+            common_before, common_after = delivery_summaries([before_by_ref[ref] for ref in common_refs],
+                                                             [after_by_ref[ref] for ref in common_refs])
+        common = common_completed_delivery_over(common_refs, before_by_ref, after_by_ref, comparable_by_ref,
+                                                (common_before, common_after))
     result = {"candidate": source.saved_candidate_catalog(source.selected_ref), "generation": generation,
             "baseline": baseline, "time_scope": _time_scope(source), "batch_ref": scope.batch_ref, "batch_refs": refs,
             "batches": batches, "resources": resources, "resource_common": resource_common,
-            "summary": {"before": {**delivery_summary(before_delivery), "changeovers": old_cost},
-                        "after": {**delivery_summary(after_delivery), "changeovers": new_cost}},
+            "summary": {"before": {**before_summary, "changeovers": old_cost},
+                        "after": {**after_summary, "changeovers": new_cost}},
             "machine_changes": machine_changes,
             "resource_scope_complete": not bool(missing_resources), "resource_scope_unknown_rows": missing_resources,
             "basis": {"comparison": "candidate_minus_admission_official", "batch_scope": "admission_selected_batches",
                       "delivery": "complete_captured_batch_operations", "resources": "same_range_daily_peak_available_occupancy",
                       "changeovers": "same_range_scheduled_operation_type_changes"}}
     result["tradeoffs"] = candidate_tradeoffs(
-        source, batches, before_by_ref, after_by_ref, comparable_by_ref, machine_change_metrics=machine_change_metrics,
+        source, batches, common, machine_change_metrics=machine_change_metrics,
         machine_change_evidence=machine_change_evidence, resource_metrics=resource_metrics, resource_windows=resource_windows,
         changeovers=(old_changeovers, new_changeovers),
     )
@@ -273,4 +324,6 @@ def read_candidate_comparison(conn, scope, *, require_scope, bind_snapshot):
                 reject("entity_not_found", "所选批次不在本次排产范围。", 404)
             refs = [scope.batch_ref]
         snapshot = bind_snapshot({**requested, **_time_scope(source)}, analysis_state(source))
-        return _projection(source, scope, refs), snapshot
+        reads = read_comparison(source, scope, refs)
+        source.seal()
+    return _projection(source, scope, refs, reads), snapshot

@@ -12,19 +12,24 @@ Efficiency-weighted normal/urgent capacities remain separate calendar facts.
 Machine capacity uses global_calendar_machine_availability and does not promise
 personnel coverage. Missing capacity stays null; known arrangement and overlap
 hours remain visible. DB/schema errors propagate. Caller owns the read snapshot.
+
+``PlanOccupancy`` selects the rows in Python — the frozen actual segments and in-window planned rows of each resource,
+a point event counting only toward its resources' operations and task refs — registers them, the task feasibility
+rows and one whole-window cell per resource in the plan read's frame, and after its single kernel call ``dto`` folds
+the integer measures into the public occupancy. Operations are indexed by their last row, so a conflict segment's
+task refs come back in plan order.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import datetime
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
+from fractions import Fraction
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from core.services.capacity.plan_calendar_intervals import hours, union, wire
-from core.services.capacity.plan_calendar_issues import issue
-from core.services.capacity.plan_calendar_windows import available_intervals
-from core.services.capacity.resource_utilization_metrics import ResourceUtilizationMetrics
+from core.infrastructure.wire_codec import ProjectResponse
+from core.models.duration import us_to_hours
+from core.models.workbench_capacity_issues import issue
 from core.services.workbench.facts.arrangement_segments import (
     ArrangementSegment,
     HistorySegment,
@@ -32,17 +37,26 @@ from core.services.workbench.facts.arrangement_segments import (
     occupied_segment_dtos,
 )
 from core.services.workbench.facts.history_documents import FrozenSegment
+from core.services.workbench.facts.project_frame import ProjectFrame
+from core.services.workbench.facts.resource_intervals import OccupancyQueries
 from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
-from core.shared.local_datetime import row_interval
+from core.shared.local_datetime import LocalWindow, datetime_to_us, row_interval, us_to_iso
 
 from .calendar_context import public_resource
-from .occupancy_constraints import TaskConstraints
+from .occupancy_constraints import RowConstraints
 
 
-def _row_in_window(row: Mapping[str, Any], row_start: datetime, row_end: datetime, start: datetime, end: datetime) -> bool:
+def planned_in_window(row: Mapping[str, Any], window: LocalWindow) -> bool:
+    """Whether a selected row is one of the window's plan arrangements, the rows occupancy plans and task feasibility
+    checks: internal, not an execution seed, and inside ``window`` — a point event at ``start <= t < end`` (or at the
+    end itself when the window includes it), a positive row strictly meeting it."""
+    if row["source"] != "internal" or row["basis_kind"] == "execution_seed":
+        return False
+    start_us, end_us = window.bounds_us
     if row["is_point_event"]:
-        return start <= row_start < end
-    return row_start < end and row_end > start
+        at = row["start_us"]
+        return start_us <= at < end_us or window.end_inclusive and at == end_us
+    return row["start_us"] < end_us and row["end_us"] > start_us
 
 
 @dataclass(frozen=True)
@@ -64,6 +78,15 @@ class VersionOccupancy:
         if row["source"] != "internal":
             return ()
         return self.frozen_by_op.get(row["operation_ref"], ())
+
+    def window_segments(self, row: Mapping[str, Any], window: LocalWindow) -> Iterator[Tuple[FrozenSegment, int, int]]:
+        """The row's frozen actual segments with a positive length inside ``window``, each with its unclipped
+        microsecond bounds; an actual segment is never a point, so the window's end point adds none."""
+        start_us, end_us = window.bounds_us
+        for seg in self.actual_segments(row):
+            low, high = datetime_to_us(seg.start), datetime_to_us(seg.end)
+            if max(start_us, low) < min(end_us, high):
+                yield seg, low, high
 
     def resource_key(self, kind: str, ref: str) -> str:
         return self.ref_to_key[kind, ref]
@@ -164,8 +187,7 @@ def merge_occupancy_resources(resources, occupancy: VersionOccupancy):
 
 def occupancy_resource_ids(
     rows: Sequence[Mapping[str, Any]],
-    start: datetime,
-    end: datetime,
+    window: LocalWindow,
     occupancy: VersionOccupancy,
 ) -> Dict[str, List[str]]:
     """按窗口内真实占用（冻结历史段 + 非执行种子行的计划段）收集所涉设备与人员查找键。"""
@@ -173,280 +195,159 @@ def occupancy_resource_ids(
     for row in rows:
         if row["source"] != "internal":
             continue
-        for seg in occupancy.actual_segments(row):
-            if max(start, seg.start) < min(end, seg.end):
-                machines.add(occupancy.resource_key("machine", seg.machine_ref))
-                operators.add(occupancy.resource_key("operator", seg.operator_ref))
-        if row["basis_kind"] != "execution_seed":
-            row_start, row_end = row_interval(row)
-            if _row_in_window(row, row_start, row_end, start, end):
-                if row["machine_id"] is not None:
-                    machines.add(row["machine_id"])
-                if row["operator_id"] is not None:
-                    operators.add(row["operator_id"])
+        for seg, _low, _high in occupancy.window_segments(row, window):
+            machines.add(occupancy.resource_key("machine", seg.machine_ref))
+            operators.add(occupancy.resource_key("operator", seg.operator_ref))
+        if planned_in_window(row, window):
+            if row["machine_id"] is not None:
+                machines.add(row["machine_id"])
+            if row["operator_id"] is not None:
+                operators.add(row["operator_id"])
     return {"machine": sorted(machines), "operator": sorted(operators)}
 
 
 def _record_task_order(
-    order_map: Dict[str, Tuple[datetime, int]],
+    order_map: Dict[str, Tuple[int, int]],
     task_ref: str,
-    order_key: Tuple[datetime, int],
+    order_key: Tuple[int, int],
 ) -> None:
     existing = order_map.get(task_ref)
     if existing is None or order_key < existing:
         order_map[task_ref] = order_key
 
 
-def _occupancy_groups(rows, start, end, constraints, occupancy: VersionOccupancy):
-    planned_groups = defaultdict(lambda: defaultdict(list))
-    actual_groups = defaultdict(lambda: defaultdict(list))
-    task_ref_order: Dict[Tuple[str, str], Dict[str, Tuple[datetime, int]]] = defaultdict(dict)
-    op_task_refs: Dict[str, str] = {}
-    op_order: Dict[str, int] = {}
-    keys = set()
-    for index, row in enumerate(rows):
-        if row["source"] == "external":
-            continue
-        row_start, row_end = row_interval(row)
-        in_window = _row_in_window(row, row_start, row_end, start, end)
-        low, high = max(start, row_start), min(end, row_end)
-        if in_window:
-            constraints.check(row, low, high, row_start=row_start, row_end=row_end)
-        op_ref = row["operation_ref"]
-        task_ref = row["task_ref"]
-        op_task_refs[op_ref] = task_ref
-        op_order[op_ref] = index
-        for seg in occupancy.actual_segments(row):
-            seg_low, seg_high = max(start, seg.start), min(end, seg.end)
-            if seg_low >= seg_high:
+class PlanOccupancy:
+    """One selection's occupancy in a plan read's frame. The frame's directory must hold
+    ``occupancy_resource_ids`` of the selection (``PlanCalendarRead.ids``); ``sources`` are the calendar facts it read
+    (None when over a read limit), the same ones the frame's calendar context encodes."""
+
+    def __init__(self, frame: ProjectFrame, *, selected, occupancy: VersionOccupancy,
+                 sources: Optional[Mapping[str, Any]], include_segments: bool):
+        rows, window = selected.rows, selected.window
+        start_us = window.bounds_us[0]
+        self.selected, self.occupancy = selected, occupancy
+        self.constraints = RowConstraints(frame, sources, window)
+        self.queries = OccupancyQueries(frame)
+        source = self.queries.source(*window.bounds_us, cross_window=False)
+        op_order: Dict[str, int] = {}
+        self.op_task_refs: Dict[str, str] = {}
+        operations: Dict[Tuple[str, str], set] = defaultdict(set)
+        # 任务次序按它在这个资源上窗口内最早的时刻（微秒）与行序。
+        task_order: Dict[Tuple[str, str], Dict[str, Tuple[int, int]]] = defaultdict(dict)
+        # (起, 止, 工序, 设备键, 人员键, 是否实绩, 核对的计划行)
+        arranged: List[Tuple[int, int, str, Optional[str], Optional[str], bool, Optional[Mapping[str, Any]]]] = []
+        for index, row in enumerate(rows):
+            if row["source"] == "external":
                 continue
-            order_key = (seg_low, index)
-            for kind, ref in (("machine", seg.machine_ref), ("operator", seg.operator_ref)):
-                resource_key = (kind, occupancy.resource_key(kind, ref))
-                actual_groups[resource_key][op_ref].append((seg_low, seg_high))
-                _record_task_order(task_ref_order[resource_key], task_ref, order_key)
-                keys.add(resource_key)
-        if row["basis_kind"] != "execution_seed" and in_window:
-            order_key = (low, index)
-            for kind in ("machine", "operator"):
-                key = row[kind + "_id"]
-                if key is not None:
-                    resource_key = (kind, key)
-                    planned_groups[resource_key][op_ref].append((low, high))
-                    _record_task_order(task_ref_order[resource_key], task_ref, order_key)
-                    keys.add(resource_key)
-    ordered_task_refs = {
-        k: [ref for ref, _ in sorted(refs.items(), key=lambda item: item[1])]
-        for k, refs in task_ref_order.items()
-    }
-    return planned_groups, actual_groups, ordered_task_refs, op_task_refs, op_order, keys
+            op_ref, task_ref = row["operation_ref"], row["task_ref"]
+            self.op_task_refs[op_ref] = task_ref
+            op_order[op_ref] = index
+            for seg, low, high in occupancy.window_segments(row, window):
+                keys = {kind: occupancy.resource_key(kind, ref)
+                        for kind, ref in (("machine", seg.machine_ref), ("operator", seg.operator_ref))}
+                for kind, key in keys.items():
+                    operations[kind, key].add(op_ref)
+                    _record_task_order(task_order[kind, key], task_ref, (max(start_us, low), index))
+                arranged.append((low, high, op_ref, keys["machine"], keys["operator"], True, None))
+            if planned_in_window(row, window):
+                for kind in ("machine", "operator"):
+                    key = row[kind + "_id"]
+                    if key is not None:
+                        operations[kind, key].add(op_ref)
+                        _record_task_order(task_order[kind, key], task_ref, (max(start_us, row["start_us"]), index))
+                arranged.append((row["start_us"], row["end_us"], op_ref, row["machine_id"], row["operator_id"],
+                                 False, row))
+        ranked = sorted({item[2] for item in arranged}, key=op_order.__getitem__)
+        self.op_refs = {rank: op_ref for rank, op_ref in enumerate(ranked)}
+        op_index = {op_ref: rank for rank, op_ref in self.op_refs.items()}
+        for low, high, op_ref, machine, operator, actual, row in arranged:
+            arrangement = frame.arrangement(low, high, op_index[op_ref], machine, operator)
+            if low < high:
+                self.queries.row(source, arrangement, actual=actual)
+            if row is not None:
+                self.constraints.row(row, arrangement)
+        self.operations = operations
+        self.task_refs = {key: [ref for ref, _ in sorted(refs.items(), key=lambda item: item[1])]
+                          for key, refs in task_order.items()}
+        self.cells = {}
+        for kind, key in sorted(operations):
+            subject = self.queries.subject(source, kind, key, segments=True, multi_only=not include_segments,
+                                           conflict_segments=True)
+            self.cells[kind, key] = subject, self.queries.window(subject, *window.bounds_us, whole=True)
+        self.constraints.submit()
+        self.queries.submit()
 
+    def dto(self, response: ProjectResponse, calendar_facts, *, scope) -> Dict[str, Any]:
+        """``calendar_facts`` are ``plan_calendar_dto``'s private facts of the same frame."""
+        result = self.queries.decode(response)
+        calendars = calendar_facts["resources"]
+        rows = self.selected.rows
+        labels = {
+            **{(kind, row[kind + "_id"]): row[kind + "_label"]
+               for row in rows for kind in ("machine", "operator") if row[kind + "_id"] is not None},
+            **self.occupancy.labels,
+        }
+        public = []
+        segments_complete = True
+        for (kind, key), (subject, query) in self.cells.items():
+            facts = result.subject(subject)
+            row = self._resource(kind, key, result.cell(query).measures, facts,
+                                 calendars[kind][key] if calendars is not None else None,
+                                 calendar_facts["merged_resources"], labels[kind, key])
+            public.append(row)
+            segments_complete = segments_complete and not facts.segments_truncated
+        # 班表因范围、组合或记录超限读不出时，整份占用先说明这条具体原因，再列各安排的约束问题。
+        reason = calendar_facts["reason"]
+        issues = ([issue(reason)] if reason is not None else []) + RowConstraints.issues(response)
+        states = [row["state"] for row in public]
+        state = "available" if all(value == "available" for value in states) else "unavailable" if all(
+            value == "unavailable" for value in states) else "partial"
+        return {
+            "state": state,
+            "plan_ref": scope.plan_ref,
+            "time_scope": self.selected.time_scope,
+            "basis": "selected_plan_only",
+            "resources": public,
+            "issues": issues,
+            "segments_complete": segments_complete,
+        }
 
-def _resource_occupancy(
-    kind,
-    key,
-    planned_ops,
-    actual_ops,
-    task_refs,
-    op_task_refs,
-    op_order,
-    calendar,
-    resources,
-    label,
-    *,
-    include_segments: bool,
-):
-    planned_by_op = {op_ref: union(fragments) for op_ref, fragments in planned_ops.items()}
-    actual_by_op = {op_ref: union(fragments) for op_ref, fragments in actual_ops.items()}
-    planned_intervals = [interval for segs in planned_by_op.values() for interval in segs]
-    actual_per_op = [interval for segs in actual_by_op.values() for interval in segs]
-    all_intervals = planned_intervals + actual_per_op
-    # 历史实占彼此重叠（如一人看多机）是现场真实发生过的：逐工序负荷累加照实计入，但不计为排程冲突；
-    # 仅将全部历史实占归并为一个实占包络参与与新排计划的冲突检测。
-    conflict_intervals = (
-        planned_intervals + union(actual_per_op)
-        if len(actual_ops) > 1
-        else all_intervals
-    )
-    ordered_op_intervals = [
-        (
-            op_task_refs[op_ref],
-            union(planned_by_op.get(op_ref, []) + actual_by_op.get(op_ref, [])),
-        )
-        for op_ref in sorted(set(planned_ops) | set(actual_ops), key=op_order.__getitem__)
-    ]
-    operation_count = len(ordered_op_intervals)
-    row = public_resource(kind, key, resources, None)
-    row["label"] = label
-    available = available_intervals(calendar) if calendar is not None else None
-    metrics = _bounding_window_metrics(
-        all_intervals,
-        conflict_intervals,
-        available,
-        ordered_op_intervals,
-        include_segments=include_segments,
-    )
-    arranged_hours, occupied_hours, overlap_hours = (metrics[field] for field in (
-        "span_summed_hours", "span_occupied_hours", "span_overlap_hours"))
-    issues = list(calendar["issues"]) if calendar is not None else [issue("calendar_unavailable")]
-    if metrics["reason"] == "zero_available_capacity":
-        issues.append(issue("zero_available_capacity"))
-    capacity_measures, utilization, insufficient = _capacity_measures(metrics)
-    measures = {"arranged_hours": arranged_hours, "occupied_hours": occupied_hours,
-                "overlap_hours": overlap_hours, "excess_arranged_hours": arranged_hours - occupied_hours,
-                **capacity_measures}
-    row.update(measures)
-    row.update(state="available" if available is not None else "unavailable", operation_count=operation_count,
-               task_refs=task_refs,
-               capacity_basis=calendar["basis"] if calendar is not None else "unknown",
-               utilization=utilization,
-               available_overlap_hours=metrics["available_overlap_hours"],
-               has_overlap=bool(metrics["conflict_segments"]) if metrics["conflict_segments"] is not None else None,
-               capacity_insufficient=insufficient,
-               metric_version=RESOURCE_METRIC_VERSION,
-               outside_calendar_basis="reservation_span_outside_work_calendar",
-               conflict_basis="work_calendar_reservation_overlap",
-               issues=issues,
-               conflict_segments=metrics["conflict_segments"], segments=metrics["segments"])
-    return row, metrics["segments_complete"]
-
-
-def _conflict_segments(conflicts, ordered_op_intervals):
-    result = []
-    for low, high, count in conflicts:
-        cuts = {low, high}
-        active_ops = []
-        for task_ref, op_segs in ordered_op_intervals:
-            overlapping = [(a, b) for a, b in op_segs if a < high and b > low]
-            if not overlapping:
-                continue
-            active_ops.append((task_ref, overlapping))
-            for a, b in overlapping:
-                if low < a < high:
-                    cuts.add(a)
-                if low < b < high:
-                    cuts.add(b)
-        points = sorted(cuts)
-        for sub_low, sub_high in zip(points, points[1:]):
-            result.append({
-                "start": wire(sub_low),
-                "end": wire(sub_high),
-                "concurrent_operations": count,
-                "task_refs": [
-                    task_ref
-                    for task_ref, segs in active_ops
-                    if any(a < sub_high and b > sub_low for a, b in segs)
-                ],
-            })
-    return result
-
-
-def _bounding_window_metrics(
-    intervals,
-    conflict_intervals,
-    available,
-    ordered_op_intervals,
-    *,
-    include_segments: bool,
-):
-    """Utilization metrics over the span that covers every arranged and available interval."""
-    bounds = intervals + (available or [])
-    first = min((low for low, _ in bounds), default=datetime.min)
-    last = max((high for _, high in bounds), default=first)
-    calculator = ResourceUtilizationMetrics.from_normalized_availability(intervals, available)
-    conflict_calculator = (
-        calculator
-        if conflict_intervals is intervals
-        else ResourceUtilizationMetrics.from_normalized_availability(conflict_intervals, available)
-    )
-    conflicts = (
-        [(low, high, count) for low, high, count in conflict_calculator.calendar.load.rows if count > 1]
-        if conflict_calculator.calendar is not None
-        else None
-    )
-    raw_segments = calculator.segments
-    segments_complete = include_segments or all(count > 1 for _, _, count in raw_segments)
-    kept_segments = raw_segments if include_segments else [
-        segment for segment in raw_segments if segment[2] > 1
-    ]
-    window = calculator.window(first, last, precision=None)
-    if conflict_calculator is not calculator:
-        conflict_window = conflict_calculator.window(first, last, precision=None)
-        window["overlap_hours"] = conflict_window["overlap_hours"]
-        window["span_overlap_hours"] = conflict_window["span_overlap_hours"]
-    conflict_segments = _conflict_segments(conflicts, ordered_op_intervals) if conflicts is not None else None
-    return {**window,
-            "available_overlap_hours": hours([(low, high) for low, high, _count in conflicts]) if conflicts is not None else None,
-            "conflict_segments": conflict_segments,
-            "segments": [{"start": wire(low), "end": wire(high), "concurrent_operations": count}
-                         for low, high, count in kept_segments],
-            "segments_complete": segments_complete}
-
-
-def _capacity_measures(metrics):
-    if metrics["available_hours"] is None:
-        return {"available_hours": None, "available_occupied_hours": None,
-                "outside_available_hours": None, "capacity_shortfall_hours": None}, None, None
-    capacity = metrics["available_hours"]
-    in_calendar = metrics["occupied_hours"]
-    outside = metrics["outside_calendar_hours"]
-    # Elapsed reservation spans may include lunch/night waits. They are not processing load.
-    shortage = max(0.0, metrics["summed_load_hours"] - capacity)
-    utilization = metrics["utilization_ratio"]
-    return {"available_hours": capacity, "available_occupied_hours": in_calendar,
-            "outside_available_hours": outside, "capacity_shortfall_hours": shortage}, utilization, shortage > 1e-9
-
-
-def project_plan_occupancy(*, scope, calendar_facts, selected, include_segments: bool):
-    """calendar_facts is the private result of project_plan_calendar over the same selection."""
-    rows, time_scope = selected.rows, selected.time_scope
-    start, end = selected.window.start, selected.window.end
-    occupancy: VersionOccupancy = calendar_facts["version_occupancy"]
-    effective_resources = calendar_facts["merged_resources"]
-    constraints = TaskConstraints(calendar_facts)
-    planned_groups, actual_groups, task_refs, op_task_refs, op_order, keys = _occupancy_groups(
-        rows, start, end, constraints, occupancy
-    )
-    calendars = calendar_facts["resources"]
-    labels = {
-        **{
-            (kind, row[kind + "_id"]): row[kind + "_label"]
-            for row in rows
-            for kind in ("machine", "operator")
-            if row[kind + "_id"] is not None
-        },
-        **occupancy.labels,
-    }
-    public = []
-    segments_complete = True
-    for kind, key in sorted(keys):
-        row, row_complete = _resource_occupancy(
-            kind,
-            key,
-            planned_groups[kind, key],
-            actual_groups[kind, key],
-            task_refs[kind, key],
-            op_task_refs,
-            op_order,
-            calendars[kind][key] if calendars is not None else None,
-            effective_resources,
-            labels[kind, key],
-            include_segments=include_segments,
-        )
-        public.append(row)
-        segments_complete = segments_complete and row_complete
-    # 班表因范围、组合或记录超限读不出时，整份占用先说明这条具体原因，再列各安排的约束问题。
-    reason = calendar_facts["reason"]
-    issues = ([issue(reason)] if reason is not None else []) + constraints.public()
-    states = [row["state"] for row in public]
-    state = "available" if all(value == "available" for value in states) else "unavailable" if all(
-        value == "unavailable" for value in states) else "partial"
-    return {
-        "state": state,
-        "plan_ref": scope.plan_ref,
-        "time_scope": time_scope,
-        "basis": "selected_plan_only",
-        "resources": public,
-        "issues": issues,
-        "segments_complete": segments_complete,
-    }
+    def _resource(self, kind, key, cell, facts, calendar, resources, label):
+        row = public_resource(kind, key, resources, None)
+        row["label"] = label
+        available = calendar is not None and calendar["state"] == "available"
+        issues = list(calendar["issues"]) if calendar is not None else [issue("calendar_unavailable")]
+        row.update(arranged_hours=us_to_hours(cell.span_summed_us), occupied_hours=us_to_hours(cell.span_occupied_us),
+                   overlap_hours=us_to_hours(cell.conflict_overlap_span_us),
+                   excess_arranged_hours=us_to_hours(cell.span_summed_us - cell.span_occupied_us))
+        conflict_segments = None
+        if available:
+            cap = cell.cap_us
+            if cap == 0:
+                issues.append(issue("zero_available_capacity"))
+            conflict_segments = [
+                {"start": us_to_iso(seg.start_us), "end": us_to_iso(seg.end_us), "concurrent_operations": seg.layers,
+                 "task_refs": [self.op_task_refs[self.op_refs[op]] for op in seg.ops]}
+                for seg in facts.conflict_segments]
+            row.update(available_hours=us_to_hours(cap), available_occupied_hours=us_to_hours(cell.occupied_us),
+                       outside_available_hours=us_to_hours(cell.span_occupied_us - cell.occupied_us),
+                       capacity_shortfall_hours=us_to_hours(max(0, cell.load_us - cap)),
+                       utilization=float(Fraction(cell.occupied_us, cap)) if cap > 0 else None,
+                       available_overlap_hours=us_to_hours(cell.conflict_avail_overlap_us),
+                       has_overlap=bool(conflict_segments), capacity_insufficient=cell.load_us > cap)
+        else:
+            row.update(dict.fromkeys(("available_hours", "available_occupied_hours", "outside_available_hours",
+                                      "capacity_shortfall_hours", "utilization", "available_overlap_hours",
+                                      "has_overlap", "capacity_insufficient")))
+        row.update(state="available" if available else "unavailable",
+                   operation_count=len(self.operations[kind, key]),
+                   task_refs=self.task_refs[kind, key],
+                   capacity_basis=calendar["basis"] if calendar is not None else "unknown",
+                   metric_version=RESOURCE_METRIC_VERSION,
+                   outside_calendar_basis="reservation_span_outside_work_calendar",
+                   conflict_basis="work_calendar_reservation_overlap",
+                   issues=issues,
+                   conflict_segments=conflict_segments,
+                   segments=[{"start": us_to_iso(seg.start_us), "end": us_to_iso(seg.end_us),
+                              "concurrent_operations": seg.layers} for seg in facts.segments])
+        return row

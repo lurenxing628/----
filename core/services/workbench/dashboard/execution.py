@@ -2,7 +2,8 @@
 
 from fractions import Fraction
 
-from core.models.hours import hours_product, public_hours, sum_hours
+from core.models.duration import HOUR_US, us_to_hours
+from core.models.hours import public_hours, sum_hours
 from core.models.workbench_execution import ExecutionProjection
 from core.models.workbench_execution_input import processing_hours_apply
 from core.services.execution.ledger_reader import project_loaded_operation
@@ -24,14 +25,14 @@ def _hours(projection: ExecutionProjection, raw_task):
             "basis": "not_currently_evaluated",
             "setup_or_elapsed_hours_included": False,
         }
-    # 正式发布计划任务经 official_persistence 冻结整数 quantity 与自制非空 unit_hours。
-    quota = hours_product(raw_task["basis_unit_hours"], raw_task["basis_quantity"])
+    # 正式发布计划任务经 official_persistence 冻结整数 quantity 与自制非空 unit_us：定额是整数微秒。
+    quota_us = raw_task["basis_unit_us"] * raw_task["basis_quantity"]
     if not projection.reports:
         return {
             "effective_processing_hours": None,
             "known_effective_processing_hours": None,
             "unknown_hour_reports": 0,
-            "quota_processing_hours": public_hours(quota),
+            "quota_processing_hours": us_to_hours(quota_us),
             "overrun": None,
             "basis": "reported_processing_hours_vs_frozen_plan_quota",
             "setup_or_elapsed_hours_included": False,
@@ -40,7 +41,7 @@ def _hours(projection: ExecutionProjection, raw_task):
     known = totals.known
     # 超过计划冻结定额 120% 即在制当场确认超耗；精确有理数比较，恰好 120% 不算。
     # 完整总工时始终保持 HourTotals.total：存在待补工时报工时绝不把部分已知小计伪装成完整总工时。
-    known_exceeds = known is not None and Fraction(known) * 5 > Fraction(quota) * 6
+    known_exceeds = known is not None and Fraction(known) * HOUR_US * 5 > quota_us * 6
     if known_exceeds:
         overrun = True
     elif totals.unknown == 0:
@@ -51,7 +52,7 @@ def _hours(projection: ExecutionProjection, raw_task):
         "effective_processing_hours": public_hours(totals.total),
         "known_effective_processing_hours": public_hours(known),
         "unknown_hour_reports": totals.unknown,
-        "quota_processing_hours": public_hours(quota),
+        "quota_processing_hours": us_to_hours(quota_us),
         "overrun": overrun,
         "basis": "reported_processing_hours_vs_frozen_plan_quota",
         "setup_or_elapsed_hours_included": False,
@@ -160,7 +161,7 @@ def _operation(facts, task, raw_task, p: ExecutionProjection):
             operation["piece_id"],
             operation["source"],
         ],
-        "basis_unit_hours": raw_task["basis_unit_hours"],
+        "basis_unit_us": raw_task["basis_unit_us"],
         "basis_quantity": raw_task["basis_quantity"],
         "target_quantity": p.target_quantity,
         "target_basis": p.target_basis,

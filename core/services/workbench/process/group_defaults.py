@@ -49,12 +49,12 @@ def attach_merged_group_members(conn, group_id, supplier_id, members):
         op_repo.update_fields_by_id(op_id, fields)
 
 
-def create_group(conn, part_no, start_seq, end_seq, supplier_id, total_days):
+def create_group(conn, part_no, start_seq, end_seq, supplier_id, total_us):
     """A new merged group spanning ``start_seq``..``end_seq``; returns the group id assigned now."""
     group_id = "WB-" + uuid4().hex
     ExternalGroupRepository(conn).create({"group_id": group_id, "part_no": part_no,
         "start_seq": start_seq, "end_seq": end_seq, "merge_mode": "merged",
-        "total_days": total_days, "supplier_id": supplier_id})
+        "total_us": total_us, "supplier_id": supplier_id})
     return group_id
 
 
@@ -86,38 +86,38 @@ def default_catalog(suppliers, capabilities, policies):
     cycle from ``suppliers`` (``stage_apply.supplier_index``), by supplier id."""
     merged = {row["op_type_id"] for row in policies if row["default_merge_mode"] == "merged"}
     # 有承接能力就有启用的供应商行；它的默认周期由表约束定为必填且在 (0, 36500] 天，整段直接取这一个值。
-    return merged, capabilities, {supplier: suppliers[supplier]["default_days"] for supplier, _op_type in capabilities}
+    return merged, capabilities, {supplier: suppliers[supplier]["default_ext_us"] for supplier, _op_type in capabilities}
 
 
 def default_segments(sequences, candidates, *, catalog_reader):
     """The merged segments the defaults create among a part's active operations, ``sequences`` in route order as they
     will be written. ``candidates`` maps the sequence of each operation newly outsourced outside any group to its
     (op type, supplier); a segment is a run of 2 or more consecutive candidates whose op type merges by default and
-    whose one available supplier serves each of them, given as ``(sequences, supplier, total_days)`` with that
+    whose one available supplier serves each of them, given as ``(sequences, supplier, total_us)`` with that
     supplier's default cycle. ``catalog_reader`` returns ``default_catalog`` and is called only when there is a
     candidate."""
     if not candidates:
         return ()
-    merged, capabilities, default_days = catalog_reader()
+    merged, capabilities, default_cycles = catalog_reader()
     segments, run, run_supplier = [], [], None
     for seq in sequences:
         op_type, supplier = candidates.get(seq, (None, None))
         usable = op_type in merged and (supplier, op_type) in capabilities
         if run and (not usable or supplier != run_supplier):
             if len(run) >= 2:
-                segments.append((tuple(run), run_supplier, default_days[run_supplier]))
+                segments.append((tuple(run), run_supplier, default_cycles[run_supplier]))
             run = []
         if usable:
             if not run:
                 run_supplier = supplier
             run.append(seq)
     if len(run) >= 2:
-        segments.append((tuple(run), run_supplier, default_days[run_supplier]))
+        segments.append((tuple(run), run_supplier, default_cycles[run_supplier]))
     return tuple(segments)
 
 
 def apply_default_segments(conn, part_no, segments, ids):
     """Create each of ``segments``' groups and attach its operations, ``ids`` mapping each sequence to its row id."""
-    for sequences, supplier_id, total_days in segments:
-        group_id = create_group(conn, part_no, sequences[0], sequences[-1], supplier_id, total_days)
+    for sequences, supplier_id, total_us in segments:
+        group_id = create_group(conn, part_no, sequences[0], sequences[-1], supplier_id, total_us)
         attach_merged_group_members(conn, group_id, supplier_id, [(ids[seq], supplier_id) for seq in sequences])

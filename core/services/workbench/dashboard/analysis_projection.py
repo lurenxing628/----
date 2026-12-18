@@ -2,12 +2,11 @@
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import page
-from core.services.capacity.plan_calendar_intervals import wire
 from core.services.workbench.facts.resource_pressure import pressure_summary
-from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION, resource_summary
+from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
+from core.services.workbench.facts.resource_summary import resource_summary
 from core.shared.local_datetime import row_interval
 
-from .downtime import downtime_overlap_count, recorded_time
 from .projection import project_pending_material_items
 
 
@@ -37,12 +36,13 @@ def _tasks(facts, *, selected_refs=None, slice_range=None, planned=False):
     return result
 
 
-def _resources(facts, scope, query):
-    """资源行、设备与人员分组摘要，以及由两组摘要相加的头条；身份缺口只在分组摘要里按资源类型计一次。"""
+def _resources(facts, scope):
+    """资源行、设备与人员分组摘要，以及由两组摘要相加的头条；身份缺口只在分组摘要里按资源类型计一次。资源行不带逐日格，
+    逐日明细只测所请求那一页的日子（``ResourcePressureMetrics.resource_days``）。"""
     metrics = facts.pressure_metrics
     result = [{"resource_ref": resource["ref"], "label": resource["label"], "kind": resource["kind"],
-               **values, "task_refs": [], "issues": values["window_metrics"]["issues"]}
-              for resource, values in metrics.resource_values(query.resource_ref)]
+               **values, "days": [], "task_refs": [], "issues": values["window_metrics"]["issues"]}
+              for resource, values in metrics.resource_values()]
     windows = [row["window_metrics"] for row in result]
     identity_issues = metrics.identity_issues
     summaries = {
@@ -86,7 +86,6 @@ def _downtime_page_records(facts):
     if not facts.downtime_page:
         return []
     analysis_machines = facts.analysis_machines
-    index = facts.downtime_index()
     records = []
     for raw in facts.downtime_page:
         machine_ref, machine_label = analysis_machines[raw["machine_id"]]
@@ -97,9 +96,9 @@ def _downtime_page_records(facts):
                 raw["ref"],
                 machine_ref,
                 machine_label,
-                wire(low),
-                wire(high),
-                recorded_time(index, raw),
+                low.isoformat(),
+                high.isoformat(),
+                facts.recorded_downtime_time(raw),
             )
         )
     return records
@@ -135,7 +134,7 @@ def project_dashboard_analysis(facts, *, query):
                   "issues": [] if section == "material" else facts.plan_issues}
     else:
         scope = facts.pressure["time_scope"]
-        resources, resource_common, pressure = _resources(facts, scope, query)
+        resources, resource_common, pressure = _resources(facts, scope)
         downtime_count = facts.downtime_total
         if section == "downtime":
             observations, _state = facts.observations("downtime")
@@ -143,7 +142,7 @@ def project_dashboard_analysis(facts, *, query):
             overlap_count = len(overlaps)
         else:
             overlaps = []
-            overlap_count = downtime_overlap_count(facts)
+            overlap_count = facts.downtime_overlap_count()
         deliveries = facts.delivery["items"]
         # 只有执行明细分区逐行构造报工观察，取一次、计数和分页切片共用；其余分区只按同一资格口径取条数。
         if section == "actual":
@@ -169,7 +168,7 @@ def project_dashboard_analysis(facts, *, query):
         resource = next((row for row in resources if row["resource_ref"] == query.resource_ref), None)
         if resource is None:
             raise WorkbenchCommandRejected("entity_not_found", "所选资源不在当前正式计划范围内，请刷新后重新选择。", 404)
-        total = totals["resource_days"] = len(resource["days"])
+        total = totals["resource_days"] = facts.pressure_metrics.day_count
     elif section == "downtime":
         total = max(totals["overlaps"], totals["downtimes"])
     else:
@@ -213,7 +212,8 @@ def project_dashboard_analysis(facts, *, query):
     elif section == "pressure":
         result["resources"] = resources[low:high]
     elif section == "resource_days":
-        result["resources"] = [{**resource, "days": resource["days"][low:high]}]
+        result["resources"] = [{**resource, "days": facts.pressure_metrics.resource_days(
+            resource["kind"], resource["resource_ref"], low, high)}]
     result["pagination"] = {key: pagination[key] for key in ("number", "size", "total", "pages")}
     result["pagination"].update(section=section, totals=totals)
     result.update(as_of=facts.now.isoformat(timespec="seconds"), basis="current_official_plan_and_readiness_sources")

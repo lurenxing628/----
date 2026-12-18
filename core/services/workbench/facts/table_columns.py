@@ -10,6 +10,7 @@
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from core.models.duration import us_to_days
 from core.models.workbench_resource_table_query import SqlOrder, table_sorts
 from core.models.workbench_terms import DEFAULT_SHIFT_PROFILE_LABEL, EMPTY_FIELD_LABEL
 
@@ -57,7 +58,8 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
     "machine": _resource("machine", "machine_id", _relation("op_type_ref"), _relation("group_ref")),
     "operator": _resource("operator", "operator_id", _relation("skill_refs"), _relation("shift_profile_ref", missing=DEFAULT_SHIFT_PROFILE_LABEL)),
     "supplier": _resource("supplier", "supplier_id", _relation("op_type_refs"), TableColumn(
-        "default_days", lambda row: number_cell(row.raw["default_days"], "天"), SqlOrder("default_days", "number"))),
+        "default_days", lambda row: number_cell(us_to_days(row.raw["default_ext_us"]), "天"),
+        SqlOrder("default_ext_us", "number"))),
     "machine_group": _resource("machine_group", "group_id"),
     "shift_profile": _resource("shift_profile", "profile_id"),
     "op_type": (

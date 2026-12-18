@@ -11,8 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
-from core.algorithm_contracts.value_domains import INTERNAL
-from core.models.enums import RetentionReason
+from core.models.enums import RetentionReason, SourceType
 
 from .zero_duration import overlaps
 
@@ -79,7 +78,7 @@ def arrangement_segments(
     - Ordinary positive-duration internal planned rows expand their single planned segment
       (zero-duration point events occupy none).
     """
-    if source != INTERNAL:
+    if source != SourceType.INTERNAL.value:
         return ()
     start, end = interval
     if retention_reason == RetentionReason.REPORT_PROTECTED.value:

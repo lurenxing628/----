@@ -16,7 +16,7 @@ from core.services.workbench.facts.table_columns import sql_order
 from core.shared.pagination import page_count
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
 
-from .calendar_summary import resource_calendar_summary
+from .calendar_summary import ResourceCalendarReading, read_resource_calendar, resource_calendar_summary
 from .metrics import WorkbenchResourceMetricsService
 from .projection import project_resource
 from .readiness import process_readiness, resource_readiness
@@ -32,6 +32,27 @@ class ResourceReadRecord:
     identity: WorkbenchEntityIdentity
     entity: dict
     state: dict
+
+
+@dataclass(frozen=True)
+class ResourceSummaryFacts:
+    """资源汇总在读快照里读出的事实：各类计数与指标、工艺确认汇总，以及资源日历周汇总的原始事实。"""
+
+    counts: Dict[str, Any]
+    metrics: Dict[str, Any]
+    process: Dict[str, Any]
+    calendar: ResourceCalendarReading
+
+
+def project_resource_summary(facts: ResourceSummaryFacts) -> Dict[str, Any]:
+    """读快照关闭后算资源日历周汇总与静态资料就绪度，不再查库。"""
+    calendar = resource_calendar_summary(facts.calendar)
+    return {
+        "counts": facts.counts,
+        "metrics": facts.metrics,
+        "calendar": calendar,
+        "readiness": resource_readiness(facts.counts, facts.metrics, calendar, facts.process),
+    }
 
 
 @dataclass
@@ -64,7 +85,8 @@ class ResourceFactScope:
             self.revisions = read_resource_source_revisions(self.conn, self.kind)
         return self.revisions
 
-    def summary_projection(self, as_of: datetime) -> Dict[str, Any]:
+    def summary_facts(self, as_of: datetime) -> ResourceSummaryFacts:
+        """读快照里只读汇总要用的计数、指标与日历原始行；日历投影交给读快照外的 ``project_resource_summary``。"""
         status_counts = {
             kind: self.repo.status_counts(ResourcePageRequest(kind))
             for kind in PUBLIC_STATUS_VALUES
@@ -77,14 +99,12 @@ class ResourceFactScope:
             "internal_op_types": metrics["groups"]["internal_op_type"]["counts"]["total"],
             "external_op_types": metrics["groups"]["external_op_type"]["counts"]["total"],
         }
-        calendar = resource_calendar_summary(self.conn, self.logger, as_of=as_of)
-        process = process_readiness(self.conn, counts["part"], self.logger)
-        return {
-            "counts": counts,
-            "metrics": metrics,
-            "calendar": calendar,
-            "readiness": resource_readiness(counts, metrics, calendar, process),
-        }
+        return ResourceSummaryFacts(
+            counts,
+            metrics,
+            process_readiness(self.conn, counts["part"], self.logger),
+            read_resource_calendar(self.conn, self.logger, as_of=as_of),
+        )
 
     def detail(self, ref) -> ResourceReadRecord:
         identity, state = self.reader.record_state(ref)

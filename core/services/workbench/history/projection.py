@@ -1,4 +1,7 @@
-"""Event identities, factual range markers and service-owned trend connections."""
+"""Event identities, factual range markers and service-owned trend connections.
+
+Each projection has its read step beside it (``materialize_*``): the history read runs the read steps of the parts it
+projects under its read snapshot, seals the reader and only then projects."""
 
 from datetime import datetime
 from typing import Optional
@@ -19,7 +22,7 @@ from core.services.workbench.history_entries.packets import (
 from core.shared.local_datetime import LocalWindow
 
 from .metric_gate import gate_history_metric
-from .metrics import project_history_metrics
+from .metrics import materialize_history_metrics, project_history_metrics
 
 _WINDOW_FIELDS = ("mode", "start", "end", "days", "anchor", "time_basis", "boundary", "state", "cohort")
 
@@ -91,16 +94,26 @@ def _extract_range_facts(metrics):
                 "covered_resource_refs",
             )
         }
-        for key in ("machine_available_hours", "operator_available_hours")
+        for key in _CAPACITY_KEYS
     }
 
 
-def project_entry(reader, descriptor, query, *, range_facts):
+_CAPACITY_KEYS = ("machine_available_hours", "operator_available_hours")
+
+
+def _capacity_query(query):
     # Capacity changes remain visible on multi-point trend charts even when the chosen chart is a delivery metric.
+    return {**query, "metric_keys": list(dict.fromkeys(query["metric_keys"] + list(_CAPACITY_KEYS)))}
+
+
+def materialize_entry(reader, descriptor, query, *, with_range_facts):
+    """Read what ``project_entry`` projects ``descriptor`` from (its navigation reads the same packet)."""
+    materialize_history_metrics(reader, descriptor, _capacity_query(query) if with_range_facts else query)
+
+
+def project_entry(reader, descriptor, query, *, range_facts):
     if range_facts is not None:
-        capacity_keys = ("machine_available_hours", "operator_available_hours")
-        read_query = {**query, "metric_keys": list(dict.fromkeys(query["metric_keys"] + list(capacity_keys)))}
-        raw = project_history_metrics(reader, descriptor, read_query)
+        raw = project_history_metrics(reader, descriptor, _capacity_query(query))
         projected = {**raw, "metrics": {key: raw["metrics"][key] for key in query["metric_keys"]}}
         range_facts[descriptor["entry_ref"]] = _extract_range_facts(raw["metrics"])
     else:
@@ -144,7 +157,7 @@ def window_comparable(before, after, definition):
 def range_changed(before, after, capacity_before, capacity_after):
     # 范围恒完整（metrics._scope）：批次总量的状态、计数与覆盖都由批次成员决定，另会变的只有按保存数量求出的合计。
     previous, selected = before["scope"], after["scope"]
-    if any(previous[key] != selected[key] for key in ("batch_refs", "operation_refs", "demand_hours")):
+    if any(previous[key] != selected[key] for key in ("batch_refs", "operation_refs", "demand_us")):
         return True
     if previous["batch_quantity"]["value"] != selected["batch_quantity"]["value"]:
         return True
@@ -179,6 +192,11 @@ def _comparison_packets(reader, before_descriptor, after_descriptor):
     return before, selected
 
 
+def materialize_comparison_packets(reader, before_descriptor, after_descriptor):
+    """Read the pair's full packets ``configuration_pair`` and ``condition_pair`` compare."""
+    _comparison_packets(reader, before_descriptor, after_descriptor)
+
+
 def configuration_pair(reader, before_descriptor, after_descriptor):
     """The pair's algorithm configurations and objective comparison."""
     before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
@@ -186,6 +204,11 @@ def configuration_pair(reader, before_descriptor, after_descriptor):
         reader.prepared_condition_source(before),
         reader.prepared_condition_source(selected),
     )
+
+
+def _materialize_analyzed_pair(reader, before_descriptor, after_descriptor, window: Optional[LocalWindow]):
+    before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
+    reader.materialize_condition_pair(before, selected, window)
 
 
 def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, window: Optional[LocalWindow], cache):
@@ -199,6 +222,13 @@ def _analyzed_condition_pair(reader, before_descriptor, after_descriptor, window
         before, selected = _comparison_packets(reader, before_descriptor, after_descriptor)
         cache[key] = analyze_prepared_history_conditions(*reader.condition_pair(before, selected, window))
     return cache[key]
+
+
+def materialize_condition_pair(reader, before_descriptor, after_descriptor, query):
+    """Read what ``condition_pair`` compares over the detail's window."""
+    _materialize_analyzed_pair(
+        reader, before_descriptor, after_descriptor, _shared_window(query, descriptor=after_descriptor, reader=reader)
+    )
 
 
 def condition_pair(
@@ -243,17 +273,14 @@ def _observed_connection(before, after):
     )
 
 
-def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query, cache):
-    """A trend point's condition state, the detail's for the same window (``_analyzed_condition_pair``): two saved
+def _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window):
+    """A trend point's condition and objective states when the saved digests decide them, else None: two saved
     window-independent digests that differ decide it; equal ones with the two default-window digests (each entry's own
-    default window's conditions) decide it when both default windows are the one the detail compares. An entry saves
-    that digest only while its outside facts are its protecting ones whatever the scans consult
+    default window's conditions) decide it when both default windows are the one the detail compares (``window``). An
+    entry saves that digest only while its outside facts are its protecting ones whatever the scans consult
     (``extract_entry_condition_digests``), so with both saved the union the detail reads adds nothing on either side;
     otherwise that window projects in full."""
-    if reference_descriptor is None:
-        return "unknown", "unknown"
     pair = (reference_descriptor, after_descriptor)
-    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
     statics = [descriptor["static_condition_digest"] for descriptor in pair]
     windowed = [descriptor["default_7d_calendar_digest"] for descriptor in pair]
     default_windows = reader.common_window is None and query["resource_window_days"] == 7 and all(
@@ -262,6 +289,27 @@ def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query,
     if None not in statics and (statics[0] != statics[1] or default_windows and None not in windowed):
         state = "equal" if statics[0] == statics[1] and windowed[0] == windowed[1] else "different"
         return state, objective_comparison_state(reference_descriptor["objective"], after_descriptor["objective"])
+    return None
+
+
+def materialize_trend_gate(reader, reference_descriptor, after_descriptor, query):
+    """Read what ``_trend_condition_gate`` compares a trend point over when the saved digests leave it open."""
+    if reference_descriptor is None:
+        return
+    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
+    if _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window) is None:
+        _materialize_analyzed_pair(reader, reference_descriptor, after_descriptor, window)
+
+
+def _trend_condition_gate(reader, reference_descriptor, after_descriptor, query, cache):
+    """A trend point's condition state, the detail's for the same window (``_analyzed_condition_pair``) unless the
+    saved digests decide it (``_digest_condition_states``)."""
+    if reference_descriptor is None:
+        return "unknown", "unknown"
+    window = _shared_window(query, descriptor=after_descriptor, reader=reader)
+    decided = _digest_condition_states(reader, reference_descriptor, after_descriptor, query, window)
+    if decided is not None:
+        return decided
     before_side, after_side, cond_analysis = _analyzed_condition_pair(
         reader, reference_descriptor, after_descriptor, window, cache
     )

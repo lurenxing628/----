@@ -8,6 +8,7 @@ every rejection is here.
 
 from typing import Any, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple, cast
 
+from core.models.duration import us_to_days
 from core.models.target_quantity import target_quantity
 from core.models.workbench_outsourcing import (
     MEMBER_KEYS,
@@ -229,17 +230,18 @@ def resolve_target_external_cycles(
     rows: Sequence[Mapping[str, Any]],
     contexts_by_op_id: Mapping[int, Mapping[str, Any]],
     merged_member_ops: List[Dict[str, Any]],
-) -> Dict[str, Tuple[Optional[float], Optional[str]]]:
-    """按批次冻结的 BatchExternalContexts 与完整合并段成员供应商一致性判定每道外协目标的有效工艺周期与段编号：
-    - 冻结上下文合法且 merge_mode == 'merged'（段内供应商一致且表约束保证 total_days > 0）：交付 total_days 与冻结 group_ref；
-    - 冻结上下文合法且非合并工序：交付 BatchOperations.ext_days，external_group_ref 为 None；
-    - 冻结上下文缺失或失配：与 batch/projection.py:233 同口径置空，不回退合并段成员残留的逐序 ext_days。"""
+) -> Dict[str, Tuple[Optional[int], Optional[str]]]:
+    """按批次冻结的 BatchExternalContexts 与完整合并段成员供应商一致性判定每道外协目标的有效工艺周期（整数微秒）与段编号：
+    - 冻结上下文合法且 merge_mode == 'merged'（段内供应商一致且表约束保证 total_us > 0）：交付 total_us 与冻结 group_ref；
+    - 冻结上下文合法且非合并工序：交付 BatchOperations.ext_us，external_group_ref 为 None；
+    - 冻结上下文缺失或失配：与批次工序投影（``BatchOperationInspector.operation_record_details``）同口径置空，不回退合并段成员
+      残留的逐序 ext_us。"""
     if not rows:
         return {}
     batch_part_nos = {row["batch_id"]: row["part_no"] for row in rows}
     verdicts = ExternalContextVerdicts(contexts_by_op_id)
     members = verdicts.merged_members(merged_member_ops, batch_part_nos) if merged_member_ops else {}
-    resolved: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
+    resolved: Dict[str, Tuple[Optional[int], Optional[str]]] = {}
     for row in rows:
         context, _problem = verdicts.supplier_verdict(
             members,
@@ -253,19 +255,19 @@ def resolve_target_external_cycles(
         if context is None:
             resolved[row["operation_ref"]] = (None, None)
         elif context["merge_mode"] == "merged":
-            resolved[row["operation_ref"]] = (context["total_days"], context["group_ref"])
+            resolved[row["operation_ref"]] = (context["total_us"], context["group_ref"])
         else:
-            resolved[row["operation_ref"]] = (row["ext_days"], None)
+            resolved[row["operation_ref"]] = (row["ext_us"], None)
     return resolved
 
 
 def project_target_row(
     row: Mapping[str, Any],
     *,
-    ext_days: Optional[float],
+    ext_us: Optional[int],
     external_group_ref: Optional[str],
 ) -> Dict[str, Any]:
-    """Project one SQL-joined live external operation row directly into its target DTO."""
+    """Project one SQL-joined live external operation row directly into its target DTO; its cycle is shown in days."""
     issues = target_supplier_issues(row)
     supplier_missing = bool(issues)
     return {
@@ -277,7 +279,7 @@ def project_target_row(
         "batch_ref": row["batch_ref"],
         "supplier_ref": row["supplier_ref"],
         "outsourcing_ref": row["outsourcing_ref"],
-        "ext_days": ext_days,
+        "ext_days": None if ext_us is None else us_to_days(ext_us),
         "external_group_ref": external_group_ref,
         "target_quantity": target_quantity(row["piece_id"], row["batch_quantity"])[1],
         "can_register": not supplier_missing and row["outsourcing_ref"] is None,
@@ -306,12 +308,12 @@ def project_target_row(
 
 def project_target_rows(
     rows: Iterable[Mapping[str, Any]],
-    cycles_by_ref: Mapping[str, Tuple[Optional[float], Optional[str]]],
+    cycles_by_ref: Mapping[str, Tuple[Optional[int], Optional[str]]],
 ) -> List[Dict[str, Any]]:
     return [
         project_target_row(
             row,
-            ext_days=cycles_by_ref[row["operation_ref"]][0],
+            ext_us=cycles_by_ref[row["operation_ref"]][0],
             external_group_ref=cycles_by_ref[row["operation_ref"]][1],
         )
         for row in rows

@@ -106,24 +106,35 @@ def resource_rows(documents):
             yield _scope(data, resource) + _measure_values(before, after, row["deltas"]) + _state_values(before, after) + suffix + peaks + counts + [high_periods]
 
 
-def coverage_operation_rows(source, coverage):
-    """Keep every saved coverage identity in its own Excel row.
+def _coverage_sides(baseline):
+    return (("before", "基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
+
+
+def coverage_operations(source):
+    """Both sides' saved coverage identities and the labels each is written with, read inside the export's snapshot.
 
     Unplanned and deferred operations are this run's admitted ones, named by its operation catalog. A missing formal
     one outside the catalog lies outside this run's selection (its plan held other batches): it is one of the baseline
     version's arranged rows, named as that version published it (``baseline_operation_labels``), the same labels the
     candidate baseline comparison gives it."""
-    baseline = source.baseline
-    common = [source.run["run_ref"], baseline_ref(baseline), source.selected_ref]
-    sides = (("before", "基准"), ("after", "所选")) if baseline["state"] == "available" else (("after", "所选"),)
-    wanted_refs = {ref for side, _ in sides for field, _ in _COVERAGE_KINDS for ref in coverage[side][field]}
+    coverage = {"before": source.resources.coverage_operation_refs("reference"),
+                "after": source.resources.coverage_operation_refs(source.selected_ref)}
+    wanted_refs = {ref for side, _ in _coverage_sides(source.baseline) for field, _ in _COVERAGE_KINDS
+                   for ref in coverage[side][field]}
     labels_by_ref = source.repo.operation_catalog_labels(source.run["run_ref"], wanted_refs) if wanted_refs else {}
     formal_only = wanted_refs - labels_by_ref.keys()
     if formal_only:
         facts = source.facts
         rows = {row["operation_ref"]: row for row in facts.baseline_archive.rows}
         labels_by_ref.update((ref, facts.baseline_operation_labels(rows[ref])) for ref in formal_only)
-    for side, side_label in sides:
+    return coverage, labels_by_ref
+
+
+def coverage_operation_rows(source, coverage, labels_by_ref):
+    """Keep every saved coverage identity (``coverage_operations``) in its own Excel row."""
+    baseline = source.baseline
+    common = [source.run["run_ref"], baseline_ref(baseline), source.selected_ref]
+    for side, side_label in _coverage_sides(baseline):
         for field, category in _COVERAGE_KINDS:
             for ref in coverage[side][field]:
                 labels = labels_by_ref[ref]

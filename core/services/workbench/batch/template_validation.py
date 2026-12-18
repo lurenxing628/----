@@ -53,15 +53,15 @@ def _missing(sequence, label):
 
 def _internal_diagnostics(row):
     diagnostics = []
-    for key, label in (("setup_hours", "换型工时"), ("unit_hours", "单件工时")):
+    for key, label in (("setup_us", "换型工时"), ("unit_us", "单件工时")):
         if row[key] is None:
             diagnostics.extend(_missing(row["seq"], label))
     return diagnostics
 
 
 def _external_diagnostics(row, group):
-    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_days 非空；逐序周期只剩未填一种情况。
-    if row["ext_days"] is not None:
+    # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空；逐序周期只剩未填一种情况。
+    if row["ext_us"] is not None:
         return []
     if group is not None and group["merge_mode"] == "merged":
         return []

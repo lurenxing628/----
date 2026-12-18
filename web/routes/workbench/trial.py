@@ -9,9 +9,11 @@ from core.models.workbench_command import SHAPE_REJECTED
 from core.models.workbench_trial import reference, reject
 from core.models.workbench_trial_catalog import TrialCatalogScope
 from core.services.workbench import messages
+from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.trial.catalog import WorkbenchTrialCatalogService
 from core.services.workbench.trial.facts import trial_source_state
+from core.services.workbench.trial.scenario_view import scenario_view
 from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 from web.runtime_host import wall_clock
@@ -70,19 +72,27 @@ def _scenario_state(header):
     }
 
 
-def _query(read, scope, *, precheck, bind_state):
-    """One read transaction: ``precheck(service)`` (the entity header), ``bind_state(header)`` producing
-    ``(state, fingerprint)`` bound or checked as the read snapshot before any heavy read, then ``read(service, header, state)``."""
+def _query(scope, *, precheck, bind_state, load, project):
+    """One short read transaction: ``precheck(service)`` (the entity header), ``bind_state(header)`` producing
+    ``(state, fingerprint)`` bound or checked as the read snapshot before any heavy read, then ``load(service, header,
+    state)`` reading the rest; ``project(service, loaded)`` builds the view after the transaction ends. A late read of
+    the projection that finds the database moved past that transaction reads and projects once more
+    (``run_with_stamp_retry``)."""
     allowed = {"snapshot_ref"}
     single_value_arguments(allowed, message=messages.STALE)
     token = request.args.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
     service = _service_at(as_of)
-    with candidate_read_snapshot(g.db):
-        checked = precheck(service)
-        state, fingerprint = bind_state(checked)
-        snapshot = bind_read_snapshot(scope, content_text(fingerprint), token, as_of=as_of, binding=binding)
-        data = read(service, checked, state)
+
+    def read_once():
+        with candidate_read_snapshot(g.db):
+            checked = precheck(service)
+            state, fingerprint = bind_state(checked)
+            snapshot = bind_read_snapshot(scope, content_text(fingerprint), token, as_of=as_of, binding=binding)
+            loaded = load(service, checked, state)
+        return project(service, loaded), snapshot
+
+    data, snapshot = run_with_stamp_retry(read_once)
     return query_success(data, snapshot)
 
 
@@ -105,10 +115,11 @@ def trial_create():
 def trial_read(draft_ref):
     reference(draft_ref)
     return _query(
-        lambda service, header, state: service.get(draft_ref, header=header, source_state=state),
         {"kind": "trial_draft", "draft_ref": draft_ref},
         precheck=lambda service: service.require_draft_header(draft_ref),
         bind_state=lambda _header: _draft_state(),
+        load=lambda service, header, state: service.load_draft(draft_ref, header=header, source_state=state),
+        project=lambda service, loaded: service.draft(loaded),
     )
 
 
@@ -156,10 +167,11 @@ def trial_refresh(draft_ref):
 @api_endpoint
 def trial_scenario(scenario_ref):
     return _query(
-        lambda service, header, _state: service.scenario(header=header),
         {"kind": "trial_scenario", "scenario_ref": scenario_ref},
         precheck=lambda service: service.require_scenario_scalar_header(scenario_ref),
         bind_state=lambda header: _scenario_state(header),
+        load=lambda service, header, _state: service.load_scenario(header=header),
+        project=lambda _service, loaded: scenario_view(loaded),
     )
 
 

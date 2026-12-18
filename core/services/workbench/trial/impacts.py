@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import AbstractSet, Any, Dict, Iterable, List, Mapping, Sequence, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 from core.models.enums import (
     PlanImpactAttributionKind,
@@ -19,9 +19,18 @@ from core.services.workbench.facts.plan_impacts import (
     projected_machine_change_count,
 )
 from core.services.workbench.facts.trial_policy import root_base
-from data.repositories.workbench_plan_impacts_repo import WorkbenchPlanImpactsRepository
+from core.services.workbench.run.decision_impact import impact_public_hours
+from core.services.workbench.run.schedule_row_constraints import TrialRowFacts
+from data.repositories.workbench_plan_impacts_repo import (
+    EncodedImpactRow,
+    WorkbenchPlanImpactsRepository,
+    encode_impact_rows,
+)
 
-from .arrangements import trial_row_change
+from .arrangements import TrialOperationChange, trial_row_change
+
+if TYPE_CHECKING:
+    from .delivery import TrialDelivery
 
 
 def trial_impact_reference(admission: Mapping[str, Any]) -> Tuple[str, str]:
@@ -55,20 +64,23 @@ def _collect_operation_changes(
     contexts: Mapping[str, Mapping[str, Any]],
     effective_refs: AbstractSet[str],
     closed_out_unarranged_refs: AbstractSet[str],
+    trial_rows: Mapping[str, TrialRowFacts],
+    origin: Any,
     include_rows: bool,
-) -> Tuple[Dict[str, BatchOperationChangeSummary], Dict[str, bool]]:
+) -> Tuple[Dict[str, BatchOperationChangeSummary], Dict[str, TrialOperationChange]]:
     participating = participating_refs & effective_refs
-    row_changed: Dict[str, bool] = {}
+    row_changes: Dict[str, TrialOperationChange] = {}
     changed: Dict[str, int] = defaultdict(int)
     moved: Dict[str, int] = defaultdict(int)
     for row in rows:
-        is_changed, is_machine_changed = trial_row_change(row, participating)
+        change = trial_row_change(row, trial_rows[row["operation_ref"]], participating, origin=origin)
         if include_rows:
-            row_changed[row["row_ref"]] = is_changed
-        if is_changed:
+            row_changes[row["row_ref"]] = change
+        if change.changed:
             batch_ref = row["original"]["batch_ref"]
             changed[batch_ref] += 1
-            if is_machine_changed:
+            # 只计已证实的换设备；报工未记设备、无法证明的（machine_change_pending）不计。
+            if change.machine_changed:
                 moved[batch_ref] += 1
     totals: Dict[str, int] = defaultdict(int)
     for ref in effective_refs:
@@ -83,7 +95,7 @@ def _collect_operation_changes(
         )
         for batch_ref, total in totals.items()
     }
-    return summaries, row_changed
+    return summaries, row_changes
 
 
 def trial_batch_summaries(
@@ -93,14 +105,19 @@ def trial_batch_summaries(
     contexts: Mapping[str, Mapping[str, Any]],
     effective_refs: AbstractSet[str],
     closed_out_unarranged_refs: AbstractSet[str],
+    trial_rows: Mapping[str, TrialRowFacts],
+    origin: Any,
 ) -> Dict[str, BatchOperationChangeSummary]:
-    """Compute per-batch effective operation totals and edit counts without building per-row change flags."""
+    """Compute per-batch effective operation totals and change counts (``trial_row_change`` over each row's settled
+    facts, ``trial_rows``) without keeping per-row changes."""
     summaries, _ = _collect_operation_changes(
         rows,
         participating_refs=participating_refs,
         contexts=contexts,
         effective_refs=effective_refs,
         closed_out_unarranged_refs=closed_out_unarranged_refs,
+        trial_rows=trial_rows,
+        origin=origin,
         include_rows=False,
     )
     return summaries
@@ -113,14 +130,19 @@ def trial_operation_summaries(
     contexts: Mapping[str, Mapping[str, Any]],
     effective_refs: AbstractSet[str],
     closed_out_unarranged_refs: AbstractSet[str],
-) -> Tuple[Dict[str, BatchOperationChangeSummary], Dict[str, bool]]:
-    """Compute effective operation totals (matching ``workbench_run_repo``'s active denominator) and row changes."""
+    trial_rows: Mapping[str, TrialRowFacts],
+    origin: Any,
+) -> Tuple[Dict[str, BatchOperationChangeSummary], Dict[str, TrialOperationChange]]:
+    """Compute effective operation totals (matching ``workbench_run_repo``'s active denominator) and each row's change
+    (``TrialOperationChange`` by row ref), the one judgment its task shows."""
     return _collect_operation_changes(
         rows,
         participating_refs=participating_refs,
         contexts=contexts,
         effective_refs=effective_refs,
         closed_out_unarranged_refs=closed_out_unarranged_refs,
+        trial_rows=trial_rows,
+        origin=origin,
         include_rows=True,
     )
 
@@ -151,19 +173,21 @@ def _headers_from_origin(origin: Any, reference_kind: str) -> Dict[str, BatchImp
 
 def build_trial_impacts(
     op_summaries_by_ref: Mapping[str, BatchOperationChangeSummary],
-    before: Mapping[str, Mapping[str, Any]],
-    after: Mapping[str, Mapping[str, Any]],
+    delivery: TrialDelivery,
     origin: Any,
 ) -> List[Dict[str, Any]]:
-    """Compute classified trial batch impact rows with both sides' delivery rows attached inside ``details``."""
+    """Compute classified trial batch impact rows with both sides' delivery rows (``delivery_sides``) attached inside
+    ``details``."""
     reference_kind, _reference_ref = trial_impact_reference(origin.admission)
     headers_by_ref = _headers_from_origin(origin, reference_kind)
     reference_member_refs = frozenset(origin.batches)
+    before, after = delivery.before, delivery.after
     target_member_refs = frozenset(after)
     classified = classify_plan_impacts(
         reference_kind=reference_kind,
         before_by_ref=before,
         after_by_ref=after,
+        delivery_impacts_by_ref=delivery.impacts,
         headers_by_ref=headers_by_ref,
         op_summaries_by_ref=op_summaries_by_ref,
         reference_member_refs=reference_member_refs,
@@ -202,9 +226,7 @@ def project_trial_impact_row(row: Mapping[str, Any]) -> Dict[str, Any]:
         "color_tier": row["color_tier"],
         "old_finish_at": row["old_finish_at"],
         "new_finish_at": row["new_finish_at"],
-        "shift_hours": row["shift_hours"],
-        "slack_hours": row["slack_hours"],
-        "delay_delta_hours": details["delay_delta_hours"],
+        **impact_public_hours(row),
         "machine_change_count": projected_machine_change_count(row),
         "op_total": details["op_total"],
         "op_changed": details["op_changed"],
@@ -222,23 +244,22 @@ def project_trial_impact_row(row: Mapping[str, Any]) -> Dict[str, Any]:
     }
 
 
-def persist_trial_impacts(
-    conn: Any,
+def encode_trial_impacts(
     admission: Mapping[str, Any],
     *,
     scenario_ref: str,
     classified_rows: Sequence[Mapping[str, Any]],
-) -> None:
-    """Persist a saved trial scenario's batch impacts in the caller's write transaction."""
+) -> Tuple[EncodedImpactRow, ...]:
+    """A trial scenario's batch impacts bound to it against its root base and encoded once, materialized before the
+    write lock; its save writes them as they are (``WorkbenchPlanImpactsRepository.insert_encoded``)."""
     reference_kind, reference_ref = trial_impact_reference(admission)
-    persisted = bind_plan_impact_rows(
+    return tuple(encode_impact_rows(bind_plan_impact_rows(
         classified_rows,
         target_kind=PlanImpactTargetKind.TRIAL_SCENARIO.value,
         target_ref=scenario_ref,
         reference_kind=reference_kind,
         reference_ref=reference_ref,
-    )
-    WorkbenchPlanImpactsRepository(conn).insert_many(persisted)
+    )))
 
 
 def load_trial_impacts(

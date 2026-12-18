@@ -218,6 +218,8 @@ def _preview_scope_mode(action, payload):
         return "single_unsplit", None
     if payload["action"] == "copy":
         return "batch_copy", tuple(payload["refs"])
+    if payload["action"] == "generate_operations":
+        return "batch_generate", tuple(payload["refs"])
     return "batch_closure", tuple(payload["refs"])
 
 

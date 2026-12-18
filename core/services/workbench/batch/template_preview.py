@@ -4,8 +4,10 @@
 from collections import Counter, defaultdict
 from typing import Any, Dict, List
 
-from core.services.scheduler.contracts.external_context import group_from_context
+from core.models.duration import us_to_days
+from core.models.external_context import group_from_context
 
+from .projection import operation_durations
 from .template_sync import DISPOSITIONS, carried_assignment, segment
 
 #: 逐道说明：只有保留批次修改、待人选与删除需要说一句为什么。
@@ -30,10 +32,9 @@ def template_operation(prepared, projection, machine, operator) -> Dict[str, Any
         "piece_id": None,
         "label": row["op_type_name"],
         "source": row["source"],
-        "setup_hours": row["setup_hours"],
-        "unit_hours": row["unit_hours"],
         # 合并外协段按整段周期排产，成员的逐序周期不生效，与批次工序投影同一口径。
-        "external_days": None if group is not None and group["merge_mode"] == "merged" else row["ext_days"],
+        **operation_durations(row["setup_us"], row["unit_us"],
+                              None if group is not None and group["merge_mode"] == "merged" else row["ext_us"]),
         "external_group": group,
         **projection.operation_resources(
             machine=machine, operator=operator, supplier=row["supplier_id"], op_type=row["op_type_id"]
@@ -54,7 +55,7 @@ def segment_summary(members) -> List[Dict[str, Any]]:
             "start_sequence": part.start_sequence,
             "end_sequence": part.end_sequence,
             "merge_mode": part.merge_mode,
-            "total_days": part.total_days,
+            "total_days": None if part.total_us is None else us_to_days(part.total_us),
             "member_sequences": sorted(sequences[False]),
             "pending_sequences": sorted(sequences[True]),
         }

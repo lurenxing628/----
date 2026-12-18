@@ -168,8 +168,8 @@ class WorkbenchProcessMutationService:
                 segments = _source_segments(changes, operations, lambda: default_catalog(
                     suppliers, capabilities, references["WorkbenchOpTypePolicies"]))
                 if include_preview_details:
-                    created_groups = [project_created_group(sequences, suppliers[supplier_id]["name"], total_days)
-                                      for sequences, supplier_id, total_days in segments]
+                    created_groups = [project_created_group(sequences, suppliers[supplier_id]["name"], total_us)
+                                      for sequences, supplier_id, total_us in segments]
                     if affected:
                         supplier_refs = {row["entity_key"]: row["ref"] for row in outsourcing.identities}
                         affected = join_group_suppliers(affected, suppliers, supplier_refs)

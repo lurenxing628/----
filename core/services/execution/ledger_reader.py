@@ -25,6 +25,14 @@ class AdmittedExecutionProjections:
     by_ref: Dict[str, ExecutionProjection]
     plan_identity: Optional[Dict[str, Any]]
 
+    def merged(self, other: "AdmittedExecutionProjections") -> "AdmittedExecutionProjections":
+        """These projections and ``other``'s, projected from another load of the same ledger snapshot (so the same
+        ``plan_identity``), in ref order."""
+        by_ref = {**self.by_ref, **other.by_ref}
+        return AdmittedExecutionProjections(
+            by_ref={ref: by_ref[ref] for ref in sorted(by_ref)}, plan_identity=self.plan_identity
+        )
+
 
 def _bounded_read(read, refs, event_limit, used, fact_message):
     """One repository read ``read(refs, rows) -> (value, count)`` of a cohort chunk.
@@ -113,9 +121,25 @@ def project_archived_operation(facts, ref, task):
 
 
 def project_loaded_fact_map(facts) -> AdmittedExecutionProjections:
+    """The one projection map of preflight, run admission, the adoption check and trial: one load without history
+    (``ExecutionLedgerReader.load``), read in its ledger snapshot and projected after it, effective reports only, in
+    the load's ref order with its single ``plan_identity``."""
     return AdmittedExecutionProjections(
         by_ref={ref: project_loaded_operation(facts, ref) for ref in facts["operations"]},
         plan_identity=facts["plan"],
+    )
+
+
+def active_report_resource_refs(facts) -> FrozenSet[str]:
+    """Every machine and operator the active report rows (``active_reports``) of one load without history record, read
+    before anything is projected. In a ledger snapshot no load with history has read, those rows are all its effective
+    reports."""
+    return frozenset(
+        ref
+        for group in facts["active_reports"].values()
+        for row in group
+        for ref in (row["actual_machine_ref"], row["actual_operator_ref"])
+        if ref is not None
     )
 
 
@@ -124,12 +148,21 @@ _MERGED_FACTS = ("operations", "active_loaded", "active_reports", "reports", "vo
                  "comparison_tasks", "latest_pauses", "finish_estimates", "effective_paused")
 
 
-def _fill_tasks(cache, read, refs, plan_ref):
+def _require_open(scope) -> None:
+    if scope.sealed:
+        raise RuntimeError(
+            "Execution ledger facts are read only inside their ledger read snapshot: read these operations, tasks, "
+            "resources or the current plan in the command's read transaction (Phase 1) before computing outside it"
+        )
+
+
+def _fill_tasks(scope, cache, read, refs, plan_ref):
     """Read with ``read(refs, plan_ref)`` the tasks of ``refs`` the plan's map in ``cache`` has not mapped yet; the
     request-local map is returned."""
     stored = cache.setdefault(plan_ref, {})
     missing = [ref for ref in refs if ref not in stored]
     if missing:
+        _require_open(scope)
         result = {row["operation_ref"]: row for row in read(missing, plan_ref)}
         stored.update((ref, result.get(ref)) for ref in missing)
     return stored
@@ -181,6 +214,8 @@ class ExecutionLedgerReadScope:
     in_use_tasks: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = field(default_factory=dict)
     archived_tasks: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = field(default_factory=dict)
     resources: Dict[str, Any] = field(default_factory=dict)
+    #: 读快照结束即封存：之后只读已读进这份缓存的事实，缺的事实不再查库，按调用方没在读事务里预读拒绝。
+    sealed: bool = False
     fact_changes: Dict[Tuple[str, str, Any, Any, Any, Any], Optional[Dict[str, Any]]] = field(default_factory=dict)
     facts: Dict[str, Any] = field(
         default_factory=lambda: {
@@ -199,6 +234,12 @@ class ExecutionLedgerReadScope:
     @property
     def conn(self):
         return self.reader.conn
+
+    def bind_current_plan(self, plan: Optional[dict]) -> None:
+        """注入这份读快照的当前正式计划身份（没有正式计划时为 None）：同一读快照里已读出最新正式计划头行的调用方交出它，
+        ``ExecutionLedgerReader.current_plan`` 不再另查。"""
+        self.plan = plan
+        self.plan_read = True
 
 
 class ExecutionLedgerReader:
@@ -222,6 +263,8 @@ class ExecutionLedgerReader:
         ``MAX_OPERATIONS`` chunks, the same per-read cap ``load`` uses."""
         stored = scope.operations
         missing = [ref for ref in values if ref not in stored]
+        if missing:
+            _require_open(scope)
         for start in range(0, len(missing), MAX_OPERATIONS):
             stored.update(self.repo.operation_rows(missing[start:start + MAX_OPERATIONS]))
         result = {ref: stored[ref] for ref in values if ref in stored}
@@ -235,14 +278,14 @@ class ExecutionLedgerReader:
         if plan is None:
             return {}
         refs = list(operation_refs)
-        stored = _fill_tasks(scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
+        stored = _fill_tasks(scope, scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
         return {ref: stored[ref] for ref in refs if stored[ref] is not None}
 
     def _archived_task_map(self, scope: ExecutionLedgerReadScope, refs, plan_ref):
         """``refs`` 在 ``plan_ref`` 这一版发布时的任务；没有对照计划时为空。"""
         if plan_ref is None:
             return {}
-        stored = _fill_tasks(scope.archived_tasks, self.repo.archived_task_rows, refs, plan_ref)
+        stored = _fill_tasks(scope, scope.archived_tasks, self.repo.archived_task_rows, refs, plan_ref)
         return {ref: row for ref in refs if (row := stored[ref]) is not None}
 
     def resources(self, scope: ExecutionLedgerReadScope, refs):
@@ -250,12 +293,13 @@ class ExecutionLedgerReader:
         stored = scope.resources
         missing = [ref for ref in refs if ref not in stored]
         if missing:
+            _require_open(scope)
             found = {row["ref"]: row for row in self.repo.resources(missing)}
             stored.update((ref, found.get(ref)) for ref in missing)
         return [stored[ref] for ref in refs if stored[ref] is not None]
 
-    def closed_out_operation_refs(self, facts) -> FrozenSet[str]:
-        """``facts`` 里已结案退出当前正式计划的工序编号集合。
+    def closed_out_operation_refs(self, scope: ExecutionLedgerReadScope, facts) -> FrozenSet[str]:
+        """``facts``（``scope`` 这份读快照的一次装载）里已结案退出当前正式计划的工序编号集合。
 
         结案退出：工序有效、在当前正式计划里没有在用安排，所属批次整批台账完工且不在当前正式计划的在用底盘里，并曾排入
         此前的正式计划。这类工序的原报工只能补齐或更正有效工时和备注。工序都在当前正式计划里或没有当前正式计划时不读库。"""
@@ -263,6 +307,7 @@ class ExecutionLedgerReader:
         outside = [ref for ref in facts["operations"] if ref not in facts["current_tasks"]]
         if plan is None or not outside:
             return frozenset()
+        _require_open(scope)
         return self.repo.closed_out_operation_refs(outside, plan["version"])
 
     # ---- snapshots and projections ----
@@ -270,11 +315,27 @@ class ExecutionLedgerReader:
     @contextmanager
     def read_snapshot(self, *, plan_catalog: Optional[PlanCatalog] = None):
         """One cached ledger view per read transaction; a caller's open transaction is joined, never nested.
-        Opening it reads nothing: every fact is read on first use inside the transaction."""
+        Opening it reads nothing: every fact is read on first use inside the transaction. Leaving it seals the view:
+        what it read stays readable, a fact it has not read is refused (``_require_open``) instead of being read later
+        from a newer database state."""
         with ExitStack() as owned:
             if not self.conn.in_transaction:
                 owned.enter_context(TransactionManager(self.conn).transaction())
-            yield ExecutionLedgerReadScope(reader=self, plan_catalog=plan_catalog)
+            scope = ExecutionLedgerReadScope(reader=self, plan_catalog=plan_catalog)
+            try:
+                yield scope
+            finally:
+                scope.sealed = True
+
+    @contextmanager
+    def resumed(self, scope: ExecutionLedgerReadScope):
+        """Read into the sealed ``scope`` again for the length of a read transaction its caller proved still sees the
+        database state ``scope`` was read at (``command_prefetch.read_at_stamp``); leaving it seals ``scope`` again."""
+        scope.sealed = False
+        try:
+            yield scope
+        finally:
+            scope.sealed = True
 
     def _plan_catalog(self, scope: ExecutionLedgerReadScope) -> PlanCatalog:
         if scope.plan_catalog is None:
@@ -283,6 +344,7 @@ class ExecutionLedgerReader:
 
     def current_plan(self, scope: ExecutionLedgerReadScope):
         if not scope.plan_read:
+            _require_open(scope)
             scope.plan = (
                 None
                 if self.current_plan_provider is None
@@ -342,9 +404,9 @@ class ExecutionLedgerReader:
             # operation and report facts still use their bounded loads.
             plan = self.current_plan(scope)
             if plan is not None:
-                _fill_tasks(scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
+                _fill_tasks(scope, scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
             if comparison_plan_ref is not None:
-                _fill_tasks(scope.archived_tasks, self.repo.archived_task_rows, refs, comparison_plan_ref)
+                _fill_tasks(scope, scope.archived_tasks, self.repo.archived_task_rows, refs, comparison_plan_ref)
         result = self._load(scope, refs[:MAX_OPERATIONS], comparison_plan_ref=comparison_plan_ref,
                             comparison_task_refs=comparison_task_refs, include_history=include_history,
                             event_limit=event_limit, used=0)
@@ -373,6 +435,7 @@ class ExecutionLedgerReader:
         stored = scope.facts
         missing_progress = [ref for ref in operations if ref not in stored["progress_loaded"]]
         if missing_progress:
+            _require_open(scope)
             progress = self.progress_repo.execution_progress(missing_progress)
             stored["latest_pauses"].update(progress.latest_pauses)
             stored["finish_estimates"].update(progress.finish_estimates)
@@ -386,6 +449,7 @@ class ExecutionLedgerReader:
                 ref for ref in operations if ref not in stored["active_loaded"] and ref not in stored["loaded"]
             ]
             if missing_active:
+                _require_open(scope)
                 active = _bounded_read(self.repo.active_reports, missing_active, event_limit, used,
                                        "报工及更正历史超过读取上限，请缩小范围。")
                 stored["active_reports"].update(active)
@@ -415,6 +479,7 @@ class ExecutionLedgerReader:
             }
         missing = {ref: row for ref, row in operations.items() if ref not in stored["loaded"]}
         if missing:
+            _require_open(scope)
             reports = _bounded_read(self.repo.reports, missing, event_limit, used,
                                     "报工及更正历史超过读取上限，请缩小范围。")
             voids = _bounded_read(self.repo.report_voids, missing, event_limit, used,
@@ -432,10 +497,3 @@ class ExecutionLedgerReader:
                 "voids": voids, "current_tasks": current_tasks, "comparison_tasks": comparison_tasks,
                 "latest_pauses": latest_pauses, "finish_estimates": finish_estimates,
                 "effective_paused": effective_paused, "plan": plan}
-
-    def project_operation_map(
-        self, scope: ExecutionLedgerReadScope, operation_refs
-    ) -> AdmittedExecutionProjections:
-        """The one projection map of preflight, run admission and the adoption check: effective reports only,
-        indexed by ``operation_ref`` with the snapshot's single ``plan_identity``."""
-        return project_loaded_fact_map(self.load(scope, operation_refs, include_history=False))

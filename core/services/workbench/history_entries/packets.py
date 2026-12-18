@@ -37,7 +37,6 @@ class RunPacket:
 
     kind: ClassVar[str] = "run"
     ref: str
-    entry_ref: str
     capture: Mapping[str, Any]
     facts: GenerationFacts
     receipt: Optional[RunReceipt]
@@ -72,7 +71,6 @@ class TrialPacket:
 
     kind: ClassVar[str] = "trial"
     ref: str
-    entry_ref: str
     saved: Dict[str, Any]
     head: Dict[str, Any]
     rows: List[Dict[str, Any]]

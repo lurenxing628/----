@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 from typing import Dict, Iterable, Optional
 
+from core.models.duration import total_internal_demand_us
+from core.models.external_context import merged_supplier_problem
 from core.models.resource_capabilities import supports_source
+from core.models.target_quantity import target_quantity
 from core.models.workbench_batch import object_fields
 from core.models.workbench_command import SHAPE_REJECTED, WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.personnel.operator_qualification import OperatorQualificationError
 from core.services.process.workflow_state import project_part_workflow
-from core.services.scheduler.contracts.external_context import merged_supplier_problem
 from core.services.scheduler.template_lineage import TemplateCopyTarget, TemplateLineageWriter
 from core.services.workbench.facts.preflight_checks import ExternalContextVerdicts
 from data.repositories.batch_material_stage_repo import BatchMaterialStageRepository
@@ -92,7 +94,7 @@ class WorkbenchBatchOperationService:
             raise WorkbenchCommandRejected("invalid_input", SHAPE_REJECTED, 400)
         return {"choices": choices, "materials": materials}
 
-    def _prepare_sync(self, facts, ref, relations, payload):
+    def _prepare_sync(self, facts, ref, batch, relations, payload):
         """从工艺更新工序的前提（结构门、零件工时章）与按这份选择算出的同步规划；预检与确认共用。"""
         require_structure_editable(relations)
         [part] = facts["Parts"]
@@ -101,13 +103,13 @@ class WorkbenchBatchOperationService:
         writer = TemplateLineageWriter(self.conn)
         groups = {row["group_id"]: row for row in facts["ExternalGroups"]}
         prepared = writer.prepare_templates(facts["PartOperations"], facts=facts, groups=groups)
-        return writer, plan_sync(facts, relations, ref, prepared, payload)
+        return writer, plan_sync(facts, relations, ref, prepared, payload, quantity=batch["quantity"])
 
     def sync_preview_normalized(self, scope: BatchFactScope, ref, payload):
         facts = scope.load()
         batch = scope.batch(ref)
         projection = BatchProjection(facts)
-        _writer, plan = self._prepare_sync(facts, ref, projection.relations[batch["batch_id"]], payload)
+        _writer, plan = self._prepare_sync(facts, ref, batch, projection.relations[batch["batch_id"]], payload)
         steps = [step for step in plan.steps if step.disposition in ("replaced", "pending") and step.has_assignment]
         carried = carried_assignments(projection.inspector.resources, steps) if steps else {}
         return {"entity_ref": ref, "business_code": batch["batch_id"], "operation": "batch.sync_confirm",
@@ -122,7 +124,7 @@ class WorkbenchBatchOperationService:
         facts = scope.load()
         batch = scope.batch(ref)
         batch_id = batch["batch_id"]
-        writer, plan = self._prepare_sync(facts, ref, index_relations(facts)[batch_id], payload)
+        writer, plan = self._prepare_sync(facts, ref, batch, index_relations(facts)[batch_id], payload)
         data = {"entity_ref": ref, "business_code": batch_id,
                 "operation_count": sum(step.template is not None for step in plan.steps)}
         if not plan.changed:
@@ -187,8 +189,7 @@ class WorkbenchBatchOperationService:
 
     @staticmethod
     def _changes(scope: BatchFactScope, fields, internal):
-        columns = {key: key[:-4] + "_id" if key.endswith("_ref") else "ext_days" if key == "external_days" else key
-                   for key in fields}
+        columns = {key: key[:-4] + "_id" if key.endswith("_ref") else key for key in fields}
         # 自制工序还能指定设备、人员；其余能改的只有批次能单独改的内容列。
         allowed = ("machine_id", "operator_id") + MANUAL_CONTENT["internal"] if internal else MANUAL_CONTENT["external"]
         if set(columns.values()) - set(allowed):
@@ -207,6 +208,11 @@ class WorkbenchBatchOperationService:
         if op_type_id is None or not supports_source(resources.catalogs["op_type"][op_type_id]["category"], row["source"]):
             raise WorkbenchCommandRejected("constraint_conflict", "该工种不支持本序归属，请先核对工艺。")
         if internal:
+            if ("setup_us" in changes or "unit_us" in changes) and row["setup_us"] is not None and row["unit_us"] is not None:
+                total_internal_demand_us(
+                    row["setup_us"], row["unit_us"], target_quantity(row["piece_id"], batch["quantity"])[1],
+                    field="fields.unit_hours" if "unit_us" in changes else "fields.setup_hours", subject="这道工序",
+                )
             require_internal_resources(resources, row)
         else:
             self._validate_external(resources, facts, batch, row, changes, operations)
@@ -223,7 +229,7 @@ class WorkbenchBatchOperationService:
             raise WorkbenchCommandRejected("constraint_conflict", result[1])
         context = result[0]
         if context["merge_mode"] == "merged":
-            if "ext_days" in changes:
+            if "ext_us" in changes:
                 raise WorkbenchCommandRejected("constraint_conflict", "合并外协组不能逐道改周期；请保留整组周期规则。")
             if "supplier_id" in changes:
                 raise WorkbenchCommandRejected("constraint_conflict", "合并外协段不能单独更换供应商。请在工艺资料中整段改派，再预检并更新本批次工序。")

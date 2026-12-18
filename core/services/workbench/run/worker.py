@@ -1,38 +1,28 @@
 """One scheduler lock, short claim/result transactions, actual read-only computation."""
 
 from datetime import datetime
-from typing import Any, Callable, ContextManager, Dict, Optional, cast
+from typing import Any, Callable, ContextManager, Dict, NamedTuple, Union, cast
 
-from core.errors import AppError, ErrorCode
+from core.errors import AppError
+from core.infrastructure.kernel_session import KernelClosedError
+from core.infrastructure.solve_host import SolveHost
 from core.infrastructure.transaction import TransactionManager
 from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_run_compute import (
-    ArchivedRunOutcome,
+    CandidateRunComputation,
     CandidateRunInputError,
-    RejectedRunResult,
+    PreparedRunResult,
 )
 from core.models.workbench_run_receipt import FailedReceipt
-from core.services.scheduler.run.optimizer.search_budget import SearchBudgetExhausted
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
-from core.services.workbench.facts.candidate_facts import admit_generation_facts
+from core.services.workbench.facts.candidate_facts import GenerationFacts, admit_generation_facts
+from core.services.workbench.facts.candidate_store import decode_capture_row
 from core.services.workbench.facts.decision_read_models import decode_model
-from core.services.workbench.facts.plan_impacts import (
-    BatchOperationChangeSummary,
-    build_published_run_impact_rows,
-)
-from core.services.workbench.facts.run_history_projection import (
-    COMPUTATION_FAILED,
-    admitted_run_input,
-    failure_message,
-    hold_failure_message,
-)
-from core.services.workbench.facts.run_input_codec import (
-    prepare_execution_projections,
-    restore_execution_projections,
-)
+from core.services.workbench.facts.run_history_projection import COMPUTATION_FAILED, business_failure
+from core.services.workbench.facts.run_input_codec import restore_execution_projections
 from core.services.workbench.facts.run_input_rows import admit_run_dispositions
-from core.services.workbench.history_entries.writer import prepare_run_entry_digests
+from core.shared.app_error_messages import user_visible_app_error_message
 from data.repositories.workbench_plan_impacts_repo import WorkbenchPlanImpactsRepository
 from data.repositories.workbench_run_repo import DECISION_BASELINE_FIELDS, WorkbenchRunRepository
 from data.repositories.workbench_run_result_repo import WorkbenchRunResultRepository
@@ -40,108 +30,60 @@ from data.repositories.workbench_run_result_repo import WorkbenchRunResultReposi
 from .compute import compute_candidate_run
 from .result_preparation import prepare_run_result
 from .terminal import (
-    prepare_terminal_without_results_from_row,
+    PreparedTerminal,
+    prepare_run_terminal,
+    prepare_terminal_without_results,
     record_run_terminal,
     record_terminal_without_results,
 )
 from .worker_claim import claim_run
-
-# 计算子进程只把清洗后的提示带回 AppError，原异常类型和原文放在 internal_details 的这个键里，只进诊断。
-CHILD_EXCEPTION = "child_exception"
+from .worker_recovery import INTERRUPTED_RECEIPT
 
 
-def failure_diagnostic(exc):
-    """诊断记原异常类型和原文；子进程带回的 AppError 用它在子进程里的原样，和线程模式记的一致。"""
-    details = exc.internal_details if isinstance(exc, AppError) and isinstance(exc.internal_details, dict) else {}
-    carried = details.get(CHILD_EXCEPTION)
-    if isinstance(carried, dict) and all(type(carried.get(key)) is str for key in ("exception_type", "message")):
-        return {"exception_type": carried["exception_type"], "message": carried["message"]}
+def failure_diagnostic(exc: Exception) -> Dict[str, str]:
+    """诊断只记原异常类型和原文，不进给用户看的失败说明。"""
     return {"exception_type": type(exc).__name__, "message": str(exc)}
 
 
-def business_rejection_receipt(exc: Exception) -> Optional[FailedReceipt]:
-    """在共同求解出口一次性将确定性业务拒绝定型为 FailedReceipt；非业务异常返回 None 继续上抛。"""
-    if isinstance(exc, CandidateRunInputError):
-        return FailedReceipt(
-            "failed",
-            {"code": exc.reason, "message": failure_message(exc.reason, str(exc))},
-            {"exception_type": type(exc).__name__, "message": str(exc)},
-        )
-    if isinstance(exc, SearchBudgetExhausted):
-        return FailedReceipt(
-            "failed",
-            {
-                "code": "candidate_time_budget_reached",
-                "message": "在当前计算时间内未能生成可用排产方案，这次排产没有完成。请适当增加计算时间或缩小排产范围后重试。",
-            },
-            {"exception_type": type(exc).__name__, "message": str(exc)},
-        )
-    if isinstance(exc, AppError):
-        held = hold_failure_message(exc)
-        if held is not None:
-            return FailedReceipt(
-                "failed",
-                {"code": "candidate_input_invalid", "message": held},
-                {"exception_type": type(exc).__name__, "message": str(exc)},
-            )
-        if exc.code == ErrorCode.SCHEDULE_CONFLICT:
-            reason = (
-                exc.details["reason"]
-                if isinstance(exc.details, dict) and type(exc.details.get("reason")) is str
-                else "candidate_input_invalid"
-            )
-            return FailedReceipt(
-                "failed",
-                {"code": reason, "message": failure_message(reason, exc.message)},
-                {"exception_type": type(exc).__name__, "message": str(exc)},
-            )
-    return None
+class ArchivedRunComputation(NamedTuple):
+    """A solved run: its candidate computation and the admitted operation dispositions it ran on, by permanent ref."""
+
+    computation: CandidateRunComputation
+    disposition: Dict[str, Dict[str, Any]]
 
 
-def compute_archived_run(row, decision_baseline) -> ArchivedRunOutcome:
-    """Compute candidates strictly from the admitted run archive and decision baseline; reads no clock or business DB."""
-    raw_execution = read_stored_json(row["execution_json"], list)
+def compute_archived_run(
+    row, capture, facts: GenerationFacts, *, solve_host: SolveHost
+) -> Union[ArchivedRunComputation, FailedReceipt]:
+    """Solve strictly from the run archive the worker admitted once (``capture`` with its ``facts``); reads no clock
+    or database. A deterministic business rejection is the failed receipt the run ends with."""
     dispositions = admit_run_dispositions(read_stored_json(row["dispositions_json"], list))
-    run_input = admitted_run_input(read_stored_json(row["normalized_input_json"], dict))
-    captured_facts = read_stored_json(row["conditions_archive_json"], dict)
-    prepared_execution = prepare_execution_projections(raw_execution)
-    capture = {
-        "run_ref": row["run_ref"],
-        "input": run_input,
-        "execution": raw_execution,
-        "facts": captured_facts,
-    }
-    facts = admit_generation_facts(capture, admitted_execution=prepared_execution)
-    projections = restore_execution_projections(prepared_execution)
+    projections = restore_execution_projections(facts.execution_archive)
     try:
         computation = compute_candidate_run(
-            run_input,
+            capture["input"],
             projections,
             capture=facts.archived_capture,
             dispositions=dispositions,
             evaluated_at=datetime.fromisoformat(row["accepted_at"]),
+            run_ref=row["run_ref"],
+            solve_host=solve_host,
         )
-    except Exception as exc:
-        receipt = business_rejection_receipt(exc)
-        if receipt is not None:
-            entry_digests = prepare_run_entry_digests(row["run_ref"], capture, facts, receipt, None, None)
-            return RejectedRunResult(result_body=receipt, entry_digests=entry_digests)
-        raise
-    admission = decode_model(decision_baseline, DECISION_BASELINE_FIELDS)
-    return prepare_run_result(
-        computation, run=row, capture=capture, admission=admission, facts=facts, disposition=dispositions.by_ref
-    )
+    except (CandidateRunInputError, AppError) as exc:
+        error = business_failure(exc)
+        if error is None:
+            raise
+        return FailedReceipt("failed", error, failure_diagnostic(exc))
+    return ArchivedRunComputation(computation, dispositions.by_ref)
 
 
 class WorkbenchRunWorker:
-    def __init__(self, conn, *, clock: Callable[[], datetime], compute_runner=None, app_error_message=None):
+    def __init__(self, conn, *, clock: Callable[[], datetime], solve_host: SolveHost):
         self.conn = conn
         self.clock = clock
+        self.solve_host = solve_host
         self.repo = WorkbenchRunRepository(conn)
         self.results = WorkbenchRunResultRepository(conn)
-        self.compute_runner = compute_runner
-        # AppError 给用户看的提示由宿主传入的 web 层清洗函数给出；没传时按计算失败处理，不外露原文。
-        self.app_error_message = app_error_message
 
     def _now(self):
         return self.clock().isoformat(timespec="microseconds")
@@ -151,7 +93,11 @@ class WorkbenchRunWorker:
 
         ``admit_claim`` is held across the short claim transaction only, which reads the run head; when it
         yields False the host has stopped admitting claims, the run stays queued and nothing is returned.
-        The claimed run's admitted archive is read after the barrier, never inside it.
+        The claimed run's archive is read and admitted once after the barrier, never inside it; its computation and
+        whichever end it reaches (results, business rejection, interruption or failure) all use that admission. Only a
+        solved run reads its admitted decision baseline to build its results; a failure while building them ends the
+        run failed like one during the solve. Each end takes its one finish time and is encoded before its write
+        transaction opens.
         """
         if self.conn.in_transaction:
             raise RuntimeError("Run worker must own its connection's transactions")
@@ -166,63 +112,55 @@ class WorkbenchRunWorker:
             if existing is not None:
                 return existing
             row = cast(Dict[str, Any], self.repo.get(run_ref))
+            capture = decode_capture_row(run_ref, row)
+            facts = admit_generation_facts(capture)
             try:
-                computed = self._compute(row)
+                computed = self._compute(row, capture, facts)
+            except KernelClosedError:
+                # 宿主停机在交付分界前打断了求解：仍持有排产锁，就在这里一步落成中断，不放锁再等重启恢复。
+                return self._record_failure(row, capture, facts, INTERRUPTED_RECEIPT)
             except Exception as exc:
-                receipt = FailedReceipt("failed", self._public_error(exc), failure_diagnostic(exc))
-                self._record_failure(row, receipt, prepare_terminal_without_results_from_row(row, receipt))
+                self._record_failure(
+                    row, capture, facts, FailedReceipt("failed", self._public_error(exc), failure_diagnostic(exc))
+                )
                 raise
-            if isinstance(computed, RejectedRunResult):
-                return self._record_failure(row, computed.result_body, computed.entry_digests)
-            written = self._persist(row, computed)
+            if isinstance(computed, FailedReceipt):
+                return self._record_failure(row, capture, facts, computed)
+            written = self._persist(
+                computed, prepare_run_terminal(row, computed.result_body, computed.entry_digests, self._now())
+            )
             return {"run_ref": run_ref, **written, "candidates": computed.result_body.candidates}
         finally:
             lock.release()
 
-    def _compute(self, row):
-        decision_baseline = self.repo.decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS)
-        if self.compute_runner is not None:
-            return self.compute_runner(row, decision_baseline)
-        return compute_archived_run(row, decision_baseline)
+    def _compute(self, row, capture, facts: GenerationFacts) -> Union[PreparedRunResult, FailedReceipt]:
+        solved = compute_archived_run(row, capture, facts, solve_host=self.solve_host)
+        if isinstance(solved, FailedReceipt):
+            return solved
+        admission = decode_model(
+            self.repo.decision_read_model(row["run_ref"], DECISION_BASELINE_FIELDS), DECISION_BASELINE_FIELDS
+        )
+        return prepare_run_result(
+            solved.computation, run=row, capture=capture, admission=admission, facts=facts,
+            disposition=solved.disposition,
+        )
 
-    def _persist(self, row, prepared):
-        candidates, result = prepared.candidates, prepared.result
-        run_ref = row["run_ref"]
+    def _persist(self, prepared: PreparedRunResult, terminal: PreparedTerminal):
+        run_ref = terminal.run_ref
         with TransactionManager(self.conn).transaction(begin_immediate=True):
-            self.results.save(run_ref, candidates)
+            self.results.save(run_ref, prepared.candidates)
             self.repo.finish_prepared_decision_read_models(run_ref, prepared.read_models)
-            impact_rows = build_published_run_impact_rows(
-                prepared.read_models["impact_context"],
-                pair_op_summaries=lambda ref_side, sel_side: {
-                    batch_ref: BatchOperationChangeSummary(*counts)
-                    for batch_ref, counts in self.repo.batch_operation_change_summaries(
-                        run_ref, ref_side, sel_side
-                    ).items()
-                },
-                active_op_counts=lambda side: self.repo.active_operation_counts_by_batch(run_ref, side),
-            )
-            if impact_rows:
-                WorkbenchPlanImpactsRepository(self.conn).insert_many(impact_rows)
-            return record_run_terminal(
-                self.conn,
-                run_ref,
-                result,
-                prepared.result_body,
-                self._now(),
-                accepted_at=row["accepted_at"],
-                started_at=row["started_at"],
-                entry_digests=prepared.entry_digests,
-            )
+            WorkbenchPlanImpactsRepository(self.conn).insert_encoded(prepared.encoded_impacts)
+            return record_run_terminal(self.conn, terminal)
 
     def _public_error(self, exc):
         """未捕获异常给用户看的失败说明；内部异常原文（堆栈、SQL、英文校验）只进 diagnostic。"""
-        if isinstance(exc, AppError) and self.app_error_message is not None:
-            return {"code": "candidate_input_invalid", "message": self.app_error_message(exc)}
+        if isinstance(exc, AppError):
+            return {"code": "candidate_input_invalid", "message": user_visible_app_error_message(exc)}
         return {"code": "candidate_computation_failed", "message": COMPUTATION_FAILED}
 
-    def _record_failure(self, row, result: FailedReceipt, entry_digests):
+    def _record_failure(self, row, capture, facts: GenerationFacts, result: FailedReceipt):
+        failed = prepare_terminal_without_results(row, capture, facts, result, self._now())
         with TransactionManager(self.conn).transaction(begin_immediate=True):
-            written = record_terminal_without_results(
-                self.conn, row, result, self._now(), entry_digests=entry_digests
-            )
+            written = record_terminal_without_results(self.conn, failed)
         return {"run_ref": row["run_ref"], **written, "error": result.error, "candidates": []}

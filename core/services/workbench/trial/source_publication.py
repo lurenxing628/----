@@ -5,7 +5,7 @@ from functools import cached_property, partial
 
 from core.models.workbench_trial import reject
 from core.models.workbench_trial_codec import load_object
-from core.services.workbench.facts.candidate_facts import admit_generation_facts, index_rows
+from core.services.workbench.facts.candidate_facts import admit_generation_facts
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.trial_origin import TrialOrigin, invalid_trial_snapshot
 from core.services.workbench.facts.trial_policy import load_draft_admission_head, load_draft_source
@@ -83,8 +83,10 @@ class _ScenarioPublication:
 
     @cached_property
     def _origin(self):
+        """草稿来源的成员（只恢复成员，不结算任何一行，不读来源版本的标签与甘特图）。"""
         head = load_draft_admission_head(self._repo, self._draft_ref)
-        return TrialOrigin.saved(head["admission"], self._rows, load_draft_source(self._repo.conn, head))
+        source = load_draft_source(CandidateStore(self._repo.conn), head, (), names=False)
+        return TrialOrigin.saved(head["admission"], self._rows, source)
 
     def members(self, operation_refs):
         if not operation_refs:
@@ -97,7 +99,7 @@ class _ScenarioPublication:
         }
         if not set(operation_refs) <= members.keys():
             invalid_trial_snapshot()
-        parts = index_rows(origin.tables["Parts"], "part_no")
+        parts = origin.capture.index("Parts", "part_no")
         return {op_ref: (*members[op_ref], parts[members[op_ref][1]["part_no"]]) for op_ref in operation_refs}
 
     def external_groups(self, operation_refs):

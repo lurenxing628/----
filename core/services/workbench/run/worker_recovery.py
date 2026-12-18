@@ -10,10 +10,19 @@ from typing import Callable
 from core.infrastructure.transaction import TransactionManager
 from core.models.workbench_run_receipt import FailedReceipt
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
+from core.services.workbench.facts.candidate_facts import admit_generation_facts
+from core.services.workbench.facts.candidate_store import decode_capture_row
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 from .terminal import prepare_terminal_without_results, record_terminal_without_results
+
+# 定向对账（``run_ref`` 已知）等排产锁的上限：worker 刚在写结果时失败放锁，只等可能抢到锁的在途采用请求那一小段。
+_TARGETED_LOCK_TIMEOUT_SECONDS = 5.0
+
+INTERRUPTED_RECEIPT = FailedReceipt(
+    "interrupted", {"code": "run_interrupted", "message": "本次排产已中断，未生成候选方案。请重新排产。"}, None
+)
 
 
 def recover_unfinished_runs(
@@ -22,32 +31,35 @@ def recover_unfinished_runs(
     clock: Callable[[], datetime],
     run_ref=None,
 ):
-    """Settle every unfinished run in scope as interrupted while holding the local scheduler lock."""
+    """Settle every unfinished run in scope as interrupted while holding the local scheduler lock.
+
+    Startup recovery (``run_ref is None``) only tries the lock; targeted reconciliation of one run waits for it a
+    bounded time. The read snapshot only reads each run's head with its archive documents in one query
+    (``unfinished``). After it closes, the whole batch takes one finish time and every run's end is encoded from its
+    archive, admitted once; one ``BEGIN IMMEDIATE`` transaction then writes them all, so a failure leaves none. With
+    nothing to settle no clock is read and no write transaction opens."""
     if conn.in_transaction:
         raise RuntimeError("Run recovery must own the outer transaction")
     repo = WorkbenchRunRepository(conn)
     lock = RUN_SCHEDULE_LOCK
-    if not lock.acquire(blocking=False):
+    acquired = lock.acquire(blocking=False) if run_ref is None else lock.acquire(timeout=_TARGETED_LOCK_TIMEOUT_SECONDS)
+    if not acquired:
         return {"recovered": [], "scheduling_busy": True}
     try:
-        to_recover = []
         with candidate_read_snapshot(conn):
-            for row in repo.unfinished(run_ref):
-                result = FailedReceipt(
-                    "interrupted",
-                    {"code": "run_interrupted", "message": "本次排产已中断，未生成候选方案。请重新排产。"},
-                    None,
-                )
-                entry_digests = prepare_terminal_without_results(conn, row["run_ref"], result)
-                to_recover.append((row, result, entry_digests))
-        if not to_recover:
+            rows = repo.unfinished(run_ref)
+        if not rows:
             return {"recovered": [], "scheduling_busy": False}
-        recovered = []
+        finished_at = clock().isoformat(timespec="microseconds")
+        ends = []
+        for row in rows:
+            capture = decode_capture_row(row["run_ref"], row)
+            ends.append(prepare_terminal_without_results(
+                row, capture, admit_generation_facts(capture), INTERRUPTED_RECEIPT, finished_at
+            ))
         with TransactionManager(conn).transaction(begin_immediate=True):
-            now = clock().isoformat(timespec="microseconds")
-            for row, result, entry_digests in to_recover:
-                record_terminal_without_results(conn, row, result, now, entry_digests=entry_digests)
-                recovered.append(row["run_ref"])
-        return {"recovered": recovered, "scheduling_busy": False}
+            for end in ends:
+                record_terminal_without_results(conn, end)
+        return {"recovered": [row["run_ref"] for row in rows], "scheduling_busy": False}
     finally:
         lock.release()

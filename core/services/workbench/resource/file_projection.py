@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from core.models.duration import us_to_days
 from core.models.enums import SKILL_LEVEL_LABELS, YES_NO_LABELS
 from core.models.resource_capabilities import skills_are_declared
 from core.models.workbench_resource_file import READONLY, file_columns
@@ -87,7 +88,7 @@ def _operator_fields(state):
 
 
 def _supplier_fields(raw):
-    return {"op_type_codes": raw["op_type_codes"],
+    return {"default_days": us_to_days(raw["default_ext_us"]), "op_type_codes": raw["op_type_codes"],
             "inactive_reason": raw["profile"]["inactive_reason"] if raw["profile"] else None}
 
 

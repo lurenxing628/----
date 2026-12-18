@@ -11,13 +11,14 @@ from core.services.workbench.facts.decision_read_models import DELTA_FIELDS, com
 from core.services.workbench.facts.resource_calendar import resource_period_bounds
 from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THRESHOLD
 from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION
+from core.services.workbench.facts.resource_values import PeriodBound, period_identity
 from core.shared.local_datetime import LocalWindow
 from core.shared.pagination import page_dict
 from core.shared.strict_parse import finite_float
 
 from .decision_queries import parse_page
 from .decision_resource_engine import KINDS
-from .decision_session import decision_read, decision_snapshot_scope
+from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 
 SORTS = ("after_utilization", "utilization_delta", "after_peak_utilization", "after_demand_hours", "after_available_hours", "label")
@@ -259,34 +260,32 @@ def admit_resource_target(
     admitted_filters: AdmittedResourceFilters,
     *,
     preload_full_official: bool,
-) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[Any, ...]]]:
-    """Admit the requested resource (and single bucket bounds, when present) against the run archive once.
+) -> Optional[Dict[str, Any]]:
+    """The requested resource of the run's common archived cohort (None when the filters name none); one outside it
+    rejects (404) before the read binds.
 
     When ``preload_full_official`` is True and comparing against ``admission_official``, loads full ``official_json``
-    at most once via conditional SQL (zero full decode on 404). Preserves resource-404 precedence over bucket-422."""
+    at most once via conditional SQL (zero full decode on 404)."""
     filters = admitted_filters.filters
     ref = filters["resource_ref"]
     if ref is None:
         if preload_full_official:
             source.preload_official()
-        return None, None
+        return None
     kind = filters["resource_kind"]
     if preload_full_official:
         if not source.preload_official_for_resource(source.resource_view, "resources", ref, (kind,)):
             reject("entity_not_found", "该资源不在当前共同归档资源集合，请重新选择。", 404)
-    resource = source.resources.resource(ref, kind)
-    bucket_window = admitted_filters.bucket_window
-    if bucket_window is None:
-        return resource, None
-    selected_bounds = source.resources.period_bounds(
-        resource, grain=filters["grain"], start=bucket_window.start, end=bucket_window.end
-    )
-    if len(selected_bounds) != 1 or (selected_bounds[0][0], selected_bounds[0][1]) != (
-        bucket_window.start,
-        bucket_window.end,
-    ):
+    return source.resources.resource(ref, kind)
+
+
+def selected_bucket_bounds(engine, resource, grain: str, bucket_window: LocalWindow) -> Tuple[Any, ...]:
+    """The one period of ``resource`` at ``grain`` that ``bucket_window`` names, measured on the run's archived
+    calendar; a window that is not exactly one complete period rejects (422)."""
+    bounds = engine.period_bounds(resource, grain=grain, start=bucket_window.start, end=bucket_window.end)
+    if len(bounds) != 1 or (bounds[0][0], bounds[0][1]) != (bucket_window.start, bucket_window.end):
         reject("invalid_input", "请选择一个完整资源时段后查看安排。", 422)
-    return resource, selected_bounds
+    return bounds
 
 
 def _pressure_rows(source, filters, resource, pressure_start, pressure_end):
@@ -296,32 +295,11 @@ def _pressure_rows(source, filters, resource, pressure_start, pressure_end):
     engine, kind, grain = source.resources, filters["resource_kind"], filters["grain"]
     threshold = filters["pressure_threshold"]
     measured = [row for row in engine.resources if row["kind"] == kind] if resource is None else [resource]
+    pressure = engine.pressure_filters(measured, threshold=threshold, grain=grain, start=pressure_start, end=pressure_end,
+                                       reference_window=filters["pressure_filter"] == "zero_capacity_reservation")
     rows = []
-    same_side = source.computation_key("reference") == source.computation_key(source.selected_ref)
-    for item, row in zip(measured, engine.rows(measured, threshold)):
-        window = (
-            engine.index(source.selected_ref).window(
-                item, engine.resource_calendar(item), threshold=threshold, start=pressure_start, end=pressure_end
-            )
-            if grain == "hour"
-            else row["after"]
-        )
-        if filters["pressure_filter"] == "zero_capacity_reservation":
-            if grain == "hour":
-                reference_window = (
-                    window
-                    if same_side
-                    else engine.index("reference").window(
-                        item, engine.resource_calendar(item), threshold=threshold, start=pressure_start, end=pressure_end
-                    )
-                )
-            else:
-                reference_window = row["before"]
-        else:
-            reference_window = None
-        row["filter_summary"] = engine.filter_summary(
-            item, threshold=threshold, grain=grain, start=pressure_start, end=pressure_end, window=window
-        )
+    for row, (reference_window, filter_summary) in zip(engine.rows(measured, threshold), pressure):
+        row["filter_summary"] = filter_summary
         matched_sides = _matched_filter_sides(row, filters, reference_window=reference_window)
         if matched_sides is not None:
             row["filter_summary"]["matched_sides"] = matched_sides
@@ -333,25 +311,48 @@ def _pressure_scope(start, end, grain):
     return _interval_scope(start, end, "displayed_hours" if grain == "hour" else "full_resource_window")
 
 
+def _coded_resource_refs(source, filters, selected_resource) -> List[str]:
+    """The resources whose business codes a resource detail lists: a period view's resource, else every resource of
+    the filtered kind."""
+    if filters["section"] == "resource-days":
+        return [cast(Dict[str, Any], selected_resource)["ref"]]
+    return [row["ref"] for row in source.resources.resources if row["kind"] == filters["resource_kind"]]
+
+
+def materialize_resource_details(source, filters, selected_resource) -> None:
+    """Read what ``resource_details`` measures beyond the saved summaries: both sides' resource windows, the admission
+    arrangements a coverage lists missing official operations from, and the listed resources' business codes."""
+    keys = ["reference", source.selected_ref]
+    source.resources.materialize_windows(keys)
+    source.resources.materialize_coverage_details(keys)
+    source.resource_business_codes(_coded_resource_refs(source, filters, selected_resource))
+
+
 def resource_details(
     source,
     filters,
     view,
     *,
     selected_resource: Optional[Dict[str, Any]],
-    selected_bounds=None,
+    bucket_window: Optional[LocalWindow] = None,
     page: int = 1,
     size: int = 20,
 ):
-    """Measure one resolved resource view's page; filters and view come from ``resource_view``."""
+    """Measure one resolved resource view's page; filters and view come from ``resource_view``. A period view's
+    ``bucket_window`` (``AdmittedResourceFilters.bucket_window``) is checked to be one complete period first."""
     section, kind = filters["section"], filters["resource_kind"]
     engine = source.resources
+    grain = filters["grain"]
+    selected_bounds = (
+        None
+        if bucket_window is None
+        else selected_bucket_bounds(engine, selected_resource, grain, bucket_window)
+    )
     threshold = filters["pressure_threshold"]
     offset = (page - 1) * size
     start, end = source.scope["range_start"], source.scope["range_end"]
     window_bounds = source.window_bounds
     win_start, win_end = window_bounds
-    grain = filters["grain"]
     common = {**_identities(source, filters),
               "coverage": {"before": engine.coverage("reference", details=True), "after": engine.coverage(source.selected_ref, details=True)},
               "metric_version": RESOURCE_METRIC_VERSION}
@@ -359,37 +360,21 @@ def resource_details(
         resource = cast(Dict[str, Any], selected_resource)
         if selected_bounds is not None:
             # 单桶详情的摘要就是这一桶自己的两侧数值，不另算全窗。
-            items = engine.periods(
-                resource,
-                threshold=threshold,
-                grain=grain,
-                period_bounds=selected_bounds,
-                details=True,
-                include_drill=True,
-            )
+            (items,) = engine.periods([(resource, selected_bounds)], threshold=threshold, grain=grain, details=True)
             summary = {key: items[0][key] for key in ("before", "after", "deltas", "metric_deltas")}
             total = 1
         else:
             summary = engine.pair(resource, threshold)
             all_bounds = engine.period_bounds(resource, grain=grain)
             total = len(all_bounds)
-            selected_bounds = all_bounds[offset:offset + size]
-            items = (
-                engine.periods(
-                    resource,
-                    threshold=threshold,
-                    grain=grain,
-                    period_bounds=selected_bounds,
-                    details=True,
-                )
-                if selected_bounds
-                else []
-            )
+            (items,) = engine.periods([(resource, all_bounds[offset:offset + size])], threshold=threshold, grain=grain,
+                                      details=True)
         return {**common, "resource": {key: resource[key] for key in ("ref", "label", "kind")},
                 "items": items, "summary": summary, "window_scope": _interval_scope(start, end, "full_resource_window"),
                 "display_scope": _interval_scope(items[0]["start"], items[-1]["end"], "selected_resource_periods") if items else None,
                 "page": page_dict(page, size, total, has_more=offset + size < total),
-                "resource_business_codes": source.resource_business_codes((resource["ref"],))}
+                "resource_business_codes": source.resource_business_codes(
+                    _coded_resource_refs(source, filters, selected_resource))}
     focus_start, focus_end = view["focus"] or (start, end)
     shown_buckets = view["shown"]
     shown_start_dt, shown_end_dt = view["shown_bounds"]
@@ -409,36 +394,20 @@ def resource_details(
             row["drill"] = {"selected": engine.resource_drill(source.selected_ref, resource, window_bounds=window_bounds),
                             "reference": engine.resource_drill("reference", resource, window_bounds=window_bounds)}
     shown_keys = {bucket["key"] for bucket in shown_buckets}
-    heatmap_rows = []
-    for row in visible:
-        resource = engine.resource(row["resource_ref"], kind)
-        shift_bounds = (
-            engine.period_bounds(resource, grain="shift", start=pressure_start_dt, end=pressure_end_dt)
-            if grain == "shift"
-            else None
-        )
-        heatmap_rows.append({
-            "resource_ref": row["resource_ref"], "resource_kind": kind, "label": row["label"],
-            "cells": engine.periods(
-                resource,
-                threshold=threshold,
-                grain=grain,
-                start=pressure_start_dt,
-                end=pressure_end_dt,
-                group_keys=shown_keys,
-                period_bounds=shift_bounds,
-            ),
-            "continuations": _continuations(shift_bounds, shown_buckets) if shift_bounds is not None else [],
-        })
+    visible_resources = [engine.resource(row["resource_ref"], kind) for row in visible]
+    engine.prepare_bounds(visible_resources, grain=grain, start=pressure_start_dt, end=pressure_end_dt)
+    period_bounds: List[List[PeriodBound]] = [
+        engine.period_bounds(resource, grain=grain, start=pressure_start_dt, end=pressure_end_dt)
+        for resource in visible_resources]
+    shown_bounds = [[bound for bound in bounds if period_identity(*bound, grain)["group_key"] in shown_keys]
+                    for bounds in period_bounds]
+    cells = engine.periods(list(zip(visible_resources, shown_bounds)), threshold=threshold, grain=grain)
+    heatmap_rows = [{"resource_ref": row["resource_ref"], "resource_kind": kind, "label": row["label"],
+                     "cells": row_cells, "continuations": _continuations(bounds, shown_buckets) if grain == "shift" else []}
+                    for row, row_cells, bounds in zip(visible, cells, period_bounds)]
     previous, selected = engine.summary("reference", kind, threshold), engine.summary(source.selected_ref, kind, threshold)
-    summary_fields = DELTA_FIELDS + (
-        "high_pressure_count",
-        "off_shift_actual_work_count",
-        "zero_capacity_reservation_count",
-        "conflict_resource_count",
-        "unknown_day_resource_count",
-        "used_resource_count",
-    )
+    summary_fields = DELTA_FIELDS + ("high_pressure_count", "off_shift_actual_work_count", "zero_capacity_reservation_count",
+                                     "conflict_resource_count", "unknown_day_resource_count", "used_resource_count")
     # 比例与占用分布差异带状态比较（两侧不适用、缺值、可比较）；占用分布差异与决策总览同一份差值。
     cv_key = kind + "_balance_cv"
     cv_keys = frozenset((cv_key,))
@@ -457,7 +426,8 @@ def resource_details(
                         "display_scope": _interval_scope(display_start, display_end, "displayed_periods"),
                         "page": view["page"],
                         "items": heatmap_rows},
-            "resource_business_codes": source.resource_business_codes(row["ref"] for row in filter_resources)}
+            "resource_business_codes": source.resource_business_codes(
+                _coded_resource_refs(source, filters, selected_resource))}
 
 
 def resource_export_document(
@@ -480,18 +450,9 @@ def resource_export_document(
     common = {**_identities(source, filters), "metric_version": RESOURCE_METRIC_VERSION,
               "resource": None if resource is None else {key: resource[key] for key in ("ref", "label", "kind")}}
     if filters["section"] == "resource-days":
-        items = engine.periods(
-            resource,
-            threshold=filters["pressure_threshold"],
-            grain=grain,
-            period_bounds=(
-                selected_bounds
-                if selected_bounds is not None
-                else engine.period_bounds(resource, grain=grain)
-            ),
-            details=True,
-            include_drill=False,
-        )
+        (items,) = engine.periods(
+            [(resource, selected_bounds if selected_bounds is not None else engine.period_bounds(resource, grain=grain))],
+            threshold=filters["pressure_threshold"], grain=grain, details=True, include_drill=False)
         bounds = (items[0]["start"], items[-1]["end"]) if items else (start, end)
         return {**common, "items": items, "filter_scope": {"start": bounds[0], "end": bounds[1]}}
     # The hour view's pressure window is the displayed hours, here all of them: the focus window in stored form.
@@ -507,7 +468,7 @@ def resource_export_document(
             "filter_scope": {"start": pressure_start, "end": pressure_end}}
 
 
-def read_resource_details(
+def load_resource_details(
     conn,
     run_ref,
     *,
@@ -519,29 +480,20 @@ def read_resource_details(
     size: int = 20,
     heatmap_page: int = 1,
     heatmap_size: int = 14,
-):
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        resolved_focus = (
-            focus_window
-            if focus_window is not None
-            else check_resource_window_bounds(source.window_bounds, admitted_filters)
-        )
-        filters, view = resource_view(
-            admitted_filters.filters, resolved_focus, heatmap_page=heatmap_page, heatmap_size=heatmap_size
-        )
-        selected_resource, selected_bounds = admit_resource_target(
-            source, admitted_filters, preload_full_official=True
-        )
-        snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
-        return (
-            resource_details(
-                source,
-                filters,
-                view,
-                selected_resource=selected_resource,
-                selected_bounds=selected_bounds,
-                page=page,
-                size=size,
-            ),
-            snapshot,
-        )
+) -> DecisionLoad:
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    resolved_focus = (
+        focus_window
+        if focus_window is not None
+        else check_resource_window_bounds(source.window_bounds, admitted_filters)
+    )
+    filters, view = resource_view(
+        admitted_filters.filters, resolved_focus, heatmap_page=heatmap_page, heatmap_size=heatmap_size
+    )
+    selected_resource = admit_resource_target(source, admitted_filters, preload_full_official=True)
+    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
+    materialize_resource_details(source, filters, selected_resource)
+    return sealed_load(
+        source, snapshot, resource_details, filters, view,
+        selected_resource=selected_resource, bucket_window=admitted_filters.bucket_window, page=page, size=size,
+    )

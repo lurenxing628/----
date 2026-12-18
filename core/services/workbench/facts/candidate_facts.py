@@ -19,21 +19,13 @@ from .plan_closeout import is_valid_completed_execution
 from .preflight_checks import ExternalContextVerdicts
 from .production_capture import official_baseline_and_history, validate_production_archive
 from .run_input_codec import PreparedExecutionArchive, prepare_execution_projections, restore_execution_projection
-from .version_archive import NO_VERSION_ARCHIVE, VersionArchive, chassis_batch_ids
+from .version_archive import NO_VERSION_ARCHIVE, VersionArchive
 
 OccupiedSegmentTuple = Tuple[datetime, datetime, Dict[str, str], Dict[str, str]]
 
 # The key column each archived table besides ``BatchOperations`` is read by.
 TABLE_KEYS = {"Batches": "batch_id", "Parts": "part_no", "Machines": "machine_id",
               "Operators": "operator_id", "Suppliers": "supplier_id", "OpTypes": "op_type_id"}
-
-
-def index_rows(rows, key):
-    return {row[key]: row for row in rows}
-
-
-def batch_operation_rows(rows):
-    return {row["id"]: row for row in rows}
 
 
 def operation_type_ref(refs, type_id) -> Optional[str]:
@@ -68,9 +60,7 @@ def recorded_resource(row, kind):
     return {"ref": ref, "label": row[kind + "_label"]}
 
 
-def admit_generation_facts(
-    capture, *, admitted_execution: Optional[PreparedExecutionArchive] = None
-) -> "GenerationFacts":
+def admit_generation_facts(capture) -> "GenerationFacts":
     """The one admission of a stored generation capture, at its storage boundary: the production archive
     (``validate_production_archive``) and the permanent refs its execution rows are keyed by, each belonging to an
     archived operation. An archive this process has just built is indexed as it is (``GenerationFacts``)."""
@@ -78,7 +68,7 @@ def admit_generation_facts(
         validate_production_archive(capture["facts"])
     except ValueError:
         corrupt()
-    facts = GenerationFacts(capture, admitted_execution=admitted_execution)
+    facts = GenerationFacts(capture)
     for ref in facts.execution:
         reference(ref, stored=True)
         if ref not in facts.operations:
@@ -107,6 +97,7 @@ class GenerationFacts:
         }
         self._operation_labels = {}
         self._batch_dues: Dict[str, DueDateRecord] = {}
+        self._baseline_batch_dues: Dict[str, DueDateRecord] = {}
         self._execution_history: Dict[str, Optional[Tuple[HistorySegment, ...]]] = {}
 
     @property
@@ -154,12 +145,14 @@ class GenerationFacts:
         version = self.baseline["version"]
         return NO_VERSION_ARCHIVE if version is None else self.version_archive_scope(version)
 
-    @cached_property
+    @property
     def baseline_chassis_batch_ids(self) -> FrozenSet[str]:
-        """The baseline version's chassis batches as the admission captured them (``chassis_batch_ids`` over this
-        archive's live batch refs): the capture kept every batch head ref of that version with its liveness and the
-        version's withdrawals. Closeout at admission is judged per whole batch over them (``closeout_scope``)."""
-        return chassis_batch_ids(self, self.baseline_archive, self.batch_ids_by_ref)
+        """The baseline version's chassis batches as the admission captured them, the archived capture's own
+        (``FactsCaptureBase.active_chassis_batch_ids`` over this archive's live batch refs): the capture kept every batch
+        head ref of that version with its liveness and the version's withdrawals. Closeout at admission is judged per
+        whole batch over them (``closeout_scope``)."""
+        version = self.baseline["version"]
+        return frozenset() if version is None else self.archived_capture.active_chassis_batch_ids(version)
 
     @cached_property
     def baseline_batch_refs(self) -> FrozenSet[str]:
@@ -326,10 +319,17 @@ class GenerationFacts:
 
     def admitted_batch_due(self, batch_id: str) -> DueDateRecord:
         """An archived batch head's stored due date, parsed once for every candidate delivery, decision delivery and
-        operation label of this source. A head only a published version holds is parsed by its reader."""
+        operation label of this source; a baseline version's own head is ``baseline_batch_due``'s."""
         if batch_id not in self._batch_dues:
             self._batch_dues[batch_id] = parse_stored_due_date(self.related("Batches", batch_id)["due_date"])
         return self._batch_dues[batch_id]
+
+    def baseline_batch_due(self, batch_id: str) -> DueDateRecord:
+        """A baseline version batch head's due date as published (``ScheduleVersionBatches``), parsed once for every
+        official delivery and operation label of this source."""
+        if batch_id not in self._baseline_batch_dues:
+            self._baseline_batch_dues[batch_id] = parse_stored_due_date(self.baseline_archive.batches[batch_id]["due_date"])
+        return self._baseline_batch_dues[batch_id]
 
     def operation_batch_ref(self, ref):
         return self.entity_ref("batch", self.operation(ref)["batch_id"])
@@ -374,7 +374,7 @@ class GenerationFacts:
                             {"process_type_ref": row["op_type_ref"], "process_type_label": row["op_type_label"]},
                             quantity=row["quantity"], batch_quantity=row["batch_quantity"],
                             supplier=recorded_resource(row, "supplier"), execution=execution, gaps=gaps,
-                            due=parse_stored_due_date(head["due_date"]))
+                            due=self.baseline_batch_due(row["batch_id"]))
 
     @staticmethod
     def _labels(ref, op, batch_ref, batch, part_label, process_type, *, quantity, batch_quantity, supplier, execution,

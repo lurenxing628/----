@@ -6,16 +6,10 @@ from typing import Any, Callable, Dict, FrozenSet, Mapping, NoReturn, Optional, 
 from core.models.batch import DueDateRecord, parse_stored_due_date
 from core.models.workbench_trial import reject
 from core.services.workbench.facts.archived_calendar import CALENDAR_TABLES
-from core.services.workbench.facts.candidate_facts import batch_operation_rows, index_rows
-from core.services.workbench.facts.production_capture import ArchivedTables
+from core.services.workbench.facts.production_capture import FactsCaptureBase
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.trial_source_official import OfficialTrialSource
-from core.services.workbench.facts.version_archive import (
-    entity_ref_rows,
-    operation_ref_rows,
-    operation_refs_by_id,
-    withdrawn_batch_refs,
-)
+from core.services.workbench.facts.version_archive import withdrawn_batch_refs
 
 TRIAL_FACTS_INVALID = "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
 
@@ -35,38 +29,24 @@ def invalid_trial_snapshot() -> NoReturn:
 class TrialOrigin:
     """One trial source's members, prepared once from its typed source and the rows' immutable originals.
 
-    ``tables`` reads the admission's environment tables by name: this transaction's ``LiveTables`` while the
-    draft is being created, the stored admission's ``ArchivedTables`` (``saved``) afterwards. ``admission_op_ids``,
-    ``admission_refs_by_op_id``, ``admission_entity_refs``, ``admission_operations`` and ``admission_batches`` are
-    those tables' live operation ids by permanent ref (``operation_ref_rows``), its one reverse view
-    (``operation_refs_by_id``), live entity refs by ``(kind, key)`` (``entity_ref_rows``), operations by id and batches
-    by batch id, built once by the caller: the capture's own indexes while creating, ``saved`` once from the stored
-    admission afterwards. The origin keeps the last four as read-only indexes its readers share instead of
-    re-indexing ``tables``. ``arranged_refs`` are the
-    operation refs of the source rows (``rows``): every member with a trial row, whatever became of it since, unlike
-    the rows one check still finds effective (``TrialEvaluation.active_refs``) or the members taking part in the trial
-    (``participating_refs``).
+    ``capture`` is the admission's environment, read by table name (``capture.table``): this transaction's live
+    capture while the draft is being created, the stored admission's one decoded ``ArchivedFactsCapture`` (``saved``)
+    afterwards. ``admission_refs_by_op_id``, ``admission_entity_refs`` and ``admission_operations`` are that capture's
+    own indexes its readers share instead of re-indexing its tables: its one reverse view of live operation refs
+    (``operation_refs``), live entity refs by ``(kind, key)`` (``entity_refs``) and operations by id.
+    ``arranged_refs`` are the operation refs of the source rows (``rows``): every member with a trial row, whatever
+    became of it since, unlike the rows one check still finds effective (``TrialEvaluation.active_refs``) or the
+    members taking part in the trial (``participating_refs``).
     """
 
-    def __init__(
-        self,
-        rows,
-        *,
-        tables,
-        source: TrialSource,
-        admission_op_ids: Dict[str, int],
-        admission_refs_by_op_id: Dict[int, str],
-        admission_entity_refs: Dict[Tuple[str, str], str],
-        admission_operations: Dict[int, Dict[str, Any]],
-        admission_batches: Dict[str, Dict[str, Any]],
-    ):
-        self.tables = tables
+    def __init__(self, rows, *, capture: FactsCaptureBase, source: TrialSource):
+        self.capture = capture
         self.source = source
         self.arranged_refs: FrozenSet[str] = frozenset(row["operation_ref"] for row in rows)
-        self.admission_operations = admission_operations
-        self._admission_batches = admission_batches
-        self.admission_refs_by_op_id = admission_refs_by_op_id
-        self.admission_entity_refs = admission_entity_refs
+        self.admission_operations: Dict[int, Dict[str, Any]] = capture.index("BatchOperations", "id")
+        self._admission_batches: Dict[str, Dict[str, Any]] = capture.index("Batches", "batch_id")
+        self.admission_refs_by_op_id: Dict[int, str] = capture.operation_refs
+        self.admission_entity_refs: Dict[Tuple[str, str], str] = capture.entity_refs
         (
             self.batches,
             self.operations,
@@ -76,30 +56,21 @@ class TrialOrigin:
             self._source_batch_heads,
         ) = source.delivery_scope(
             rows,
-            admission_op_ids=admission_op_ids,
-            admission_operations=admission_operations,
-            admission_entity_refs=admission_entity_refs,
-            admission_batches=admission_batches,
+            admission_op_ids=capture.operation_ids_by_ref,
+            admission_operations=self.admission_operations,
+            admission_entity_refs=self.admission_entity_refs,
+            admission_batches=self._admission_batches,
         )
         self._unarranged_work = self._source_unarranged_work()
         self.operation_refs: FrozenSet[str] = self.arranged_refs.union(self._unarranged_work)
 
     @classmethod
     def saved(cls, admission, rows, source: TrialSource):
-        """The origin of a stored draft admission and its source, both read by ``trial_policy.load_draft``."""
-        tables = ArchivedTables(admission["facts"])
-        op_ids = operation_ref_rows(tables["WorkbenchPlanSourceRefs"])
-        operations = batch_operation_rows(tables["BatchOperations"])
-        origin = cls(
-            rows,
-            tables=tables,
-            source=source,
-            admission_op_ids=op_ids,
-            admission_refs_by_op_id=operation_refs_by_id(op_ids),
-            admission_entity_refs=entity_ref_rows(tables["WorkbenchEntityRefs"]),
-            admission_operations=operations,
-            admission_batches=index_rows(tables["Batches"], "batch_id"),
-        )
+        """The origin of a stored draft admission and its source, both read by ``trial_policy.load_draft``; its tables
+        and indexes are the admission's one decoded archive (``admit_draft_header``)."""
+        capture = admission["facts"]
+        origin = cls(rows, capture=capture, source=source)
+        op_ids, operations = capture.operation_ids_by_ref, origin.admission_operations
         # 准入执行范围的每道工序都在草稿归档里：归档留下来源批次、基线版本在用批次与每道有报工工序的批次
         # （``ProductionFactsCapture.scoped_archive``），范围里没报工的工序都在前两类批次里。存稿读回时实绩分段按需
         # 从归档的执行快照解析。
@@ -116,10 +87,11 @@ class TrialOrigin:
         once for every reader of it (the tasks and both sides' delivery); the head keeps its stored value."""
         return {ref: parse_stored_due_date(head["due_date"]) for ref, head in self.delivery_batches.items()}
 
-    @cached_property
+    @property
     def admission_op_types(self) -> Dict[str, Dict[str, Any]]:
-        """The admission's ``OpTypes`` rows by type id, indexed once for every reader of an operation's own type."""
-        return index_rows(self.tables["OpTypes"], "op_type_id")
+        """The admission's ``OpTypes`` rows by type id: the capture's one index of them, which every reader of an
+        operation's own type shares."""
+        return self.capture.index("OpTypes", "op_type_id")
 
     @property
     def work_entity_refs(self) -> Mapping[Tuple[str, str], str]:
@@ -152,7 +124,7 @@ class TrialOrigin:
     @property
     def calendar_tables(self):
         """The calendar tables from the draft admission snapshot."""
-        return {name: self.tables[name] for name in CALENDAR_TABLES}
+        return {name: self.capture.table(name) for name in CALENDAR_TABLES}
 
     @property
     def source_execution(self):
@@ -183,7 +155,7 @@ class TrialOrigin:
         """Bind this trial's admission and judge, once, which source members take part in the trial: the one judgment
         every reading of the draft, its saved scenario and its adoption reads (``participating_refs``).
         ``execution_operation`` gives the operation of a permanent ref of the admission's execution scope
-        (``admission["execution"]``, ``trial.facts.execution_facts``) as the admission read it: the creating
+        (``admission["execution"]``, ``trial.facts.read_execution_facts``) as the admission read it: the creating
         transaction's ledger row, the draft archive's afterwards (``saved``). ``execution_reported`` is the creating
         transaction's parsed execution map (``live["execution_reported"]``) so ``admission_actual_segments`` reads
         ``.segments`` directly without re-parsing; stored reads pass ``None`` and parse on demand into a cache owned
@@ -223,7 +195,7 @@ class TrialOrigin:
         self.execution_operation = execution_operation
         self._execution_reported = execution_reported
         self._parsed_actual_segments: Dict[str, Tuple[Any, ...]] = {}
-        withdrawn = withdrawn_batch_refs(self.tables["ScheduleBatchWithdrawals"], admission["baseline"]["version"])
+        withdrawn = withdrawn_batch_refs(self.capture.table("ScheduleBatchWithdrawals"), admission["baseline"]["version"])
         closed_batch_ids = frozenset(admission["closed_out_batch_ids"])
         exits: Dict[str, str] = {}
         closed_ops, participating_batches, work_batches = [], {}, []

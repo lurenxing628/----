@@ -4,6 +4,7 @@ Each row's cells are written for people as the row is built: codes in Chinese, y
 space. Record kinds, metric keys and paths, the raw values of the saved selection and the detail locators stay as saved.
 """
 
+from core.models.workbench_run_effort import public_operation_effort
 from core.models.workbench_terms import (
     ADMISSION_STATUS_LABELS,
     BASELINE_KIND_LABELS,
@@ -122,13 +123,24 @@ def _explanations(data):
                 yield {**record, "相关明细筛选字段": key, "相关明细筛选值": value}
 
 
+def materialize_recommendation_export(source) -> None:
+    """Read what ``recommendation_export_records`` writes beyond the overview or summary: every candidate's (and an
+    admission official reference's) saved deliveries and completion with its remaining operations."""
+    keys = [row["candidate_ref"] for row in source.rows]
+    if source.comparison_mode == "admission_official":
+        keys.append("reference")
+    for key in keys:
+        source.completion.delivery(key)
+        source.completion.scope(key, details=True)
+
+
 def recommendation_export_records(source, data):
     """Retain full exact sets here; the public overview carries only bounded samples."""
     explanation = list(_explanations(data))
     groups = source.completion.groups(data["candidates"])
     by_candidate = {ref: index + 1 for index, group in enumerate(groups) for ref in group["candidate_refs"]}
     fixed = data["recommendation"]["candidate_ref"]
-    common = set(source.completion.common(fixed)["common_completed_batch_refs"]) if fixed else set()
+    common = set(source.completion.common_refs(fixed)) if fixed else set()
     contexts = [(row["candidate_ref"], row["label"], "candidate") for row in data["candidates"]]
     if source.comparison_mode == "admission_official":
         contexts.append(("reference", source.baseline["label"], "admission_official"))
@@ -154,7 +166,7 @@ def recommendation_export_records(source, data):
                           "工序永久编号": row["operation_ref"], "零件名称": row["part_label"], "工序号": row["sequence"],
                           "工序名称": row["process_label"], "单件编号": row["piece_id"], "排产时安排状态": ADMISSION_STATUS_LABELS[row["disposition_status"]],
                           "排产时说明": issue_text(row["reasons"])}
-                record.update({field: value for (field, _path), value in zip(EFFORT_FIELDS, effort_values(row))})
+                record.update({field: value for (field, _path), value in zip(EFFORT_FIELDS, effort_values(public_operation_effort(row)))})
                 remaining.append(record)
         if not available:
             remaining.append({"record_kind": "remaining_unavailable", **identity, "排产时说明": "这份方案未保存完整安排，无法确认未安排工序及其所需工时。"})

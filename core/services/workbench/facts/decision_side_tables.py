@@ -8,7 +8,7 @@ from core.models.enums import RUN_RESOURCE_VIEW_VALUES
 from core.models.workbench_run_baseline import resource_identity_token
 from core.shared.local_datetime import datetime_to_us
 
-from .archived_calendar import ArchivedCalendar, archived_calendar_tables
+from .archived_calendar import ArchivedCalendar
 from .candidate_delivery import last_operations
 from .candidate_tasks import operation_labels
 from .decision_read_models import (
@@ -17,8 +17,10 @@ from .decision_read_models import (
     resource_catalog,
     task_bounds,
 )
-from .operation_effort_evidence import archived_standard_effort
-from .resource_projection import ResourceTaskIndex, resource_summary
+from .resource_calendar import ResourceCalendar
+from .resource_projection import OccupancyBudget, ResourceTaskIndex
+from .resource_streaming import measure_streamed
+from .resource_summary import resource_summary
 
 _DISPLAY_SEGMENT_FIELDS = (
     "row_ref", "start", "end", "machine", "operator", "supplier",
@@ -32,7 +34,9 @@ def _task_bounds_us(tasks, intervals):
     return [datetime_to_us(low), datetime_to_us(high)]
 
 
-def build_operation_catalog_rows(facts, refs, disposition) -> List[Dict[str, Any]]:
+def build_operation_catalog_rows(facts, refs, disposition, *, standard_efforts) -> List[Dict[str, Any]]:
+    """Each admitted operation's catalog row, labelled with its archived work standard (``standard_efforts``:
+    ``admission_standard_efforts`` of ``refs``)."""
     rows = []
     for ref in sorted(refs):
         labels, operation = operation_labels(facts, ref)
@@ -55,7 +59,7 @@ def build_operation_catalog_rows(facts, refs, disposition) -> List[Dict[str, Any
             "quantity": labels["quantity"],
             "data_gaps": labels["data_gaps"],
             "saved_machine": saved_machine,
-            "effort": archived_standard_effort(operation, execution),
+            "effort": standard_efforts[ref],
             "disposition": {"status": disp["status"], "issues": disp["issues"]},
             "execution_constraints": {
                 key: execution[key]
@@ -140,26 +144,27 @@ def build_side_operation_rows(side_key: str, refs, arrangements, intervals, prep
             "end_us": end_us,
             **comparison,
             "resource_refs": res_refs,
-            "setup_hours": prep["setup_standard_hours"],
-            "required_hours": prep["required_standard_hours"],
+            "setup_us": prep["setup_standard_us"],
+            "required_us": prep["required_standard_us"],
             "arrangement": arrangement,
             "preparation": {k: v for k, v in prep.items() if k not in ("operation_ref", "arranged")},
         })
     return rows
 
 
-def _side_cohorts(tasks_by_view, intervals, actual_refs, available: bool, modes, start: datetime, end: datetime,
-                  off_res, cand_res, norm_cals):
+def _side_cohorts(archived_cal, tasks_by_view, intervals, actual_refs, available: bool, modes, start: datetime,
+                  end: datetime, off_res, cand_res, norm_cals, budget: OccupancyBudget):
     """One side's default-window cohorts (``{mode}:{view}``): kind summaries and resource metrics over each cohort's
-    whole-window rows at the default attention line. Each resource window is measured once and released."""
+    whole-window rows at the default attention line. Each view's windows are measured and folded in streamed batches
+    within the precomputation's one ``budget`` (``measure_streamed``)."""
     cohorts = {}
     for view in RUN_RESOURCE_VIEW_VALUES:
-        idx = ResourceTaskIndex(tasks_by_view[view], start, end, work_available=available,
-                                task_intervals=intervals, actual_occupancy_refs=actual_refs)
-        w_rows = {}
-        for res in off_res[view]:
-            w_rows[res["ref"]] = idx.window(res, norm_cals[res["ref"]])
-            idx.release(res)
+        idx = ResourceTaskIndex(tasks_by_view[view], start, end, calendar=archived_cal, cross_window=True,
+                                work_available=available, task_intervals=intervals, actual_occupancy_refs=actual_refs,
+                                budget=budget)
+        windows = measure_streamed([(idx, res, idx.window_needs(norm_cals[res["ref"]]), norm_cals[res["ref"]])
+                                    for res in off_res[view]], ResourceTaskIndex.window)
+        w_rows = {res["ref"]: window for res, window in zip(off_res[view], windows)}
         for mode in modes:
             cohort_res = off_res[view] if mode == "admission_official" else cand_res[view]
             summaries = {kind: resource_summary([w_rows[r["ref"]] for r in cohort_res if r["kind"] == kind], kind=kind,
@@ -172,10 +177,10 @@ def _side_cohorts(tasks_by_view, intervals, actual_refs, available: bool, modes,
     return cohorts
 
 
-def precompute_default_resource_cohorts(run_ref, calendar_archive, context_resources, start: datetime, end: datetime,
-                                        official_pack, candidate_packs):
-    """The official side's and each candidate's default-window cohorts (``_side_cohorts``) on the admitted calendar;
-    every other resource read measures its windows from the saved occupancy on demand."""
+def precompute_default_resource_cohorts(archived_cal: ArchivedCalendar, context_resources, start: datetime,
+                                        end: datetime, official_pack, candidate_packs):
+    """The official side's and each candidate's default-window cohorts (``_side_cohorts``) on the admitted calendar
+    ``archived_cal``; every other resource read measures its windows from the saved occupancy on demand."""
     cand_res, off_res = {}, {}
     for view in RUN_RESOURCE_VIEW_VALUES:
         # 与读取侧 DecisionSource.resource_catalog 同一份目录：同次候选比较只含各候选，正式计划比较再加正式侧。
@@ -183,15 +188,17 @@ def precompute_default_resource_cohorts(run_ref, calendar_archive, context_resou
         cand_res[view] = resource_catalog(pools, context_resources)
         off_res[view] = resource_catalog(pools + [official_pack["resource_views"][view]["resources"]], context_resources)
     all_res = {r["ref"]: r for v in RUN_RESOURCE_VIEW_VALUES for r in off_res[v]}
-    archived_cal = ArchivedCalendar(archived_calendar_tables(calendar_archive), source_ref=run_ref)
-    norm_cals = dict(archived_cal.iter_resource_calendars(list(all_res.values()), start, end))
-    out_official = _side_cohorts(official_pack["tasks_by_view"], official_pack["intervals"], official_pack["actual_refs"],
-                                 official_pack["available"], ("admission_official",), start, end, off_res, cand_res,
-                                 norm_cals)
+    budget = OccupancyBudget()
+    norm_cals = {resource["ref"]: ResourceCalendar(calendar["days"])
+                 for resource, calendar in archived_cal.project(list(all_res.values()), start, end,
+                                                                need_pieces=False).resources}
+    out_official = _side_cohorts(archived_cal, official_pack["tasks_by_view"], official_pack["intervals"],
+                                 official_pack["actual_refs"], official_pack["available"], ("admission_official",),
+                                 start, end, off_res, cand_res, norm_cals, budget)
     out_candidates = {
-        pack["candidate_ref"]: _side_cohorts(pack["tasks_by_view"], pack["intervals"], pack["actual_refs"], True,
-                                             ("admission_official", "candidates"), start, end, off_res, cand_res,
-                                             norm_cals)
+        pack["candidate_ref"]: _side_cohorts(archived_cal, pack["tasks_by_view"], pack["intervals"],
+                                             pack["actual_refs"], True, ("admission_official", "candidates"), start,
+                                             end, off_res, cand_res, norm_cals, budget)
         for pack in candidate_packs
     }
     return out_official, out_candidates

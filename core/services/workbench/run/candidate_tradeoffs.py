@@ -2,7 +2,6 @@
 
 from functools import partial
 
-from core.services.workbench.facts.common_completed_delivery import common_completed_delivery_with_comparability
 from core.services.workbench.facts.decision_metrics import metric_definitions, metric_delta
 from core.services.workbench.facts.decision_read_models import build_changeover_metrics, task_bounds
 
@@ -39,9 +38,10 @@ def _window_supports(source, definition, delta, scans, machine_supports, resourc
     return machine_supports
 
 
-def candidate_tradeoffs(source, batches, before_by_ref, after_by_ref, comparable_by_ref, *, changeovers,
-                        machine_change_metrics, machine_change_evidence, resource_metrics, resource_windows):
-    """``source`` is the dashboard's admission-official decision source and ``batches`` its delivery rows.
+def candidate_tradeoffs(source, batches, common, *, changeovers, machine_change_metrics, machine_change_evidence,
+                        resource_metrics, resource_windows):
+    """``source`` is the dashboard's admission-official decision source, ``batches`` its delivery rows and ``common``
+    the two sides' common completed delivery (``common_completed_delivery_over``).
     ``changeovers`` are the reference's and candidate's changeover scans the summary's ``changeovers`` count from,
     their type-change counts and events the type changeover difference reads; ``machine_change_metrics`` are the two
     sides' metrics the summary's ``machine_changes`` reads, ``machine_change_evidence`` the first changed operations'
@@ -50,10 +50,10 @@ def candidate_tradeoffs(source, batches, before_by_ref, after_by_ref, comparable
     non-delivery entry keeps the scope its metrics were counted in; delivery compares the two sides' common completed
     batches. Supports are built the recommendation's way (``decision_tradeoffs``)."""
     key = source.selected_ref
-    common = common_completed_delivery_with_comparability(before_by_ref, after_by_ref, comparable_by_ref)
     refs = common["common_completed_batch_refs"]
     common_set = set(refs)
-    batch_deltas = [(row["batch_ref"], row) for row in batches if row["batch_ref"] in common_set]
+    batch_deltas = [(row["batch_ref"], row["change_kinds"], row["delay_delta_hours"])
+                    for row in batches if row["batch_ref"] in common_set]
     definitions = [item for item in metric_definitions() if item["group"] == "delivery" or item["source"] == "archived_resource_calendar"
                    or item["key"] in ("type_changeover_count", "machine_change_count")]
     machine_supports = [operation_support(source, key, ref, row_ref=row_ref, task_bounds=bounds, batch_ref=batch_ref, before=False)

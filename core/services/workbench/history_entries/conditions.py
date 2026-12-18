@@ -21,6 +21,7 @@ from collections import Counter, defaultdict, deque
 from decimal import Decimal
 from typing import Any, Dict, MutableMapping, NamedTuple, Optional, Tuple, Union
 
+from core.models.duration import bp_to_ratio, us_to_days, us_to_hours
 from core.models.enums import SKILL_LEVEL_RANKS, RetentionReason
 from core.models.resource_capabilities import (
     authorization_applies,
@@ -29,7 +30,6 @@ from core.models.resource_capabilities import (
     supports_source,
 )
 from core.models.workbench_preflight import default_hold_window, window_text
-from core.services.capacity.plan_calendar_intervals import wire
 from core.services.personnel.operator_qualification import OperatorQualificationService
 from core.shared.local_datetime import LocalWindow, row_interval
 from core.shared.pagination import page_dict
@@ -40,11 +40,15 @@ from .packets import EmptyComparisonPacket, RunPacket, TrialPacket
 
 _MISSING = object()
 _CATEGORIES = (("scope", "排产范围"), ("batch", "批次交期与数量"), ("requirements", "工序标准需求"), ("materials_outsource", "物料与外协"), ("calendar_downtime", "有效日历与停机"), ("resource_qualifications", "资源与人员资格"), ("execution_baseline", "报工与正式原安排"), ("freeze", "不重排窗口与成员"))
-_CONFIG_KEYS = ("sort_strategy", "priority_weight", "due_weight", "ready_weight", "dispatch_mode", "dispatch_rule", "algo_mode", "time_budget_seconds", "objective", "graph_analysis_mode")
+_CONFIG_KEYS = ("sort_strategy", "priority_weight", "due_weight", "ready_weight", "dispatch_mode", "dispatch_rule", "algo_mode", "search_depth_tier", "objective", "graph_analysis_mode")
 _SELECTION_OPTION_KEYS = ("primary_objective", "target_objectives")
 # The chosen candidate's own settings, as its artifact records them (candidate_artifact.PLAN_FIELDS).
-_CHOSEN_KEYS = ("algo_mode", "objective_name", "time_budget_seconds", "sort_strategy", "dispatch_mode")
+_CHOSEN_KEYS = ("algo_mode", "objective_name", "search_depth_tier", "sort_strategy", "dispatch_mode")
 _PLANNING_FIELDS = ("start_date", "end_date", "ready_check", "missing_resource_policy", "completed_policy", "material_strategy")
+#: 条件按存储单位比对与入摘要（工时、周期是整数微秒，效率是万分比）；对照行公开时换回既有字段名与小时、天、比值。
+_PUBLIC_FIELDS = {"setup_us": ("setup_hours", us_to_hours), "unit_us": ("unit_hours", us_to_hours),
+                  "ext_us": ("ext_days", us_to_days), "total_us": ("total_days", us_to_days),
+                  "default_ext_us": ("default_days", us_to_days), "efficiency_bp": ("efficiency", bp_to_ratio)}
 def _reason(code="not_recorded", message="原保存资料缺少这一项，条件未知。"):
     return {"code": code, "message": message}
 def _row(value, label, path, family, *, origin, nullable, reason=None, present=True, dot_field=False):
@@ -107,12 +111,13 @@ class _Projection:
         return {"present": False, "state": "known" if known else "unknown", "value": None, "source": source, "reason": None if known else reason or _reason()}
 def _state(counts):
     return "different" if counts["different"] else "unknown" if counts["unknown"] else "equal"
-def _materialize_cell(projection: _Projection, row_tuple, field, fallback_family):
+def _materialize_cell(projection: _Projection, row_tuple, field, fallback_family, public_value):
     if row_tuple is None:
         return projection.absent(fallback_family)
     known, clean_value, present, _family, _label, path, origin, reason, dot_field = row_tuple
     full_path = f"{path}.{field}" if dot_field else path
-    return {"present": present, "state": "known" if known else "unknown", "value": clean_value, "source": projection.source.source(full_path, origin), "reason": None if known else reason or _reason()}
+    value = clean_value if public_value is None or clean_value is None else public_value(clean_value)
+    return {"present": present, "state": "known" if known else "unknown", "value": value, "source": projection.source.source(full_path, origin), "reason": None if known else reason or _reason()}
 def _materialize_row(before: _Projection, after: _Projection, key, state, paired):
     category, entity, field = key
     # A compared key is held on at least one side: a fact pair has a fact on one side, a row missing before is after's.
@@ -123,7 +128,8 @@ def _materialize_row(before: _Projection, after: _Projection, key, state, paired
         left, right = before.rows.get(key), after.rows.get(key)
         row = after.rows[key] if left is None else left
     family, label = row[3], row[4]
-    return {"category": category, "entity": {"key": entity, "label": label}, "field": field, "state": state, "before": _materialize_cell(before, left, field, family), "after": _materialize_cell(after, right, field, family)}
+    public_field, public_value = _PUBLIC_FIELDS.get(field, (field, None))
+    return {"category": category, "entity": {"key": entity, "label": label}, "field": public_field, "state": state, "before": _materialize_cell(before, left, field, family, public_value), "after": _materialize_cell(after, right, field, family, public_value)}
 def _pair_facts(left, right):
     """One group's facts of the two sides as ``(before, after)`` pairs, ``None`` on the side a fact is missing from.
 
@@ -305,12 +311,12 @@ def _work(projection: _Projection, batches, operations):
         projection.fields("requirements", ref, label, row, ("piece_id", "seq", "source"), path, "operation_facts", origin="original", nullable=("piece_id",))
         # External work has a saved cycle, rather than factory standard hours.
         external = row["source"] == "external"
-        for field in ("setup_hours", "unit_hours"):
+        for field in ("setup_us", "unit_us"):
             projection.add("requirements", ref, label, field, None if external else row[field], path, "operation_facts", origin="original", nullable=external, dot_field=True)
         for field, kind in (("op_type_id", "op_type"), ("machine_id", "machine"), ("operator_id", "operator"), ("supplier_id", "supplier")):
             _ref_field(projection, "requirements", ref, label, row, field, kind, path, "operation_facts", original=True)
         if external:
-            projection.add("requirements", ref, label, "ext_days", row["ext_days"], path, "operation_facts", origin="original", nullable=True, dot_field=True)
+            projection.add("requirements", ref, label, "ext_us", row["ext_us"], path, "operation_facts", origin="original", nullable=True, dot_field=True)
 def _materials(projection: _Projection, batches, operations):
     """The selected batches' material requirements and arrivals, and the selected outsourcing's saved contexts and
     suppliers."""
@@ -367,8 +373,8 @@ def _outsourcing(projection: _Projection, operations):
         index = positions[key]
         row, path = contexts[index], context_path + "[" + str(index) + "]"
         label = operations[ref]["op_code"]
-        for field in ("part_no", "sequence", "start_sequence", "end_sequence", "merge_mode", "total_days", "group_ref"):
-            projection.add(category, ref, label, field, row[field], path + "." + field, "external_contexts", origin="original", nullable=field in ("start_sequence", "end_sequence", "merge_mode", "total_days", "group_ref"))
+        for field in ("part_no", "sequence", "start_sequence", "end_sequence", "merge_mode", "total_us", "group_ref"):
+            projection.add(category, ref, label, field, row[field], path + "." + field, "external_contexts", origin="original", nullable=field in ("start_sequence", "end_sequence", "merge_mode", "total_us", "group_ref"))
         projection.add(category, ref, label, "supplier_id", _reference(source, "supplier", row["supplier_id"], original=True), path + ".supplier_id", "external_contexts", origin="original", nullable=True)
     suppliers = source.table("Suppliers")
     selected_suppliers = {row["supplier_id"] for row in operations.values() if row["source"] == "external"}
@@ -383,7 +389,7 @@ def _outsourcing(projection: _Projection, operations):
     for index, row in enumerate(suppliers):
         if row["supplier_id"] in selected_suppliers:
             ref = _reference(source, "supplier", row["supplier_id"])
-            projection.fields(category, _ref_key(ref, row["supplier_id"]), row["name"], row, ("status", "default_days"), "tables.Suppliers[" + str(index) + "]", "suppliers")
+            projection.fields(category, _ref_key(ref, row["supplier_id"]), row["name"], row, ("status", "default_ext_us"), "tables.Suppliers[" + str(index) + "]", "suppliers")
 def _resources(projection: _Projection, operations):
     source, category = projection.source, "resource_qualifications"
     machines, operators, types = source.table("Machines"), source.table("Operators"), source.table("OpTypes")
@@ -458,7 +464,7 @@ def _calendar(projection: _Projection, resources, known, window: Optional[LocalW
     projection.declare(category, "calendar_resources", "tables.WorkCalendar", known and not missing_window, reason=_reason("history_window_start_missing", "统计时间尚未确定，请选择记录后核对资源日历。") if missing_window else None)
     if window is None:
         return
-    for resource, (_, calendar) in zip(resources, source.calendar.iter_resources(resources, window.start, window.end)):
+    for resource, calendar in source.calendar.project(resources, window.start, window.end).resources:
         ref, label = resource["ref"], resource["label"]
         for day in calendar["days"]:
             entity = ref + ":day:" + day["date"]
@@ -466,24 +472,26 @@ def _calendar(projection: _Projection, resources, known, window: Optional[LocalW
             reason = _reason("calendar_unknown", "原保存日历缺少或无法解释该资源当日有效窗口。")
             projection.declare(category, "windows:" + entity, "tables", available, reason=reason)
             projection.add(category, entity, label + " " + day["date"], "effective_hours", day["effective_hours"] if available else _MISSING, "tables", "calendar_resources", reason=reason)
-            if not available:
-                # An unavailable day has no windows (plan_calendar_windows.unavailable).
-                continue
-            # Coalesce equal adjacent actual windows; provenance and policy dates do not change capacity.
+            # Every proven window is compared: an unavailable day's are the pieces a previous day's valid shift carries
+            # into it, while its own windows stay unknown (its windows family). Coalesce equal adjacent actual windows;
+            # provenance and policy dates do not change capacity.
             windows = []
-            for row in day["windows"]:
-                value = {key: row[key] for key in ("start", "end", "efficiency", "allow_normal", "allow_urgent")}
-                if windows and windows[-1]["end"] == value["start"] and all(windows[-1][key] == value[key] for key in ("efficiency", "allow_normal", "allow_urgent")):
+            for row in day["known_windows"]:
+                value = {key: row[key] for key in ("start", "end", "efficiency_bp", "allow_normal", "allow_urgent")}
+                if windows and windows[-1]["end"] == value["start"] and all(windows[-1][key] == value[key] for key in ("efficiency_bp", "allow_normal", "allow_urgent")):
                     windows[-1]["end"] = value["end"]
                 else:
                     windows.append(value)
             for row in windows:
-                wired_row = {**row, "start": wire(row["start"]), "end": wire(row["end"])}
+                wired_row = {**row, "start": row["start"].isoformat(), "end": row["end"].isoformat()}
                 key = entity + ":window:" + wired_row["start"] + ":" + wired_row["end"]
-                for field in ("start", "end", "efficiency", "allow_normal", "allow_urgent"):
+                for field in ("start", "end", "efficiency_bp", "allow_normal", "allow_urgent"):
                     projection.add(category, key, label, field, wired_row[field], "tables", "windows:" + entity)
+            if not available:
+                # Downtime is projected on known days only.
+                continue
             for row in day["downtime_windows"]:
-                wired_row = {"start": wire(row["start"]), "end": wire(row["end"])}
+                wired_row = {"start": row["start"].isoformat(), "end": row["end"].isoformat()}
                 key = entity + ":downtime:" + wired_row["start"] + ":" + wired_row["end"]
                 for field in ("start", "end"):
                     projection.add(category, key, label, field, wired_row[field], "tables.MachineDowntimes", "windows:" + entity)
@@ -509,7 +517,7 @@ def _execution(projection: _Projection, operations, resources):
     execution = source.execution
     projection.declare(category, "execution", "", True, origin="execution")
     refs = _resource_refs(resources)
-    # Admission saves the execution of every selected operation (run_execution_projections, trial live_context);
+    # Admission saves the execution of every selected operation (run_execution_projections, trial read_live_context);
     # outside the selection, work in progress on a selected resource keeps its state here, and the reports a side
     # compares are its outside facts: the protecting ones here, with the window's (``_window_conditions``) on both sides.
     selected = {ref: execution[ref] for ref in operations}
@@ -651,14 +659,14 @@ def _run_options(projection: _Projection, packet):
     selection = packet.selection if isinstance(packet, RunPacket) else None
     for key in _SELECTION_OPTION_KEYS:
         if selection is None:
-            projection.add("algorithm", "run_options", "本次保存的优化策略和预算", key, None, None, "run_options", present=False)
+            projection.add("algorithm", "run_options", "本次保存的优化策略和搜索深度", key, None, None, "run_options", present=False)
             continue
         value = selection[key]
-        projection.add("algorithm", "run_options", "本次保存的优化策略和预算", key, value, "receipt.selection." + key, "run_options")
-    # Every run input records its budget; an official plan source's material policy records none.
+        projection.add("algorithm", "run_options", "本次保存的优化策略和搜索深度", key, value, "receipt.selection." + key, "run_options")
+    # Every run input records its search depth tier; an official plan source's material policy records none.
     settings = source.input.settings
-    recorded = "time_budget_seconds" in settings
-    projection.add("algorithm", "run_options", "本次保存的优化策略和预算", "time_budget_seconds", settings["time_budget_seconds"] if recorded else None, "time_budget_seconds" if recorded else None, "run_options", origin="input", present=recorded)
+    recorded = "search_depth_tier" in settings
+    projection.add("algorithm", "run_options", "本次保存的优化策略和搜索深度", "search_depth_tier", settings["search_depth_tier"] if recorded else None, "search_depth_tier" if recorded else None, "run_options", origin="input", present=recorded)
 def _experiments(source, packet):
     projection = _Projection(source)
     projection.declare("algorithm", "algorithm", "tables.ScheduleConfig", source.available)
@@ -708,13 +716,18 @@ def ensure_history_configurations(prepared):
     return prepared["configurations"], ensure_history_objective(prepared)
 
 
+def _ensure_production(prepared):
+    """Compute and cache the saved source's window-independent conditions (``production_conditions``) once."""
+    if prepared["production"] is None:
+        prepared["production"] = production_conditions(prepared["source"])
+    return prepared["production"]
+
+
 def _window_conditions(prepared, window: Optional[LocalWindow], consulted_actual_keys):
     """One saved source's window-dependent conditions: its calendar in ``window`` and its outside actuals, the
     protecting ones and the ones the comparison's changeover scans of ``window`` consulted (``consulted_actual_keys``)."""
     source = prepared["source"]
-    if prepared["production"] is None:
-        prepared["production"] = production_conditions(source)
-    _, resources, known = prepared["production"]
+    _, resources, known = _ensure_production(prepared)
     projection = _Projection(source)
     if source.available:
         _calendar(projection, resources, known, window)
@@ -782,13 +795,14 @@ def extract_entry_condition_digests(packet: Union[RunPacket, TrialPacket], windo
     """A history entry's objective and two condition digests: its window-independent conditions, and its own default
     window's conditions (``_window_conditions``, what ``prepare_history_condition_side`` adds for that window). The
     writer holds no changeover scan, and a comparison reads every outside positive segment either side's scan consults:
-    while one protects nothing, that window's digest is unknown and its comparison projects in full."""
+    while one protects nothing, that window's digest is unknown, its conditions are not projected (no calendar frame)
+    and its comparison projects in full."""
     prepared = prepare_history_condition_source(packet)
-    window_part = _window_conditions(prepared, window, frozenset())
-    baseline, resources, _ = prepared["production"]
-    dependent = window_dependent_outside(prepared["source"], _resource_refs(resources))
-    return (saved_objective(packet), projection_condition_digest(baseline),
-            None if dependent else projection_condition_digest(window_part))
+    baseline, resources, _ = _ensure_production(prepared)
+    static = projection_condition_digest(baseline)
+    if window_dependent_outside(prepared["source"], _resource_refs(resources)):
+        return saved_objective(packet), static, None
+    return saved_objective(packet), static, projection_condition_digest(_window_conditions(prepared, window, frozenset()))
 def compare_history_configurations(before, after):
     before_configurations, previous = ensure_history_configurations(before)
     after_configurations, current = ensure_history_configurations(after)

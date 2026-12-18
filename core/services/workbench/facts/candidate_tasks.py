@@ -113,7 +113,7 @@ def validate_candidate_tasks(store, candidate, facts) -> ValidatedCandidateTasks
     ``task_count`` equal to the scheduled operations, so the rows and the scheduled operations correspond one to one.
     Each row's ``op_id`` is one of them, once, and the one its ``operation_ref`` was archived for (one missing from
     the archive is corrupt); time order, the point flag and value domains are the store boundary's. Point events were
-    proven zero-duration when generated (``zero_duration.candidate_point_validator``) and their facts are immutable since.
+    proven zero-duration when the run generated them and their facts are immutable since.
     """
     rows = store.tasks(candidate["candidate_ref"])
     ids = scheduled_ids(candidate)

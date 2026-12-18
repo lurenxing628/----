@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from core.models.duration import us_to_days, us_to_hours
 from core.models.enums import MERGE_MODE_LABELS, SOURCE_TYPE_LABELS
 from core.services.process.template_source import SOURCE_MESSAGES
 from core.services.process.workflow_state import project_part_workflow
@@ -98,10 +99,11 @@ def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
             rule, title = SOURCE_TITLES[code]
             issue(rule, title, SOURCE_MESSAGES[code])
     if source == "internal":
-        for key, label in (("setup_hours", "换型工时"), ("unit_hours", "单件工时")):
-            value = op[key]
+        for key, column, label in (("setup_hours", "setup_us", "换型工时"), ("unit_hours", "unit_us", "单件工时")):
+            value = op[column]
             valid = value is not None
-            graph.field(route, prefix + label + "（小时）", value, "PartOperations." + key, valid=valid)
+            graph.field(route, prefix + label + "（小时）", None if value is None else us_to_hours(value),
+                        "PartOperations." + column, valid=valid)
             if not valid:
                 issue("operation." + key, label + "未填写",
                       label + "填的是" + text(value) + "，要填 0 或大于 0 的数字。", "hours")
@@ -110,15 +112,16 @@ def _operation(graph: MasterOverviewGraph, route, op, ref, sources):
 
 
 def _external(graph: MasterOverviewGraph, route, op, ref, group, prefix, issue):
+    cycle = None if op["ext_us"] is None else us_to_days(op["ext_us"])
     graph.related(route, "supplier", op["supplier_id"], "工序供应商", "PartOperations.supplier_id", "使用它的路线", required=True, operation_ref=ref, stage="source")
     if group is not None:
         graph.field(route, prefix + "外协组周期算法", MERGE_MODE_LABELS[group["merge_mode"]], "ExternalGroups.merge_mode")
         graph.related(route, "supplier", group["supplier_id"], "外协组供应商", "ExternalGroups.supplier_id", "使用它的路线")
         if group["merge_mode"] == "merged":
-            # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_days 非空且合法。
-            graph.field(route, prefix + "整组周期（天）", group["total_days"], "ExternalGroups.total_days")
-            graph.field(route, prefix + "保留的逐序周期（天）", op["ext_days"], "PartOperations.ext_days", required=False)
+            # ExternalGroups 的 CHECK 保证 merge_mode='merged' 时 total_us 非空且合法。
+            graph.field(route, prefix + "整组周期（天）", us_to_days(group["total_us"]), "ExternalGroups.total_us")
+            graph.field(route, prefix + "保留的逐序周期（天）", cycle, "PartOperations.ext_us", required=False)
             return
-    graph.field(route, prefix + "逐序周期（天）", op["ext_days"], "PartOperations.ext_days")
-    if op["ext_days"] is None:
+    graph.field(route, prefix + "逐序周期（天）", cycle, "PartOperations.ext_us")
+    if cycle is None:
         issue("operation.days", "外协周期待维护", "逐序周期未填写，请填写大于 0 的周期。", "hours")

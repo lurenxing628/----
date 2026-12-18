@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from core.services.workbench.facts.decision_metrics import METRIC_DEFINITIONS_BY_KEY, metric_delta
 from core.services.workbench.facts.decision_preparation import (
     admission_operation_standards,
+    admission_standard_efforts,
     project_decision_preparation_row,
 )
 from core.services.workbench.facts.preparation_projection import public_preparation_metrics, public_preparation_roles
@@ -23,7 +24,9 @@ class DecisionPreparation:
 
     @cached_property
     def current_standards(self):
-        return admission_operation_standards(self.source.facts, self.source.admitted_operation_refs, self.source.run["run_ref"])
+        source = self.source
+        return admission_operation_standards(admission_standard_efforts(source.facts, source.admitted_operation_refs),
+                                             source.run["run_ref"])
 
     def rows(self, key):
         """This side's row of every admitted operation (the full-admission scope its saved summary covers)."""
@@ -54,9 +57,11 @@ class DecisionPreparation:
         return self._summaries[key]
 
     def metrics(self, key):
+        """This side's saved preparation metrics, their values whole microseconds (``metric_summary``)."""
         return self.summary(key)["metrics"]
 
-    def demand_hours(self, key):
+    def demand_us(self, key):
+        """This side's work still to arrange in whole microseconds (``preparation_demand``), None while unknown."""
         return self.summary(key)["demand"]["value"]
 
     def compact(self, key, ref):

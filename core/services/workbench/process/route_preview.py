@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from functools import cached_property
 
+from core.models.duration import us_to_days
 from core.models.process_route_text import serialize_route_rows
 from core.models.workbench_process_route import ProcessRoutePreviewInput, route_diagnostic
 from core.services.process.route_parser_tokens import build_numeric_names, compact_name_ambiguities
@@ -84,6 +85,6 @@ class ProcessRoutePreviewService:
         [key] = candidates
         outsourcing = self.facts.outsourcing
         supplier = outsourcing.suppliers[key]
-        # 供应商默认周期由表约束定为必填且在 (0, 36500] 天，直接作为本序周期建议。
+        # 供应商默认周期由表约束定为必填且在 (0, 36500] 天，直接作为本序周期建议（``route_plan._suggested`` 写入同一值）。
         result.update(supplier_ref=outsourcing.supplier_refs[key], supplier_label=supplier["name"],
-                      external_days=supplier["default_days"])
+                      external_days=us_to_days(supplier["default_ext_us"]))

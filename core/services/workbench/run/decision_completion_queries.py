@@ -1,12 +1,15 @@
 """Lazy batch membership and remaining requirements for one candidate anchor."""
 
+from dataclasses import dataclass
+from typing import Any, Dict, List
+
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.decision_metrics import METRIC_VERSION
 from core.services.workbench.facts.preparation_projection import preparation_metrics, public_preparation_metrics
 from core.shared.pagination import page_dict
 
 from .decision_completion import compact_completion
-from .decision_session import decision_read, decision_snapshot_scope
+from .decision_session import DecisionLoad, decision_snapshot_scope, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
 from .decision_tradeoffs import detail_drill
 
@@ -60,20 +63,38 @@ def _batch_row(source, key, item, remaining, empty_metrics):
             "remaining_drill": _remaining_drill(source, key, count > 0, batch_ref=item["batch_ref"])}
 
 
-def completion_batches(source, filters, *, page: int = 1, size: int = 20):
-    key, candidate = source.selected_ref, source.selected
+@dataclass(frozen=True)
+class CompletionPage:
+    """One page of the selected candidate's saved batch deliveries in the completion filter, read in the snapshot."""
+
+    page: int
+    size: int
+    deliveries: List[Dict[str, Any]]
+    total: int
+
+
+def read_completion_page(source, filters, *, page: int = 1, size: int = 20) -> CompletionPage:
+    key = source.selected_ref
     if key is None:
         reject("invalid_input", "请选择本次排产中的候选后查看工序安排。", 422)
     scope = source.completion.scope(key)
     membership = COMPLETION_FILTERS[filters["completion_filter"]]
-    offset = (page - 1) * size
-    selected, total = source.paged_completion_deliveries(
+    deliveries, total = source.paged_completion_deliveries(
         key,
         batch_refs=None if membership is None else scope[membership],
         order=filters["order"],
-        offset=offset,
+        offset=(page - 1) * size,
         limit=size,
     )
+    return CompletionPage(page, size, deliveries, total)
+
+
+def completion_batches(source, filters, completion_page: CompletionPage):
+    key, candidate = source.selected_ref, source.selected
+    scope = source.completion.scope(key)
+    page, size, total = completion_page.page, completion_page.size, completion_page.total
+    offset = (page - 1) * size
+    selected = completion_page.deliveries
     has_remaining = bool(scope["unplanned_operation_refs"] or scope["deferred_operation_refs"])
     remaining = source.completion.remaining_batches(key)
     # 页内没有剩余工序的批次（已排齐、已结案退出）共用同一份空汇总，每页只算一次。
@@ -89,7 +110,7 @@ def completion_batches(source, filters, *, page: int = 1, size: int = 20):
             "metric_version": METRIC_VERSION}
 
 
-def read_completion_batches(
+def load_completion_batches(
     conn,
     run_ref,
     *,
@@ -98,7 +119,8 @@ def read_completion_batches(
     admitted_query: AdmittedDecisionQuery,
     page: int = 1,
     size: int = 20,
-):
-    with decision_read(conn, run_ref, admitted_query=admitted_query) as source:
-        snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
-        return completion_batches(source, filters, page=page, size=size), snapshot
+) -> DecisionLoad:
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    snapshot = bind_snapshot(decision_snapshot_scope(source, filters=filters), source.state())
+    completion_page = read_completion_page(source, filters, page=page, size=size)
+    return sealed_load(source, snapshot, completion_batches, filters, completion_page)

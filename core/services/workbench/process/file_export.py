@@ -1,5 +1,6 @@
 """Complete process exports; selection never depends on the visible page."""
 
+from core.models.duration import us_to_days, us_to_hours
 from core.models.process_route_text import export_route_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_process_file import file_columns
@@ -73,12 +74,17 @@ def process_export_rows(kind, parts, facts):
             yield {key: value for key, value in exported.items() if value is not None}
 
 
+def _shown(convert, us):
+    return None if us is None else convert(us)
+
+
 def _hours_export_row(part_no, row, groups):
+    """One operation's hours row, in hours and days like the import reads them back."""
     internal = row["source"] == "internal"
     exported = {"business_code": part_no, "sequence": row["seq"], "op_type_name": row["op_type_name"],
-                "source": row["source"], "setup_hours": row["setup_hours"] if internal else None,
-                "unit_hours": row["unit_hours"] if internal else None,
-                "external_days": row["ext_days"] if row["source"] == "external" else None,
+                "source": row["source"], "setup_hours": _shown(us_to_hours, row["setup_us"]) if internal else None,
+                "unit_hours": _shown(us_to_hours, row["unit_us"]) if internal else None,
+                "external_days": _shown(us_to_days, row["ext_us"]) if row["source"] == "external" else None,
                 "group_start": None, "group_end": None, "group_total_days": None}
     if row["ext_group_id"] is not None:
         # 复合外键把工序所在外协组留在本零件闭包里。
@@ -86,5 +92,5 @@ def _hours_export_row(part_no, row, groups):
         exported.update(group_start=group["start_seq"], group_end=group["end_seq"])
         if group["merge_mode"] == "merged":
             # 合并外协组按整段周期排产，成员保留的逐序旧周期不生效（可能是未清理的旧值），不导出。
-            exported.update(external_days=None, group_total_days=group["total_days"])
+            exported.update(external_days=None, group_total_days=us_to_days(group["total_us"]))
     return exported

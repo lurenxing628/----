@@ -1,4 +1,4 @@
-"""Remember the exact scheduling input without admitting or executing a run."""
+"""Remember the scheduling scope and rules (never a run's search depth) without admitting or executing a run."""
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -8,7 +8,7 @@ from core.models.workbench_preflight import (
     SCHEDULING_PREFERENCES_ACTION,
     SCHEDULING_PREFERENCES_KEY,
     SCHEDULING_PREFERENCES_SUBJECT,
-    normalize_preflight_input,
+    admit_scheduling_preferences,
 )
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.scheduling_preferences import (
@@ -40,7 +40,7 @@ class SchedulingPreferencesService:
         return {"input": public_input, "chassis_batch_refs": chassis_batch_refs}, state
 
     def save(self, value, *, request_key, admit_context):
-        normalized = normalize_preflight_input(value)
+        normalized = admit_scheduling_preferences(value)
 
         def guard(ticket):
             raw_input, state, chassis_batch_refs = self._snapshot_parts()

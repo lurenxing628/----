@@ -9,10 +9,10 @@ from typing import AbstractSet, Any, Callable, Dict, List, Mapping, NoReturn, Se
 
 from core.models.scheduler_public_errors import summarize_unscheduled_reasons
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_run_artifact import BUSINESS_FIELDS
 from core.models.workbench_run_candidate import reference
 from core.models.workbench_run_receipt import PersistedReceipt
-from core.services.scheduler.config.config_field_spec import choice_label_map_for
-from core.services.scheduler.run.schedule_candidate_plan import BUSINESS_FIELDS
+from core.models.workbench_terms import ALGO_MODE_LABELS, SORT_STRATEGY_LABELS
 
 from .candidate_artifact import SHOWN_METRICS_FIELDS
 from .candidate_values import corrupt, gap
@@ -207,8 +207,8 @@ def candidate_summary(
 
 def algorithm_facts(artifact, *, business_fields):
     mode, strategy = artifact["algo_mode"], artifact["sort_strategy"]
-    return {"mode": mode, "mode_label": choice_label_map_for("algo_mode")[mode],
-            "strategy": strategy, "strategy_label": choice_label_map_for("sort_strategy")[strategy],
+    return {"mode": mode, "mode_label": ALGO_MODE_LABELS[mode],
+            "strategy": strategy, "strategy_label": SORT_STRATEGY_LABELS[strategy],
             **business_fields,
             "primary_objective": artifact["objective_name"], "target_objectives": artifact["target_objectives"]}
 

@@ -1,5 +1,6 @@
 """Small read-only relation DTOs, with provenance distinct from eligibility."""
 
+from core.models.duration import us_to_days
 from core.models.resource_capabilities import has_work_type_qualification
 from core.models.workbench_resource_status import public_resource_status
 
@@ -21,7 +22,7 @@ def _base_entity(kind, row):
     if kind == "machine":
         entity["fields"]["category"] = row["category"]
     if kind == "supplier":
-        entity["fields"]["default_days"] = row["default_days"]
+        entity["fields"]["default_days"] = us_to_days(row["default_ext_us"])
     return entity
 
 

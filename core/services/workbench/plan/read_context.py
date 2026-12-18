@@ -30,6 +30,35 @@ def overlaps_us(row: Dict[str, Any], bounds_us: Tuple[int, int]) -> bool:
     return row["start_us"] < range_end_us and row["end_us"] > range_start_us
 
 
+def paused_efforts(documents: Optional[HistoryDocuments]) -> Optional[Mapping[str, Mapping[str, Any]]]:
+    """读快照外解码 ``PlanReadContext.paused_remainder_efforts`` 已取出原文的工时账（按工序永久编号，同一版本文档只
+    解码、准入一次）；没有暂停余段行或这一版没有工时账时为 None。"""
+    return None if documents is None else documents.operation_effort
+
+
+class _HistoryColumns:
+    """一个计划读作用域取出的计划头行文档单列原文（按版本与列名），读作用域（``PlanReadContext.read_scope``）无论怎样退出
+    都封存：此后只读已取出的原文。
+    按需读取的文档（``PlanReadContext.history_documents``）只持有它，不持有读作用域本身。"""
+
+    def __init__(self, repo) -> None:
+        self._repo = repo
+        self._columns: Dict[Tuple[int, str], Optional[str]] = {}
+        self.sealed = False
+
+    def read(self, version: int, column: str) -> Optional[str]:
+        key = (version, column)
+        if key not in self._columns:
+            if self.sealed:
+                raise RuntimeError(
+                    f"计划读快照已关闭，第 {version} 版的 {column} 没有在读快照内取出。"
+                    "请在 WorkbenchPlanQueryService 对应读取步骤里用 materialize_history_documents 先取原文，"
+                    "不要在投影阶段补查数据库。"
+                )
+            self._columns[key] = self._repo.get_history_document_column(version, column)
+        return self._columns[key]
+
+
 class PlanReadContext:
     def __init__(self, conn, logger=None, *, references=None, entities=None):
         self.catalog = PlanCatalog(conn, logger=logger, references=references)
@@ -45,6 +74,7 @@ class PlanReadContext:
         self._entity_by_ref: Dict[str, Any] = {}
         self._calendar_selections: Dict[Tuple[str, Optional[LocalWindow]], SelectedPlanContext] = {}
         self._history_documents: Dict[int, HistoryDocuments] = {}
+        self._history_columns = _HistoryColumns(self.repo)
         self._frozen_window_ops: Dict[Tuple[int, LocalWindow], FrozenSet[str]] = {}
         self.archive = ScheduleVersionArchiveRepository(conn, logger=logger)
         self._version_batches: Dict[int, Dict[str, Dict[str, Any]]] = {}
@@ -60,8 +90,13 @@ class PlanReadContext:
 
     @contextmanager
     def read_scope(self):
-        with query_only(self.conn):
-            yield self
+        """这份上下文唯一的只读作用域：退出时（含异常退出）封存文档原文，此后文档只能读已取出的原文，再要查库的访问直接
+        报错。"""
+        try:
+            with query_only(self.conn):
+                yield self
+        finally:
+            self._history_columns.sealed = True
 
     def _ensure_history_row(self, plan_ref: str) -> Dict[str, Any]:
         self.bindings.check_snapshot()
@@ -116,10 +151,14 @@ class PlanReadContext:
     def history_documents(self, version: int) -> HistoryDocuments:
         """已选中版本的 History 文档：同一读作用域每个版本一份，按需仅查所读单列，每份文档最多解码一次。"""
         if version not in self._history_documents:
-            self._history_documents[version] = HistoryDocuments.lazy(
-                partial(self.repo.get_history_document_column, version)
-            )
+            self._history_documents[version] = HistoryDocuments(partial(self._history_columns.read, version))
         return self._history_documents[version]
+
+    def materialize_history_documents(self, version: int, columns: Iterable[str]) -> HistoryDocuments:
+        """读快照内先取出投影要解码的文档原文，解码留给读快照外的投影。"""
+        for column in columns:
+            self._history_columns.read(version, column)
+        return self.history_documents(version)
 
     def version_batches(self, version: int) -> Dict[str, Dict[str, Any]]:
         """这一版自有的批次头（按版本内批次号）：回看已发布版本的交期、数量、图号与零件名只读它，不反查活表。"""
@@ -160,11 +199,12 @@ class PlanReadContext:
         version: int,
         rows: Sequence[Mapping[str, Any]],
         occupancy: Optional[VersionOccupancy],
-    ) -> Optional[Mapping[str, Mapping[str, Any]]]:
-        """仅当当前页/切片存在暂停余段行时按需解码该版工时账；普通计划完全不触碰 operation_effort_json。"""
+    ) -> Optional[HistoryDocuments]:
+        """仅当当前页/切片存在暂停余段行时在读快照内取出该版工时账原文，交出该版文档，由投影（``paused_efforts``）
+        解码；普通计划完全不触碰 operation_effort_json，交出 None。"""
         if not any(is_paused_remainder_row(row, occupancy) for row in rows):
             return None
-        return self.history_documents(version).operation_effort
+        return self.materialize_history_documents(version, ("operation_effort_json",))
 
     def scoped_rows(self, entry, scope) -> List[Dict[str, Any]]:
         """The plan rows whose own span or frozen history segments overlap the scope's range, read once per

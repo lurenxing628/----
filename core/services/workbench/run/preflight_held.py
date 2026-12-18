@@ -1,26 +1,32 @@
-"""排产检查保留安排与在制续占冲突入口：从存活底盘先选保留集合、复核现场兑现，并统一核对历史段、续占尾段与停机冲突。"""
+"""排产检查保留安排与在制续占冲突入口：从存活底盘先选保留集合，把执行处置与范围外实占编进排产检查那一帧，再把内核
+判出的续占尾段停机与历史段、续占尾段、保留安排的资源重叠复原成原文案。"""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import datetime
-from heapq import heappop, heappush
-from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Set, Tuple
 
-from core.models.workbench_preflight import issue, window_label
-from core.services.scheduler.run.baseline_retention_seeds import BATCH_PINNED_SEED_SOURCE
-from core.services.scheduler.run.freeze_window import DISABLED_BY_CONFIG
-from core.services.workbench.facts.archived_calendar import planned_machine_span
-from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
-
-from .input_runtime import RetainedArrangements, retained_arrangements, runtime_resource_inputs
-from .retained_seed_validation import (
-    KEEP_MESSAGE,
-    HeldSeedLabel,
-    format_held_time,
-    validate_retained_seeds,
+from core.infrastructure import wire_codec
+from core.infrastructure.wire_codec import (
+    PfFrozenSegRow,
+    PfLedgerRow,
+    PfOutsideRow,
+    PfScanConflictRow,
+    PfTailDowntimeRow,
 )
-from .schedule_occupancy_constraints import ResourceOverlapConflict
+from core.models.workbench_preflight import issue, window_label
+from core.services.workbench.facts.preflight_frame import PreflightFrame
+from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
+from core.shared.local_datetime import datetime_to_us, us_to_datetime
+
+from .input_runtime import RetainedArrangements, retained_arrangements
+from .retained_seed_validation import KEEP_MESSAGE, HeldSeedLabel, format_held_time
+
+_LEDGER_KINDS = {
+    None: wire_codec.PF_LEDGER_UNRESOLVED,
+    "completed": wire_codec.PF_LEDGER_COMPLETED,
+    "continuation": wire_codec.PF_LEDGER_CONTINUATION,
+    "paused": wire_codec.PF_LEDGER_PAUSED,
+}
 
 
 def _skipped_freeze(held, batches):
@@ -38,173 +44,142 @@ def _skipped_freeze(held, batches):
     ]
 
 
-def _marks(seeds, cycles):
-    """{工序: 保留标记}：排产检查结果里每道工序 held 字段的来源，与候选任务行的保留原因同一口径（``facts/retention``）。
-
-    合并外协组按实际周期派生的成员（``cycles``）由组推导保留、不算钉死或不重排时段保留，不标 held；
-    它们照常参与周期冲突核对。"""
-    return {
-        seed["op_id"]: {
-            "basis": "batch_pinned" if seed["seed_source"] == BATCH_PINNED_SEED_SOURCE else "hold_window",
-            "start": seed["start_time"].isoformat(),
-            "end": seed["end_time"].isoformat(),
-        }
-        for seed in seeds
-        if seed["op_id"] not in cycles
-    }
-
-
-def held_arrangement_reasons(
+def retained_seeds(
     facts,
-    checks,
-    settings,
     version,
     batches,
     operations,
-    rows,
-    cycles,
     *,
     start,
     hold_window_bounds,
     execution_projections,
     closed_out_op_ids,
     pinned_batch_ids,
-    ledger_changes_by_op,
-):
-    """返回 (阻断原因, 提醒, {工序: 保留标记}, 保留安排结果)。
-
-    先从存活底盘原排程行扣减已结案与已报工（由执行处置接管）工序，选出钉死批次与不重排时段必须保留的原预约集合，
-    再逐一复核齐套、物料、停机、资源资格、点事件与前后道；纯底盘无冲突全落入不重排时段合法放行。
-    """
-    if not pinned_batch_ids and hold_window_bounds is None:
-        return [], [], {}, RetainedArrangements(freeze=DISABLED_BY_CONFIG)
-    by_id = {op["id"]: op for op in operations}
+) -> Tuple[List[Dict[str, Any]], RetainedArrangements]:
+    """返回 (提醒, 保留安排结果)：从存活底盘原排程行扣减已结案与已报工（由执行处置接管）工序，选出钉死批次与不重排
+    时段必须保留的原预约集合；它们的逐行复核在排产检查那一帧里（``RetainedSeedCheck``）。没有正式版、或既无钉死批次
+    也不设不重排时段时无从选起，不物化工序模型，由 ``retained_arrangements`` 按它的唯一规则交出未设或无基准版本的结果。"""
     retained = retained_arrangements(
         facts=facts,
         prev_version=version,
         start_dt=start,
-        operations=[stored_batch_operation(op) for op in operations],
+        operations=(
+            [stored_batch_operation(op) for op in operations]
+            if version > 0 and (pinned_batch_ids or hold_window_bounds is not None)
+            else ()
+        ),
         execution_projections=execution_projections,
         closed_out_op_ids=closed_out_op_ids,
         pinned_batch_ids=pinned_batch_ids,
         hold_window=hold_window_bounds,
     )
-    seeds = retained.seed_results
-    if not seeds:
-        return [], _skipped_freeze(retained.freeze, batches), {}, retained
-    seed_issues = validate_retained_seeds(
-        facts,
-        checks,
-        settings,
-        batches,
-        operations,
-        seeds,
-        start=start,
-        hold_window_bounds=retained.freeze.hold_window,
-        cycles=cycles,
-        ledger_changes_by_op=ledger_changes_by_op,
+    return _skipped_freeze(retained.freeze, batches), retained
+
+
+def has_planned_segments(
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]], seeds: Iterable[Mapping[str, Any]],
+) -> bool:
+    """本帧资源重叠扫描线有计划段可扫：有在制续占，或有自制正时长保留种子（合并外协派生成员都是外协；内核只扫仍保留的
+    种子，入帧前的保留只多不少）。没有计划段时内核不扫，历史段与范围外实占都不用编进本帧。"""
+    return any(changes["disposition_kind"] == "continuation" for changes in ledger_changes_by_op.values()) or any(
+        seed["source"] == "internal" and seed["start_time"] < seed["end_time"] for seed in seeds
     )
-    blocked_op_ids = {item.op_id for item in seed_issues}
-    blockers = [facts.public_issue(item.issue, by_id[item.op_id]) for item in seed_issues]
-    rows_by_op = {row["op_id"]: row for row in rows}
-    for seed in seeds:
-        op_id = seed["op_id"]
-        if op_id in cycles:
-            continue
-        if rows_by_op[op_id]["status"] == "skipped" and op_id not in blocked_op_ids:
-            held = HeldSeedLabel(seed, retained.freeze.hold_window)
-            problem = issue(
-                "locked_operation_excluded",
-                f"{held.text}，但这道工序按当前齐套、资源或前道条件本次被跳过，无法保留原安排。"
-                + KEEP_MESSAGE
-                + held.action("核对该批次齐套、资源设置和前道状态"),
-            )
-            blockers.append(facts.public_issue(problem, by_id[op_id]))
-    return blockers, _skipped_freeze(retained.freeze, batches), _marks(seeds, cycles), retained
 
 
-def _continuation_downtime_blockers(facts, by_id, continuations):
-    """续占只按正时长尾段核停机（``planned_machine_span``）：尾段为零的续占不读停机。"""
-    downtimes = runtime_resource_inputs(facts)
-    blockers = []
-    for op_id, changes in continuations:
-        tail = planned_machine_span(by_id[op_id]["source"], changes["actual_machine_id"],
-                                    changes["continuation_tail_start"], changes["continuation_eta"], completed=False)
-        if tail is None:
-            continue
-        machine_id, tail_start, eta = tail
-        overlap = downtimes.downtime_index(machine_id).between(tail_start, eta)
-        if not overlap:
-            continue
-        span = f"{format_held_time(tail_start)} 至 {format_held_time(eta)}"
-        dt_span = f"{format_held_time(overlap[0][0])} 至 {format_held_time(overlap[0][1])}"
-        problem = issue(
-            "locked_downtime_conflict",
-            f"这道工序正在连续占机（{span}，设备 {machine_id}），但这台设备在 {dt_span} 有停机。"
-            "请到工作日历核对这条停机，或到现场记录调整预计完工时间或登记暂停。",
-        )
-        op = by_id[op_id]
-        blockers.append(facts.public_issue(problem, op, disposition_op=op))
-    return blockers
+def execution_resources(
+    ledger_changes_by_op: Mapping[int, Mapping[str, Any]], outside_occupancies, *, history: bool,
+) -> Tuple[Set[str], Set[str]]:
+    """执行处置的续占实际设备人员，与 ``history`` 时（本帧有计划段，``has_planned_segments``）处置历史段与范围外实占
+    引用到的设备、人员，进本帧目录。"""
+    machines: Set[str] = set()
+    operators: Set[str] = set()
+    for changes in ledger_changes_by_op.values():
+        if changes["disposition_kind"] == "continuation":
+            machines.add(changes["actual_machine_id"])
+            operators.add(changes["actual_operator_id"])
+        if history:
+            for _start, _end, machine_id, operator_id, _ in changes["execution_frozen_segments"]:
+                machines.add(machine_id)
+                operators.add(operator_id)
+    if history:
+        for occupancy in outside_occupancies:
+            machines.add(occupancy.machine_id)
+            operators.add(occupancy.operator_id)
+    return machines, operators
 
 
-def _build_preflight_resource_timelines(
-    active_seeds,
-    continuations,
+def execution_fields(
+    frame: PreflightFrame,
+    op_index: Mapping[int, int],
     ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
     outside_occupancies,
-) -> Dict[Tuple[str, str], Tuple[Tuple[datetime, datetime, int, bool], ...]]:
-    """构建预检共用资源时间轴：本工序历史段入历史轴一次，续占尾段与保留预约入计划轴一次，绝不重复塞入自撞。"""
-    timelines: Dict[Tuple[str, str], List[Tuple[datetime, datetime, int, bool]]] = defaultdict(list)
+    *,
+    history: bool,
+) -> Dict[str, Any]:
+    """``pf_ledger`` / ``pf_frozen_segs`` / ``pf_outside``：每道已报工的工序按工序主键升序一行（已完工是实际开完工，
+    续占是正时长尾段与实际设备人员、要核停机；台账已确认完工而重排处置未证的只带确认完工，给保留种子前道完工下界），续占
+    尾段停机、资源准入、保留种子前道完工下界与固定前后道都读它；``history`` 时（本帧有计划段，``has_planned_segments``）
+    历史正时长段随行铺开、范围外实占按原顺序，否则不编、每行历史段数为 0。"""
+    ledger, segments = [], []
     for op_id, changes in sorted(ledger_changes_by_op.items()):
-        for seg_start, seg_end, machine_id, operator_id, _ in changes["execution_frozen_segments"]:
-            timelines["machine_id", machine_id].append((seg_start, seg_end, op_id, True))
-            timelines["operator_id", operator_id].append((seg_start, seg_end, op_id, True))
-    for occupancy in outside_occupancies:
-        span = (occupancy.start_time, occupancy.end_time, occupancy.op_id, True)
-        timelines["machine_id", occupancy.machine_id].append(span)
-        timelines["operator_id", occupancy.operator_id].append(span)
-    for op_id, changes in continuations:
-        tail_start, eta = changes["continuation_tail_start"], changes["continuation_eta"]
-        machine_id, operator_id = changes["actual_machine_id"], changes["actual_operator_id"]
-        timelines["machine_id", machine_id].append((tail_start, eta, op_id, False))
-        timelines["operator_id", operator_id].append((tail_start, eta, op_id, False))
-    for seed in active_seeds:
-        if seed["source"] != "internal" or seed["start_time"] >= seed["end_time"]:
-            continue
-        op_id, s_start, s_end = seed["op_id"], seed["start_time"], seed["end_time"]
-        if seed["machine_id"] is not None:
-            timelines["machine_id", seed["machine_id"]].append((s_start, s_end, op_id, False))
-        if seed["operator_id"] is not None:
-            timelines["operator_id", seed["operator_id"]].append((s_start, s_end, op_id, False))
-    return {key: tuple(sorted(intervals)) for key, intervals in timelines.items()}
+        kind = changes["disposition_kind"]
+        ledger_kind = _LEDGER_KINDS[kind]
+        first_start = changes["first_actual_start"]
+        first_start_us = 0 if first_start is None else datetime_to_us(first_start)
+        start_us = end_us = 0
+        machine, operator = (False, 0), (False, 0)
+        if kind == "completed":
+            # 已证完工的实际开工就是首次实开（全部报工起止齐全，``actual_period`` 与报工时间线首开同一时刻）。
+            start_us, end_us = first_start_us, datetime_to_us(changes["actual_end_time"])
+        elif kind == "continuation":
+            start_us, end_us = datetime_to_us(changes["continuation_tail_start"]), datetime_to_us(changes["continuation_eta"])
+            machine = frame.machine_ref(changes["actual_machine_id"])
+            operator = frame.operator_ref(changes["actual_operator_id"])
+            frame.hold_machine()
+        elif kind is None and changes["ledger_execution_state"] == "complete":
+            ledger_kind = wire_codec.PF_LEDGER_CONFIRMED_UNRESOLVED
+            end_us = datetime_to_us(changes["actual_end_time"])
+        frozen = changes["execution_frozen_segments"] if history else ()
+        ledger.append(PfLedgerRow(
+            op_index[op_id], ledger_kind, first_start is not None, first_start_us, start_us, end_us,
+            *machine, *operator, len(frozen),
+        ))
+        segments.extend(
+            PfFrozenSegRow(datetime_to_us(seg_start), datetime_to_us(seg_end), frame.machines[machine_id],
+                           frame.operators[operator_id])
+            for seg_start, seg_end, machine_id, operator_id, _ in frozen
+        )
+    outside = [
+        PfOutsideRow(occupancy.op_id, datetime_to_us(occupancy.start_time), datetime_to_us(occupancy.end_time),
+                     frame.machines[occupancy.machine_id], frame.operators[occupancy.operator_id])
+        for occupancy in outside_occupancies
+    ] if history else []
+    return {"pf_ledger": ledger, "pf_frozen_segs": segments, "pf_outside": outside}
 
 
-def _overlap_blocker(conflict, *, held_by_op, cont_by_op, window):
-    resource_label = (
-        f"设备 {conflict.resource_id}"
-        if conflict.resource_kind == "machine_id"
-        else f"人员 {conflict.resource_id}"
+def _overlap_blocker(conflict: PfScanConflictRow, resource, ops, *, held_by_op, ledger_changes_by_op, window):
+    """一条资源重叠归责（``conflict``：归责工序与对照段，保留安排与续占重叠时归责保留安排、对照段是续占尾段）的
+    (归责工序行, 处置工序行或 None, 原因)；``ops`` 与本帧工序表逐行对齐。"""
+    kind, resource_id = resource
+    resource_label = f"设备 {resource_id}" if kind == "machine_id" else f"人员 {resource_id}"
+    blamed = ops[conflict.blamed_idx]
+    other_span = (
+        f"{format_held_time(us_to_datetime(conflict.other_start_us))} 至 "
+        f"{format_held_time(us_to_datetime(conflict.other_end_us))}"
     )
-    blamed_op = conflict.op_id
-    other_op = conflict.other_op_id
-    other_start, other_end = conflict.other_start, conflict.other_end
-    if not conflict.other_is_history and conflict.other_op_id in held_by_op and conflict.op_id in cont_by_op:
-        blamed_op, other_op = conflict.other_op_id, conflict.op_id
-        other_changes = cont_by_op[other_op]
-        other_start, other_end = other_changes["continuation_tail_start"], other_changes["continuation_eta"]
-    other_span = f"{format_held_time(other_start)} 至 {format_held_time(other_end)}"
-    if blamed_op in held_by_op:
-        held = HeldSeedLabel(held_by_op[blamed_op], window)
+    if blamed["id"] in held_by_op:
+        held = HeldSeedLabel(held_by_op[blamed["id"]], window)
         cause = "实际生产占用" if conflict.other_is_history else "在制续占占用"
-        disposition_op_id = None if conflict.other_is_history or other_op not in cont_by_op else other_op
-        return blamed_op, disposition_op_id, issue(
+        # 计划对照段是续占尾段或另一条仍保留的种子；保留种子都没有报工、不在处置里，处置只指向续占。
+        other = None if conflict.other_is_history else ops[conflict.other_idx]
+        disposition = other if other is not None and other["id"] in ledger_changes_by_op else None
+        return blamed, disposition, issue(
             "locked_execution_resource_overlap",
             f"{held.text}，但{resource_label}在 {other_span} 已有{cause}。"
             + KEEP_MESSAGE
             + held.action("核对现场记录"),
         )
-    changes = cont_by_op[blamed_op]
+    changes = ledger_changes_by_op[blamed["id"]]
     own_span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
     if conflict.other_is_history:
         message = (
@@ -216,106 +191,38 @@ def _overlap_blocker(conflict, *, held_by_op, cont_by_op, window):
             f"这道工序正在连续占机（{own_span}），但{resource_label}在 {other_span} 已有另一道在制工序连续占机。"
             "请到现场记录核对预计完工时间或登记暂停。"
         )
-    return blamed_op, blamed_op, issue("locked_execution_resource_overlap", message)
-
-
-def _first_preflight_overlap_conflicts(
-    resource_segments: Mapping[Tuple[str, str], Sequence[Tuple[datetime, datetime, int, bool]]],
-    *,
-    held_op_ids: AbstractSet[int],
-) -> List[ResourceOverlapConflict]:
-    """按预检归责工序各取首条冲突证据（保留安排优先于续占归责），已取证预约在结束前仍留作后续工序对照。"""
-    conflicts: List[ResourceOverlapConflict] = []
-    blamed: Set[int] = set()
-    for kind, resource_id in sorted(resource_segments):
-        history_latest: Optional[Tuple[datetime, datetime, int]] = None
-        active_planned: Dict[int, Tuple[datetime, datetime, int]] = {}
-        active_cont: Dict[int, Tuple[datetime, datetime, int]] = {}
-        unblamed_planned: Dict[int, int] = {}
-        unblamed_held: Dict[int, Tuple[datetime, datetime, int]] = {}
-        planned_expiry: List[Tuple[datetime, int]] = []
-        for idx, (start, end, op_id, is_history) in enumerate(resource_segments[kind, resource_id]):
-            while planned_expiry and planned_expiry[0][0] <= start:
-                expired = heappop(planned_expiry)[1]
-                active_planned.pop(expired, None)
-                active_cont.pop(expired, None)
-                unblamed_planned.pop(expired, None)
-                unblamed_held.pop(expired, None)
-            if is_history:
-                for p_idx, p_op_id in list(unblamed_planned.items()):
-                    conflicts.append(ResourceOverlapConflict(p_op_id, kind, resource_id, start, end, op_id, True))
-                    blamed.add(p_op_id)
-                    unblamed_planned.pop(p_idx, None)
-                    unblamed_held.pop(p_idx, None)
-                if history_latest is None or end > history_latest[0]:
-                    history_latest = (end, start, op_id)
-                continue
-            is_held = op_id in held_op_ids
-            if not is_held and held_op_ids:
-                for p_idx, (p_start, p_end, p_op_id) in list(unblamed_held.items()):
-                    conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
-                    blamed.add(p_op_id)
-                    unblamed_held.pop(p_idx, None)
-                    unblamed_planned.pop(p_idx, None)
-                if op_id not in blamed and active_cont:
-                    p_start, p_end, p_op_id = next(iter(active_cont.values()))
-                    conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
-                    blamed.add(op_id)
-            elif op_id not in blamed and active_planned:
-                p_start, p_end, p_op_id = next(iter(active_planned.values()))
-                conflicts.append(ResourceOverlapConflict(op_id, kind, resource_id, p_start, p_end, p_op_id, False))
-                blamed.add(op_id)
-            if op_id not in blamed and history_latest is not None and history_latest[0] > start:
-                conflicts.append(
-                    ResourceOverlapConflict(op_id, kind, resource_id, history_latest[1], history_latest[0], history_latest[2], True)
-                )
-                blamed.add(op_id)
-            active_planned[idx] = (start, end, op_id)
-            if not is_held:
-                active_cont[idx] = (start, end, op_id)
-            if op_id not in blamed:
-                unblamed_planned[idx] = op_id
-                if is_held:
-                    unblamed_held[idx] = (start, end, op_id)
-            heappush(planned_expiry, (end, idx))
-    return conflicts
+    return blamed, blamed, issue("locked_execution_resource_overlap", message)
 
 
 def held_execution_overlap_reasons(
     facts,
-    operations,
-    active_seeds,
-    outside_occupancies,
+    frame: PreflightFrame,
+    ops: Sequence[Mapping[str, Any]],
     *,
-    hold_window,
+    tail_downtimes: Sequence[PfTailDowntimeRow],
+    scan_conflicts: Sequence[PfScanConflictRow],
+    held_by_op: Mapping[int, Mapping[str, Any]],
     ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    hold_window,
 ):
-    """统一核对预检侧在制续占尾段停机冲突，以及续占尾段、保留安排与历史实占的资源重叠。"""
-    continuations = [
-        (op_id, changes)
-        for op_id, changes in sorted(ledger_changes_by_op.items())
-        if changes["disposition_kind"] == "continuation"
-    ]
-    if not active_seeds and not continuations:
-        return []
-    by_id = {op["id"]: op for op in operations}
-    blockers = _continuation_downtime_blockers(facts, by_id, continuations)
-    timelines = _build_preflight_resource_timelines(
-        active_seeds, continuations, ledger_changes_by_op, outside_occupancies
-    )
-    held_by_op = {seed["op_id"]: seed for seed in active_seeds}
-    conflicts = _first_preflight_overlap_conflicts(timelines, held_op_ids=held_by_op.keys())
-    if not conflicts:
-        return blockers
-    cont_by_op = dict(continuations)
-    return blockers + [
-        facts.public_issue(
-            problem,
-            by_id[blamed_op],
-            disposition_op=None if disposition_op_id is None else by_id[disposition_op_id],
+    """内核判出的续占尾段停机（``tail_downtimes``）与续占尾段、保留安排（``held_by_op``，仍保留的种子）和历史实占的
+    资源重叠（``scan_conflicts``）复原成阻断；``ops`` 是与本帧工序表逐行对齐的原始工序行。"""
+    blockers = []
+    for row in tail_downtimes:
+        op = ops[row.row_idx]
+        changes = ledger_changes_by_op[op["id"]]
+        span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        dt_span = f"{format_held_time(us_to_datetime(row.start_us))} 至 {format_held_time(us_to_datetime(row.end_us))}"
+        problem = issue(
+            "locked_downtime_conflict",
+            f"这道工序正在连续占机（{span}，设备 {changes['actual_machine_id']}），但这台设备在 {dt_span} 有停机。"
+            "请到工作日历核对这条停机，或到现场记录调整预计完工时间或登记暂停。",
         )
-        for conflict in conflicts
-        for blamed_op, disposition_op_id, problem in (
-            _overlap_blocker(conflict, held_by_op=held_by_op, cont_by_op=cont_by_op, window=hold_window),
+        blockers.append(facts.public_issue(problem, op, disposition_op=op))
+    for conflict in scan_conflicts:
+        blamed, disposition, problem = _overlap_blocker(
+            conflict, frame.resource_key(conflict.resource_idx), ops,
+            held_by_op=held_by_op, ledger_changes_by_op=ledger_changes_by_op, window=hold_window,
         )
-    ]
+        blockers.append(facts.public_issue(problem, blamed, disposition_op=disposition))
+    return blockers

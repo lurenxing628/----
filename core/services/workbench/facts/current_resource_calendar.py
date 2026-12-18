@@ -7,8 +7,6 @@ from .archived_calendar import ArchivedCalendar
 
 def calendar_from_sources(sources, *, schema_version, identities, plan_ref, start: datetime, end: datetime):
     """Use one captured calendar source for both task checks and resource analysis."""
-    if sources is None:
-        return None
     profiles = sources["profiles"]
     tables = {"SchemaVersion": schema_version, "WorkbenchCalendarDefaults": sources["defaults"],
               "WorkCalendar": sources["global"], "OperatorCalendar": sources["personal"],

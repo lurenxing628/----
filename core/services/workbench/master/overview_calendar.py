@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 from core.models.calendar_periods import decode_period_facts
 from core.models.content import StoredJsonCorrupt
+from core.models.duration import bp_to_ratio
 from core.shared.stored_dates import stored_date
 
 from .overview_facts import plain
@@ -29,7 +30,7 @@ def add_calendar(graph: MasterOverviewGraph):
             entity["target"]["unavailable_reason"] = "这一天的日期填得不对，系统定不出是哪个月，请先核对资料里的日期。"
         for key, label in (("day_type", "日期类型"), ("allow_normal", "允许普通任务"), ("allow_urgent", "允许紧急任务")):
             graph.field(entity, label, VALUE_TEXT[row[key]], "WorkCalendar." + key)
-        graph.field(entity, "效率系数", row["efficiency"], "WorkCalendar.efficiency")
+        graph.field(entity, "效率系数", bp_to_ratio(row["efficiency_bp"]), "WorkCalendar.efficiency_bp")
         _periods(graph, entity, row)
         graph.field(entity, "备注", row["remark"], "WorkCalendar.remark", required=False)
 

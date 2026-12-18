@@ -7,21 +7,19 @@ from typing import AbstractSet, Any, Dict, List, Mapping, NamedTuple, Optional, 
 from core.models.workbench_trial import issue
 from core.services.execution.projection import actual_period, execution_report_timeline
 from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-from core.services.scheduler.execution.execution_ledger_guard import (
-    PAUSED_REMAINING_UNKNOWN_CODE,
-    WIP_ETA_EXPIRED_CODE,
-    protection_blocker_code,
-    protection_blocker_message,
-)
-from core.services.scheduler.run.schedule_execution_guardrails import inspect_execution_guardrails_from_projections
-from core.services.scheduler.run.schedule_input_seed_metadata import merged_actual_group_intervals
+from core.services.scheduler.execution.execution_ledger_guard import protection_blocker_message, wip_blocker_code
 from core.services.workbench.facts.plan_closeout import (
     MERGED_CYCLE_SPLIT_CODE,
     MergedExternalCycleSplit,
     format_split_merged_cycle_message,
 )
 from core.services.workbench.facts.stored_algo_inputs import stored_batch_operation
-from core.services.workbench.run.input_external import execution_groups, execution_row_groups
+from core.services.workbench.run.execution_guardrails import inspect_execution_guardrails_from_projections
+from core.services.workbench.run.input_external import (
+    execution_groups,
+    execution_row_groups,
+    merged_actual_group_intervals,
+)
 from core.services.workbench.run.schedule_row_constraints import Segment
 
 #: 一道已报工工序的执行没有通过排产的台账守卫（``ledger_execution_blocked``）：未完工、资料不完整、时段不能表示或资源不可用。
@@ -34,7 +32,6 @@ _RESOURCE_MISSING = "已开工工序的实际时间或资源不完整，请检�
 Anchors = Dict[int, Dict[str, Any]]
 Cycles = Dict[int, Tuple[datetime, datetime]]
 ClosedUnproven = List[Tuple[str, int]]
-_SPECIFIC_WIP_CODES = frozenset((WIP_ETA_EXPIRED_CODE, PAUSED_REMAINING_UNKNOWN_CODE))
 
 
 class PausedRemainder(NamedTuple):
@@ -161,8 +158,8 @@ def _operation_problems(
         in_open = op_id in open_blocked
         if not in_open and fact.ledger_operation_ref not in work_refs:
             continue
-        code = protection_blocker_code(fact.execution_protection_reasons)
-        if code in _SPECIFIC_WIP_CODES:
+        code = wip_blocker_code(fact.execution_protection_reasons)
+        if code is not None:
             base_message = protection_blocker_message(fact.ledger_execution_state, fact.execution_protection_reasons)
         elif in_open:
             code, base_message = "execution_anchor_unproven", _LEDGER_UNPROVEN
@@ -223,7 +220,7 @@ def _closed_out_anchors(batch_ids, rows_by_batch, live) -> Tuple[Anchors, Cycles
             if facts.operation_refs.get(op_id) != row["operation_ref"]:
                 continue
             op = row["original"]["operation"]
-            anchor = _closed_out_anchor(op["source"], facts.execution_projections[row["operation_ref"]], keys_by_ref)
+            anchor = _closed_out_anchor(op["source"], facts.execution.by_ref[row["operation_ref"]], keys_by_ref)
             if anchor is None:
                 unproven.append((batch_id, op_id))
             else:
@@ -240,7 +237,7 @@ def _closed_out_cycles(facts, external) -> Cycles:
     if not external:
         return {}
     return {
-        op_id: cast(Tuple[datetime, datetime], actual_period(facts.execution_projections[facts.operation_refs[op_id]]))
+        op_id: cast(Tuple[datetime, datetime], actual_period(facts.execution.by_ref[facts.operation_refs[op_id]]))
         for op_id in execution_row_groups(facts, external)
     }
 
@@ -259,7 +256,7 @@ def _open_anchors(
     triage = inspect_execution_guardrails_from_projections(
         operations,
         prev_version=live["baseline"]["version"] or 0,
-        execution_projections=facts.admitted_execution(),
+        execution_projections=facts.execution,
         facts=facts,
         guarded_op_ids=guarded_op_ids,
         evaluated_at=live["evaluated_at"],
@@ -291,7 +288,7 @@ def _chassis_execution_facts(live) -> Dict[int, ExecutionFact]:
     triage = inspect_execution_guardrails_from_projections(
         (),
         prev_version=live["baseline"]["version"] or 0,
-        execution_projections=facts.admitted_execution(),
+        execution_projections=facts.execution,
         facts=facts,
         guarded_op_ids=frozenset(),
         evaluated_at=live["evaluated_at"],
@@ -336,7 +333,7 @@ def resolve_execution_anchors(rows, live) -> ExecutionAnchors:
     """逐道解析执行锚与合并外协组的实际周期（``ExecutionAnchors``），一道工序的报工没有通过校验只报它自己，不误伤同批或
     兄弟批次的健康实绩与合并外协锚。
 
-    试调批次的结案与合并外协周期分裂取 ``live_context`` 这一次的结案判定（``live["official_scope"]``）：已整批
+    试调批次的结案与合并外协周期分裂取 ``project_live`` 这一次的结案判定（``live["official_scope"]``）：已整批
     结案或已退出当前正式计划的批次采用时整批退出，不要求压成一条连续排程种子，但仍生成 completed_actuals 执行锚，
     只读列出真实各段，并交出各组的结案周期。分裂按批次的全部现有工序判定，试调来源之后才补进同批的合并外协工序也算在
     内，所以来源工序都还没报工时照样报出分裂；分裂的批次不生成执行锚，也没有组周期。只有 ``anchored_batch_ids`` 里的
@@ -390,7 +387,7 @@ def resolve_execution_anchors(rows, live) -> ExecutionAnchors:
         )
     )
     tails = _continuation_tails(chassis_facts, live["preflight_facts"].refs)
-    paused = _paused_remainders(dispositions, live["preflight_facts"].execution_projections)
+    paused = _paused_remainders(dispositions, live["preflight_facts"].execution.by_ref)
     return ExecutionAnchors(result, cycles, problems, dispositions, chassis_facts, tails, paused)
 
 

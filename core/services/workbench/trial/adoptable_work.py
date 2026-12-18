@@ -6,6 +6,10 @@ from typing import Any, Mapping, Optional, Tuple
 
 from core.models.enums import OperationRequirementRole, OperationSetupState, RetentionReason, ScheduleBasisKind
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked
+from core.services.workbench.facts.history_documents import (
+    EMPTY_FROZEN_NODE_EXECUTION,
+    project_frozen_node_execution,
+)
 from core.services.workbench.facts.retention import retention_reason
 from core.shared.local_datetime import row_interval
 
@@ -33,7 +37,7 @@ def _effort_projection(item: Optional[Mapping[str, Any]]) -> Optional[Tuple[Any,
     """提取一道工序真正落账的执行性工时语义；旧版无工时账时保留 ``None``，不用 0 填充。
 
     普通未报工行在试调投影里会被标为 ``retained``（``setup_state`` 仍非 ``retained_in_execution``），
-    该临时标签不能凭空制造变化；而在制续占（``retained`` + ``retained_in_execution`` + ``required_standard_hours=None``）
+    该临时标签不能凭空制造变化；而在制续占（``retained`` + ``retained_in_execution`` + ``required_standard_us=None``）
     与普通新排或暂停余段严格区分。
     """
     if item is None:
@@ -48,45 +52,14 @@ def _effort_projection(item: Optional[Mapping[str, Any]]) -> Optional[Tuple[Any,
         item["slot_quantity"],
         item["target_quantity"],
         item["remaining_quantity"],
-        item["setup_standard_hours"],
-        item["processing_standard_hours"],
-        item["required_standard_hours"],
-        item["external_cycle_days"],
+        item["setup_standard_us"],
+        item["processing_standard_us"],
+        item["required_standard_us"],
+        item["external_cycle_us"],
     )
 
 
-def _proposed_frozen_segments(exec_fact: Any, source: str, entity_refs: Mapping[Tuple[str, str], str]) -> Tuple[Any, ...]:
-    if exec_fact is None or source != "internal" or not exec_fact.execution_frozen_segments:
-        return ()
-    return tuple(
-        (
-            seg_start,
-            seg_end,
-            entity_refs["machine", machine_id],
-            entity_refs["operator", operator_id],
-            report_ref,
-        )
-        for seg_start, seg_end, machine_id, operator_id, report_ref in exec_fact.execution_frozen_segments
-    )
-
-
-def _current_frozen_segments(current_frozen: Mapping[str, Tuple[Any, ...]], op_ref: str) -> Tuple[Any, ...]:
-    segments = current_frozen.get(op_ref)
-    if not segments:
-        return ()
-    return tuple(
-        (seg.start, seg.end, seg.machine_ref, seg.operator_ref, seg.report_ref)
-        for seg in segments
-    )
-
-
-def _proposed_pause_ref(exec_fact: Any) -> Optional[str]:
-    if exec_fact is not None and exec_fact.disposition_kind == "paused":
-        return exec_fact.open_pause_ref
-    return None
-
-
-def check_trial_adoptable_work(prepared, outcome, deferred_reasons, live, *, adopted_effort) -> None:
+def check_trial_adoptable_work(prepared, payload, deferred_reasons, live, *, adopted_effort) -> None:
     """无自由待排工序时，按永久工序编号比对拟发布的完整业务投影与当前正式在用底盘；零变化时拦截为
     ``scenario_nothing_to_adopt``。仅在进入工时账比对时按拟发布范围读取 ``adopted_effort``，不提前拷贝整份列表。"""
     if prepared.seeds.to_schedule or live["baseline"]["version"] is None:
@@ -98,7 +71,7 @@ def check_trial_adoptable_work(prepared, outcome, deferred_reasons, live, *, ado
     op_ids_by_ref = capture.operation_ids_by_ref
 
     current_by_ref = {row["operation_ref"]: row for row in chassis.plan_rows.values()}
-    proposed_by_ref = {op_refs_by_id[row.op_id]: row for row in outcome.validated_payload.schedule_rows}
+    proposed_by_ref = {op_refs_by_id[row.op_id]: row for row in payload.schedule_rows}
     if proposed_by_ref.keys() != current_by_ref.keys():
         return
 
@@ -137,20 +110,18 @@ def check_trial_adoptable_work(prepared, outcome, deferred_reasons, live, *, ado
         if proposed_simple != current_simple:
             return
 
-    history_row = capture.index("ScheduleHistory", "version")[version]
-    history_docs = capture.history_documents(history_row)
+    history_docs = live["preflight_facts"].history_documents(version)
     execution_facts = prepared.execution_guard.execution_facts
     entity_refs = prepared.facts.refs
-    current_frozen = history_docs.parsed_frozen_segments
+    current_executions = history_docs.frozen_node_executions
     for op_ref, proposed_row in proposed_by_ref.items():
-        if _proposed_frozen_segments(
-            execution_facts.get(proposed_row.op_id), proposed_row.source, entity_refs
-        ) != _current_frozen_segments(current_frozen, op_ref):
-            return
-
-    current_pauses = history_docs.frozen_pause_refs
-    for op_ref, proposed_row in proposed_by_ref.items():
-        if _proposed_pause_ref(execution_facts.get(proposed_row.op_id)) != current_pauses.get(op_ref):
+        proposed_execution = project_frozen_node_execution(
+            execution_facts.get(proposed_row.op_id),
+            source=proposed_row.source,
+            basis_kind=prepared.basis_kind_by_op_id[proposed_row.op_id],
+            entity_refs=entity_refs,
+        )
+        if proposed_execution != current_executions.get(op_ref, EMPTY_FROZEN_NODE_EXECUTION):
             return
 
     current_efforts = history_docs.operation_effort

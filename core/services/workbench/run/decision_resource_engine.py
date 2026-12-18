@@ -1,9 +1,16 @@
-"""One frozen resource cohort, calendar and interval index for each decision read."""
+"""One frozen resource cohort, calendar and interval index for each decision read.
+
+Each read measures in batches: the calendars of the resources it reads in one kernel call, then the whole windows of
+every resource it lists, its pressure filters and its periods in streamed batches within its read scope's occupancy
+budget, each batch folded before the next is measured (``measure_streamed``; the cells stay for the read's later
+periods and attention lines while the scope's cells fit its budget).
+"""
 
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Callable, Dict, List, Optional
+from functools import cached_property
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from core.models.workbench_run_candidate import reject
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar, archived_calendar_tables
@@ -15,14 +22,13 @@ from core.services.workbench.facts.decision_read_models import (
     window_overlap_bounds,
 )
 from core.services.workbench.facts.official_scope_coverage import official_scope_coverage
+from core.services.workbench.facts.resource_calendar import ResourceCalendar
 from core.services.workbench.facts.resource_intervals import OccupancyKey, occupancy_key
 from core.services.workbench.facts.resource_pressure import DEFAULT_PRESSURE_THRESHOLD
-from core.services.workbench.facts.resource_projection import (
-    ResourceTaskIndex,
-    calendar_period_bounds,
-    period_identity,
-    resource_summary,
-)
+from core.services.workbench.facts.resource_projection import OccupancyBudget, ResourceTaskIndex, prepare_measures
+from core.services.workbench.facts.resource_streaming import measure_streamed
+from core.services.workbench.facts.resource_summary import resource_summary
+from core.services.workbench.facts.resource_values import PeriodBound, period_identity
 
 from .decision_impact import drill_target
 
@@ -35,48 +41,36 @@ def _named(cell, resource):
     return cell
 
 
-class _LazyArchivedCalendar:
-    """Load and decode calendar_json only when a read measures a window or period beyond the saved default cohorts."""
-
-    def __init__(self, source):
-        self._source = source
-        self._inner = None
-
-    def _ensure_inner(self):
-        if self._inner is None:
-            self._inner = ArchivedCalendar(archived_calendar_tables(self._source.calendar_archive),
-                                           source_ref=self._source.run["run_ref"])
-        return self._inner
-
-    def iter_resource_calendars(self, resources, start, end):
-        return self._ensure_inner().iter_resource_calendars(resources, start, end)
-
-
 @dataclass(frozen=True)
 class ResourceWindowInput:
-    """One fixed resource window: its calendar, frozen resource cohort and each compared side's arranged tasks."""
+    """One fixed resource window: its calendar (read on first use: a read answered by the saved default cohorts
+    decodes no calendar), frozen resource cohort, each compared side's arranged tasks and the occupancy budget of the
+    read scope its indexes measure in."""
     start: datetime
     end: datetime
-    calendar: Any
+    calendar: Callable[[], ArchivedCalendar]
     resources: List[Dict[str, Any]]
     reference_available: bool
     side_tasks: Callable[[str], List[Dict[str, Any]]]
     task_intervals: Callable[[str], Dict[OccupancyKey, Any]]
     actual_occupancy_refs: Callable[[str], AbstractSet[OccupancyKey]]
     computation_key: Callable[[str], str]
+    budget: OccupancyBudget
 
 
 def decision_window_input(source):
     """A decision read's window: archived calendar, admission cohort and the reference/candidate sides."""
-    calendar = _LazyArchivedCalendar(source)
     win_start, win_end = source.window_bounds
     return ResourceWindowInput(
-        win_start, win_end, calendar, source.resource_catalog,
+        win_start, win_end,
+        lambda: ArchivedCalendar(archived_calendar_tables(source.calendar_archive), source_ref=source.run["run_ref"]),
+        source.resource_catalog,
         source.arrangement_available("reference"),
         side_tasks=lambda key: source.resource_before_tasks if key == "reference" else source.resource_tasks(key),
         task_intervals=source.resource_task_intervals,
         actual_occupancy_refs=source.resource_actual_refs,
-        computation_key=source.computation_key)
+        computation_key=source.computation_key,
+        budget=source.occupancy_budget)
 
 
 class ResourceWindowMetrics:
@@ -84,12 +78,19 @@ class ResourceWindowMetrics:
 
     def __init__(self, inputs):
         self.inputs = inputs
-        self.start, self.end, self.calendar = inputs.start, inputs.end, inputs.calendar
+        self.start, self.end = inputs.start, inputs.end
         self.resources = inputs.resources
         self._resource_by_ref = {row["ref"]: row for row in self.resources}
         self.tasks = {}
         self.indexes, self._window_rows, self._summaries, self._groups = {}, {}, {}, {}
+        # 整窗按天筛选的摘要，与整窗行同一遍逐日折叠得出（``ResourceTaskIndex.window_facts``）。
+        self._day_filters: Dict[Any, Optional[Dict[str, Any]]] = {}
         self._calendars = {}
+
+    @cached_property
+    def archived(self) -> ArchivedCalendar:
+        """The window's archived calendar, built on first use (``ResourceWindowInput.calendar``)."""
+        return self.inputs.calendar()
 
     def _work_available(self, key):
         """Every compared candidate has its saved tasks; only the reference side may have no arrangement source."""
@@ -101,9 +102,9 @@ class ResourceWindowMetrics:
             if key not in self.tasks:
                 self.tasks[key] = self.inputs.side_tasks(key)
             self.indexes[key] = ResourceTaskIndex(
-                self.tasks[key], self.start, self.end, work_available=self._work_available(key),
-                task_intervals=self.inputs.task_intervals(key),
-                actual_occupancy_refs=self.inputs.actual_occupancy_refs(key))
+                self.tasks[key], self.start, self.end, calendar=self.archived, cross_window=True,
+                work_available=self._work_available(key), task_intervals=self.inputs.task_intervals(key),
+                actual_occupancy_refs=self.inputs.actual_occupancy_refs(key), budget=self.inputs.budget)
         return self.indexes[key]
 
     def resource(self, ref, kind):
@@ -114,17 +115,21 @@ class ResourceWindowMetrics:
 
     def prepare_windows(self, keys, resources, threshold):
         """Measure every window of ``resources`` on each side of ``keys`` at ``threshold`` not measured yet: their
-        calendars are normalized in one pass, then each side's index folds each resource once."""
+        calendars in one call, then their cells in streamed batches, each side's index folding each resource once into
+        its window row and whole-window day filter (``window_facts``)."""
         keys = list(dict.fromkeys(self.inputs.computation_key(key) for key in keys))
-        pending = [resource for resource in resources if any((key, resource["ref"], threshold) not in self._window_rows for key in keys)]
+        pending = [(key, resource) for resource in resources for key in keys
+                   if (key, resource["ref"], threshold) not in self._window_rows]
         if not pending:
             return
-        self._prepare_calendars(pending)
-        for resource in pending:
-            ref, calendar = resource["ref"], self._calendars[resource["ref"]]
-            for key in keys:
-                if (key, ref, threshold) not in self._window_rows:
-                    self._window_rows[key, ref, threshold] = self.index(key).window(resource, calendar, threshold=threshold)
+        self._prepare_calendars([resource for _key, resource in pending])
+        folds = measure_streamed(
+            [(self.index(key), resource, self.index(key).window_needs(self._calendars[resource["ref"]]),
+              self._calendars[resource["ref"]]) for key, resource in pending],
+            lambda index, resource, calendar: index.window_facts(resource, calendar, threshold=threshold))
+        for (key, resource), (row, day_filter) in zip(pending, folds):
+            self._window_rows[key, resource["ref"], threshold] = row
+            self._day_filters[key, resource["ref"], threshold] = day_filter
 
     def window_row(self, key, ref, threshold=DEFAULT_PRESSURE_THRESHOLD):
         """One resource's window on one side at one attention line; computed on first use through the shared window path."""
@@ -132,15 +137,11 @@ class ResourceWindowMetrics:
         return self._window_rows[self.inputs.computation_key(key), ref, threshold]
 
     def _prepare_calendars(self, resources):
-        pending = [resource for resource in resources if resource["ref"] not in self._calendars]
+        pending = list({resource["ref"]: resource for resource in resources if resource["ref"] not in self._calendars}.values())
         if not pending:
             return
-        for ref, calendar in self.calendar.iter_resource_calendars(pending, self.start, self.end):
-            self._calendars[ref] = calendar
-
-    def resource_calendar(self, resource):
-        self._prepare_calendars([resource])
-        return self._calendars[resource["ref"]]
+        for resource, calendar in self.archived.project(pending, self.start, self.end, need_pieces=False).resources:
+            self._calendars[resource["ref"]] = ResourceCalendar(calendar["days"])
 
     def prepare_keys(self, keys):
         self.prepare_windows(keys, self.resources, DEFAULT_PRESSURE_THRESHOLD)
@@ -195,6 +196,20 @@ class DecisionResources(ResourceWindowMetrics):
         for kind in KINDS:
             self._summaries[comp, kind, DEFAULT_PRESSURE_THRESHOLD] = cohort["summaries"][kind]
         self._precomputed_metrics[comp] = cohort["metrics"]
+
+    def materialize(self, keys) -> None:
+        """Read what ``prepare_keys`` and ``summary`` measure ``keys`` from: a side without a precomputed default
+        cohort measures its windows (``materialize_windows``); a side with one only checks it is there, its cohort
+        expanded once when measured (``_seed_cohort``)."""
+        missing = [key for key in keys if not self.source.has_precomputed_resource_cohort(key)]
+        if missing:
+            self.materialize_windows(missing)
+
+    def materialize_windows(self, keys) -> None:
+        """Read the archived calendar and each side's occupancy a resource window of ``keys`` measures."""
+        _ = self.source.calendar_archive
+        for key in keys:
+            self.source.side_occupancy(key)
 
     def prepare_keys(self, keys, *, metric_keys: AbstractSet[str]):
         missing = []
@@ -256,6 +271,12 @@ class DecisionResources(ResourceWindowMetrics):
             "deferred_operation_refs": sorted(deferred),
         }
 
+    def materialize_coverage_details(self, keys) -> None:
+        """Read the admission plan's arrangements a detailed ``coverage`` of ``keys`` lists missing official
+        operations from, when any side misses one."""
+        if any(self.coverage_operation_refs(key)["missing_formal_operation_refs"] for key in keys):
+            _ = self.source.official_tasks
+
     def coverage(self, key, *, details=False):
         members, values, unplanned, deferred = self._coverage_sets(key)
         missing_refs = values["missing_official_operations"]
@@ -309,72 +330,116 @@ class DecisionResources(ResourceWindowMetrics):
         return [{"resource_ref": res["ref"], "resource_kind": res["kind"], "label": res["label"], **self.pair(res, threshold)}
                 for res in resources]
 
-    def filter_summary(self, resource, *, threshold, grain, start: datetime, end: datetime, window):
-        base = None
-        if grain == "day" and start == self.start and end == self.end:
-            base = self.index(self.source.selected_ref).day_filter_summary(
-                resource, self.resource_calendar(resource), threshold=threshold)
-        if base is None:
-            base = _period_summary(self.index(self.source.selected_ref).period_facts(
-                resource, self.resource_calendar(resource), threshold=threshold, grain=grain, start=start, end=end))
-        return {
-            **base,
-            "off_shift_actual_work": window["off_shift_actual_work"],
-            "zero_capacity_reservation": window["zero_capacity_reservation"],
-            "daily_peak_utilization": window["daily_peak_utilization"],
-        }
-
     def period_bounds(self, resource, *, grain, start: Optional[datetime] = None, end: Optional[datetime] = None):
-        return calendar_period_bounds(
-            self.resource_calendar(resource), self.start, self.end, grain, start=start, end=end
-        )
+        """``resource``'s periods over ``start``..``end`` (the window by default); both sides share its calendar."""
+        return self.index(self.source.selected_ref).period_bounds(resource, grain=grain, start=start, end=end)
 
-    def periods(
-        self,
-        resource,
-        *,
-        threshold,
-        grain="day",
-        start: Optional[datetime] = None,
-        end: Optional[datetime] = None,
-        details=False,
-        include_drill=True,
-        group_keys=None,
-        period_bounds=None,
-    ):
-        """Both sides' periods of ``resource``, measured bucket by bucket over the same bounds. ``details`` adds each
-        side's tasks and conflicts and, with ``include_drill``, the period's, each task's and each conflict's drill (an
-        export reads no drill). A candidate compared with itself has one side: both sides share its cell."""
-        bounds = (
-            self.period_bounds(resource, grain=grain, start=start, end=end)
-            if period_bounds is None
-            else period_bounds
-        )
-        calendar = self.resource_calendar(resource)
+    def prepare_bounds(self, resources, *, grain, start: Optional[datetime] = None, end: Optional[datetime] = None):
+        """Measure the shift buckets ``period_bounds`` reads of each of ``resources`` in one call (natural periods
+        read none); they are no cells, so the read keeps them."""
+        if grain != "shift":
+            return
+        selected = self.index(self.source.selected_ref)
+        prepare_measures([(selected, resource, selected.bounds_needs(grain=grain, start=start, end=end))
+                          for resource in resources])
+
+    def _sides(self):
+        """The compared sides' indexes; a candidate compared with itself is one side."""
         reference, selected = self.index("reference"), self.index(self.source.selected_ref)
-        sides = [("reference", reference)] if reference is selected else [
+        return [("reference", reference)] if reference is selected else [
             ("reference", reference), (self.source.selected_ref, selected)]
+
+    def pressure_filters(self, resources, *, threshold, grain, start: datetime, end: datetime, reference_window: bool):
+        """Each of ``resources``' pressure filter over the pressure window ``start``..``end``: the reference's window
+        there when ``reference_window`` (else None) and the selected side's filter summary. Both sides' whole windows
+        are measured first (``prepare_windows``): a whole-window day filter is the selected window's own day filter;
+        any other filter measures and folds the selected side's periods (and at hour grain both sides' pressure
+        windows, the displayed hours) resource by resource in streamed batches."""
+        selected_ref = self.source.selected_ref
+        self.prepare_windows([selected_ref, "reference"], resources, threshold)
+        selected_key, reference_key = self.inputs.computation_key(selected_ref), self.inputs.computation_key("reference")
+
+        def rows(key):
+            return [self._window_rows[key, resource["ref"], threshold] for resource in resources]
+
+        if grain == "day" and start == self.start and end == self.end:
+            # 决策窗口恒有起止先后，整窗都有日筛选摘要。
+            bases = [self._day_filters[selected_key, resource["ref"], threshold] for resource in resources]
+            return [(before if reference_window else None, _filter_summary(base, after))
+                    for base, before, after in zip(bases, rows(reference_key), rows(selected_key))]
+        hour = grain == "hour"
+        selected, reference = self.index(selected_ref), self.index("reference")
+        referenced = hour and reference_window and reference is not selected
+        self.prepare_bounds(resources, grain=grain, start=start, end=end)
+
+        def requests():
+            # 班次桶已在上面一次测好且不算单元格，各批都留着；这里只列各时段的单元格。
+            for resource in resources:
+                calendar = self._calendars[resource["ref"]]
+                bounds = self.period_bounds(resource, grain=grain, start=start, end=end)
+                yield (selected, resource, (selected.window_needs(calendar, start, end) if hour else [])
+                       + selected.period_needs(calendar, bounds, grain=grain), (calendar, bounds))
+                if referenced:
+                    yield reference, resource, reference.window_needs(calendar, start, end), (calendar, bounds)
+
+        def fold(index, resource, value):
+            calendar, bounds = value
+            window = index.window(resource, calendar, threshold=threshold, start=start, end=end) if hour else None
+            return window, None if index is not selected else _period_summary(index.period_facts(
+                resource, calendar, bounds=bounds, threshold=threshold, grain=grain))
+
+        folds = iter(measure_streamed(requests(), fold))
         result = []
-        for bound in bounds:
-            first, last, group, placeholder = bound
-            identity = period_identity(first, last, group, placeholder, grain)
-            if group_keys is not None and identity["group_key"] not in group_keys:
-                continue
-            cells = [_named(index.period_cell(resource, calendar, bound, grain=grain, threshold=threshold), resource)
-                     for _key, index in sides]
-            value = {**identity, **compared_resources(cells[0], cells[-1])}
-            if details:
-                bucket_bounds = first, last
-                if include_drill:
+        for before, after in zip(rows(reference_key), rows(selected_key)):
+            window, summary = next(folds)
+            window = window if hour else after
+            if reference_window and hour:
+                before = next(folds)[0] if referenced else window
+            result.append((before if reference_window else None, _filter_summary(summary, window)))
+        return result
+
+    def periods(self, items: Sequence[Tuple[Mapping[str, Any], Sequence[PeriodBound]]], *, threshold, grain,
+                details=False, include_drill=True):
+        """Both sides' periods of each ``(resource, bounds)`` of ``items``, measured over the same bounds and folded
+        period by period in streamed batches, however many periods they list. ``details`` adds each side's tasks
+        and conflicts and, with ``include_drill``, the period's, each task's and each conflict's drill (an export
+        reads no drill). A candidate compared with itself has one side: both sides share its cell."""
+        self._prepare_calendars([resource for resource, _bounds in items])
+        sides = self._sides()
+
+        def requests():
+            for resource, bounds in items:
+                calendar = self._calendars[resource["ref"]]
+                for bound in bounds:
+                    for _key, index in sides:
+                        yield index, resource, index.period_needs(calendar, [bound], grain=grain, details=details), bound
+
+        def fold(index, resource, bound):
+            calendar = self._calendars[resource["ref"]]
+            cell = _named(index.period_cell(resource, calendar, bound, grain=grain, threshold=threshold), resource)
+            if not details:
+                return cell, []
+            detail, conflict_spans = index.period_details(resource, calendar, bound)
+            cell.update(detail)
+            return cell, conflict_spans
+
+        folds = iter(measure_streamed(requests(), fold))
+        result = []
+        for resource, bounds in items:
+            values = []
+            for first, last, group, placeholder in bounds:
+                cells = [next(folds) for _side in sides]
+                value = {**period_identity(first, last, group, placeholder, grain),
+                         **compared_resources(cells[0][0], cells[-1][0])}
+                if details and include_drill:
+                    bucket_bounds = first, last
                     value["drill"] = {
                         "selected": self.resource_drill(self.source.selected_ref, resource, window_bounds=bucket_bounds),
                         "reference": self.resource_drill("reference", resource, window_bounds=bucket_bounds)}
-                for (key, index), cell in zip(sides, cells):
-                    detail, conflict_spans = index.period_details(resource, calendar, bound)
-                    cell.update(detail)
-                    if include_drill:
+                    for (key, _index), (cell, conflict_spans) in zip(sides, cells):
                         self._side_drills(key, resource, cell, bucket_bounds, conflict_spans)
-            result.append(value)
+                values.append(value)
+            result.append(values)
         return result
 
     def _display_segment_indexes(self, key: str) -> Dict[OccupancyKey, Optional[int]]:
@@ -411,8 +476,7 @@ class DecisionResources(ResourceWindowMetrics):
                                            window_bounds=(c_low, c_high))
 
 
-def _period_summary(periods):
-    values = periods
+def _period_summary(values):
     state = "complete" if all(row["state"] == "complete" for row in values) else "unavailable" if all(
         row["state"] == "unavailable" for row in values) else "partial"
     result: Dict[str, Any] = {"state": state}
@@ -427,3 +491,9 @@ def _period_summary(periods):
     result["high_pressure_periods"] = [period for row in values for period in row["high_pressure_periods"]]
     result["unknown_period_count"] = sum(row["state"] != "complete" for row in values)
     return result
+
+
+def _filter_summary(base, window):
+    """A pressure filter's summary: its periods' (or whole window's day) summary with the window's own flags."""
+    return {**base, **{field: window[field] for field in (
+        "off_shift_actual_work", "zero_capacity_reservation", "daily_peak_utilization")}}

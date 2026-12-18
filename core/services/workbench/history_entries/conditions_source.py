@@ -18,8 +18,8 @@ from typing import (
     Union,
 )
 
-from core.algorithm_contracts.changeover_events import ChangeoverPhysicalKey, segment_key
-from core.algorithm_contracts.schedule_point_evidence import is_point_work
+from core.models.schedule_arrangement import is_point_work
+from core.models.workbench_changeover import ChangeoverPhysicalKey, segment_key
 from core.models.workbench_preflight import AdmittedRunInput
 from core.services.execution.projection import execution_report_timeline
 from core.services.workbench.facts.archived_calendar import CALENDAR_TABLES, ArchivedCalendar
@@ -77,7 +77,7 @@ def _outside_reports(ref: str, row: Mapping[str, Any], operation: Mapping[str, A
         timeline.open_segment.report.report_ref
         if timeline.open_segment is not None and timeline.paused_at is None else None
     )
-    point = is_point_work(operation["source"], operation["setup_hours"], operation["unit_hours"], row["target_quantity"])
+    point = is_point_work(operation["source"], operation["setup_us"], operation["unit_us"], row["target_quantity"])
     positions = {report["report_ref"]: index for index, report in enumerate(row["reports"])}
     for parsed in timeline.segments:
         report_ref = parsed.report.report_ref
@@ -241,7 +241,7 @@ class ConditionSource:
         }
         admission = packet.head["admission"]
         self.execution, self.baseline = admission["execution"], admission["baseline"]
-        self._environment_tables = packet.origin.tables.__getitem__
+        self._environment_tables = packet.origin.capture.table
         self.entity_refs = packet.origin.admission_entity_refs
         self.operation_refs_by_id = packet.origin.admission_refs_by_op_id
         for index, row in enumerate(self.trial_rows):

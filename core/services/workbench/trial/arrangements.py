@@ -1,7 +1,7 @@
 """Trial geometry stays separate from saved standard requirement evidence; each segment's names follow who holds it."""
 
 from functools import cached_property
-from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple, Union
+from typing import AbstractSet, Any, Dict, Mapping, NamedTuple, Optional, Tuple, Union
 
 from core.models.workbench_trial import same_arrangement
 from core.services.workbench.facts.candidate_facts import operation_type_identity
@@ -14,6 +14,9 @@ from core.services.workbench.plan.official_persistence import (
     archived_suppliers,
     generation_resource,
 )
+from core.services.workbench.run.schedule_row_constraints import PLANNED, WIP_CONTINUATION, TrialRowFacts
+
+from .constraints import base_arrangement
 
 #: 新槽与建稿准入按名称取名的表与业务键列，按资源种类。
 _NAMED_TABLES = {
@@ -23,20 +26,104 @@ _NAMED_TABLES = {
 }
 
 
+class TrialOperationChange(NamedTuple):
+    """How one trial row's current side differs from its original side, judged once per reading from its settled facts
+    (``trial_row_change``): whether it changed at all (``changed``), why (``change_kind``: ``trial_edit`` once the trial
+    moved its arrangement off its pre-replay base, ``execution_change`` when only the floor's work since the source
+    moved it, ``unchanged``), whether it now runs on another proven machine sequence (``machine_changed``) and whether
+    a report recording no machine leaves that unproven (``machine_change_pending``). Every count and label of a trial's
+    changes reads this one judgment: its batch impacts, its tasks, its saved bill and its history."""
+
+    changed: bool
+    change_kind: str
+    machine_changed: bool
+    machine_change_pending: bool
+
+
+_UNCHANGED = TrialOperationChange(False, "unchanged", False, False)
+
+
+def _sequence_change(original: Tuple[str, ...], current: Tuple[str, ...], *, unrecorded: bool) -> Tuple[bool, bool]:
+    """``(changed, pending)`` of one resource kind's sequences. While a report records none of that kind
+    (``unrecorded``) only a resource the original side never held or more switches than it made prove a change;
+    anything else stays pending, never counted as one."""
+    if not unrecorded:
+        return current != original, False
+    if len(current) > len(original) or any(ref not in original for ref in current):
+        return True, False
+    return False, True
+
+
+def _time_signature(settled: TrialRowFacts) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+    """Both sides' ``(start, end, reservation, point)``: where the side starts its work (``TrialSide.effective_start``,
+    one rule on both sides) and ends it, the reservation a planned side with reported history still holds, and whether
+    it is a proven point event."""
+    orig, curr = settled.original, settled.current
+    original = (
+        orig.effective_start, orig.span[1],
+        orig.span if orig.role == PLANNED and orig.history_segments else None, orig.witness is not None,
+    )
+    if settled.confirmed_finish is not None:
+        end, slot = settled.confirmed_finish, None
+    elif curr.role == WIP_CONTINUATION:
+        end, slot = settled.finish, None
+    else:
+        end = max([settled.finish, *(seg[1] for seg in curr.history_segments)])
+        slot = curr.span if curr.role == PLANNED and curr.history_segments else None
+    return original, (curr.effective_start, end, slot, curr.witness is not None)
+
+
+def row_supplier_refs(origin, row) -> Tuple[Optional[str], Optional[str]]:
+    """The permanent refs of the supplier an external ``row``'s original and current sides name: an official
+    version's original the one its plan row froze and its current the admission work's (``TrialLabels.work_supplier``),
+    the frozen one again once the operation was deleted or replaced before the draft (``IDENTITY_CHANGED``); a
+    candidate's both the run archive's supplier of the operation it scheduled. An operation without a supplier names
+    none."""
+    key = row["original"]["operation"]["supplier_id"]
+    source = origin.source
+    if not isinstance(source, OfficialTrialSource):
+        ref = source.facts.entity_ref("supplier", key) if key else None
+        return ref, ref
+    recorded = source.document["suppliers"][row["operation_ref"]]["ref"]
+    if origin.exit_reasons.get(row["operation_ref"]) == IDENTITY_CHANGED:
+        return recorded, recorded
+    return recorded, origin.admission_entity_refs[("supplier", key)] if key else None
+
+
 def trial_row_change(
-    row: Mapping[str, Any], participating_effective_refs: AbstractSet[str]
-) -> Tuple[bool, bool]:
-    """Return ``(is_changed, is_machine_changed)`` for one trial row."""
-    orig_arr = row["original"]["arrangement"]
-    current = row["current"]
-    is_changed = row["operation_ref"] in participating_effective_refs and not same_arrangement(current, orig_arr)
-    is_machine_changed = is_changed and current["machine_ref"] != orig_arr["machine_ref"]
-    return is_changed, is_machine_changed
+    row: Mapping[str, Any], settled: TrialRowFacts, participating_effective_refs: AbstractSet[str], *, origin: Any,
+) -> TrialOperationChange:
+    """One trial row's change (``TrialOperationChange``) from its settled facts (``settled``, ``TrialRowFacts``): only a
+    row of a member taking part and still effective (``participating_effective_refs``) can change; a closed-out,
+    withdrawn or replaced one is background. Both sides compare their start, end, held reservation and point, then an
+    internal row its machine and operator sequences (``TrialSide.resource_sequence``; a report recording no machine or
+    operator, ``TrialRowFacts.unrecorded_resources``, leaves that kind pending) and an external row its supplier
+    (``row_supplier_refs``)."""
+    if row["operation_ref"] not in participating_effective_refs:
+        return _UNCHANGED
+    original_time, current_time = _time_signature(settled)
+    changed = original_time != current_time
+    machine_changed = machine_pending = False
+    if row["original"]["operation"]["source"] == "external":
+        original_supplier, current_supplier = row_supplier_refs(origin, row)
+        changed = changed or original_supplier != current_supplier
+    else:
+        orig_machines, orig_operators = settled.original.resource_sequence
+        curr_machines, curr_operators = settled.current.resource_sequence
+        machine_unrecorded, operator_unrecorded = settled.unrecorded_resources
+        machine_changed, machine_pending = _sequence_change(orig_machines, curr_machines, unrecorded=machine_unrecorded)
+        operator_changed, operator_pending = _sequence_change(
+            orig_operators, curr_operators, unrecorded=operator_unrecorded)
+        changed = changed or machine_changed or machine_pending or operator_changed or operator_pending
+    if not changed:
+        return _UNCHANGED
+    kind = "execution_change" if same_arrangement(settled.arrangement, base_arrangement(row)) else "trial_edit"
+    return TrialOperationChange(True, kind, machine_changed, machine_pending)
 
 
 def is_new_slot(arrangement: Mapping[str, Any]) -> bool:
     """Whether a current arrangement is a new slot the trial chose: only such an arrangement carries that slot's own
-    requirement (``TrialValidator.adjusted``), so it holds its operation's own type and the names of its read's
+    requirement (``Adjustment.arrangement_at``), so it holds its operation's own type and the names of its read's
     resources."""
     return "operation_effort" in arrangement
 
@@ -140,7 +227,7 @@ class TrialLabels:
         if kind not in self._admission_names:
             table, column = _NAMED_TABLES[kind]
             refs = self.origin.admission_entity_refs
-            self._admission_names[kind] = {refs[(kind, row[column])]: row["name"] for row in self.origin.tables[table]}
+            self._admission_names[kind] = {refs[(kind, row[column])]: row["name"] for row in self.origin.capture.table(table)}
         names = self._admission_names[kind]
         if ref not in names and isinstance(self.source, CandidateTrialSource):
             # 候选的行按运行归档的永久编号占设备人员：建稿前已从现场删除或同号重建的那台（准入里没有它）沿用归档的
@@ -152,7 +239,7 @@ class TrialLabels:
     @cached_property
     def _draft_suppliers(self):
         """The draft admission's suppliers, which only an official source's work reads (``work_supplier``)."""
-        return archived_suppliers(self.origin.tables, self.origin.admission_entity_refs)
+        return archived_suppliers(self.origin.capture)
 
     def supplier(self, row) -> AdoptedResource:
         """The supplier an external ``row``'s current side names, by permanent identity. An official version's row whose
@@ -160,17 +247,13 @@ class TrialLabels:
         supplier its plan row froze; any other one names its admission work's supplier (``work_supplier``), under the
         name the plan row froze while that still is the same permanent supplier (renamed since or not) and under the
         admission's once it is another one (reassigned, or a supplier deleted and rebuilt under the same code). A
-        candidate's names its run archive's."""
-        operation = row["original"]["operation"]
-        if isinstance(self.source, OfficialTrialSource):
+        candidate's names its run archive's. Both sides' refs are ``row_supplier_refs``'s, the ones a row's change
+        compares."""
+        original_ref, current_ref = row_supplier_refs(self.origin, row)
+        if isinstance(self.source, OfficialTrialSource) and current_ref == original_ref:
             recorded = self.source.document["suppliers"][row["operation_ref"]]
-            if self.origin.exit_reasons.get(row["operation_ref"]) == IDENTITY_CHANGED:
-                return AdoptedResource(recorded["ref"], recorded["label"])
-            current = self.work_supplier(operation)
-            if current.ref == recorded["ref"]:
-                return AdoptedResource(recorded["ref"], recorded["label"])
-            return current
-        return self.work_supplier(operation)
+            return AdoptedResource(recorded["ref"], recorded["label"])
+        return self.work_supplier(row["original"]["operation"])
 
     def original_supplier(self, row) -> AdoptedResource:
         """The supplier an external ``row``'s original side names, as its source published it: an official version the

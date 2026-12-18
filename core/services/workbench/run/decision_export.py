@@ -47,7 +47,7 @@ from core.services.workbench.facts.export_cells import (
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 from core.services.workbench.facts.table_cells import percent_number
 
-from .decision import decision_overview, decision_summary
+from .decision import decision_overview, decision_summary, materialize_overview, materialize_summary
 from .decision_export_cells import STATE_LABELS, baseline_ref, code_issue_text, issue_text, overview_difference_cells
 from .decision_export_scope import DEFINITION_HEADERS, DETAIL_TITLES, PERIOD_TITLES, definition_rows, scope_rows
 from .decision_preparation_export import (
@@ -73,6 +73,7 @@ from .decision_queries import (
     snapshot_detail_filters,
 )
 from .decision_recommendation_export import (
+    materialize_recommendation_export,
     recommendation_csv,
     recommendation_export_records,
     recommendation_export_tables,
@@ -83,6 +84,7 @@ from .decision_resource_export import (
     RESOURCE_DAY_HEADERS,
     RESOURCE_HEADERS,
     coverage_operation_rows,
+    coverage_operations,
     resource_conflict_rows,
     resource_day_rows,
     resource_rows,
@@ -93,6 +95,7 @@ from .decision_resources import (
     admit_resource_target,
     check_resource_window_bounds,
     resource_export_document,
+    selected_bucket_bounds,
 )
 from .decision_session import decision_snapshot_scope, known_decision_fields, known_process_filters
 from .decision_source import DecisionSource, admit_decision_query
@@ -234,12 +237,14 @@ def read_decision_export(conn, run_ref, section, *, bind_snapshot, require_scope
     """A cold export read of the snapshot its token names. Once the run is found (else 404), before its read model or
     archive loads, ``require_scope`` (``ReadBinding.require_scope_fields``) rejects another read's token by the fields
     and filters the export fixes: a summary binds no filters, a detail tab its requested filters (a process tab's
-    ``known_process_filters``)."""
+    ``known_process_filters``). The snapshot admits the filters, binds the token and takes out what the export writes
+    (the detail tabs' comparison and preparation rows, the coverage operations' labels and what the overview,
+    recommendation, process, changeover and resource tables measure); those tables are projected after it closes."""
     details = ("batches", "operations", "resources", "resource-days", "preparation", "changeovers", "process")
     detail_section = filter_section or (section if section in details else None)
     filters = {key: query.pop(key) for key in ("batch_ref", "resource_ref", "change_kind", "delivery_filter", "color_tier", "selected_batch_ref",
         "resource_kind", "pressure_filter", "grain", "pressure_threshold", "display_start", "display_end", "bucket_start", "bucket_end",
-        "machine_ref", "allocation_state", "work_scope", "event_side", "process_candidate_ref", "objective", "record_kind", "sort", "order") if key in query}
+        "machine_ref", "allocation_state", "work_scope", "event_side", "process_candidate_ref", "objective", "sort", "order") if key in query}
     admitted_query = admit_decision_query(**query)
     if filter_section is not None and (filter_section not in details or section == "overview" or section in details and filter_section != section):
         reject("invalid_input", "导出筛选页签与当前明细不一致，请重新导出。", 422)
@@ -272,7 +277,7 @@ def read_decision_export(conn, run_ref, section, *, bind_snapshot, require_scope
         needs_full_official = section in ("overview", "all", "recommendation") or (
             fmt == "xlsx" and section in ("resources", "resource-days")
         )
-        if detail_section in ("resources", "resource-days") and focus_window is None:
+        if admitted_resource is not None and focus_window is None:
             check_resource_window_bounds(source.window_bounds, admitted_resource)
         if detail_section == "process":
             active_filters = resolve_process_filters(source, active_filters)
@@ -284,13 +289,12 @@ def read_decision_export(conn, run_ref, section, *, bind_snapshot, require_scope
         admitted_detail = None
         admitted_machine = None
         selected_resource = None
-        selected_bounds = None
         if detail_section in ("batches", "operations"):
             admitted_detail = admit_detail_filters(
                 source, detail_section, active_filters, preload_full_official=needs_full_official
             )
-        elif detail_section in ("resources", "resource-days"):
-            selected_resource, selected_bounds = admit_resource_target(
+        elif admitted_resource is not None:
+            selected_resource = admit_resource_target(
                 source, admitted_resource, preload_full_official=needs_full_official
             )
         elif detail_section in ("preparation", "changeovers"):
@@ -308,17 +312,18 @@ def read_decision_export(conn, run_ref, section, *, bind_snapshot, require_scope
         )
         snapshot = bind_snapshot(decision_snapshot_scope(source) if bound_filters is None
                                  else decision_snapshot_scope(source, filters=bound_filters), source.state())
-        data = decision_overview(source) if section in ("overview", "all") else (
-            decision_summary(source) if section == "recommendation" else _export_context(source))
+        # 推荐导出先整侧读各方的交付，总览或摘要随后要的共同排齐批次交付行取自同一份解码，不先窄读再整行重解。
         if section in ("recommendation", "all"):
-            data["export_recommendation"] = recommendation_export_records(source, data)
+            materialize_recommendation_export(source)
+        if section in ("overview", "all"):
+            materialize_overview(source)
+        elif section == "recommendation":
+            materialize_summary(source)
         if process_filters is not None:
-            data["export_process"] = process_export_records(source, process_filters, include_all_objectives=section == "all")
-        # 所选页签筛选里每个所选对象准入时交出的那一行（没选为 None），写「比较范围」附页时取它的名称；
-        # 查看过程候选是过程投影解析出的锚点候选。
+            _ = source.saved_process
+        details = {}
+        # 所选页签筛选里每个所选对象准入时交出的那一行（没选为 None），写「比较范围」附页时取它的名称。
         admitted = {}
-        if detail_section == "process":
-            admitted["process_candidate_ref"] = data["export_process"]["projected"]["candidate"]
         for name in ("batches", "operations"):
             if section not in (name, "all"):
                 continue
@@ -332,49 +337,74 @@ def read_decision_export(conn, run_ref, section, *, bind_snapshot, require_scope
                     filters=MappingProxyType(normalize_filters(name, batch_ref=batch)),
                     resource=None,
                 )
-            items = decision_export_items(source, current_admitted)
-            detail_doc = _export_document(source, items)
+            detail_doc = _export_document(source, decision_export_items(source, current_admitted))
             if name == "batches":
                 detail_doc["export_unarranged_operations"] = source.repo.unarranged_batch_operation_refs(
                     source.run["run_ref"], source.selected_ref, batch_refs=[row["batch_ref"] for row in detail_doc["items"]])
-            data["export_" + name] = detail_doc
-        _attach_resource_exports(
-            source,
-            data,
-            section,
-            detail_section,
-            admitted_resource,
-            selected_resource,
-            selected_bounds,
-            fmt,
-        )
-        if detail_section in ("resources", "resource-days"):
-            admitted["resource_ref"] = selected_resource
-        for name in ("preparation", "changeovers"):
-            if section not in (name, "all"):
-                continue
-            machine_ref = filters.get("machine_ref") if detail_section in ("preparation", "changeovers") else None
-            current_filters = active_filters if name == detail_section else normalize_preparation_filters(name, machine_ref=machine_ref)
-            items = preparation_export_items(source, current_filters)
-            data["export_" + name] = _export_document(source, items)
-        if detail_section in ("preparation", "changeovers"):
-            admitted["machine_ref"] = admitted_machine
-        data["export_filter_section"] = detail_section
-        data["export_filters"] = active_filters
+            details["export_" + name] = detail_doc
+        machine_ref = filters.get("machine_ref") if detail_section in ("preparation", "changeovers") else None
+        preparation_filters = {
+            name: active_filters if name == detail_section else normalize_preparation_filters(name, machine_ref=machine_ref)
+            for name in ("preparation", "changeovers") if section in (name, "all")}
+        if "preparation" in preparation_filters:
+            details["export_preparation"] = _export_document(
+                source, preparation_export_items(source, preparation_filters["preparation"]))
+        if "changeovers" in preparation_filters:
+            source.changeovers.materialize_export(preparation_filters["changeovers"])
+        if section in ("resources", "resource-days", "all"):
+            source.resources.materialize_windows(["reference", source.selected_ref])
+        coverage = (coverage_operations(source)
+                    if fmt == "xlsx" and section in ("resources", "resource-days", "all") else None)
         # 名称只写进 XLSX 的「比较范围」附页；CSV 与没有筛选页签的导出不读。
-        data["export_filter_names"] = (_filter_names(source, detail_section, active_filters, admitted)
-                                       if fmt == "xlsx" and detail_section is not None else None)
-        return data, snapshot
+        batch_names = (_filter_batch_names(source, detail_section, active_filters)
+                       if fmt == "xlsx" and detail_section is not None else None)
+        source.seal()
+    # 单格时段导出的时段在读快照外按已读出的归档日历展开（与资源明细 ``resource_details`` 同一处），先于其余投影核对。
+    selected_bounds = None
+    if admitted_resource is not None and admitted_resource.bucket_window is not None:
+        selected_bounds = selected_bucket_bounds(
+            source.resources, selected_resource, admitted_resource.filters["grain"], admitted_resource.bucket_window
+        )
+    data = decision_overview(source) if section in ("overview", "all") else (
+        decision_summary(source) if section == "recommendation" else _export_context(source))
+    if section in ("recommendation", "all"):
+        data["export_recommendation"] = recommendation_export_records(source, data)
+    if process_filters is not None:
+        data["export_process"] = process_export_records(source, process_filters, include_all_objectives=section == "all")
+    if detail_section == "process":
+        # 查看过程候选是过程投影解析出的锚点候选。
+        admitted["process_candidate_ref"] = data["export_process"]["projected"]["candidate"]
+    data.update(details)
+    if "changeovers" in preparation_filters:
+        data["export_changeovers"] = _export_document(
+            source, preparation_export_items(source, preparation_filters["changeovers"]))
+    _attach_resource_exports(
+        source,
+        data,
+        section,
+        detail_section,
+        admitted_resource,
+        selected_resource,
+        selected_bounds,
+    )
+    if coverage is not None:
+        data["export_coverage_operations"] = list(coverage_operation_rows(source, *coverage))
+    if detail_section in ("resources", "resource-days"):
+        admitted["resource_ref"] = selected_resource
+    if detail_section in ("preparation", "changeovers"):
+        admitted["machine_ref"] = admitted_machine
+    data["export_filter_section"] = detail_section
+    data["export_filters"] = active_filters
+    data["export_filter_names"] = (None if batch_names is None else
+                                   {**{key: row["label"] for key, row in admitted.items() if row is not None}, **batch_names})
+    return data, snapshot
 
 
-def _filter_names(source, section, filters, admitted):
-    """「比较范围」附页筛选条件里所选对象在页面上显示的字，读取内备好：资源、设备、查看过程候选写准入时交出的那一行的名称，
-    批次写批次号（``batch_labels``，导出选了批次才读这一次）。"""
-    names = {key: row["label"] for key, row in admitted.items() if row is not None}
-    for key in ("batch_ref", "selected_batch_ref"):
-        if key in DECISION_FILTER_FIELD_LABELS[section] and filters[key] is not None:
-            names[key] = source.batch_labels[filters[key]]
-    return names
+def _filter_batch_names(source, section, filters):
+    """「比较范围」附页筛选条件里所选批次在页面上显示的批次号（``batch_labels``，导出选了批次才读这一次）；资源、设备、
+    查看过程候选的名称取准入时交出的那一行。"""
+    return {key: source.batch_labels[filters[key]] for key in ("batch_ref", "selected_batch_ref")
+            if key in DECISION_FILTER_FIELD_LABELS[section] and filters[key] is not None}
 
 
 def _export_document(source, items):
@@ -391,7 +421,6 @@ def _attach_resource_exports(
     admitted_resource: Optional[AdmittedResourceFilters],
     selected_resource: Optional[Dict[str, Any]],
     selected_bounds,
-    fmt,
 ):
     if admitted_resource is not None:
         if section in ("resources", "all"):
@@ -432,12 +461,6 @@ def _attach_resource_exports(
             )
             for kind in ("machine", "operator")
         ]
-    if fmt == "xlsx" and section in ("resources", "resource-days", "all"):
-        coverage_refs = {
-            "before": source.resources.coverage_operation_refs("reference"),
-            "after": source.resources.coverage_operation_refs(source.selected_ref),
-        }
-        data["export_coverage_operations"] = list(coverage_operation_rows(source, coverage_refs))
 
 
 def _export_filters(section, filters) -> Tuple[Dict[str, Any], Optional[AdmittedResourceFilters]]:

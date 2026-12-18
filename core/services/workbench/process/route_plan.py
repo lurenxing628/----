@@ -23,6 +23,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, FrozenSet, Iterable, List, Optional, Tuple, cast
 
+from core.models.duration import us_to_days, us_to_hours
 from core.models.workbench_process_route import ProcessRoutePreviewInput, route_diagnostic
 from core.services.workbench.facts.table_cells import number_text
 from data.repositories.part_operation_repo import PartOperationRepository
@@ -267,14 +268,14 @@ def _discarded_groups(groups, operations, decisions):
 
 def _explain_segments(operations, segments):
     """Tell each operation a default segment groups the cycle it will be scheduled by."""
-    merged = {seq: (sequences, total_days) for sequences, _supplier, total_days in segments for seq in sequences}
+    merged = {seq: (sequences, total_us) for sequences, _supplier, total_us in segments for seq in sequences}
     if not merged:
         return
     for row in operations:
         if row["sequence"] in merged:
-            sequences, total_days = merged[row["sequence"]]
+            sequences, total_us = merged[row["sequence"]]
             row["basis"] += ("保存后将归入外协段 " + str(sequences[0]) + " 至 " + str(sequences[-1]) + "，按统一周期 "
-                             + number_text(total_days) + " 天计算一次。")
+                             + number_text(us_to_days(total_us)) + " 天计算一次。")
 
 
 def _plan_operations(parser: ProcessRoutePreviewService, decisions, discarded, confirmable) -> List[Step]:
@@ -306,11 +307,13 @@ def _plan_operations(parser: ProcessRoutePreviewService, decisions, discarded, c
 
 def _suggested(row, facts) -> Row:
     """The columns an inserted or rebound operation takes from the route's suggestion; only a suggested supplier,
-    which only an outsourced op type has, is looked up in the outsourcing catalogs."""
+    which only an outsourced op type has, is looked up in the outsourcing catalogs, and its default cycle is the
+    operation's own (``ProcessRoutePreviewService.suggest_supplier`` shows the same value)."""
+    supplier_id = None if row["supplier_ref"] is None else facts.outsourcing.supplier_keys[row["supplier_ref"]]
     return {"op_type_name": row["op_type_name"], "source": row["source_suggestion"],
             "op_type_id": None if row["op_type_ref"] is None else facts.op_type_keys[row["op_type_ref"]],
-            "supplier_id": None if row["supplier_ref"] is None else facts.outsourcing.supplier_keys[row["supplier_ref"]],
-            "ext_days": row["external_days"]}
+            "supplier_id": supplier_id,
+            "ext_us": None if supplier_id is None else facts.outsourcing.suppliers[supplier_id]["default_ext_us"]}
 
 
 def _bind_unbound(row, confirmable):
@@ -322,8 +325,8 @@ def _bind_unbound(row, confirmable):
 
 
 def _rebind(row, old, confirmable):
-    cleared = [label + " " + str(old[column]) + " 小时" for column, label in
-               (("setup_hours", "换型工时"), ("unit_hours", "单件工时")) if old[column] is not None]
+    cleared = [label + " " + str(us_to_hours(old[column])) + " 小时" for column, label in
+               (("setup_us", "换型工时"), ("unit_us", "单件工时")) if old[column] is not None]
     was_unbound = old["op_type_id"] is None
     if confirmable:
         message = (
@@ -333,8 +336,8 @@ def _rebind(row, old, confirmable):
         )
         if cleared:
             message += "将清除原" + "、".join(cleared) + "，避免沿用其他工种的定额。"
-        if old["ext_days"] is not None:
-            message += "原外协周期 " + str(old["ext_days"]) + " 天将改为本行显示的周期，未填写表示需要补齐。"
+        if old["ext_us"] is not None:
+            message += "原外协周期 " + str(us_to_days(old["ext_us"])) + " 天将改为本行显示的周期，未填写表示需要补齐。"
     else:
         # 保存不了的路线本次什么都不改：只说改好保存后才会换绑。
         message = (
@@ -344,8 +347,8 @@ def _rebind(row, old, confirmable):
         )
         if cleared:
             message += "，并清除原" + "、".join(cleared)
-        if old["ext_days"] is not None:
-            message += "，原外协周期 " + str(old["ext_days"]) + " 天改为本行显示的周期"
+        if old["ext_us"] is not None:
+            message += "，原外协周期 " + str(us_to_days(old["ext_us"])) + " 天改为本行显示的周期"
         message += "。"
     row["basis"] = message + row["basis"]
     row["issues"].append({"code": "route_operation_rebound", "message": message})
@@ -395,14 +398,14 @@ def apply_route_plan(conn, part_no, plan: RoutePlan, *, part_fields: Row) -> boo
         stored = plan.stored[seq]
         if action == "replace":
             repo.update_fields_by_id(stored["id"], {
-                **values, "status": "active", "setup_hours": None, "unit_hours": None})
+                **values, "status": "active", "setup_us": None, "unit_us": None})
             ids[seq] = stored["id"]
         elif action == "bind_unbound":
             repo.update_fields_by_id(stored["id"], {
                 "op_type_id": values["op_type_id"],
                 "source": values["source"],
                 "supplier_id": values["supplier_id"],
-                "ext_days": values["ext_days"],
+                "ext_us": values["ext_us"],
             })
         elif action == "restore":
             repo.restore_with_op_type_name(stored["id"], values["op_type_name"])

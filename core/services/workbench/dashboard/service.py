@@ -169,18 +169,18 @@ class WorkbenchDashboardService:
             404,
         )
 
-    def read_command_item(self, item_ref, as_of):
-        """读快照内仅读取并投影目标条目；写命令在写锁内重算时走这里。"""
-        return self.project_command_item(self.load_command_item(item_ref, as_of))
-
-    def _require_item_identity(self, item_ref):
+    def item_identity(self, item_ref):
+        """One item's identity under the caller's snapshot; a dashboard command reads it first, so that read fixes the
+        snapshot before the command samples its clock (``load_command_item``)."""
         self._require_snapshot()
         identity = self.repo.item_by_ref(item_ref)
         if identity is None:
             raise self._not_found()
         return identity
 
-    def _load_item_capture(self, item_ref, identity, as_of) -> CommandItemCapture:
+    def load_command_item(self, item_ref, identity, as_of) -> CommandItemCapture:
+        """Read the rest of one item's source closure under the snapshot its ``identity`` (``item_identity``) was read
+        in; project_command_item() needs no SQLite."""
         raw_saved = self.repo.stored_by_ref(item_ref)
         saved = (
             None
@@ -204,19 +204,13 @@ class WorkbenchDashboardService:
         facts.load_plan_item(identity)
         return PlanItemCapture(item_ref, as_of, identity, saved, facts)
 
-    def load_command_item(self, item_ref, as_of) -> CommandItemCapture:
-        """Read only one item's source closure under the caller's snapshot; project_command_item() needs no SQLite.
-
-        ``item_ref`` was admitted by ``WorkbenchDashboardCommandService.execute``, the only entry that reaches here."""
-        return self._load_item_capture(item_ref, self._require_item_identity(item_ref), as_of)
-
     def load_detail_item(self, item_ref, as_of, query) -> CommandItemCapture:
         """Read one detail item's source closure after verifying its permanent ref and category filter."""
         reference(item_ref)
-        identity = self._require_item_identity(item_ref)
+        identity = self.item_identity(item_ref)
         if query.category != "all" and identity["category"] != query.category:
             raise self._not_found()
-        return self._load_item_capture(item_ref, identity, as_of)
+        return self.load_command_item(item_ref, identity, as_of)
 
     def project_command_item(self, captured: CommandItemCapture):
         """Project a single captured command item with the exact list-side decoration and guard."""
@@ -319,7 +313,7 @@ class WorkbenchDashboardService:
         """各类风险可能评估到的来源映射一次读出；是否条条有映射，投影时按实际评估到的来源核对。"""
         tasks = [task["task_ref"] for task in facts.tasks]
         anchors = {
-            "delivery": [row["batch_ref"] for row in facts.delivery_items],
+            "delivery": facts.delivery_batch_refs,
             "downtime": tasks,
             "material": [row["anchor_ref"] for row in material],
             "actual": tasks,

@@ -2,15 +2,12 @@
 
 from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Set, Tuple
 
-from core.services.capacity.plan_calendar_windows import public_archived_calendar
-from core.services.workbench.facts.archived_calendar import ArchivedCalendar
+from core.services.workbench.facts.archived_calendar import ArchivedCalendar, public_archived_calendar
 from core.services.workbench.facts.resource_calendar import ResourceCalendar
 from core.services.workbench.facts.resource_intervals import OccupancyKey
-from core.services.workbench.facts.resource_projection import (
-    RESOURCE_METRIC_VERSION,
-    ResourceTaskIndex,
-    resource_summary,
-)
+from core.services.workbench.facts.resource_projection import RESOURCE_METRIC_VERSION, ResourceTaskIndex
+from core.services.workbench.facts.resource_streaming import measure_streamed
+from core.services.workbench.facts.resource_summary import resource_summary
 from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
 
 from .constraints import display_bounds
@@ -99,7 +96,9 @@ def resource_sides(trial_intervals, *, active_rows, closed_out: Tuple[Unarranged
 def trial_capacity(calendar_tables, *, source_ref, trial_intervals, active_rows, closed_out):
     """The trial's resource occupancy over its two sides (``resource_sides``). The capacity window is the union of
     every row's current span (point events and external rows included) and every current-side occupied interval
-    produced by ``resource_sides`` (including closed-out unarranged actuals)."""
+    produced by ``resource_sides`` (including closed-out unarranged actuals). The calendars take one kernel call; the
+    windows with their segments are measured and folded in streamed batches within the frame budget
+    (``measure_streamed``)."""
     occupancy = resource_sides(trial_intervals, active_rows=active_rows, closed_out=closed_out)
     cohort = occupancy.cohort
     start, end = display_bounds(trial_intervals.current_bounds, occupancy.intervals.values())
@@ -112,15 +111,19 @@ def trial_capacity(calendar_tables, *, source_ref, trial_intervals, active_rows,
         occupancy.tasks,
         start,
         end,
+        calendar=factory,
+        cross_window=False,
         task_intervals=occupancy.intervals,
         actual_occupancy_refs=occupancy.actual_refs,
     )
+    calendars = [(resource, calendar, ResourceCalendar(calendar["days"]))
+                 for resource, calendar in factory.project(specs, start, end).resources]
+    folds = measure_streamed([(index, resource, index.window_needs(days) + index.segments_needs(), days)
+                              for resource, _calendar, days in calendars],
+                             lambda index, resource, days: (index.window(resource, days), index.segments(resource)))
     output = []
     windows = []
-    for resource, (_, calendar) in zip(cohort, factory.iter_resources(specs, start, end)):
-        value = index.window(resource, ResourceCalendar(calendar["days"]))
-        segs = index.segments(resource)
-        index.release(resource)
+    for (resource, calendar, _days), (value, segs) in zip(calendars, folds):
         windows.append(value)
         # Established aliases keep wall-clock span and concurrent-span meanings.
         output.append({"resource_type": resource["kind"], "resource_ref": resource["ref"],

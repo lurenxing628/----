@@ -1,4 +1,9 @@
-"""Persist an already validated complete plan in the caller's write transaction."""
+"""An already validated complete plan, prepared with no transaction open and written in the caller's write lock.
+
+``prepare_official_plan`` builds every row, the gantt graph and the audit from the validated evidence, draws the
+plan's and tasks' random refs and encodes every row's insert parameters; ``write_official_plan_in_tx`` only allocates
+the version and writes them under it.
+"""
 
 from __future__ import annotations
 
@@ -10,15 +15,21 @@ from core.infrastructure.operation_logging import OperationLogger
 from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
 from core.services.workbench.facts.candidate_facts import RESOURCE_TABLES
 from core.services.workbench.facts.gantt_graph import build_gantt_graph
-from core.services.workbench.facts.production_capture import ArchivedTables
+from core.services.workbench.facts.history_documents import frozen_node_meta
+from core.services.workbench.facts.production_capture import FactsCaptureBase
 from core.services.workbench.facts.retention import retention_reason
 from core.services.workbench.facts.scheduling_preferences import prune_batches
-from core.shared.local_datetime import datetime_to_us, us_to_iso
+from core.shared.local_datetime import format_local_iso
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
 from data.repositories.schedule_history_repo import ScheduleHistoryRepository
-from data.repositories.schedule_repo import ScheduleRepository
-from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS, ScheduleVersionArchiveRepository
+from data.repositories.schedule_repo import ScheduleRepository, encode_schedule_rows
+from data.repositories.schedule_version_archive_repo import (
+    VERSION_HEAD_FIELDS,
+    ScheduleVersionArchiveRepository,
+    encode_deferred_operations,
+    encode_version_batches,
+)
 
 
 @dataclass(frozen=True)
@@ -72,14 +83,35 @@ def generation_adoption_labels(generation_facts) -> AdoptionLabels:
     }
 
 
-def archived_suppliers(tables: ArchivedTables, refs: Mapping[Tuple[str, str], str]) -> Dict[str, AdoptedResource]:
-    """Every supplier of an admitted archive's tables by supplier id: its active ref among the same archive's
-    (``refs``, the ``entity_ref_rows`` its reader already indexed; the archive also keeps the inactive refs of batches
-    its versions name) and stored ``NOT NULL`` name, which the resource and file inputs admitted when it was entered."""
+def archived_suppliers(capture: FactsCaptureBase) -> Dict[str, AdoptedResource]:
+    """Every supplier of an admission's capture (``TrialOrigin.capture``) by supplier id: its active ref among the same
+    capture's (``entity_refs``; the archive also keeps the inactive refs of batches its versions name) and stored
+    ``NOT NULL`` name, which the resource and file inputs admitted when it was entered."""
+    refs = capture.entity_refs
     return {
         row["supplier_id"]: AdoptedResource(refs[("supplier", row["supplier_id"])], row["name"])
-        for row in tables["Suppliers"]
+        for row in capture.table("Suppliers")
     }
+
+
+@dataclass(frozen=True)
+class PreparedOfficialPlan:
+    """One official plan ready to write: its head, the insert parameters of its batch heads, deferred operations and
+    tasks (``encode_version_batches`` / ``encode_deferred_operations`` / ``encode_schedule_rows``) and its operation log,
+    all without the version the write lock allocates, and the batch refs it takes into the plan (pruned from the saved
+    scheduling preferences)."""
+
+    plan_ref: str
+    baseline_ref: Optional[str]
+    adopted_second: datetime
+    application_operator: str
+    head: Dict[str, Any]
+    batch_rows: Tuple[Tuple[Any, ...], ...]
+    deferred_rows: Tuple[Tuple[Any, ...], ...]
+    schedule_rows: Tuple[Tuple[Any, ...], ...]
+    batch_refs: Tuple[str, ...]
+    log_action: str
+    log_detail: Dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -152,8 +184,7 @@ def build_task_snapshot(
     }
 
 
-def persist_official_plan_in_tx(
-    conn,
+def prepare_official_plan(
     *,
     prepared,
     payload,
@@ -167,7 +198,7 @@ def persist_official_plan_in_tx(
     adoption_labels: AdoptionLabels,
     frozen_resource: Callable[[str, str], AdoptedResource],
     run_window=None,
-) -> OfficialPlanWrite:
+) -> PreparedOfficialPlan:
     """``adopted_at`` is the adoption request's one reading of its clock, recorded to the second.
 
     ``task_snapshots`` holds, by op id, the recorded facts of every retained row (``build_task_snapshot``) and the
@@ -178,9 +209,9 @@ def persist_official_plan_in_tx(
     candidate's computed once from its run archive and proven the same as ``prepared``'s) and carries in its evidence.
 
     Each row's ``retention_reason`` follows the generation's one rule (``facts/retention``) over ``prepared``: its basis
-    kind and whether the adoption's hold window kept it (``seeds.frozen_op_ids``). A candidate's saved reasons were
-    checked equal to it against this same ``prepared`` (``candidate_adoption_validation``); the table pins execution
-    seeds to ``report_protected``.
+    kind and the retention source its seed preparation fixed (``seeds.retention_source_by_op_id``). A candidate's saved
+    reasons were checked equal to it against this same ``prepared`` (``candidate_adoption_validation``); the table pins
+    execution seeds to ``report_protected``.
 
     ``frozen_resource(kind, key)`` names the machine or operator (``kind``) a frozen actual segment ran on, by its
     business key: a candidate its generation facts' (``generation_resource``), a trial its draft admission's
@@ -190,12 +221,8 @@ def persist_official_plan_in_tx(
     None means ``prepared`` is that run's own input (candidate adoption). A trial
     passes its source's recorded dates.
     """
-    if not conn.in_transaction:
-        raise RuntimeError("Official plan persistence requires the caller's write transaction")
     log_detail = dict(audit)
     action = log_detail.pop("action")
-    history = ScheduleHistoryRepository(conn)
-    version = history.allocate_next_version()
     plan_ref = new_ref()
     adopted_second = adopted_at.replace(microsecond=0)
     adopted_text = adopted_second.isoformat(timespec="seconds")
@@ -238,7 +265,6 @@ def persist_official_plan_in_tx(
         task_ref = new_ref()
         rows.append(
             {
-                "version": version,
                 "task_ref": task_ref,
                 "op_id": row.op_id,
                 "op_code": op.op_code,
@@ -253,8 +279,8 @@ def persist_official_plan_in_tx(
                 "op_type_ref": snapshot["op_type_ref"],
                 "op_type_label": snapshot["op_type_label"],
                 "source": row.source,
-                "setup_hours": op.setup_hours,
-                "unit_hours": op.unit_hours,
+                "setup_us": op.setup_us,
+                "unit_us": op.unit_us,
                 "quantity": snapshot["quantity"],
                 "remaining_quantity": snapshot["remaining_quantity"],
                 "batch_quantity": snapshot["batch_quantity"],
@@ -274,11 +300,7 @@ def persist_official_plan_in_tx(
             }
         )
         exec_fact = execution_facts.get(row.op_id)
-        frozen_raw = (
-            exec_fact.execution_frozen_segments
-            if exec_fact is not None and row.source == "internal"
-            else ()
-        )
+        frozen_raw = () if exec_fact is None else exec_fact.execution_frozen_segments
         for seg_start, seg_end, _, _, _ in frozen_raw:
             if seg_start < plan_start:
                 plan_start = seg_start
@@ -324,12 +346,8 @@ def persist_official_plan_in_tx(
             "end": row.end_time.isoformat(),
             "basis_kind": basis_kind,
             "resource_segments": resource_segments,
+            **frozen_node_meta(exec_fact, source=row.source, basis_kind=basis_kind),
         }
-        if basis_kind == "execution_seed" and exec_fact is not None:
-            graph_node["entry_report_ref"] = exec_fact.entry_report_ref
-            graph_node["exit_report_ref"] = exec_fact.exit_report_ref
-        if exec_fact is not None and exec_fact.disposition_kind == "paused":
-            graph_node["pause_ref"] = exec_fact.open_pause_ref
         if frozen_segments:
             graph_node["segments"] = frozen_segments
         graph_tasks.append(graph_node)
@@ -341,8 +359,8 @@ def persist_official_plan_in_tx(
         scope="full_plan",
         task_intervals=task_intervals,
     )
-    plan_start_time = us_to_iso(datetime_to_us(plan_start))
-    plan_end_time = us_to_iso(datetime_to_us(plan_end))
+    plan_start_time = format_local_iso(plan_start)
+    plan_end_time = format_local_iso(plan_end)
     end_includes_point = int(latest_point_end == plan_end)
     material_policy = _material_policy(prepared.settings, run_window)
     deferred_op_ids = sorted(deferred_reasons)
@@ -350,11 +368,10 @@ def persist_official_plan_in_tx(
     version_batch_ids = sorted({ops_by_id[op_id].batch_id for op_id in deferred_op_ids}
                                | {ops_by_id[row.op_id].batch_id for row in retained})
     # 批次头冻结来源归档（候选采用取受理归档，试调采用取草稿归档）的存储原文（交期按存储文本写入，回看按同一条严格
-    # 规则解析原文）；``prepared.batches`` 是经业务转换器读出的批次模型（规范交期已转成日期），不是原文。
+    # 规则解析原文），不取业务准备的批次模型（``prepared.batches``）。
     stored_batches = adoption_labels["batches"]
     version_batches = [
         {
-            "version": version,
             "batch_ref": entity_refs["batch", batch_id],
             "batch_id": batch_id,
             **{column: stored_batches[batch_id][column] for column in VERSION_HEAD_FIELDS},
@@ -369,7 +386,6 @@ def persist_official_plan_in_tx(
         snapshot = task_snapshots[op_id]
         deferred_rows.append(
             {
-                "version": version,
                 "operation_ref": dispositions_by_op_id[op_id]["operation_ref"],
                 "op_code": op.op_code,
                 "batch_ref": entity_refs["batch", op.batch_id],
@@ -380,9 +396,9 @@ def persist_official_plan_in_tx(
                 "op_type_ref": snapshot["op_type_ref"],
                 "op_type_label": snapshot["op_type_label"],
                 "source": op.source,
-                "setup_hours": op.setup_hours,
-                "unit_hours": op.unit_hours,
-                "ext_days": op.ext_days,
+                "setup_us": op.setup_us,
+                "unit_us": op.unit_us,
+                "ext_us": op.ext_us,
                 "quantity": snapshot["quantity"],
                 "batch_quantity": snapshot["batch_quantity"],
                 "quantity_basis": snapshot["quantity_basis"],
@@ -394,53 +410,44 @@ def persist_official_plan_in_tx(
             }
         )
 
-    # 写入顺序跟外键走：头行先写，版本批头按版本引用头行，排程行与待料工序再按版本批头引用它。
-    schedule_time = history.create(
-        {
-            "version": version,
-            "plan_ref": plan_ref,
-            "adopted_at": adopted_text,
-            "batch_count": len(version_batches),
-            "op_count": len(rows),
-            "request_key": log_detail["request_key"],
-            "declared_operator": log_detail["declared_operator"],
-            "application_operator": application_operator,
-            "reason": log_detail["reason"],
-            "source_kind": provenance["source_kind"],
-            "source_ref": provenance["source_ref"],
-            "source_label": provenance["source_label"],
-            "run_ref": provenance["run_ref"],
-            "draft_ref": provenance["draft_ref"],
-            "accepted_at": provenance["accepted_at"],
-            "finished_at": provenance["finished_at"],
-            "algorithm_json": provenance["algorithm_json"],
-            "baseline_version": provenance["baseline_version"],
-            "baseline_ref": provenance["baseline_ref"],
-            "baseline_kind": provenance["baseline_kind"],
-            "baseline_captured_at": provenance["baseline_captured_at"],
-            "baseline_captured_task_count": provenance["baseline_captured_task_count"],
-            "material_policy_json": canonical_json(material_policy),
-            "operation_effort_json": (
-                canonical_json(provenance["operation_effort"])
-                if provenance["operation_effort"] is not None
-                else None
-            ),
-            "plan_start_time": plan_start_time,
-            "plan_end_time": plan_end_time,
-            "end_includes_point": end_includes_point,
-            "gantt_node_count": len(gantt_graph["nodes"]),
-            "gantt_graph_json": canonical_json(gantt_graph),
-        }
-    )
-    ScheduleVersionArchiveRepository(conn).create(version_batches, deferred_rows)
-    ScheduleRepository(conn).bulk_create(rows)
-    prune_batches(conn, (row["batch_ref"] for row in version_batches))
-
+    head = {
+        "plan_ref": plan_ref,
+        "adopted_at": adopted_text,
+        "batch_count": len(version_batches),
+        "op_count": len(rows),
+        "request_key": log_detail["request_key"],
+        "declared_operator": log_detail["declared_operator"],
+        "application_operator": application_operator,
+        "reason": log_detail["reason"],
+        "source_kind": provenance["source_kind"],
+        "source_ref": provenance["source_ref"],
+        "source_label": provenance["source_label"],
+        "run_ref": provenance["run_ref"],
+        "draft_ref": provenance["draft_ref"],
+        "accepted_at": provenance["accepted_at"],
+        "finished_at": provenance["finished_at"],
+        "algorithm_json": provenance["algorithm_json"],
+        "baseline_version": provenance["baseline_version"],
+        "baseline_ref": provenance["baseline_ref"],
+        "baseline_kind": provenance["baseline_kind"],
+        "baseline_captured_at": provenance["baseline_captured_at"],
+        "baseline_captured_task_count": provenance["baseline_captured_task_count"],
+        "material_policy_json": canonical_json(material_policy),
+        "operation_effort_json": (
+            canonical_json(provenance["operation_effort"])
+            if provenance["operation_effort"] is not None
+            else None
+        ),
+        "plan_start_time": plan_start_time,
+        "plan_end_time": plan_end_time,
+        "end_includes_point": end_includes_point,
+        "gantt_node_count": len(gantt_graph["nodes"]),
+        "gantt_graph_json": canonical_json(gantt_graph),
+    }
     log_detail.update(
         plan_ref=plan_ref,
         baseline_ref=baseline["plan_ref"],
         baseline_version=baseline["version"],
-        version=version,
         validation="valid",
         row_count=len(rows),
         application_operator=application_operator,
@@ -449,24 +456,49 @@ def persist_official_plan_in_tx(
         material_policy=material_policy,
         deferred_operation_refs=[row["operation_ref"] for row in deferred_rows],
     )
-    OperationLogger(conn).info(
-        "scheduler",
-        action,
-        target_type="schedule",
-        target_id=plan_ref,
-        operator=application_operator,
-        detail=log_detail,
-        raise_on_fail=True,
+    return PreparedOfficialPlan(
+        plan_ref=plan_ref,
+        baseline_ref=baseline["plan_ref"],
+        adopted_second=adopted_second,
+        application_operator=application_operator,
+        head=head,
+        batch_rows=encode_version_batches(version_batches),
+        deferred_rows=encode_deferred_operations(deferred_rows),
+        schedule_rows=encode_schedule_rows(rows),
+        batch_refs=tuple(row["batch_ref"] for row in version_batches),
+        log_action=action,
+        log_detail=log_detail,
     )
 
+
+def write_official_plan_in_tx(conn, plan: PreparedOfficialPlan) -> OfficialPlanWrite:
+    """Allocate the next official version under the caller's write lock and write ``plan`` under it."""
+    if not conn.in_transaction:
+        raise RuntimeError("Official plan persistence requires the caller's write transaction")
+    history = ScheduleHistoryRepository(conn)
+    version = history.allocate_next_version()
+    # 写入顺序跟外键走：头行先写，版本批头按版本引用头行，排程行与待料工序再按版本批头引用它。
+    schedule_time = history.create(version, plan.head)
+    ScheduleVersionArchiveRepository(conn).create(version, plan.batch_rows, plan.deferred_rows)
+    ScheduleRepository(conn).bulk_create(version, plan.schedule_rows)
+    prune_batches(conn, plan.batch_refs)
+    OperationLogger(conn).info(
+        "scheduler",
+        plan.log_action,
+        target_type="schedule",
+        target_id=plan.plan_ref,
+        operator=plan.application_operator,
+        detail={**plan.log_detail, "version": version},
+        raise_on_fail=True,
+    )
     identity = {
-        "plan_ref": plan_ref,
+        "plan_ref": plan.plan_ref,
         "version": version,
         "kind": "official",
         "is_current_official": True,
-        "baseline_ref": baseline["plan_ref"],
+        "baseline_ref": plan.baseline_ref,
     }
-    return OfficialPlanWrite(identity, len(rows), adopted_second, schedule_time)
+    return OfficialPlanWrite(identity, len(plan.schedule_rows), plan.adopted_second, schedule_time)
 
 
 def _material_policy(settings, run_window):

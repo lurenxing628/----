@@ -1,5 +1,6 @@
 """Shared scenario builder primitives for ordinary save and transactional save-and-adopt: both build the one compact
-archive (``prepare_scenario_for_adopt`` → ``encode_prepared_scenario``), never a page projection."""
+archive (``prepare_scenario_for_adopt`` → ``encode_prepared_scenario``), never a page projection, settle and encode
+what saving it writes before the write lock (``scenario_write``) and write only that under it (``write_scenario``)."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,17 +12,19 @@ from core.models.workbench_trial_scenario_archive import (
     encode_scenario_resources,
 )
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
-from core.services.workbench.facts.production_capture import official_baseline
 from core.services.workbench.facts.trial_origin import TrialOrigin, invalid_trial_snapshot
 from core.services.workbench.facts.trial_policy import load_draft, public_source_identity
 from core.services.workbench.facts.trial_scenario_archive import SavedTrialScenario, scenario_issue_refs
-from core.services.workbench.run.schedule_row_constraints import WIP_CONTINUATION
+from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from core.services.workbench.run.schedule_row_constraints import MERGED_EXTERNAL_ACTUAL, WIP_CONTINUATION
 from core.shared.refs import new_ref
+from data.repositories.workbench_plan_impacts_repo import EncodedImpactRow, WorkbenchPlanImpactsRepository
+from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
 from .delivery import delivery_sides
 from .effort import operation_effort_ledger
-from .facts import live_context, saved_capture, stored_trial_scope
-from .impacts import build_trial_impacts, trial_batch_summaries
+from .facts import materialize_trial_checks, read_live_context, saved_capture, stored_trial_scope
+from .impacts import build_trial_impacts, encode_trial_impacts, trial_batch_summaries
 from .preparation import effective_closed_out_unarranged_refs
 from .projection import (
     resources_projection,
@@ -51,32 +54,47 @@ class BuiltScenario:
     impact_rows: List[Dict[str, Any]]
 
 
+@dataclass(frozen=True)
+class ScenarioWrite:
+    """What saving one built scenario writes under the write lock (``write_scenario``), all of it settled and encoded
+    before it (``scenario_write``): its draft's ref and revision, its own ref, name and save time, its compact archive,
+    save-time resources and batch impacts."""
+
+    draft_ref: str
+    draft_revision: int
+    scenario_ref: str
+    name: str
+    saved_at: str
+    encoded: EncodedScenario
+    resources_json: str
+    impacts: Tuple[EncodedImpactRow, ...]
+
+
 def load_live_draft(
     conn,
     repo,
     draft_ref: str,
     *,
     header: Mapping[str, Any],
-    ledger,
     source_state: Dict[str, int],
-    latest_version: Optional[int],
+    latest: Mapping[str, Any],
     evaluated_at: datetime,
+    names: bool,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Dict[str, Any]]:
-    """Load an admitted draft's head, rows and live context in the caller's read or write snapshot."""
+    """Load an admitted draft's head, rows and live read (``read_live_context``) in the caller's read snapshot: the
+    live read is one managed read (``LivePreflightFacts.open``) of this transaction's capture under ``source_state``,
+    sealed with its write stamp when this returns, for ``project_live``. ``latest`` is the newest official plan head
+    the caller point-read once in that snapshot (``WorkbenchActiveScopeRepository.latest_official_head``), the live
+    closure's head and the live read's baseline; ``names`` when the reading names the rows' original side (the draft
+    view, ``trial_policy.load_draft``)."""
     full_header = {**header, **repo.draft_archives(draft_ref)}
-    head, rows, source = load_draft(repo, full_header)
+    head, rows, source = load_draft(repo, full_header, names=names)
     origin = TrialOrigin.saved(head["admission"], rows, source)
-    capture = saved_capture(conn, head["admission"], source_state)
-    capture.bind_scope(stored_trial_scope(conn, origin, latest_version))
-    live = live_context(
-        conn,
-        origin,
-        capture,
-        ledger=ledger,
-        baseline=official_baseline(capture),
-        evaluated_at=evaluated_at,
-    )
-    return head, rows, live
+    with LivePreflightFacts.open(conn, capture=saved_capture(conn, head["admission"], source_state)) as facts:
+        facts.bind_scope(stored_trial_scope(conn, origin, latest))
+        read = read_live_context(facts, origin, baseline=latest, evaluated_at=evaluated_at)
+        materialize_trial_checks(facts.capture, rows)
+    return head, rows, read
 
 
 def _bind_scenario_rows(rows: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
@@ -142,27 +160,29 @@ def _adopt_archive_source(
     closed_out_unarranged = effective_closed_out_unarranged_refs(
         contexts, evaluation.effective_refs, live["execution"]
     )
+    trial_rows = evaluation.trial_intervals.rows
     op_summaries_by_ref = trial_batch_summaries(
         scenario_rows,
         participating_refs=origin.participating_refs,
         contexts=contexts,
         effective_refs=evaluation.effective_refs,
         closed_out_unarranged_refs=closed_out_unarranged,
+        trial_rows=trial_rows,
+        origin=origin,
     )
     unplanned = unplanned_operations(
         contexts,
         evaluation.unarranged_issues,
         closed_out_unarranged_refs=closed_out_unarranged,
     )
-    trial_rows = evaluation.trial_intervals.rows
-    before, after = delivery_sides(
+    delivery = delivery_sides(
         scenario_rows,
         origin,
         evaluation=evaluation,
         live_execution=live["execution"],
         closed_out_unarranged_refs=closed_out_unarranged,
     )
-    impact_rows = build_trial_impacts(op_summaries_by_ref, before, after, origin)
+    impact_rows = build_trial_impacts(op_summaries_by_ref, delivery, origin)
     resources_data = scenario_resources_snapshot(live, resources_projection(live, option_rows=None))
     archive_metadata = {
         "draft_ref": head["draft_ref"],
@@ -224,9 +244,9 @@ def _scenario_archive_fields(
     saved_at: str,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """Split public saved-scenario fields from internal archive-only evidence: the freeze policy, the effective
-    unarranged members' execution and the effective continuation tail each row was settled on, by permanent operation
-    ref (empty without one), which its reopening and decision history settle the rows on again
-    (``constraints.build_archived_trial_intervals``)."""
+    unarranged members' execution, and the merged external cycle each effective row and the effective continuation tail
+    each row was settled on, by permanent operation ref (empty without one), which its reopening and decision history
+    settle the rows on again (``constraints.build_archived_trial_intervals``)."""
     origin = live["origin"]
     refs = origin.refs_by_op_id
     public_fields = {
@@ -249,6 +269,11 @@ def _scenario_archive_fields(
             if facts.current.role == WIP_CONTINUATION
             for start, end, machine_ref, operator_ref in facts.current.segments
         },
+        "merged_cycles": {
+            ref: {"start": facts.start.isoformat(), "end": facts.finish.isoformat()}
+            for ref, facts in evaluation.trial_intervals.rows.items()
+            if ref in evaluation.active_refs and facts.current.role == MERGED_EXTERNAL_ACTUAL
+        },
     }
     return public_fields, archive_only_fields
 
@@ -265,6 +290,41 @@ def encode_prepared_scenario(prepared: PreparedScenario) -> BuiltScenario:
         resources_json=resources_json,
         impact_rows=prepared.impact_rows,
     )
+
+
+def scenario_write(built: BuiltScenario) -> ScenarioWrite:
+    """What saving ``built`` writes, with no transaction open: its archive and resources as built and its batch impacts
+    bound to it and encoded (``encode_trial_impacts``)."""
+    head, saved = built.scenario.head, built.scenario.saved
+    return ScenarioWrite(
+        draft_ref=head["draft_ref"],
+        draft_revision=head["revision"],
+        scenario_ref=saved["scenario_ref"],
+        name=saved["name"],
+        saved_at=saved["saved_at"],
+        encoded=built.encoded,
+        resources_json=built.resources_json,
+        impacts=encode_trial_impacts(
+            head["admission"], scenario_ref=saved["scenario_ref"], classified_rows=built.impact_rows
+        ),
+    )
+
+
+def write_scenario(conn, write: ScenarioWrite, *, request_key: str, actor: str) -> None:
+    """Save one scenario in the caller's write transaction: its archive, resources and rows, then its batch impacts,
+    both as encoded."""
+    WorkbenchTrialRepository(conn).save(
+        draft_ref=write.draft_ref,
+        draft_revision=write.draft_revision,
+        scenario_ref=write.scenario_ref,
+        name=write.name,
+        encoded=write.encoded,
+        resources_json=write.resources_json,
+        saved_at=write.saved_at,
+        request_key=request_key,
+        actor=actor,
+    )
+    WorkbenchPlanImpactsRepository(conn).insert_encoded(write.impacts)
 
 
 def prepare_scenario_for_adopt(

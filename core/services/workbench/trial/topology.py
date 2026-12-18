@@ -81,7 +81,7 @@ def source_group_keys(
     if isinstance(origin.source, CandidateTrialSource):
         contexts: Mapping[int, Mapping[str, Any]] = origin.source.facts.external_contexts
     else:
-        contexts = {row["operation_id"]: row for row in origin.tables["BatchExternalContexts"]}
+        contexts = origin.capture.index("BatchExternalContexts", "operation_id")
     for op_ref, op in unarranged_external:
         ctx = contexts.get(op["id"])
         if ctx is not None and ctx["merge_mode"] == "merged" and ctx["group_ref"] is not None:

@@ -1,16 +1,15 @@
 """Sparse file values to existing domain DTOs, with explicit code resolution."""
 
-import math
 from typing import Any, Dict, Optional
 
 from core.errors import ValidationError
+from core.models.duration import admit_external_cycle_us, us_to_days
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import ResourceColumnRejected
 from core.models.workbench_resource_file import (
     MULTI_CODES,
     NULLABLE,
-    NUMERIC_FIELDS,
     RELATIONS,
     WRITABLE,
     column_label,
@@ -51,16 +50,14 @@ def _column(kind, field):
     return "「" + column_label(kind, field) + "」这一列"
 
 
-def same_value(left, right, field):
-    if field in NUMERIC_FIELDS and type(left) in (int, float) and type(right) in (int, float):
-        return math.isfinite(left) and math.isfinite(right) and left == right
+def same_value(left, right):
     return type(left) is type(right) and left == right
 
 
 def _same_column(field, value, previous):
     if field in MULTI_CODES and type(value) is list and type(previous) is list:
         return sorted(value) == sorted(previous)
-    return same_value(value, previous, field)
+    return same_value(value, previous)
 
 
 class ResourceFileInput:
@@ -75,10 +72,12 @@ class ResourceFileInput:
         before,
         category,
         *,
+        stored,
         errored_fields,
         stripped_label: Optional[str],
     ):
-        changes = self._changes(values, before, category)
+        """``before`` 是原记录的文件列写法（新编号为 None），``stored`` 是原记录本身（新编号为 None）。"""
+        changes = self._changes(values, before, stored, category)
         self._clear_fields(changes)
         payload: Dict[str, Any] = {"fields": {}}
         relationships: Dict[str, Any] = {}
@@ -108,17 +107,23 @@ class ResourceFileInput:
             normalized["business_code"] = code
         return normalized, related
 
-    def _changes(self, values, before, category):
+    def _changes(self, values, before, stored, category):
         if self.kind == "op_type" and "category" in values and not supports_source(values["category"], category):
             raise ValidationError("文件里的归属和这次导入选的归属不一样，这一行没有导入。请分开导入自制和外协工种。", field="category")
         # 状态在解码时已换成代号（页面叫法「在岗」「启用」也一样），和原值一样就是没改。
-        return {
-            key: value
-            for key, value in values.items()
-            if key in WRITABLE[self.kind]
-            and key != "business_code"
-            and self._field_changed(key, value, values, before)
-        }
+        changes = {}
+        for key, value in values.items():
+            if key not in WRITABLE[self.kind] or key == "business_code":
+                continue
+            if key == "default_days" and value is not None:
+                # 供应商默认周期（天）的格子原值在这里一次准入成整数微秒，拒绝指向这一列；和原记录的整数微秒比较，
+                # 准入好的微秒交给供应商规范化。显式 \N 照常进变更集，由 _clear_fields 拒绝。
+                cycle_us = admit_external_cycle_us(value, field=key, label=column_label(self.kind, key))
+                if stored is None or cycle_us != stored["default_ext_us"]:
+                    changes["default_ext_us"] = cycle_us
+            elif self._field_changed(key, value, values, before):
+                changes[key] = value
+        return changes
 
     def _field_changed(self, key, value, values, before):
         """决定某一可写列是否进入变更集。
@@ -175,8 +180,12 @@ class ResourceFileInput:
 
 
 def proposed_fields(kind, code, before, payload, related):
+    """预检对比用的写入后整行，文件列口径：准入成整数微秒的供应商默认周期按天写回 ``default_days``。"""
     after = dict(before or {"business_code": code})
-    after.update(payload["fields"])
+    fields = dict(payload["fields"])
+    if "default_ext_us" in fields:
+        fields["default_days"] = us_to_days(fields.pop("default_ext_us"))
+    after.update(fields)
     if "label" in payload:
         after["label"] = payload["label"]
     for field, facts in related.items():

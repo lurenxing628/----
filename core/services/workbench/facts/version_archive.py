@@ -132,7 +132,7 @@ class ActiveChassis:
     """最新正式版 ``version`` 的当前在用底盘（无正式版时 ``version`` 为 0、底盘为空）。
 
     ``batch_ids`` 是 ``chassis_batch_ids``；``plan_rows`` 是本版排程行里工序身份仍有效、所在批次在底盘里的那些，按
-    当下工序主键索引，每行补上 ``schedule_id`` 与活表工序的 ``batch_id``、``source``。
+    当下工序主键索引，每行补上活表工序的 ``batch_id``、``source``。
     """
 
     version: int
@@ -144,16 +144,14 @@ NO_ACTIVE_CHASSIS = ActiveChassis(0, frozenset(), {})
 
 
 def active_chassis(
-    source,
     archive: VersionArchive,
     *,
-    batch_ids_by_ref: Mapping[str, str],
+    batch_ids: FrozenSet[str],
     operation_ids_by_ref: Mapping[str, int],
     operations: Mapping[int, Mapping[str, Any]],
 ) -> ActiveChassis:
-    """``archive`` 是最新正式版的归档；``batch_ids_by_ref`` 与 ``operation_ids_by_ref`` 是 ``source`` 的有效批次与
-    工序身份（``live_batch_ids_by_ref`` / ``operation_ref_rows``），``operations`` 是活表工序按主键的索引。"""
-    batch_ids = chassis_batch_ids(source, archive, batch_ids_by_ref)
+    """``archive`` 是最新正式版的归档，``batch_ids`` 是它的在用底盘批次（``chassis_batch_ids``）；
+    ``operation_ids_by_ref`` 是读源的有效工序身份（``operation_ref_rows``），``operations`` 是活表工序按主键的索引。"""
     plan_rows: Dict[int, Mapping[str, Any]] = {}
     for row in archive.rows:
         op_id = operation_ids_by_ref.get(row["operation_ref"])
@@ -161,6 +159,5 @@ def active_chassis(
             continue
         operation = operations[op_id]
         if operation["batch_id"] in batch_ids:
-            plan_rows[op_id] = {**row, "schedule_id": row["id"], "batch_id": operation["batch_id"],
-                                "source": operation["source"]}
+            plan_rows[op_id] = {**row, "batch_id": operation["batch_id"], "source": operation["source"]}
     return ActiveChassis(archive.version, batch_ids, {op_id: plan_rows[op_id] for op_id in sorted(plan_rows)})

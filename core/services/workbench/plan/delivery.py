@@ -15,14 +15,34 @@ from core.models.batch import parse_stored_due_date
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
+    DeliveryProjection,
+    DeliveryRequest,
     DeliveryTask,
-    delivery_summary,
-    project_delivery_batch,
 )
-from core.shared.local_datetime import us_to_datetime
 from data.repositories.workbench_plan_delivery_repo import WorkbenchPlanDeliveryRepository
 
 from .read_context import PlanReadContext
+
+
+@dataclass(frozen=True)
+class PlanDelivery:
+    """One version's projected delivery: each selected batch's row in batch order and their summary."""
+
+    items: List[Dict[str, Any]]
+    summary: Dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PlanDeliveryRequest:
+    """An admission's selected batches in one delivery request (``request``), at ``indices`` in batch order, and their
+    summary ``group``; its frame owner contributes the request and turns the frame's projection into the delivery."""
+
+    request: DeliveryRequest
+    indices: List[int]
+    group: int
+
+    def delivery(self, projection: DeliveryProjection) -> PlanDelivery:
+        return PlanDelivery(projection.rows(self.indices), projection.summary(self.group))
 
 
 @dataclass(frozen=True)
@@ -37,9 +57,16 @@ class PlanDeliveryAdmission:
     deferred_operation_refs: FrozenSet[str]
     rows: Sequence[Mapping[str, Any]]
 
-    def items(self) -> List[Dict[str, Any]]:
-        return [project_delivery_batch(item, deferred_operation_refs=self.deferred_operation_refs)
-                for item in self.batches]
+    def request(self) -> PlanDeliveryRequest:
+        """Every selected batch admitted into one delivery request, with their summary."""
+        request = DeliveryRequest()
+        indices = [request.batch(item, deferred_operation_refs=self.deferred_operation_refs) for item in self.batches]
+        return PlanDeliveryRequest(request, indices, request.summary(indices))
+
+    def project(self) -> PlanDelivery:
+        """Every selected batch's delivery and their summary, in a kernel frame of its own outside the read snapshot."""
+        planned = self.request()
+        return planned.delivery(planned.request.project())
 
 
 def _admit(
@@ -64,7 +91,7 @@ def _admit(
             parse_stored_due_date(head["due_date"]),
             head["batch_ref"],
             frozenset(row["operation_ref"] for row in batch_rows) | deferred[head["batch_ref"]],
-            tuple(DeliveryTask(row["operation_ref"], us_to_datetime(row["end_us"])) for row in batch_rows),
+            tuple(DeliveryTask(row["operation_ref"], row["end_us"]) for row in batch_rows),
             False,
             (),
             actual_operation_refs=frozenset(
@@ -112,20 +139,8 @@ def admit_plan_delivery_batch(context: PlanReadContext, version: int, batch_ref:
     return _admit_batches(context, version, [head])
 
 
-def read_plan_delivery(
-    *,
-    entry,
-    scope: PlanReadScope,
-    context: PlanReadContext,
-    scoped_rows: Sequence[Mapping[str, Any]],
-) -> Dict[str, Any]:
-    """The official plan's delivery view of ``scope``."""
-    admission = admit_plan_delivery(context, entry, scope, scoped_rows=scoped_rows)
-    return plan_delivery_view(scope, admission.items())
-
-
-def plan_delivery_view(scope: PlanReadScope, items) -> Dict[str, Any]:
-    summary = delivery_summary(items)
+def plan_delivery_view(scope: PlanReadScope, delivery: PlanDelivery) -> Dict[str, Any]:
+    items, summary = delivery.items, delivery.summary
     actual_basis = (
         "completed_actual_batches"
         if summary["completed_actual_batch_count"] > 0

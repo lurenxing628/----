@@ -1,5 +1,7 @@
 """Request-local completed cohorts and remaining demand from archived facts."""
 
+from functools import partial
+
 from core.services.workbench.facts.common_completed_delivery import (
     common_completed_delivery_from_summaries,
     common_completed_delivery_with_comparability,
@@ -13,7 +15,7 @@ from core.services.workbench.facts.preparation_projection import public_preparat
 class DecisionCompletion:
     def __init__(self, source):
         self.source, self._delivery, self._scopes, self._remaining = source, {}, {}, {}
-        self._common = {}
+        self._projections, self._common = {}, {}
 
     def delivery(self, key):
         key = self.source.computation_key(key)
@@ -63,36 +65,49 @@ class DecisionCompletion:
             self._remaining[key] = {row["batch_ref"]: row for row in self.scope(key)["remaining_batches"]}
         return self._remaining[key]
 
+    def common_refs(self, key):
+        """The batches both the reference and ``key`` schedule completely, read from their saved completion scopes
+        alone: a materialization may ask it."""
+        if self.source.baseline["state"] != "available":
+            return []
+        ref_complete = self.scope("reference")["complete_batch_refs"]
+        return sorted(set(ref_complete) & set(self.scope(key)["complete_batch_refs"]))
+
+    def _common_projection(self, key):
+        """How ``common`` projects ``key``'s cohort, its sides read once here: over the whole admission from both
+        sides' archived summaries, covered batches and the pair's comparability; over a partial cohort from both
+        sides' saved delivery rows of it and each batch's comparability."""
+        key = self.source.computation_key(key)
+        if key not in self._projections:
+            source, refs = self.source, self.common_refs(key)
+            if not refs:
+                self._projections[key] = empty_common_completed_delivery
+            elif len(refs) == len(source.batch_refs):
+                self._projections[key] = partial(
+                    common_completed_delivery_from_summaries, refs,
+                    source.side_delivery_summary("reference"), source.side_delivery_summary(key),
+                    old_covered_refs=source.delivery_covered_batch_refs("reference"),
+                    new_covered_refs=source.delivery_covered_batch_refs(key),
+                    comparable=source.pair_impact_aggregate(key)["all_comparable"],
+                )
+            else:
+                self._projections[key] = partial(
+                    common_completed_delivery_with_comparability,
+                    source.side_delivery_rows("reference", refs), source.side_delivery_rows(key, refs),
+                    source.pair_comparable_by_refs(key, refs),
+                )
+        return self._projections[key]
+
+    def materialize_common(self, key) -> None:
+        """Read what ``common`` projects for ``key`` (``_common_projection``)."""
+        self._common_projection(key)
+
     def common(self, key):
+        """``key``'s common completed delivery against the reference. A partial cohort is summarized in the kernel,
+        so only a projection asks it, after ``materialize_common`` read its sides."""
         key = self.source.computation_key(key)
         if key not in self._common:
-            if self.source.baseline["state"] != "available":
-                self._common[key] = empty_common_completed_delivery()
-            else:
-                ref_complete = self.scope("reference")["complete_batch_refs"]
-                sel_complete = self.scope(key)["complete_batch_refs"]
-                common_refs = sorted(set(ref_complete) & set(sel_complete))
-                if not common_refs:
-                    self._common[key] = empty_common_completed_delivery()
-                elif len(common_refs) == len(self.source.batch_refs):
-                    before_summary = self.source.side_delivery_summary("reference")
-                    after_summary = self.source.side_delivery_summary(key)
-                    pair_agg = self.source.pair_impact_aggregate(key)
-                    self._common[key] = common_completed_delivery_from_summaries(
-                        common_refs,
-                        before_summary,
-                        after_summary,
-                        old_covered_refs=self.source.delivery_covered_batch_refs("reference"),
-                        new_covered_refs=self.source.delivery_covered_batch_refs(key),
-                        comparable=pair_agg["all_comparable"],
-                    )
-                else:
-                    old_map = self.source.side_delivery_rows("reference", common_refs)
-                    new_map = self.source.side_delivery_rows(key, common_refs)
-                    comparable_by_ref = self.source.pair_comparable_by_refs(key, common_refs)
-                    self._common[key] = common_completed_delivery_with_comparability(
-                        old_map, new_map, comparable_by_ref
-                    )
+            self._common[key] = self._common_projection(key)()
         return self._common[key]
 
     def delivery_comparable(self, key) -> bool:

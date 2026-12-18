@@ -1,5 +1,5 @@
-"""Admission prepares in a read snapshot and holds the write lock only to insert. Query and restart recovery never
-rerun work."""
+"""Admission reads its facts in a short read transaction, prepares with no transaction open and holds the write lock only
+to insert. Query and restart recovery never rerun work."""
 
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,7 +13,7 @@ from core.models.workbench_command import (
 )
 from core.models.workbench_run_candidate import MAX_FACT_BYTES
 from core.models.workbench_run_job import AdmittedPreflightInput, validate_run_ref
-from core.services.workbench.command_prefetch import FactsChanged, write_stamp
+from core.services.workbench.command_prefetch import run_with_stamp_retry
 from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.facts.candidate_facts import GenerationFacts
 from core.services.workbench.facts.candidate_projection import index_dispositions
@@ -27,8 +27,8 @@ from core.shared.strict_json import canonical_json
 from data.repositories.workbench_run_repo import WorkbenchRunRepository, encode_admission_read_model
 
 from .input_admission import PreparedAdmission, prepare_candidate_admission
-from .preflight import PreparedPreflight
-from .preflight_facts import PreflightFacts
+from .preflight import LoadedPreflight, PreparedPreflight
+from .preflight_facts import LivePreflightFacts
 from .preflight_result import present_reason
 
 
@@ -75,6 +75,7 @@ def admit_input_ref(input_ref: Any) -> str:
 
 class WorkbenchRunService:
     def __init__(self, conn, *, integration_enabled=False,
+                 input_loader: Callable[..., LoadedPreflight],
                  input_resolver: Callable[..., PreparedPreflight],
                  input_admitter: Callable[[str], AdmittedPreflightInput],
                  context_factory,
@@ -82,22 +83,32 @@ class WorkbenchRunService:
         self.conn = conn
         self.repo = WorkbenchRunRepository(conn)
         self.integration_enabled = integration_enabled is True
+        self.input_loader = input_loader
         self.input_resolver = input_resolver
         self.input_admitter = input_admitter
         self.context_factory = context_factory
         self.context_admitter = context_admitter
         self.clock = clock
 
-    def _resolve(self, admitted_input: AdmittedPreflightInput, now: datetime) -> PreparedAdmission:
-        with PreflightFacts.open(self.conn) as facts:
-            prepared = self.input_resolver(
-                self.conn, admitted_input, facts=facts, material_day=now.date().isoformat(), evaluated_at=now
-            )
-            if not prepared.data["blockers"]:
-                admission = prepare_candidate_admission(prepared=prepared)
-            else:
-                admission = PreparedAdmission(preflight=prepared, business_input=None, issues=())
-            return admission
+    def _load(
+        self, admitted_input: AdmittedPreflightInput, moment: Callable[[], datetime]
+    ) -> Tuple[LoadedPreflight, datetime]:
+        """第一阶段（短读事务）：先按永久消费拒绝已用过的检查票，在这条首读之后取一次 ``moment``（受理是应用钟，受理时刻与
+        物料日同源；授权预览是请求入口取的那一次），再读完续用检查要用的事实；退出即封存。"""
+        with LivePreflightFacts.open(self.conn) as facts:
+            self._require_unused_input(admitted_input.input_ref)
+            now = moment()
+            loaded = self.input_loader(self.conn, admitted_input, facts=facts)
+        return loaded, now
+
+    def _resolve(self, loaded: LoadedPreflight, admitted_input: AdmittedPreflightInput, now: datetime) -> PreparedAdmission:
+        """第二阶段，不开事务：重做续用检查，没有阻断再做受理的业务准备。"""
+        prepared = self.input_resolver(
+            loaded, admitted_input, material_day=now.date().isoformat(), evaluated_at=now
+        )
+        if prepared.data["blockers"]:
+            return PreparedAdmission(preflight=prepared, business_input=None, issues=())
+        return prepare_candidate_admission(prepared=prepared)
 
     def _require_unused_input(self, input_ref: str) -> None:
         """永久消费事实先于现场重查：同一张已开始过排产的检查结果，预览与提交都在这里按同一原因拒绝。"""
@@ -112,16 +123,19 @@ class WorkbenchRunService:
         run_ref = new_ref()
         accepted_at = now.isoformat(timespec="microseconds")
         revisions = prepared.capture.revisions_record()
+        ledger = prepared.preflight_facts.ledger
         busy_refs = [
-            ref
-            for ref, row in prepared.execution_projections.by_ref.items()
-            if row.execution_state != "unreported"
+            ref for ref, row in prepared.execution_projections.by_ref.items() if row.execution_state != "unreported"
         ]
-        archive = prepared.capture.scoped_archive(
+        # 忙工序随检查算出的执行范围而定，所在批次取它们执行事实随读的台账工序行：闭包之外的忙工序所在批次切片在同一
+        # 标记补读，归档本身不开事务。
+        busy_operations = {ref: row["batch_id"] for ref, row in ledger.reader.operation_rows(ledger, busy_refs).items()}
+        targets = prepared.preflight_facts.read_at_stamp(lambda: prepared.capture.prepare_scoped_archive(
             prepared.run_input.settings["batch_refs"],
-            baseline_version=prepared.baseline["version"],
-            busy_operation_refs=busy_refs,
-        )
+            baseline_version=prepared.baseline_version,
+            busy_operations=busy_operations,
+        ))
+        archive = prepared.capture.scoped_archive(targets)
         execution_by_ref = {
             ref: row.to_dict() for ref, row in prepared.execution_projections.by_ref.items()
         }
@@ -174,41 +188,34 @@ class WorkbenchRunService:
 
     def preview(self, admitted_input: AdmittedPreflightInput, *, now: datetime):
         """Separate authorization preview at ``now``, the request's one clock reading; an ordinary preflight never
-        authorizes writes. ``admitted_input`` is the already-admitted preflight token."""
+        authorizes writes. ``admitted_input`` is the already-admitted preflight token. A read at the facts' stamp that
+        meets a newer commit reruns the whole check once (``run_with_stamp_retry``)."""
         input_ref = admitted_input.input_ref
-        with TransactionManager(self.conn).transaction():
-            self._require_unused_input(input_ref)
-            admission = self._resolve(admitted_input, now)
-            prepared = admission.preflight
-            settings, data = prepared.run_input.settings, prepared.data
-            reasons = self._reasons(admission)
-            context = {"write_token": None, "expires_at": None,
-                       "capabilities": {"scheduling.run": False}, "blocked_reasons": reasons}
-            if not reasons:
-                # 不可变的 input_ref 已唯一绑定 normalized_input 与检查指纹，写票只绑定 input_ref。
-                context = self.context_factory(
-                    input_ref, ["scheduling.run"], {"input_ref": input_ref}, max_expires_at=admitted_input.expires_at
-                )
-            return {"input_ref": input_ref, "normalized_input": settings, "write_context": context,
-                    "run_options": prepared.run_options,
-                    "calendar_check": data["calendar_check"], "warnings": data["warnings"]}
+
+        def check() -> PreparedAdmission:
+            loaded, _ = self._load(admitted_input, lambda: now)
+            return self._resolve(loaded, admitted_input, now)
+
+        admission = run_with_stamp_retry(check)
+        prepared = admission.preflight
+        settings, data = prepared.run_input.settings, prepared.data
+        reasons = self._reasons(admission)
+        context = {"write_token": None, "expires_at": None,
+                   "capabilities": {"scheduling.run": False}, "blocked_reasons": reasons}
+        if not reasons:
+            # 不可变的 input_ref 已唯一绑定 normalized_input 与检查指纹，写票只绑定 input_ref。
+            context = self.context_factory(
+                input_ref, ["scheduling.run"], {"input_ref": input_ref}, max_expires_at=admitted_input.expires_at
+            )
+        return {"input_ref": input_ref, "normalized_input": settings, "write_context": context,
+                "run_options": prepared.run_options,
+                "calendar_check": data["calendar_check"], "warnings": data["warnings"]}
 
     def accept(self, input_ref, write_token, request_key):
         input_ref = admit_input_ref(input_ref)
         commands = WorkbenchCommandService(self.conn)
         command = {"request_key": request_key, "action": "scheduling.run", "context_ref": input_ref,
                    "normalized_input": {"input_ref": input_ref}}
-        # One moment admits this run: its preflight material day and its accepted_at.
-        moment = []
-
-        def prepare_from_input(admitted_input: AdmittedPreflightInput) -> AdmittedRun:
-            if not moment:
-                moment.append(self.clock())
-            now = moment[0]
-            admission = self._resolve(admitted_input, now)
-            if self._reasons(admission):
-                raise WorkbenchCommandRejected("constraint_conflict", "排产检查还有缺资料的项，这次排产没有开始。请先按上面列出的项补齐。")
-            return self._prepare_admission(admission, input_ref, request_key, now)
 
         def admit_ticket():
             # 查过永久回执之后、核写票与现场重查之前，检查票先纯内存准入：过期即 409 snapshot_stale。
@@ -219,27 +226,24 @@ class WorkbenchRunService:
             return admitted_input, ticket
 
         def prefetch(admitted):
-            """锁外在读快照里做完受理检查与全部准备（含各列编码）并记下库版本；``admitted`` 是 Step 0 准入的检查票与写票。"""
+            """第一阶段短读事务读完续用检查的事实并封存，第二阶段不开事务做完受理检查与全部准备（含各列编码）；
+            返回准备好的写入与读事实时的写入标记。``admitted`` 是 Step 0 准入的检查票与写票。"""
             admitted_input, _ticket = admitted
-            with TransactionManager(self.conn).transaction():
-                self._require_unused_input(input_ref)
-                return prepare_from_input(admitted_input), write_stamp(self.conn)
+            loaded, now = self._load(admitted_input, self.clock)
+            admission = self._resolve(loaded, admitted_input, now)
+            if self._reasons(admission):
+                raise WorkbenchCommandRejected("constraint_conflict", "排产检查还有缺资料的项，这次排产没有开始。请先按上面列出的项补齐。")
+            return self._prepare_admission(admission, input_ref, request_key, now), loaded.facts.stamp
 
-        def guard(prefetched, admitted):
-            # 库自锁外读快照起未变时，prefetch 刚过的 _require_unused_input 仍成立；
+        def confirm_in_lock(admitted, facts_changed):
+            # 库自第一阶段读事实起未变时，那时核过的 _require_unused_input 仍成立；
             # 若库已变（含并发请求先用掉同一 input_ref），层 ② 永久禁令必须先于层 ③ 核票拒绝 input_already_used。
-            _prefetched_input, ticket = admitted
-            unchanged = write_stamp(self.conn) == prefetched.stamp
-            if not unchanged:
+            _admitted_input, ticket = admitted
+            if facts_changed:
                 self._require_unused_input(input_ref)
             # 锁内重新准入检查票：等锁期间到期即 409 snapshot_stale。
-            admitted_input = self.input_admitter(input_ref)
+            self.input_admitter(input_ref)
             ticket.confirm_live()
-            if unchanged:
-                return prefetched.value
-            if not prefetched.final:
-                raise FactsChanged()
-            return prepare_from_input(admitted_input)
 
         def mutate(admitted_run):
             ref = self.repo.insert(
@@ -261,7 +265,7 @@ class WorkbenchRunService:
             **command,
             admit_ticket=admit_ticket,
             prefetch=prefetch,
-            guard=guard,
+            confirm_in_lock=confirm_in_lock,
             mutate=mutate,
         )
         return self._accepted(result)

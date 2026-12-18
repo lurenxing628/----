@@ -57,7 +57,7 @@ def resolve_preview(ref: str) -> CalendarRangePreview:
         return preview
 
 
-def confirm_preview_live(preview: CalendarRangePreview) -> CalendarRangePreview:
+def confirm_preview_live(preview: CalendarRangePreview) -> None:
     """Re-check under the write lock that the Step-0 admitted preview is still retained and live."""
     ref = preview.preview_ref
     with _LOCK:
@@ -67,7 +67,6 @@ def confirm_preview_live(preview: CalendarRangePreview) -> CalendarRangePreview:
         if preview.expires_at <= current_snapshot_time().isoformat(timespec="seconds"):
             del store[ref]
             raise WorkbenchCommandRejected("stale_write", "预览变更已过期，日历没有修改。请重新点「预览变更」。")
-        return preview
 
 
 def release_preview(ref: str) -> None:
