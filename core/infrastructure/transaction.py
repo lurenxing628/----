@@ -57,6 +57,13 @@ def in_transaction_context(conn) -> bool:
     return _current_depth(conn) > 0
 
 
+def has_active_transaction_on_current_thread() -> bool:
+    """当前线程是否正处在任一连接的 ``TransactionManager.transaction()`` 上下文里（读快照与写事务都算）。
+
+    用途：跨进程内核调用只许发生在一切 SQLite 事务之外，``KernelSession.call`` 进门先查这里。"""
+    return bool(_TX_LOCAL.depth_map)
+
+
 def _current_depth(conn) -> int:
     return _TX_LOCAL.depth_map.get(id(conn), 0)
 

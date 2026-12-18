@@ -4,7 +4,7 @@ from core.models.enums import flag_check
 
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
 _MODIFIED_OPERATION_COLUMNS = (
-    "supplier_id", "setup_hours", "unit_hours", "ext_days",
+    "supplier_id", "setup_us", "unit_us", "ext_us",
 )
 
 

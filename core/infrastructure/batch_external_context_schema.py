@@ -5,7 +5,7 @@ from core.models.enums import (
     MERGE_MODE_VALUES,
     enum_check,
     nullable_enum_check,
-    nullable_external_days_check,
+    nullable_external_cycle_us_check,
     nullable_positive_count_check,
     positive_count_check,
 )
@@ -21,7 +21,7 @@ def objects():
             start_sequence INTEGER {nullable_positive_count_check('start_sequence')},
             end_sequence INTEGER {nullable_positive_count_check('end_sequence')},
             merge_mode TEXT {nullable_enum_check('merge_mode', MERGE_MODE_VALUES)},
-            total_days REAL {nullable_external_days_check('total_days')}, supplier_id TEXT, group_ref TEXT,
+            total_us INTEGER {nullable_external_cycle_us_check('total_us')}, supplier_id TEXT, group_ref TEXT,
             template_operation_ref TEXT,
             origin TEXT NOT NULL {enum_check('origin', BATCH_EXTERNAL_CONTEXT_ORIGIN_VALUES)},
             captured_at TEXT NOT NULL,

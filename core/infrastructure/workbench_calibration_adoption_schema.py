@@ -1,6 +1,6 @@
 """Append-only calibration adoption history; current template hours remain revisable."""
 
-from core.models.enums import nonnegative_amount_check
+from core.models.enums import demand_us_check, nullable_demand_us_check
 
 ADOPTIONS = "WorkbenchCalibrationAdoptions"
 _REF = "TEXT NOT NULL CHECK(length({0})=48 AND {0} NOT GLOB '*[^0-9a-f]*')"
@@ -23,8 +23,8 @@ def objects():
             request_key TEXT NOT NULL UNIQUE,
             template_revision_before INTEGER NOT NULL CHECK(typeof(template_revision_before)='integer' AND template_revision_before>0),
             template_revision_after INTEGER NOT NULL CHECK(typeof(template_revision_after)='integer' AND template_revision_after>=template_revision_before),
-            old_unit_hours,
-            new_unit_hours REAL NOT NULL """ + nonnegative_amount_check("new_unit_hours") + """,
+            old_unit_us INTEGER """ + nullable_demand_us_check("old_unit_us") + """,
+            new_unit_us INTEGER NOT NULL """ + demand_us_check("new_unit_us") + """,
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
             declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator)) BETWEEN 1 AND 100),
             application_operator TEXT NOT NULL CHECK(length(trim(application_operator)) BETWEEN 1 AND 512),

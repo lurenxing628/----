@@ -15,6 +15,7 @@ from core.models.enums import (
     count_check,
     enum_check,
     flag_check,
+    nullable_signed_span_us_check,
 )
 
 
@@ -35,8 +36,8 @@ def plan_impacts_objects() -> Dict[str, str]:
             color_tier TEXT NOT NULL {enum_check('color_tier', PLAN_IMPACT_COLOR_TIER_VALUES)},
             old_finish_at TEXT,
             new_finish_at TEXT,
-            shift_hours REAL,
-            slack_hours REAL,
+            shift_us INTEGER {nullable_signed_span_us_check('shift_us')},
+            slack_us INTEGER {nullable_signed_span_us_check('slack_us')},
             machine_change_count INTEGER NOT NULL DEFAULT 0 {count_check('machine_change_count')},
             attribution_kind TEXT,
             reason_code TEXT,

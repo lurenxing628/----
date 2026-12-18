@@ -8,14 +8,10 @@ PRAGMA 读，不再用正则猜 CREATE TABLE / CREATE UNIQUE INDEX。schema.sql 
 from __future__ import annotations
 
 import os
-import re
 import sqlite3
 import sys
 from functools import lru_cache
-from typing import Any, Dict, NamedTuple, Optional, Tuple
-
-# 确保进程内 sqlite3.converters["DATE"] 已按产品统一口径注册，再生成静态捕获转换器映射。
-from . import sqlite_udf as _sqlite_udf  # noqa: F401
+from typing import Dict, NamedTuple, Optional, Tuple
 
 _TEXT_CACHE: Dict[str, str] = {}
 
@@ -55,11 +51,10 @@ class DeclaredTable(NamedTuple):
 
 
 class DeclaredCaptureTable(NamedTuple):
-    """一张表在原始存储捕获时的静态声明：声明列序、原始读取投影串与列转换器映射。"""
+    """一张表在原始存储捕获时的静态声明：声明列序与原始读取投影串（列按位置取别名，值按存储原样读出）。"""
 
     columns: Tuple[str, ...]
     projection: str
-    converters: Dict[str, Any]
 
 
 def _quoted(name: str) -> str:
@@ -85,13 +80,7 @@ def _parse_schema(
                 "+" + _quoted(column) + ' AS "wb_raw_' + str(index) + '"'
                 for index, column in enumerate(columns)
             )
-            converters = {
-                row[1]: sqlite3.converters[kind]
-                for row in info
-                for kind in (re.split(r"[ (]", row[2], maxsplit=1)[0].upper(),)
-                if kind in sqlite3.converters
-            }
-            capture_tables[name] = DeclaredCaptureTable(columns, projection, converters)
+            capture_tables[name] = DeclaredCaptureTable(columns, projection)
             if not name.startswith("sqlite_"):
                 keys = [tuple(row[1] for row in sorted((row for row in info if row[5]), key=lambda row: row[5]))]
                 for _seq, index, unique, _origin, partial in conn.execute("PRAGMA index_list(" + _quoted(name) + ")"):

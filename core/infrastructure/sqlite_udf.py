@@ -1,6 +1,7 @@
-"""每个产品 SQLite 连接共用的配置：最低库版本、JSON1 能力、DATE 转换器、打开后配置与确定性 SQL 函数。
+"""每个产品 SQLite 连接共用的配置：最低库版本、JSON1 能力、打开后配置与确定性 SQL 函数。
 
 打开方式（读写文件、只读归档、内存库）由各连接工厂自己决定；打开之后的配置只走 `configure_connection`。
+DATE 列读出的就是存储原文（规范的 `YYYY-MM-DD` 文本或旧写法），由 `core.shared.stored_dates` 的读取原语一处判定。
 """
 
 from __future__ import annotations
@@ -11,7 +12,6 @@ from functools import lru_cache
 from typing import Any, Optional
 
 from core.models.resource_identity import resource_search_text
-from core.shared.stored_dates import stored_day
 from core.shared.text_keys import text_key
 
 # 门槛取发布运行时（Python 3.8.10）的 3.35.5，产品 SQL 只按这个版本的语法写（如 NULLS LAST、UPSERT、RETURNING）。
@@ -45,26 +45,6 @@ def ensure_sqlite_runtime() -> None:
         ) from exc
 
 
-DETECT_TYPES = sqlite3.PARSE_DECLTYPES | sqlite3.PARSE_COLNAMES
-
-
-def _convert_stored_date(value: bytes):
-    """DATE 列只把规范的 `YYYY-MM-DD` 转成日期；其余写法原样返回文本或原始字节。
-
-    默认转换器遇到 `2026/10/01`、`2026-02-30` 这类旧值会在取数时直接抛 ValueError，
-    读取端写好的"日期无效"提示就到不了用户面前，只剩一个 500。`2026-9-9` 这类不补零写法
-    和非法 UTF-8 字节也原样保留：排产准入和交付读取按同一口径把它判为日期无效，不会一边排上、一边报无效。
-    """
-    try:
-        text = value.decode("utf-8")
-    except UnicodeDecodeError:
-        return value
-    day = stored_day(text)
-    return text if day is None else day
-
-
-sqlite3.register_converter("DATE", _convert_stored_date)
-
 SQL_CASEFOLD_FUNCTION = "aps_casefold"
 SQL_RESOURCE_SEARCH_FUNCTION = "aps_resource_search"
 SQL_TEXT_SORT_KEY_FUNCTION = "aps_text_sort_key"
@@ -92,7 +72,6 @@ def configure_connection(conn: sqlite3.Connection) -> None:
 
 
 __all__ = [
-    "DETECT_TYPES",
     "SQL_CASEFOLD_FUNCTION",
     "SQL_RESOURCE_SEARCH_FUNCTION",
     "SQL_TEXT_SORT_KEY_FUNCTION",

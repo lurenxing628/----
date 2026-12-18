@@ -4,7 +4,7 @@
 安全方向保持 fail-closed：锁状态读取异常一律按『窗口活跃』处理并抛 MaintenanceWindowError。
 
 自愈死区修复（B04，2026-07-19 盲区扫描）：
-- ts 缺失/损坏/内容不可解码 → 用锁文件 mtime 兜底计算 age，不再永不自愈；
+- ts 缺失/损坏/内容不可解码 → 按锁文件 mtime 计算 age，不再永不自愈；
 - 超龄锁的 pid 缺失/不可解析 → 按可疑处理（允许自愈），不再恒按存活；
 - 超龄锁因 pid 判定存活而不自愈时（Windows 无法核对进程身份，PID 可能被复用）→
   记录 warning 留痕（锁路径 + 锁内容 + 判定依据），给现场人工处置提供线索。
@@ -124,8 +124,9 @@ def _apply_maintenance_lock_age(state: dict) -> None:
         state["age_seconds"] = max(0.0, (datetime.now() - ts).total_seconds())
         state["age_source"] = "ts"
         return
-    # B04(a)：ts 缺失/损坏（含断电半写、内容不可解码）时用锁文件 mtime 兜底计算 age，
-    # 否则 age 永远为 None、陈旧锁永不自愈。mtime 也拿不到时维持 fail-closed（按窗口活跃）。
+    # B04(a)：ts 缺失/损坏（含断电半写、内容不可解码）时按锁文件 mtime 计算 age，陈旧锁才能自愈。
+    # lstat 报文件不存在时 read_maintenance_lock_state 返回 None（锁已不在）；其它 OSError 向上抛出，
+    # 调用方按窗口活跃处理（has_active_maintenance_lock 返回 True，is_maintenance_window_active 抛 MaintenanceWindowError）。
     lock_mtime = os.lstat(state["path"]).st_mtime
     state["age_seconds"] = max(0.0, time.time() - lock_mtime)
     state["age_source"] = "mtime"

@@ -13,7 +13,7 @@ PROCESS_ENTITY_TABLES: Dict[str, Tuple[str, Tuple[str, ...]]] = {
 _UPDATE_COLUMNS: Dict[str, Tuple[str, ...]] = {
     "template_operation": (
         "id", "part_no", "seq", "op_type_id", "op_type_name", "source", "supplier_id",
-        "ext_days", "ext_group_id", "setup_hours", "unit_hours", "status", "created_at",
+        "ext_us", "ext_group_id", "setup_us", "unit_us", "status", "created_at",
     ),
 }
 _INDEXES = {

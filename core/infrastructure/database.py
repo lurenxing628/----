@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from core.infrastructure.sqlite_udf import DETECT_TYPES, configure_connection, ensure_sqlite_runtime
+from core.infrastructure.sqlite_udf import configure_connection, ensure_sqlite_runtime
 
 from .migration_state import require_current_database
 from .safe_files import (
@@ -47,7 +47,7 @@ def get_connection(db_path: str) -> sqlite3.Connection:
     if not is_memory_db:
         _ensure_sqlite_db_target_ready(db_path)
         connect_target = _sqlite_file_uri(db_path)
-    conn = sqlite3.connect(connect_target, detect_types=DETECT_TYPES, check_same_thread=False, uri=not is_memory_db)
+    conn = sqlite3.connect(connect_target, check_same_thread=False, uri=not is_memory_db)
     try:
         configure_connection(conn)
         return conn

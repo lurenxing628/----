@@ -4,7 +4,7 @@
 ``ScheduleDeferredOperations``），不再反查活表 ``Batches`` / ``BatchOperations``；当前在用底盘再扣除
 ``ScheduleBatchWithdrawals`` 登记撤出的批次。批次头与待料工序随 ``ScheduleHistory`` 头行同事务写入，排程行、待料工序
 与撤出登记都按 ``(version, 批次)`` 复合外键引用这一版的批次头。待料工序与排程行冻结同一套工序快照列（工序编码、工种、
-来源、工时标准、目标与批次数量、供应商，值域约束同 ``Schedule``），另记本道外协周期 ``ext_days``（约束同
+来源、工时标准微秒、目标与批次数量、供应商，值域约束同 ``Schedule``），另记本道外协周期微秒 ``ext_us``（约束同
 ``BatchOperations``）；它没有排上，所以没有剩余数量、设备与人员。
 """
 
@@ -21,7 +21,8 @@ from core.models.enums import (
     enum_check,
     nonblank_text_check,
     nullable_business_code_check,
-    nullable_external_days_check,
+    nullable_demand_us_check,
+    nullable_external_cycle_us_check,
     nullable_nonblank_text_check,
     positive_count_check,
 )
@@ -56,9 +57,9 @@ def schedule_version_archive_objects() -> Dict[str, str]:
     op_type_ref     TEXT,
     op_type_label   TEXT,
     source          TEXT NOT NULL {enum_check('source', SOURCE_TYPE_VALUES)},
-    setup_hours     REAL,
-    unit_hours      REAL,
-    ext_days        REAL {nullable_external_days_check('ext_days')},
+    setup_us        INTEGER {nullable_demand_us_check('setup_us')},
+    unit_us         INTEGER {nullable_demand_us_check('unit_us')},
+    ext_us          INTEGER {nullable_external_cycle_us_check('ext_us')},
     quantity        INTEGER,
     batch_quantity  INTEGER,
     quantity_basis  TEXT NOT NULL {enum_check('quantity_basis', SCHEDULE_QUANTITY_BASIS_VALUES)},
@@ -67,7 +68,7 @@ def schedule_version_archive_objects() -> Dict[str, str]:
     supplier_ref    TEXT,
     supplier_label  TEXT,
     reason          TEXT NOT NULL {enum_check('reason', DEFERRED_OPERATION_REASON_VALUES)},
-    CHECK ((source = 'internal' AND setup_hours IS NOT NULL AND unit_hours IS NOT NULL) OR source = 'external'),
+    CHECK ((source = 'internal' AND setup_us IS NOT NULL AND unit_us IS NOT NULL) OR source = 'external'),
     PRIMARY KEY (version, operation_ref),
     FOREIGN KEY (operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
     FOREIGN KEY (version, batch_ref) REFERENCES ScheduleVersionBatches(version, batch_ref)

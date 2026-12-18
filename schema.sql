@@ -6,7 +6,7 @@ CREATE TABLE SchemaVersion (
     version     INTEGER NOT NULL,
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-INSERT INTO SchemaVersion (id, version) VALUES (1, 53);
+INSERT INTO SchemaVersion (id, version) VALUES (1, 54);
 CREATE TABLE Operators (
     operator_id     TEXT PRIMARY KEY NOT NULL CHECK(typeof(operator_id) = 'text' AND length(operator_id) > 0 AND instr(operator_id, char(0)) = 0 AND trim(operator_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = operator_id),
     name            TEXT NOT NULL,
@@ -19,7 +19,6 @@ CREATE TABLE OpTypes (
     op_type_id      TEXT PRIMARY KEY NOT NULL CHECK(typeof(op_type_id) = 'text' AND length(op_type_id) > 0 AND instr(op_type_id, char(0)) = 0 AND trim(op_type_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = op_type_id),
     name            TEXT NOT NULL UNIQUE,
     category        TEXT NOT NULL DEFAULT 'internal' CHECK(category IN ('internal', 'external', 'both')),
-    default_hours   REAL,
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -77,7 +76,7 @@ CREATE INDEX idx_operator_machine_machine ON OperatorMachine(machine_id);
 CREATE TABLE Suppliers (
     supplier_id     TEXT PRIMARY KEY NOT NULL CHECK(typeof(supplier_id) = 'text' AND length(supplier_id) > 0 AND instr(supplier_id, char(0)) = 0 AND trim(supplier_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = supplier_id),
     name            TEXT NOT NULL,
-    default_days    REAL NOT NULL DEFAULT 1 CHECK(typeof(default_days) IN ('integer', 'real') AND default_days > 0 AND default_days <= 36500),
+    default_ext_us  INTEGER NOT NULL DEFAULT 86400000000 CHECK(typeof(default_ext_us) = 'integer' AND default_ext_us BETWEEN 1 AND 3153600000000000),
     status          TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -104,10 +103,10 @@ CREATE TABLE PartOperations (
     op_type_name        TEXT NOT NULL CHECK(typeof(op_type_name) = 'text' AND instr(op_type_name, char(0)) = 0 AND length(trim(op_type_name, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288))) > 0),
     source              TEXT DEFAULT 'internal' CHECK(source IS NULL OR source IN ('internal', 'external')),  -- 空表示归属还没确认（如工种尚未登记）
     supplier_id         TEXT,
-    ext_days            REAL CHECK(ext_days IS NULL OR (typeof(ext_days) IN ('integer', 'real') AND ext_days > 0 AND ext_days <= 36500)),
+    ext_us              INTEGER CHECK(ext_us IS NULL OR (typeof(ext_us) = 'integer' AND ext_us BETWEEN 1 AND 3153600000000000)),
     ext_group_id        TEXT,
-    setup_hours         REAL CHECK(setup_hours IS NULL OR (typeof(setup_hours) IN ('integer', 'real') AND setup_hours >= 0 AND setup_hours <= 9007199254740991)),
-    unit_hours          REAL CHECK(unit_hours IS NULL OR (typeof(unit_hours) IN ('integer', 'real') AND unit_hours >= 0 AND unit_hours <= 9007199254740991)),
+    setup_us            INTEGER CHECK(setup_us IS NULL OR (typeof(setup_us) = 'integer' AND setup_us BETWEEN 0 AND 900000000000000)),
+    unit_us             INTEGER CHECK(unit_us IS NULL OR (typeof(unit_us) = 'integer' AND unit_us BETWEEN 0 AND 900000000000000)),
     status              TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'deleted')),
     source_confirmed_at TEXT CHECK (source_confirmed_at IS NULL OR (typeof(source_confirmed_at) = 'text' AND length(source_confirmed_at) > 0)),
     hours_confirmed_at  TEXT CHECK (hours_confirmed_at IS NULL OR (typeof(hours_confirmed_at) = 'text' AND length(hours_confirmed_at) > 0)),
@@ -125,12 +124,12 @@ CREATE TABLE ExternalGroups (
     start_seq       INTEGER NOT NULL CHECK(typeof(start_seq) = 'integer' AND start_seq BETWEEN 1 AND 9007199254740991),
     end_seq         INTEGER NOT NULL CHECK(typeof(end_seq) = 'integer' AND end_seq BETWEEN 1 AND 9007199254740991),
     merge_mode      TEXT NOT NULL DEFAULT 'separate' CHECK(merge_mode IN ('separate', 'merged')),
-    total_days      REAL CHECK(total_days IS NULL OR (typeof(total_days) IN ('integer', 'real') AND total_days > 0 AND total_days <= 36500)),
+    total_us        INTEGER CHECK(total_us IS NULL OR (typeof(total_us) = 'integer' AND total_us BETWEEN 1 AND 3153600000000000)),
     supplier_id     TEXT,
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     CHECK (start_seq <= end_seq),
-    CHECK (merge_mode != 'merged' OR (supplier_id IS NOT NULL AND total_days IS NOT NULL)),
+    CHECK (merge_mode != 'merged' OR (supplier_id IS NOT NULL AND total_us IS NOT NULL)),
     FOREIGN KEY (part_no) REFERENCES Parts(part_no) ON DELETE CASCADE,
     FOREIGN KEY (supplier_id) REFERENCES Suppliers(supplier_id),
     UNIQUE (part_no, group_id)
@@ -167,9 +166,9 @@ CREATE TABLE BatchOperations (
     machine_id      TEXT,
     operator_id     TEXT,
     supplier_id     TEXT,
-    setup_hours     REAL CHECK(setup_hours IS NULL OR (typeof(setup_hours) IN ('integer', 'real') AND setup_hours >= 0 AND setup_hours <= 9007199254740991)),
-    unit_hours      REAL CHECK(unit_hours IS NULL OR (typeof(unit_hours) IN ('integer', 'real') AND unit_hours >= 0 AND unit_hours <= 9007199254740991)),
-    ext_days        REAL CHECK(ext_days IS NULL OR (typeof(ext_days) IN ('integer', 'real') AND ext_days > 0 AND ext_days <= 36500)),
+    setup_us        INTEGER CHECK(setup_us IS NULL OR (typeof(setup_us) = 'integer' AND setup_us BETWEEN 0 AND 900000000000000)),
+    unit_us         INTEGER CHECK(unit_us IS NULL OR (typeof(unit_us) = 'integer' AND unit_us BETWEEN 0 AND 900000000000000)),
+    ext_us          INTEGER CHECK(ext_us IS NULL OR (typeof(ext_us) = 'integer' AND ext_us BETWEEN 1 AND 3153600000000000)),
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (batch_id) REFERENCES Batches(batch_id) ON DELETE CASCADE,
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
@@ -228,8 +227,8 @@ CREATE TABLE Schedule (
     op_type_ref        TEXT,
     op_type_label      TEXT,
     source             TEXT NOT NULL CHECK(source IN ('internal', 'external')),
-    setup_hours        REAL,
-    unit_hours         REAL,
+    setup_us           INTEGER CHECK(setup_us IS NULL OR (typeof(setup_us) = 'integer' AND setup_us BETWEEN 0 AND 900000000000000)),
+    unit_us            INTEGER CHECK(unit_us IS NULL OR (typeof(unit_us) = 'integer' AND unit_us BETWEEN 0 AND 900000000000000)),
     quantity           INTEGER,
     remaining_quantity INTEGER,
     batch_quantity     INTEGER,
@@ -250,7 +249,7 @@ CREATE TABLE Schedule (
     CHECK (start_us <= end_us),
     CHECK ((basis_kind = 'execution_seed') = (retention_reason = 'report_protected')),
     CHECK (is_point_event = (start_us = end_us)),
-    CHECK ((source = 'internal' AND setup_hours IS NOT NULL AND unit_hours IS NOT NULL) OR source = 'external'),
+    CHECK ((source = 'internal' AND setup_us IS NOT NULL AND unit_us IS NOT NULL) OR source = 'external'),
     FOREIGN KEY (version, batch_id) REFERENCES ScheduleVersionBatches(version, batch_id),
     FOREIGN KEY (operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
     FOREIGN KEY (machine_id) REFERENCES Machines(machine_id),
@@ -262,7 +261,7 @@ CREATE TABLE ScheduleVersionSeq (
 CREATE TABLE WorkCalendar (
     date            DATE NOT NULL PRIMARY KEY,
     day_type        TEXT NOT NULL CHECK(day_type IN ('workday', 'holiday')),
-    efficiency      REAL NOT NULL CHECK(typeof(efficiency) IN ('integer', 'real') AND efficiency > 0 AND efficiency < 9e999),
+    efficiency_bp   INTEGER NOT NULL CHECK(typeof(efficiency_bp) = 'integer' AND efficiency_bp BETWEEN 1 AND 20000),
     allow_normal    TEXT NOT NULL CHECK(allow_normal IN ('yes', 'no')),
     allow_urgent    TEXT NOT NULL CHECK(allow_urgent IN ('yes', 'no')),
     remark          TEXT,
@@ -272,7 +271,7 @@ CREATE TABLE OperatorCalendar (
     operator_id     TEXT NOT NULL,
     date            DATE NOT NULL,
     day_type        TEXT NOT NULL CHECK(day_type IN ('workday', 'holiday')),
-    efficiency      REAL NOT NULL CHECK(typeof(efficiency) IN ('integer', 'real') AND efficiency > 0 AND efficiency < 9e999),
+    efficiency_bp   INTEGER NOT NULL CHECK(typeof(efficiency_bp) = 'integer' AND efficiency_bp BETWEEN 1 AND 20000),
     allow_normal    TEXT NOT NULL CHECK(allow_normal IN ('yes', 'no')),
     allow_urgent    TEXT NOT NULL CHECK(allow_urgent IN ('yes', 'no')),
     remark          TEXT,
@@ -672,7 +671,7 @@ CREATE TRIGGER wb_ref_template_operation_insert AFTER INSERT ON "PartOperations"
             INSERT INTO WorkbenchEntityRefs(ref, kind, entity_key)
                 VALUES(lower(hex(randomblob(24))), 'template_operation', CAST(NEW."id" AS TEXT));
         END;
-CREATE TRIGGER wb_ref_template_operation_update AFTER UPDATE OF "id", "part_no", "seq", "op_type_id", "op_type_name", "source", "supplier_id", "ext_days", "ext_group_id", "setup_hours", "unit_hours", "status", "created_at" ON "PartOperations" BEGIN
+CREATE TRIGGER wb_ref_template_operation_update AFTER UPDATE OF "id", "part_no", "seq", "op_type_id", "op_type_name", "source", "supplier_id", "ext_us", "ext_group_id", "setup_us", "unit_us", "status", "created_at" ON "PartOperations" BEGIN
             UPDATE WorkbenchEntityRefs SET entity_key = CAST(NEW."id" AS TEXT), revision = revision + 1
                 WHERE kind = 'template_operation' AND entity_key = CAST(OLD."id" AS TEXT) AND active = 1;
         END;
@@ -727,9 +726,9 @@ CREATE TABLE ScheduleDeferredOperations (
     op_type_ref     TEXT,
     op_type_label   TEXT,
     source          TEXT NOT NULL CHECK(source IN ('internal', 'external')),
-    setup_hours     REAL,
-    unit_hours      REAL,
-    ext_days        REAL CHECK(ext_days IS NULL OR (typeof(ext_days) IN ('integer', 'real') AND ext_days > 0 AND ext_days <= 36500)),
+    setup_us        INTEGER CHECK(setup_us IS NULL OR (typeof(setup_us) = 'integer' AND setup_us BETWEEN 0 AND 900000000000000)),
+    unit_us         INTEGER CHECK(unit_us IS NULL OR (typeof(unit_us) = 'integer' AND unit_us BETWEEN 0 AND 900000000000000)),
+    ext_us          INTEGER CHECK(ext_us IS NULL OR (typeof(ext_us) = 'integer' AND ext_us BETWEEN 1 AND 3153600000000000)),
     quantity        INTEGER,
     batch_quantity  INTEGER,
     quantity_basis  TEXT NOT NULL CHECK(quantity_basis IN ('run_admission', 'trial_creation')),
@@ -738,7 +737,7 @@ CREATE TABLE ScheduleDeferredOperations (
     supplier_ref    TEXT,
     supplier_label  TEXT,
     reason          TEXT NOT NULL CHECK(reason IN ('material_not_ready', 'material_after_window')),
-    CHECK ((source = 'internal' AND setup_hours IS NOT NULL AND unit_hours IS NOT NULL) OR source = 'external'),
+    CHECK ((source = 'internal' AND setup_us IS NOT NULL AND unit_us IS NOT NULL) OR source = 'external'),
     PRIMARY KEY (version, operation_ref),
     FOREIGN KEY (operation_ref) REFERENCES WorkbenchPlanSourceRefs(ref),
     FOREIGN KEY (version, batch_ref) REFERENCES ScheduleVersionBatches(version, batch_ref)
@@ -972,7 +971,6 @@ CREATE TABLE WorkbenchRunSideBatches (
             batch_ref TEXT NOT NULL,
             batch_label TEXT,
             is_overdue INTEGER,
-            delay_hours REAL,
             finish_us INTEGER CHECK(finish_us IS NULL OR (typeof(finish_us) = 'integer' AND finish_us BETWEEN -62135596800000000 AND 253402300799999999)),
             status TEXT NOT NULL,
             deferred_count INTEGER NOT NULL,
@@ -1005,8 +1003,8 @@ CREATE TABLE WorkbenchRunSideOperations (
             supplier_identity TEXT,
             source TEXT CHECK(source IS NULL OR source IN ('internal', 'external')),
             resource_refs_json TEXT NOT NULL,
-            setup_hours REAL,
-            required_hours REAL,
+            setup_us INTEGER CHECK(setup_us IS NULL OR (typeof(setup_us) = 'integer' AND setup_us BETWEEN 0 AND 900000000000000)),
+            required_us INTEGER CHECK(required_us IS NULL OR (typeof(required_us) = 'integer' AND required_us BETWEEN 0 AND 900000000000000)),
             arrangement_json TEXT,
             preparation_json TEXT NOT NULL,
             PRIMARY KEY(run_ref, side_key, operation_ref),
@@ -1051,8 +1049,8 @@ CREATE TABLE WorkbenchPlanImpacts (
             color_tier TEXT NOT NULL CHECK(color_tier IN ('red', 'orange', 'yellow', 'green', 'neutral')),
             old_finish_at TEXT,
             new_finish_at TEXT,
-            shift_hours REAL,
-            slack_hours REAL,
+            shift_us INTEGER CHECK(shift_us IS NULL OR (typeof(shift_us) = 'integer' AND shift_us BETWEEN -315537897599999999 AND 315537897599999999)),
+            slack_us INTEGER CHECK(slack_us IS NULL OR (typeof(slack_us) = 'integer' AND slack_us BETWEEN -315537897599999999 AND 315537897599999999)),
             machine_change_count INTEGER NOT NULL DEFAULT 0 CHECK(typeof(machine_change_count) = 'integer' AND machine_change_count BETWEEN 0 AND 9007199254740991),
             attribution_kind TEXT,
             reason_code TEXT,
@@ -1072,7 +1070,7 @@ CREATE TABLE WorkbenchTemplateLineageOrigins (
             FOREIGN KEY(template_operation_ref) REFERENCES WorkbenchEntityRefs(ref)
         );
 CREATE INDEX idx_wb_lineage_template_revision ON WorkbenchTemplateLineageOrigins(template_operation_ref,template_revision);
-CREATE TRIGGER wb_lineage_operation_update BEFORE UPDATE ON BatchOperations WHEN OLD.supplier_id IS NOT NEW.supplier_id OR OLD.setup_hours IS NOT NEW.setup_hours OR OLD.unit_hours IS NOT NEW.unit_hours OR OLD.ext_days IS NOT NEW.ext_days BEGIN UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=1 WHERE operation_ref=(SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=CAST(OLD.id AS TEXT)) AND instance_modified=0; END;
+CREATE TRIGGER wb_lineage_operation_update BEFORE UPDATE ON BatchOperations WHEN OLD.supplier_id IS NOT NEW.supplier_id OR OLD.setup_us IS NOT NEW.setup_us OR OLD.unit_us IS NOT NEW.unit_us OR OLD.ext_us IS NOT NEW.ext_us BEGIN UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=1 WHERE operation_ref=(SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=CAST(OLD.id AS TEXT)) AND instance_modified=0; END;
 CREATE TRIGGER wb_lineage_batch_change AFTER UPDATE ON Batches WHEN OLD.quantity IS NOT NEW.quantity BEGIN UPDATE WorkbenchTemplateLineageOrigins SET instance_modified=1 WHERE instance_modified=0 AND operation_ref IN (SELECT r.ref FROM BatchOperations o JOIN WorkbenchPlanSourceRefs r ON r.active=1 AND r.source_key=CAST(o.id AS TEXT) WHERE o.batch_id=NEW.batch_id); END;
 CREATE TRIGGER wb_lineage_origin_no_update BEFORE UPDATE ON WorkbenchTemplateLineageOrigins WHEN NEW.lineage_ref IS NOT OLD.lineage_ref OR NEW.operation_ref IS NOT OLD.operation_ref OR NEW.template_operation_ref IS NOT OLD.template_operation_ref OR NEW.template_revision IS NOT OLD.template_revision OR NEW.source_eligible IS NOT OLD.source_eligible OR OLD.instance_modified != 0 OR NEW.instance_modified != 1 BEGIN SELECT RAISE(ABORT,'template lineage is append-only'); END;
 CREATE TRIGGER wb_lineage_origin_no_delete BEFORE DELETE ON WorkbenchTemplateLineageOrigins BEGIN SELECT RAISE(ABORT,'template lineage is append-only'); END;
@@ -1197,8 +1195,8 @@ CREATE TABLE WorkbenchCalibrationAdoptions (
             request_key TEXT NOT NULL UNIQUE,
             template_revision_before INTEGER NOT NULL CHECK(typeof(template_revision_before)='integer' AND template_revision_before>0),
             template_revision_after INTEGER NOT NULL CHECK(typeof(template_revision_after)='integer' AND template_revision_after>=template_revision_before),
-            old_unit_hours,
-            new_unit_hours REAL NOT NULL CHECK(typeof(new_unit_hours) IN ('integer', 'real') AND new_unit_hours >= 0 AND new_unit_hours <= 9007199254740991),
+            old_unit_us INTEGER CHECK(old_unit_us IS NULL OR (typeof(old_unit_us) = 'integer' AND old_unit_us BETWEEN 0 AND 900000000000000)),
+            new_unit_us INTEGER NOT NULL CHECK(typeof(new_unit_us) = 'integer' AND new_unit_us BETWEEN 0 AND 900000000000000),
             reason TEXT NOT NULL CHECK(length(trim(reason)) BETWEEN 1 AND 2000),
             declared_operator TEXT NOT NULL CHECK(length(trim(declared_operator)) BETWEEN 1 AND 100),
             application_operator TEXT NOT NULL CHECK(length(trim(application_operator)) BETWEEN 1 AND 512),
@@ -1354,7 +1352,7 @@ CREATE TABLE BatchExternalContexts (
             start_sequence INTEGER CHECK(start_sequence IS NULL OR (typeof(start_sequence) = 'integer' AND start_sequence BETWEEN 1 AND 9007199254740991)),
             end_sequence INTEGER CHECK(end_sequence IS NULL OR (typeof(end_sequence) = 'integer' AND end_sequence BETWEEN 1 AND 9007199254740991)),
             merge_mode TEXT CHECK(merge_mode IS NULL OR merge_mode IN ('separate', 'merged')),
-            total_days REAL CHECK(total_days IS NULL OR (typeof(total_days) IN ('integer', 'real') AND total_days > 0 AND total_days <= 36500)), supplier_id TEXT, group_ref TEXT,
+            total_us INTEGER CHECK(total_us IS NULL OR (typeof(total_us) = 'integer' AND total_us BETWEEN 1 AND 3153600000000000)), supplier_id TEXT, group_ref TEXT,
             template_operation_ref TEXT,
             origin TEXT NOT NULL CHECK(origin IN ('template_copy', 'instance_copy')),
             captured_at TEXT NOT NULL,
@@ -1404,13 +1402,13 @@ CREATE TRIGGER wb_src_rev_parts_insert AFTER INSERT ON "Parts" BEGIN UPDATE Work
 CREATE TRIGGER wb_src_rev_parts_update AFTER UPDATE ON "Parts" WHEN OLD."part_no" IS NOT NEW."part_no" OR OLD."part_name" IS NOT NEW."part_name" OR OLD."route_raw" IS NOT NEW."route_raw" OR OLD."route_parsed" IS NOT NEW."route_parsed" OR OLD."remark" IS NOT NEW."remark" OR OLD."route_confirmed_at" IS NOT NEW."route_confirmed_at" OR OLD."source_confirmed_at" IS NOT NEW."source_confirmed_at" OR OLD."hours_confirmed_at" IS NOT NEW."hours_confirmed_at" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'parts'; END;
 CREATE TRIGGER wb_src_rev_parts_delete AFTER DELETE ON "Parts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'parts'; END;
 CREATE TRIGGER wb_src_rev_partoperations_insert AFTER INSERT ON "PartOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'part_operations'; END;
-CREATE TRIGGER wb_src_rev_partoperations_update AFTER UPDATE ON "PartOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."ext_days" IS NOT NEW."ext_days" OR OLD."ext_group_id" IS NOT NEW."ext_group_id" OR OLD."setup_hours" IS NOT NEW."setup_hours" OR OLD."unit_hours" IS NOT NEW."unit_hours" OR OLD."status" IS NOT NEW."status" OR OLD."source_confirmed_at" IS NOT NEW."source_confirmed_at" OR OLD."hours_confirmed_at" IS NOT NEW."hours_confirmed_at" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'part_operations'; END;
+CREATE TRIGGER wb_src_rev_partoperations_update AFTER UPDATE ON "PartOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."ext_us" IS NOT NEW."ext_us" OR OLD."ext_group_id" IS NOT NEW."ext_group_id" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."status" IS NOT NEW."status" OR OLD."source_confirmed_at" IS NOT NEW."source_confirmed_at" OR OLD."hours_confirmed_at" IS NOT NEW."hours_confirmed_at" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'part_operations'; END;
 CREATE TRIGGER wb_src_rev_partoperations_delete AFTER DELETE ON "PartOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'part_operations'; END;
 CREATE TRIGGER wb_src_rev_externalgroups_insert AFTER INSERT ON "ExternalGroups" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'external_groups'; END;
-CREATE TRIGGER wb_src_rev_externalgroups_update AFTER UPDATE ON "ExternalGroups" WHEN OLD."group_id" IS NOT NEW."group_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."start_seq" IS NOT NEW."start_seq" OR OLD."end_seq" IS NOT NEW."end_seq" OR OLD."merge_mode" IS NOT NEW."merge_mode" OR OLD."total_days" IS NOT NEW."total_days" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'external_groups'; END;
+CREATE TRIGGER wb_src_rev_externalgroups_update AFTER UPDATE ON "ExternalGroups" WHEN OLD."group_id" IS NOT NEW."group_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."start_seq" IS NOT NEW."start_seq" OR OLD."end_seq" IS NOT NEW."end_seq" OR OLD."merge_mode" IS NOT NEW."merge_mode" OR OLD."total_us" IS NOT NEW."total_us" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'external_groups'; END;
 CREATE TRIGGER wb_src_rev_externalgroups_delete AFTER DELETE ON "ExternalGroups" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'external_groups'; END;
 CREATE TRIGGER wb_src_rev_optypes_insert AFTER INSERT ON "OpTypes" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'op_types'; END;
-CREATE TRIGGER wb_src_rev_optypes_update AFTER UPDATE ON "OpTypes" WHEN OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."name" IS NOT NEW."name" OR OLD."category" IS NOT NEW."category" OR OLD."default_hours" IS NOT NEW."default_hours" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'op_types'; END;
+CREATE TRIGGER wb_src_rev_optypes_update AFTER UPDATE ON "OpTypes" WHEN OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."name" IS NOT NEW."name" OR OLD."category" IS NOT NEW."category" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'op_types'; END;
 CREATE TRIGGER wb_src_rev_optypes_delete AFTER DELETE ON "OpTypes" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'op_types'; END;
 CREATE TRIGGER wb_src_rev_machines_insert AFTER INSERT ON "Machines" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'machines'; END;
 CREATE TRIGGER wb_src_rev_machines_update AFTER UPDATE ON "Machines" WHEN OLD."machine_id" IS NOT NEW."machine_id" OR OLD."name" IS NOT NEW."name" OR OLD."category" IS NOT NEW."category" OR OLD."status" IS NOT NEW."status" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'machines'; END;
@@ -1434,13 +1432,13 @@ CREATE TRIGGER wb_src_rev_materials_insert AFTER INSERT ON "Materials" BEGIN UPD
 CREATE TRIGGER wb_src_rev_materials_update AFTER UPDATE ON "Materials" WHEN OLD."material_id" IS NOT NEW."material_id" OR OLD."name" IS NOT NEW."name" OR OLD."spec" IS NOT NEW."spec" OR OLD."unit" IS NOT NEW."unit" OR OLD."stock_qty" IS NOT NEW."stock_qty" OR OLD."status" IS NOT NEW."status" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'materials'; END;
 CREATE TRIGGER wb_src_rev_materials_delete AFTER DELETE ON "Materials" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'materials'; END;
 CREATE TRIGGER wb_src_rev_suppliers_insert AFTER INSERT ON "Suppliers" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'suppliers'; END;
-CREATE TRIGGER wb_src_rev_suppliers_update AFTER UPDATE ON "Suppliers" WHEN OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."name" IS NOT NEW."name" OR OLD."default_days" IS NOT NEW."default_days" OR OLD."status" IS NOT NEW."status" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'suppliers'; END;
+CREATE TRIGGER wb_src_rev_suppliers_update AFTER UPDATE ON "Suppliers" WHEN OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."name" IS NOT NEW."name" OR OLD."default_ext_us" IS NOT NEW."default_ext_us" OR OLD."status" IS NOT NEW."status" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'suppliers'; END;
 CREATE TRIGGER wb_src_rev_suppliers_delete AFTER DELETE ON "Suppliers" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'suppliers'; END;
 CREATE TRIGGER wb_src_rev_workcalendar_insert AFTER INSERT ON "WorkCalendar" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'work_calendar'; END;
-CREATE TRIGGER wb_src_rev_workcalendar_update AFTER UPDATE ON "WorkCalendar" WHEN OLD."date" IS NOT NEW."date" OR OLD."day_type" IS NOT NEW."day_type" OR OLD."efficiency" IS NOT NEW."efficiency" OR OLD."allow_normal" IS NOT NEW."allow_normal" OR OLD."allow_urgent" IS NOT NEW."allow_urgent" OR OLD."remark" IS NOT NEW."remark" OR OLD."periods_json" IS NOT NEW."periods_json" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'work_calendar'; END;
+CREATE TRIGGER wb_src_rev_workcalendar_update AFTER UPDATE ON "WorkCalendar" WHEN OLD."date" IS NOT NEW."date" OR OLD."day_type" IS NOT NEW."day_type" OR OLD."efficiency_bp" IS NOT NEW."efficiency_bp" OR OLD."allow_normal" IS NOT NEW."allow_normal" OR OLD."allow_urgent" IS NOT NEW."allow_urgent" OR OLD."remark" IS NOT NEW."remark" OR OLD."periods_json" IS NOT NEW."periods_json" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'work_calendar'; END;
 CREATE TRIGGER wb_src_rev_workcalendar_delete AFTER DELETE ON "WorkCalendar" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'work_calendar'; END;
 CREATE TRIGGER wb_src_rev_operatorcalendar_insert AFTER INSERT ON "OperatorCalendar" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_calendar'; END;
-CREATE TRIGGER wb_src_rev_operatorcalendar_update AFTER UPDATE ON "OperatorCalendar" WHEN OLD."operator_id" IS NOT NEW."operator_id" OR OLD."date" IS NOT NEW."date" OR OLD."day_type" IS NOT NEW."day_type" OR OLD."efficiency" IS NOT NEW."efficiency" OR OLD."allow_normal" IS NOT NEW."allow_normal" OR OLD."allow_urgent" IS NOT NEW."allow_urgent" OR OLD."remark" IS NOT NEW."remark" OR OLD."periods_json" IS NOT NEW."periods_json" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_calendar'; END;
+CREATE TRIGGER wb_src_rev_operatorcalendar_update AFTER UPDATE ON "OperatorCalendar" WHEN OLD."operator_id" IS NOT NEW."operator_id" OR OLD."date" IS NOT NEW."date" OR OLD."day_type" IS NOT NEW."day_type" OR OLD."efficiency_bp" IS NOT NEW."efficiency_bp" OR OLD."allow_normal" IS NOT NEW."allow_normal" OR OLD."allow_urgent" IS NOT NEW."allow_urgent" OR OLD."remark" IS NOT NEW."remark" OR OLD."periods_json" IS NOT NEW."periods_json" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_calendar'; END;
 CREATE TRIGGER wb_src_rev_operatorcalendar_delete AFTER DELETE ON "OperatorCalendar" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_calendar'; END;
 CREATE TRIGGER wb_src_rev_workbenchoperatorprofiles_insert AFTER INSERT ON "WorkbenchOperatorProfiles" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'workbench_operator_profiles'; END;
 CREATE TRIGGER wb_src_rev_workbenchoperatorprofiles_update AFTER UPDATE ON "WorkbenchOperatorProfiles" WHEN OLD."operator_id" IS NOT NEW."operator_id" OR OLD."shift_profile_id" IS NOT NEW."shift_profile_id" OR OLD."skills_declared" IS NOT NEW."skills_declared" OR OLD."inactive_reason" IS NOT NEW."inactive_reason" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'workbench_operator_profiles'; END;
@@ -1476,10 +1474,10 @@ CREATE TRIGGER wb_src_rev_batches_insert AFTER INSERT ON "Batches" BEGIN UPDATE 
 CREATE TRIGGER wb_src_rev_batches_update AFTER UPDATE ON "Batches" WHEN OLD."batch_id" IS NOT NEW."batch_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."part_name" IS NOT NEW."part_name" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."due_date" IS NOT NEW."due_date" OR OLD."priority" IS NOT NEW."priority" OR OLD."ready_status" IS NOT NEW."ready_status" OR OLD."ready_date" IS NOT NEW."ready_date" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" OR OLD."plan_code" IS NOT NEW."plan_code" OR OLD."pinned" IS NOT NEW."pinned" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batches'; END;
 CREATE TRIGGER wb_src_rev_batches_delete AFTER DELETE ON "Batches" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batches'; END;
 CREATE TRIGGER wb_src_rev_batchoperations_insert AFTER INSERT ON "BatchOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
-CREATE TRIGGER wb_src_rev_batchoperations_update AFTER UPDATE ON "BatchOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."setup_hours" IS NOT NEW."setup_hours" OR OLD."unit_hours" IS NOT NEW."unit_hours" OR OLD."ext_days" IS NOT NEW."ext_days" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
+CREATE TRIGGER wb_src_rev_batchoperations_update AFTER UPDATE ON "BatchOperations" WHEN OLD."id" IS NOT NEW."id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."source" IS NOT NEW."source" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."ext_us" IS NOT NEW."ext_us" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
 CREATE TRIGGER wb_src_rev_batchoperations_delete AFTER DELETE ON "BatchOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_operations'; END;
 CREATE TRIGGER wb_src_rev_batchexternalcontexts_insert AFTER INSERT ON "BatchExternalContexts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
-CREATE TRIGGER wb_src_rev_batchexternalcontexts_update AFTER UPDATE ON "BatchExternalContexts" WHEN OLD."operation_id" IS NOT NEW."operation_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."sequence" IS NOT NEW."sequence" OR OLD."template_operation_id" IS NOT NEW."template_operation_id" OR OLD."template_status" IS NOT NEW."template_status" OR OLD."group_id" IS NOT NEW."group_id" OR OLD."start_sequence" IS NOT NEW."start_sequence" OR OLD."end_sequence" IS NOT NEW."end_sequence" OR OLD."merge_mode" IS NOT NEW."merge_mode" OR OLD."total_days" IS NOT NEW."total_days" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."group_ref" IS NOT NEW."group_ref" OR OLD."template_operation_ref" IS NOT NEW."template_operation_ref" OR OLD."origin" IS NOT NEW."origin" OR OLD."captured_at" IS NOT NEW."captured_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
+CREATE TRIGGER wb_src_rev_batchexternalcontexts_update AFTER UPDATE ON "BatchExternalContexts" WHEN OLD."operation_id" IS NOT NEW."operation_id" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."sequence" IS NOT NEW."sequence" OR OLD."template_operation_id" IS NOT NEW."template_operation_id" OR OLD."template_status" IS NOT NEW."template_status" OR OLD."group_id" IS NOT NEW."group_id" OR OLD."start_sequence" IS NOT NEW."start_sequence" OR OLD."end_sequence" IS NOT NEW."end_sequence" OR OLD."merge_mode" IS NOT NEW."merge_mode" OR OLD."total_us" IS NOT NEW."total_us" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."group_ref" IS NOT NEW."group_ref" OR OLD."template_operation_ref" IS NOT NEW."template_operation_ref" OR OLD."origin" IS NOT NEW."origin" OR OLD."captured_at" IS NOT NEW."captured_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
 CREATE TRIGGER wb_src_rev_batchexternalcontexts_delete AFTER DELETE ON "BatchExternalContexts" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_external_contexts'; END;
 CREATE TRIGGER wb_src_rev_batchmaterials_insert AFTER INSERT ON "BatchMaterials" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
 CREATE TRIGGER wb_src_rev_batchmaterials_update AFTER UPDATE ON "BatchMaterials" WHEN OLD."id" IS NOT NEW."id" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."material_id" IS NOT NEW."material_id" OR OLD."required_qty" IS NOT NEW."required_qty" OR OLD."available_qty" IS NOT NEW."available_qty" OR OLD."ready_status" IS NOT NEW."ready_status" OR OLD."reviewed_batch_quantity" IS NOT NEW."reviewed_batch_quantity" OR OLD."quantity_review_required" IS NOT NEW."quantity_review_required" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'batch_materials'; END;
@@ -1502,7 +1500,7 @@ CREATE TRIGGER wb_src_rev_scheduleversionbatches_insert AFTER INSERT ON "Schedul
 CREATE TRIGGER wb_src_rev_scheduleversionbatches_update AFTER UPDATE ON "ScheduleVersionBatches" WHEN OLD."version" IS NOT NEW."version" OR OLD."batch_ref" IS NOT NEW."batch_ref" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."plan_code" IS NOT NEW."plan_code" OR OLD."part_no" IS NOT NEW."part_no" OR OLD."part_name" IS NOT NEW."part_name" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."due_date" IS NOT NEW."due_date" OR OLD."priority" IS NOT NEW."priority" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
 CREATE TRIGGER wb_src_rev_scheduleversionbatches_delete AFTER DELETE ON "ScheduleVersionBatches" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
 CREATE TRIGGER wb_src_rev_scheduledeferredoperations_insert AFTER INSERT ON "ScheduleDeferredOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
-CREATE TRIGGER wb_src_rev_scheduledeferredoperations_update AFTER UPDATE ON "ScheduleDeferredOperations" WHEN OLD."version" IS NOT NEW."version" OR OLD."operation_ref" IS NOT NEW."operation_ref" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_ref" IS NOT NEW."batch_ref" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."op_type_ref" IS NOT NEW."op_type_ref" OR OLD."op_type_label" IS NOT NEW."op_type_label" OR OLD."source" IS NOT NEW."source" OR OLD."setup_hours" IS NOT NEW."setup_hours" OR OLD."unit_hours" IS NOT NEW."unit_hours" OR OLD."ext_days" IS NOT NEW."ext_days" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."batch_quantity" IS NOT NEW."batch_quantity" OR OLD."quantity_basis" IS NOT NEW."quantity_basis" OR OLD."quantity_reason" IS NOT NEW."quantity_reason" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."supplier_ref" IS NOT NEW."supplier_ref" OR OLD."supplier_label" IS NOT NEW."supplier_label" OR OLD."reason" IS NOT NEW."reason" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
+CREATE TRIGGER wb_src_rev_scheduledeferredoperations_update AFTER UPDATE ON "ScheduleDeferredOperations" WHEN OLD."version" IS NOT NEW."version" OR OLD."operation_ref" IS NOT NEW."operation_ref" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."batch_ref" IS NOT NEW."batch_ref" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."op_type_ref" IS NOT NEW."op_type_ref" OR OLD."op_type_label" IS NOT NEW."op_type_label" OR OLD."source" IS NOT NEW."source" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."ext_us" IS NOT NEW."ext_us" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."batch_quantity" IS NOT NEW."batch_quantity" OR OLD."quantity_basis" IS NOT NEW."quantity_basis" OR OLD."quantity_reason" IS NOT NEW."quantity_reason" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."supplier_ref" IS NOT NEW."supplier_ref" OR OLD."supplier_label" IS NOT NEW."supplier_label" OR OLD."reason" IS NOT NEW."reason" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
 CREATE TRIGGER wb_src_rev_scheduledeferredoperations_delete AFTER DELETE ON "ScheduleDeferredOperations" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
 CREATE TRIGGER wb_src_rev_schedulebatchwithdrawals_insert AFTER INSERT ON "ScheduleBatchWithdrawals" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_history'; END;
 CREATE TRIGGER wb_src_rev_scheduleconfig_insert AFTER INSERT ON "ScheduleConfig" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_config'; END;
@@ -1540,7 +1538,7 @@ CREATE TRIGGER wb_src_rev_workbenchtrialchanges_insert AFTER INSERT ON "Workbenc
 CREATE TRIGGER wb_src_rev_workbenchtrialscenarios_insert AFTER INSERT ON "WorkbenchTrialScenarios" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
 CREATE TRIGGER wb_src_rev_workbenchtrialscenariorows_insert AFTER INSERT ON "WorkbenchTrialScenarioRows" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'trial_records'; END;
 CREATE TRIGGER wb_src_rev_schedule_rows_insert AFTER INSERT ON "Schedule" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_rows'; END;
-CREATE TRIGGER wb_src_rev_schedule_rows_update AFTER UPDATE ON "Schedule" WHEN OLD."id" IS NOT NEW."id" OR OLD."version" IS NOT NEW."version" OR OLD."task_ref" IS NOT NEW."task_ref" OR OLD."op_id" IS NOT NEW."op_id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."operation_ref" IS NOT NEW."operation_ref" OR OLD."start_time" IS NOT NEW."start_time" OR OLD."end_time" IS NOT NEW."end_time" OR OLD."start_us" IS NOT NEW."start_us" OR OLD."end_us" IS NOT NEW."end_us" OR OLD."is_point_event" IS NOT NEW."is_point_event" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."batch_priority" IS NOT NEW."batch_priority" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."op_type_ref" IS NOT NEW."op_type_ref" OR OLD."op_type_label" IS NOT NEW."op_type_label" OR OLD."source" IS NOT NEW."source" OR OLD."setup_hours" IS NOT NEW."setup_hours" OR OLD."unit_hours" IS NOT NEW."unit_hours" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."remaining_quantity" IS NOT NEW."remaining_quantity" OR OLD."batch_quantity" IS NOT NEW."batch_quantity" OR OLD."quantity_basis" IS NOT NEW."quantity_basis" OR OLD."quantity_reason" IS NOT NEW."quantity_reason" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."machine_ref" IS NOT NEW."machine_ref" OR OLD."machine_label" IS NOT NEW."machine_label" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."operator_ref" IS NOT NEW."operator_ref" OR OLD."operator_label" IS NOT NEW."operator_label" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."supplier_ref" IS NOT NEW."supplier_ref" OR OLD."supplier_label" IS NOT NEW."supplier_label" OR OLD."retention_reason" IS NOT NEW."retention_reason" OR OLD."basis_kind" IS NOT NEW."basis_kind" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_rows'; END;
+CREATE TRIGGER wb_src_rev_schedule_rows_update AFTER UPDATE ON "Schedule" WHEN OLD."id" IS NOT NEW."id" OR OLD."version" IS NOT NEW."version" OR OLD."task_ref" IS NOT NEW."task_ref" OR OLD."op_id" IS NOT NEW."op_id" OR OLD."op_code" IS NOT NEW."op_code" OR OLD."operation_ref" IS NOT NEW."operation_ref" OR OLD."start_time" IS NOT NEW."start_time" OR OLD."end_time" IS NOT NEW."end_time" OR OLD."start_us" IS NOT NEW."start_us" OR OLD."end_us" IS NOT NEW."end_us" OR OLD."is_point_event" IS NOT NEW."is_point_event" OR OLD."batch_id" IS NOT NEW."batch_id" OR OLD."batch_priority" IS NOT NEW."batch_priority" OR OLD."piece_id" IS NOT NEW."piece_id" OR OLD."seq" IS NOT NEW."seq" OR OLD."op_type_name" IS NOT NEW."op_type_name" OR OLD."op_type_ref" IS NOT NEW."op_type_ref" OR OLD."op_type_label" IS NOT NEW."op_type_label" OR OLD."source" IS NOT NEW."source" OR OLD."setup_us" IS NOT NEW."setup_us" OR OLD."unit_us" IS NOT NEW."unit_us" OR OLD."quantity" IS NOT NEW."quantity" OR OLD."remaining_quantity" IS NOT NEW."remaining_quantity" OR OLD."batch_quantity" IS NOT NEW."batch_quantity" OR OLD."quantity_basis" IS NOT NEW."quantity_basis" OR OLD."quantity_reason" IS NOT NEW."quantity_reason" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."machine_ref" IS NOT NEW."machine_ref" OR OLD."machine_label" IS NOT NEW."machine_label" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."operator_ref" IS NOT NEW."operator_ref" OR OLD."operator_label" IS NOT NEW."operator_label" OR OLD."supplier_id" IS NOT NEW."supplier_id" OR OLD."supplier_ref" IS NOT NEW."supplier_ref" OR OLD."supplier_label" IS NOT NEW."supplier_label" OR OLD."retention_reason" IS NOT NEW."retention_reason" OR OLD."basis_kind" IS NOT NEW."basis_kind" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_rows'; END;
 CREATE TRIGGER wb_src_rev_schedule_rows_delete AFTER DELETE ON "Schedule" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_rows'; END;
 CREATE TRIGGER wb_src_rev_schedule_references_insert AFTER INSERT ON "Schedule" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_references'; END;
 CREATE TRIGGER wb_src_rev_schedule_references_update AFTER UPDATE ON "Schedule" WHEN OLD."op_id" IS NOT NEW."op_id" OR OLD."operation_ref" IS NOT NEW."operation_ref" OR OLD."version" IS NOT NEW."version" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'schedule_references'; END;
