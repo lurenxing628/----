@@ -1,0 +1,282 @@
+package calendar
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"aps/solver_go/internal/wire"
+)
+
+// ForwardBounded 黄金表：每行写“主体 @起点 work=工时 max=视界末日 by=截止 = 开工..完工 | deadline 开工..完工 | deadline | exhausted”，
+// 没有截止写 by=-；视界内算得出终点的越截止照实写出开工与完工，推不完的越截止与班段不够只写结局。
+
+type boundedScript struct {
+	c     Calendar
+	lines []string
+}
+
+func (s *boundedScript) bounded(startUs, workUs int64, maxDay int32, hasBy bool, byUs int64) {
+	by := "-"
+	if hasBy {
+		by = clock(byUs)
+	}
+	slot, end, status := s.c.ForwardBounded(global, false, startUs, workUs, maxDay, hasBy, byUs)
+	result := map[ForwardStatus]string{ForwardDeadlineExceeded: "deadline", ForwardCalendarExhausted: "exhausted"}[status]
+	switch {
+	case status == ForwardOK:
+		result = clock(slot) + ".." + clock(end)
+	case slot != 0 || end != 0:
+		result += " " + clock(slot) + ".." + clock(end)
+	}
+	s.lines = append(s.lines, fmt.Sprintf("G @%s work=%s max=%s by=%s = %s", clock(startUs), duration(workUs), dateText(maxDay), by, result))
+}
+
+func runBounded(t *testing.T, f *fixture, body func(s *boundedScript)) string {
+	t.Helper()
+	s := &boundedScript{c: admitEval(t, f)}
+	body(s)
+	return strings.Join(s.lines, "\n")
+}
+
+func TestGoldenForwardBounded(t *testing.T) {
+	const us = int64(1)
+	cases := []goldenCase{
+		{
+			name: "1 截止的四个相等边界：点事件开工恰在截止可推、晚 1µs 越界并交出越界点事件；完工恰在截止可推、晚 1µs 越界并交出越界完工；推不完时视界内末段裁后终点恰在截止越界、早 1µs 是班段不够",
+			run: func(t *testing.T) string {
+				return runBounded(t, newFixture(dec13, dec16), func(s *boundedScript) {
+					s.bounded(at(dec14, 9, 0), 0, dec16, true, at(dec14, 9, 0))
+					s.bounded(at(dec14, 9, 0), 0, dec16, true, at(dec14, 9, 0)-us)
+					s.bounded(at(dec14, 12, 0), 0, dec16, true, at(dec14, 13, 0))
+					s.bounded(at(dec14, 9, 0), hourUs, dec16, true, at(dec14, 10, 0))
+					s.bounded(at(dec14, 9, 0), hourUs, dec16, true, at(dec14, 10, 0)-us)
+					s.bounded(at(dec14, 16, 30), 2*hourUs, dec14, true, at(dec14, 17, 30))
+					s.bounded(at(dec14, 16, 30), 2*hourUs, dec14, true, at(dec14, 17, 30)+us)
+					s.bounded(at(dec14, 16, 30), 2*hourUs, dec14, false, 0)
+					s.bounded(at(dec14, 16, 30), 2*hourUs, dec15, true, at(dec15, 9, 30))
+					s.bounded(at(dec14, 16, 30), 2*hourUs, dec15, true, at(dec15, 9, 30)-us)
+				})
+			},
+			want: `
+G @12-14 09:00 work=0 max=12-16 by=12-14 09:00 = 12-14 09:00..12-14 09:00
+G @12-14 09:00 work=0 max=12-16 by=12-14 08:59:59.999999 = deadline 12-14 09:00..12-14 09:00
+G @12-14 12:00 work=0 max=12-16 by=12-14 13:00 = deadline 12-14 13:30..12-14 13:30
+G @12-14 09:00 work=1h max=12-16 by=12-14 10:00 = 12-14 09:00..12-14 10:00
+G @12-14 09:00 work=1h max=12-16 by=12-14 09:59:59.999999 = deadline 12-14 09:00..12-14 10:00
+G @12-14 16:30 work=2h max=12-14 by=12-14 17:30 = deadline
+G @12-14 16:30 work=2h max=12-14 by=12-14 17:30:00.000001 = exhausted
+G @12-14 16:30 work=2h max=12-14 by=- = exhausted
+G @12-14 16:30 work=2h max=12-15 by=12-15 09:30 = 12-14 16:30..12-15 09:30
+G @12-14 16:30 work=2h max=12-15 by=12-15 09:29:59.999999 = deadline 12-14 16:30..12-15 09:30`,
+		},
+		{
+			name: "2 视界末日：跨零点的夜班恰好在次日零点完工可推、多 1µs 推不完，末段裁到零点后与截止比较；截止在视界之外仍是班段不够；越截止的点事件交出首段开工；起点在视界外或早于首个可查询日推不出",
+			run: func(t *testing.T) string {
+				f := newFixture(dec13, dec16)
+				f.global(dec14, workday(f.set(period(22, 0, 6, 0))))
+				return runBounded(t, f, func(s *boundedScript) {
+					s.bounded(at(dec14, 22, 0), 2*hourUs, dec14, false, 0)
+					s.bounded(at(dec14, 22, 0), 2*hourUs+us, dec14, true, dayStart(dec15))
+					s.bounded(at(dec14, 22, 0), 2*hourUs+us, dec14, true, dayStart(dec15)+us)
+					s.bounded(at(dec14, 22, 0), 2*hourUs+us, dec15, true, at(dec15, 9, 0))
+					s.bounded(at(dec14, 22, 0), 30*hourUs, dec16, true, at(dec16, 23, 0))
+					s.bounded(dayStart(dec15), 0, dec14, false, 0)
+					s.bounded(at(dec14, 7, 0), 0, dec14, true, at(dec14, 21, 0))
+					s.bounded(at(dec13, 12, 0), 0, dec16, false, 0)
+				})
+			},
+			want: `
+G @12-14 22:00 work=2h max=12-14 by=- = 12-14 22:00..12-15 00:00
+G @12-14 22:00 work=2h0.000001s max=12-14 by=12-15 00:00 = deadline
+G @12-14 22:00 work=2h0.000001s max=12-14 by=12-15 00:00:00.000001 = exhausted
+G @12-14 22:00 work=2h0.000001s max=12-15 by=12-15 09:00 = 12-14 22:00..12-15 00:00:00.000001
+G @12-14 22:00 work=30h max=12-16 by=12-16 23:00 = exhausted
+G @12-15 00:00 work=0 max=12-14 by=- = exhausted
+G @12-14 07:00 work=0 max=12-14 by=12-14 21:00 = deadline 12-14 22:00..12-14 22:00
+G @12-13 12:00 work=0 max=12-16 by=- = exhausted`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			expectText(t, tc.name, tc.run(t), tc.want)
+		})
+	}
+}
+
+// refBounded 是截止判定的朴素参照（不做跨段早停，单独记下是否触及截止）：点事件看首段开工，晚于截止照实交出越界的点事件；正工时逐
+// 段（已按自然日切开、首段从起点截起）消耗缩放余量，开工已到截止或吃不完而段尾已到截止都记作触及截止；吃完时照实交出开工与完工，
+// 完工晚于截止越界；直到视界末日都吃不完时，触及过截止为越界，否则是班段不够，两者都不交出开工与完工。
+func refBounded(pieces []refSeg, work int64, hasBy bool, by int64) (int64, int64, string) {
+	if work == 0 {
+		switch {
+		case len(pieces) == 0:
+			return 0, 0, "exhausted"
+		case hasBy && pieces[0].start > by:
+			return pieces[0].start, pieces[0].start, "deadline"
+		}
+		return pieces[0].start, pieces[0].start, "ok"
+	}
+	remaining := work * refBpScale
+	touched := false
+	for _, g := range pieces {
+		touched = touched || hasBy && g.start >= by
+		capacity := (g.end - g.start) * g.eff
+		if remaining <= capacity {
+			end := g.start + (remaining+g.eff-1)/g.eff
+			if hasBy && end > by {
+				return pieces[0].start, end, "deadline"
+			}
+			return pieces[0].start, end, "ok"
+		}
+		remaining -= capacity
+		touched = touched || hasBy && g.end >= by
+	}
+	if touched {
+		return 0, 0, "deadline"
+	}
+	return 0, 0, "exhausted"
+}
+
+var statusNames = map[ForwardStatus]string{ForwardOK: "ok", ForwardDeadlineExceeded: "deadline", ForwardCalendarExhausted: "exhausted"}
+
+// TestForwardBoundedAgainstReference：随机日历上，起点取 probes（边界点及其 ±1µs）里下标为 3 的倍数者，按下标奇偶分普通与急件；
+// 工时取 refWorks（0、1µs 与逐段累计容量附近）；视界末日取起点当日、次日与日历末日；截止取无截止，以及无截止参照的完工、前 3 段与
+// 末 2 段的起止各自 ±1µs。结局、开工与完工与参照逐项相同，八类结局都要命中。
+func TestForwardBoundedAgainstReference(t *testing.T) {
+	hits := map[string]int{}
+	r := &source{state: 20261216}
+	for i := 0; i < 80; i++ {
+		sc := genScenario(r)
+		c, rejection, ok := AdmitEval(sc.t)
+		if !ok {
+			t.Fatalf("生成的上下文被拒 %s", renderRejection(rejection))
+		}
+		m := newRefModel(sc.t)
+		first, last := sc.t.FirstDay, sc.t.LastDay
+		for _, s := range sc.subjects {
+			daySegs := make([][]refSeg, last-first+1)
+			for d := first + 1; d <= last; d++ {
+				daySegs[d-first] = m.refDaySegments(s, d)
+			}
+			for k, start := range probes(sc, m) {
+				if k%3 != 0 {
+					continue
+				}
+				urgent := k%2 == 1
+				day := refFloorDay(start)
+				for _, maxDay := range []int32{day, day + 1, last} {
+					pieces := refPieces(sc.t, daySegs, urgent, start, maxDay)
+					for _, work := range refWorks(pieces) {
+						_, unboundedEnd, _ := refBounded(pieces, work, false, 0)
+						bys := []int64{unboundedEnd}
+						for j, g := range pieces {
+							if j < 3 || j >= len(pieces)-2 {
+								bys = append(bys, g.start, g.end)
+							}
+						}
+						checkBounded(t, c, s, urgent, start, work, maxDay, pieces, false, 0, hits)
+						for _, by := range bys {
+							for _, d := range []int64{-1, 0, 1} {
+								checkBounded(t, c, s, urgent, start, work, maxDay, pieces, true, by+d, hits)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, name := range []string{
+		"ok", "ok 完工恰在截止", "deadline 点事件", "deadline 开工已到截止仍交出完工", "deadline 完工晚于截止", "deadline 推不完",
+		"exhausted 有截止", "exhausted",
+	} {
+		if hits[name] == 0 {
+			t.Errorf("命中计数器“%s”为 0：随机用例没有覆盖这个结局", name)
+		}
+	}
+	t.Logf("%v", hits)
+}
+
+func checkBounded(t *testing.T, c Calendar, s Subject, urgent bool, start, work int64, maxDay int32, pieces []refSeg, hasBy bool, by int64, hits map[string]int) {
+	t.Helper()
+	wantSlot, wantEnd, want := refBounded(pieces, work, hasBy, by)
+	slot, end, status := c.ForwardBounded(s, urgent, start, work, maxDay, hasBy, by)
+	got := statusNames[status]
+	if got != want || slot != wantSlot || end != wantEnd {
+		t.Fatalf("主体 %+v 急件=%v 起点 %s 工时 %s 末日 %s 截止 %v/%s\ngot  %s %s..%s\nwant %s %s..%s", s, urgent, clock(start),
+			duration(work), dateText(maxDay), hasBy, clock(by), got, clock(slot), clock(end), want, clock(wantSlot), clock(wantEnd))
+	}
+	switch {
+	case want == "ok" && hasBy && end == by:
+		hits["ok 完工恰在截止"]++
+	case want == "ok":
+		hits["ok"]++
+	case want == "deadline" && work == 0:
+		hits["deadline 点事件"]++
+	case want == "deadline" && end != 0 && slot >= by:
+		hits["deadline 开工已到截止仍交出完工"]++
+	case want == "deadline" && end != 0:
+		hits["deadline 完工晚于截止"]++
+	case want == "deadline":
+		hits["deadline 推不完"]++
+	case hasBy:
+		hits["exhausted 有截止"]++
+	default:
+		hits["exhausted"]++
+	}
+}
+
+// TestDayCursor：日游标逐自然日交出许可任一优先级的班段，跨零点的夜班按零点切开，两类许可都关的段不交出；从视界中间的日起建
+// 游标直接定位；同桶主体共用一份班段，个人日历与班次绑定各成一桶。
+func TestDayCursor(t *testing.T) {
+	f := newFixture(dec13, dec17)
+	f.global(dec14, workday(f.set(period(8, 0, 12, 0), period(22, 0, 6, 0))))
+	f.global(dec15, rowSpec{eff: FullEffBp, set: f.set(period(9, 0, 10, 0))})
+	plain := f.operator(wire.CalResourceActive, wire.CalShiftNone, 0)
+	other := f.operator(wire.CalResourceInactive, wire.CalShiftNone, 0)
+	personal := f.operator(wire.CalResourceActive, wire.CalShiftNone, 0)
+	f.personal(personal.Idx, dec16, workday(f.set(period(7, 0, 8, 0))).normalOnly().withEff(5000))
+	shifted := f.operator(wire.CalResourceActive, wire.CalShiftProfile, f.profile(dec13, 0))
+	machine := f.machine(wire.CalResourceActive)
+	c := admitEval(t, f)
+	render := func(s Subject, from int32, days int) string {
+		cursor := c.Days(s, from)
+		var lines []string
+		for d := from; d < from+int32(days); d++ {
+			var parts []string
+			for _, p := range cursor.Next() {
+				parts = append(parts, fmt.Sprintf("%s..%s@%d/%v%v", clock(p.StartUs), clock(p.EndUs), p.EffBp, p.AllowNormal, p.AllowUrgent))
+			}
+			lines = append(lines, dateText(d)+": "+strings.Join(parts, " "))
+		}
+		return strings.Join(lines, "\n")
+	}
+	expectText(t, "全局", render(global, dec14, 3), `
+12-14: 12-14 08:00..12-14 12:00@10000/truetrue 12-14 22:00..12-15 00:00@10000/truetrue
+12-15: 12-15 00:00..12-15 06:00@10000/truetrue
+12-16: 12-16 08:30..12-16 11:50@10000/truetrue 12-16 13:30..12-16 17:30@10000/truetrue`)
+	expectText(t, "个人日历", render(personal, dec16, 2), `
+12-16: 12-16 07:00..12-16 08:00@5000/truefalse
+12-17: 12-17 08:30..12-17 11:50@10000/truetrue 12-17 13:30..12-17 17:30@10000/truetrue`)
+	if c.Bucket(plain) != c.Bucket(global) || c.Bucket(other) != c.Bucket(global) || c.Bucket(machine) != c.Bucket(global) {
+		t.Error("没有个人日历、没绑班次的人员与机台应在全局桶")
+	}
+	if b := c.Bucket(personal); b == c.Bucket(global) || b == c.Bucket(shifted) {
+		t.Error("有个人日历的人员应单独成桶")
+	}
+	if c.Bucket(shifted) == c.Bucket(global) {
+		t.Error("绑班次档的人员应在班次档的桶")
+	}
+}
+
+// TestSearchEndDay：单次推进的搜索视界是起点所在自然日起的 3660 个自然日；零点前一刻仍属前一日。
+func TestSearchEndDay(t *testing.T) {
+	for _, c := range []struct {
+		us   int64
+		want int32
+	}{{0, 3659}, {-1, 3658}, {dayUs - 1, 3659}, {dayUs, 3660}, {-dayUs, 3658}} {
+		if got := SearchEndDay(c.us); got != c.want {
+			t.Fatalf("SearchEndDay(%d) = %d，应为 %d", c.us, got, c.want)
+		}
+	}
+}
