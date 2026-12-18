@@ -1,12 +1,12 @@
 """Read-only startup proof of the launcher's database lock ownership."""
 
 import os
-import sys
 
 from web.runtime_host import normalize_runtime_db_path
 
 from .launcher_lock_result import read_runtime_lock_result_from_path
 from .launcher_paths import current_runtime_owner, db_scope_lock_path
+from .launcher_processes import current_process_executable
 
 
 class RunRuntimeOwnershipError(RuntimeError):
@@ -25,7 +25,7 @@ def _read_owned(path, db_path):
     if (payload["pid"] != os.getpid()
             or payload.get("owner") != current_runtime_owner()
             or normalize_runtime_db_path(payload.get("exe_path")) !=
-            normalize_runtime_db_path(sys.executable)
+            normalize_runtime_db_path(current_process_executable())
             or normalize_runtime_db_path(payload.get("db_path")) != db_path
             or not payload.get("started_at")):
         raise RunRuntimeOwnershipError("runtime_lock_owner_mismatch: " + path)

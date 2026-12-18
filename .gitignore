@@ -378,5 +378,5 @@ htmlcov/
 # 本地样板工厂数据与黄金快照（仅本机保留，不纳入版本控制）
 /tools/wufenchang_demo/
 /模板数据/
-/模板数据.rar
+/模板数据*.rar
 /tests/workbench/fixtures/solve_wire_wufenchang_greedy.json

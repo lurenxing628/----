@@ -5,6 +5,8 @@
 """
 
 import csv
+import sqlite3
+from contextlib import closing
 from io import BytesIO, StringIO
 
 import pytest
@@ -67,6 +69,61 @@ def confirm(client, table, preview, key):
     return client.post(BASE + CASES[table][0] + "/confirm", json={
         "request_key": key, "write_token": preview["write_context"]["write_token"],
         "input": {"preview_ref": preview["preview_ref"]}})
+
+
+def test_simulation_workbooks_import_into_fresh_database(app_client, repo_root, db_env):
+    """Exercise the actual delivery files; route and hours must agree before batch creation."""
+    if not (repo_root / "模板数据" / "README.md").is_file():
+        pytest.skip("local-only v53 simulation workbooks are absent")
+    groups = BASE + "/entities/machine_group"
+    for code in ("S001", "S002"):
+        token = app_client.get(groups).get_json()["data"]["create_context"]["write_token"]
+        response = app_client.post(groups + "/create", json={
+            "request_key": "fixture-machine-group-" + code, "write_token": token,
+            "input": {"business_code": code, "label": code, "fields": {"status": "active"}, "relationships": {}}})
+        assert response.status_code == 200, response.get_json()
+
+    files = [
+        ("自制工种清单", "imports/op_type", "internal", 4),
+        ("外协工种清单", "imports/op_type", "external", 33),
+        ("设备清单", "imports/machine", None, 7),
+        ("人员清单", "imports/operator", None, 9),
+        ("供应商清单", "imports/supplier", None, 6),
+        ("可操作设备清单", "relation-files/operator_machine", None, 16),
+        ("零件工艺路线", "process-files/route", None, 25),
+        ("零件工序工时 - 模拟", "process-files/hours", None, 299),
+        ("批次清单", "entities/batch", None, 34),
+    ]
+    for index, (name, route, category, expected) in enumerate(files):
+        path = BASE + "/" + route
+        fields = {"format": "xlsx", "mode": "upsert"}
+        if category:
+            fields["category"] = category
+        if route == "entities/batch":
+            snapshot = app_client.get(path).get_json()["meta"]["snapshot_ref"]
+            fields = {"mode": "overwrite", "scope": "{}", "snapshot_ref": snapshot}
+            path += "/import-"
+        else:
+            path += "/"
+        file = repo_root / "模板数据" / (name + ".xlsx")
+        with file.open("rb") as source:
+            response = app_client.post(path + "preview", data={**fields, "file": (source, file.name)})
+        assert response.status_code == 200, (name, response.get_json())
+        data = response.get_json()["data"]
+        assert data["can_confirm"], (name, [r["errors"] for r in data["rows"] if r.get("errors")][:3])
+        assert len(data["rows"]) == expected, name
+        payload = {"preview_ref": data["preview_ref"]}
+        if route.startswith("process-files/"):
+            payload["discard_group_refs"] = []
+        saved = app_client.post(path + "confirm", json={
+            "write_token": data["write_context"]["write_token"], "request_key": f"fixture-import-{index:02d}",
+            "input": payload})
+        assert saved.status_code == 200 and saved.get_json()["result"] == "committed", (name, saved.get_json())
+
+    with closing(sqlite3.connect(db_env)) as db:
+        assert db.execute("SELECT count(*), count(hours_confirmed_at) FROM Parts").fetchone() == (25, 25)
+        assert db.execute("SELECT count(*), count(DISTINCT plan_code) FROM Batches").fetchone() == (34, 10)
+        assert db.execute("SELECT count(*) FROM BatchOperations").fetchone() == (404,)
 
 
 def prune(client, table, ref):

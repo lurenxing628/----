@@ -49,7 +49,6 @@ def run_ps(tmp_path):
 
 @pytest.fixture
 def health_server(tmp_path):
-    import sys
 
     from flask import Flask
     from werkzeug.test import Client
@@ -57,6 +56,7 @@ def health_server(tmp_path):
 
     from web.bootstrap.entrypoint import _default_deps, configure_runtime_contract
     from web.bootstrap.launcher_contract_result import read_runtime_contract_result
+    from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.bootstrap.launcher_shutdown import RuntimeHostStopTransport
     from web.routes.workbench.system_runtime import health
@@ -93,7 +93,7 @@ def health_server(tmp_path):
         previous = state.get("lock")
         if previous is not None:
             assert release_runtime_lock(str(tmp_path), expected_payload=previous)
-        state["lock"] = acquire_runtime_lock(str(tmp_path), owner="LOCAL\\operator", exe_path=sys.executable,
+        state["lock"] = acquire_runtime_lock(str(tmp_path), owner="LOCAL\\operator", exe_path=current_process_executable(),
                                              db_path=str(database_path))
         configure_runtime_contract(app, str(tmp_path), "127.0.0.1", server.server_port, "LOCAL\\operator",
                                    deps=_default_deps(), runtime_lock=state["lock"])
@@ -794,7 +794,8 @@ def test_launcher_strict_bounded_integers_across_endpoint_contract_health_and_ch
 def test_app_create_app_smoke(db_env, monkeypatch) -> None:
     import importlib
     import sys
-    from urllib.parse import unquote, urlparse
+    from urllib.parse import urlparse
+    from urllib.request import url2pathname
 
     from core.infrastructure import database as database_mod
     from tests._support.workbench_web_contract import boot_payload
@@ -833,7 +834,7 @@ def test_app_create_app_smoke(db_env, monkeypatch) -> None:
     business_db_connects = [
         target for target in sqlite_connect_targets
         if target.strip() != ":memory:"
-        and os.path.abspath(unquote(urlparse(target).path) if target.startswith("file:") else target) == expected_db
+        and Path(url2pathname(urlparse(target).path) if target.startswith("file:") else target).absolute() == Path(expected_db)
     ]
     assert len(create_calls) == 1
     assert len(db_connect_calls) == 1
@@ -867,13 +868,14 @@ def test_cold_start_defers_computation_and_excel_until_used(db_env, monkeypatch)
     script = """
 import atexit, importlib, json, os, sqlite3, sys
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 original_connect = sqlite3.connect
 root = Path(os.environ['APS_DB_PATH']).resolve().parent
 def connect(database, *args, **kwargs):
     raw = os.fspath(database)
     if raw != ':memory:':
-        path = unquote(urlparse(raw).path) if raw.startswith('file:') else raw
+        path = url2pathname(urlparse(raw).path) if raw.startswith('file:') else raw
         Path(path).resolve().relative_to(root)
     return original_connect(database, *args, **kwargs)
 sqlite3.connect = connect
@@ -884,10 +886,11 @@ from web.bootstrap import factory
 from web.bootstrap.entrypoint import _default_deps
 from web.bootstrap.workbench_run_lifecycle import install_run_lifecycle, stop_run_runtime
 from web.bootstrap.launcher_paths import current_runtime_owner
+from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
 atexit.unregister(factory._run_exit_backup)
 scope = str(root / 'cold-start-lock')
-payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable,
+payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(),
                                db_path=str(root / Path(os.environ['APS_DB_PATH']).name))
 runtime = install_run_lifecycle(_default_deps(), app, {'payload': payload})
 try:
@@ -1280,7 +1283,6 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path, monkeypat
 def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portable_marker(tmp_path):
     """R6-MIN08：镜像发布归属检查直接读目标镜像目录，不受目标目录便携标记重定向到 user-data/logs 的干扰。"""
     import logging
-    import sys
 
     from core.infrastructure.safe_files import write_fixed_json
     from web.bootstrap.launcher_contract_result import (
@@ -1289,6 +1291,7 @@ def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portabl
     )
     from web.bootstrap.launcher_contracts import write_runtime_contract_file
     from web.bootstrap.launcher_paths import RUNTIME_CONTRACT_VERSION
+    from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.runtime_host import normalize_runtime_db_path
 
@@ -1307,7 +1310,7 @@ def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portabl
         "host": "127.0.0.1",
         "port": 5511,
         "runtime_dir": str(mirror_dir),
-        "exe_path": os.path.abspath(sys.executable),
+        "exe_path": os.path.abspath(current_process_executable()),
         "owner": "LOCAL\\other",
         "instance_id": "live-other-instance",
         "shutdown_path": "/system/runtime/shutdown",
@@ -1328,7 +1331,7 @@ def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portabl
         str(runtime_dir),
         str(primary_log_dir),
         owner="LOCAL\\mine",
-        exe_path=sys.executable,
+        exe_path=current_process_executable(),
         db_path=str(my_db),
     )
     try:
@@ -1342,7 +1345,7 @@ def test_mirror_publication_ownership_reads_target_dir_directly_ignoring_portabl
             log_dir=str(primary_log_dir),
             backup_dir=str(tmp_path / "my-backups"),
             excel_template_dir=str(tmp_path / "my-templates"),
-            exe_path=sys.executable,
+            exe_path=current_process_executable(),
             chrome_profile_dir=str(tmp_path / "my-profile"),
             owner="LOCAL\\mine",
             logger=logging.getLogger("test-mirror-portable-isolation"),

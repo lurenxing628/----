@@ -38,6 +38,8 @@ from core.services.common.excel_instruction_sheet import (
 )
 from core.services.common.excel_templates import (
     XLSX_MAX_ROWS,
+    configure_export_sheet,
+    filter_export_rows,
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
 )
@@ -227,19 +229,16 @@ def _xlsx_row(ws, row, number):
 
 def _write_xlsx(rows, filename, template, descriptor):
     import openpyxl
-    from openpyxl.utils import get_column_letter
 
     wb = openpyxl.Workbook(write_only=True)
     ws = wb.create_sheet(descriptor["sheet_name"])
     count = 0
     try:
-        ws.freeze_panes = "A2"
-        for index, width in enumerate((22, 28, 28, 14, 18, 18, 40, 24), 1):
-            ws.column_dimensions[get_column_letter(index)].width = width
+        configure_export_sheet(ws, (22, 28, 28, 14, 18, 18, 40, 24))
         ws.append(_xlsx_headers(ws, template, descriptor))
         for count, row in enumerate(rows, 1):
             ws.append(_xlsx_row(ws, row, count + 1))
-        ws.auto_filter.ref = "A1:H" + str(count + 1)
+        filter_export_rows(ws, len(HEADERS), count)
         add_enum_dropdowns(ws, descriptor, count, write_only=True)
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)

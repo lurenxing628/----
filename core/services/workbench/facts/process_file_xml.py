@@ -5,6 +5,8 @@ from shutil import copyfileobj
 from tempfile import SpooledTemporaryFile
 from xml.etree import ElementTree
 
+from core.services.common.excel_templates import escaped_worksheet_blocks
+
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _COORDINATE = re.compile(r"([A-Z]{1,3})([1-9][0-9]*)\Z")
 
@@ -72,8 +74,8 @@ def preserve_carriage_returns(ws):
             return
     with SpooledTemporaryFile(max_size=4 * 1024 * 1024, mode="w+b") as escaped:
         with open(ws._writer.out, "rb") as source:
-            for block in iter(lambda: source.read(64 * 1024), b""):
-                escaped.write(block.replace(b"\r", b"&#13;"))
+            for block in escaped_worksheet_blocks(iter(lambda: source.read(64 * 1024), b"")):
+                escaped.write(block)
         escaped.seek(0)
         with open(ws._writer.out, "wb") as target:
             copyfileobj(escaped, target)

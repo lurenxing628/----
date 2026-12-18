@@ -666,7 +666,7 @@ def test_journal_admission_and_new_intent_replay_preserve_saved_files(tmp_path, 
     row = journal.begin("create", database_scope=scope, now=datetime.now())
     assert scans == [str(directory)]
     assert row["version"] == 2 and "intent" not in row and "request_key" not in row
-    assert row["database_scope"] == str(database)
+    assert row["database_scope"] == os.path.normcase(os.path.realpath(database))
     journal.record(row, "succeeded", now=datetime.now(), code="backup_verified")
     new_path = directory / (row["job_ref"] + ".json")
     assert len(list(directory.glob("*.json"))) == 1
@@ -777,7 +777,7 @@ def test_system_captures_once_and_tokens_keep_relocated_journal_scope(tmp_path, 
         BackupManager(str(api.database), str(api.backups), logger=logging.getLogger(__name__)).backup(suffix="captured_" + str(index))
     assert len(list(api.backups.glob("aps_backup_*.db"))) == 10
     history = {path.name: path.read_bytes() for path in api.journal_dir.glob("*.json")}
-    original_scope = str(api.database)
+    original_scope = os.path.normcase(os.path.realpath(api.database))
     (api.logs / "aps.log").write_text("2026-10-14 12:00:00 [INFO] fixture: captured log\n", encoding="utf-8")
     relocated = tmp_path / "relocated"
     initial.rename(relocated)
@@ -2220,7 +2220,7 @@ def test_win32_lock_file_io_mutex_serializes_concurrent_read_and_window_exit(sys
 
     def win32_guarded_read(path):
         nonlocal open_read_handles
-        is_target = os.path.abspath(path) == str(lock_path)
+        is_target = Path(path).absolute() == lock_path
         if is_target:
             assert maintenance_lock._LOCK_FILE_IO_MUTEX.locked()
             with handle_guard:
@@ -2237,7 +2237,7 @@ def test_win32_lock_file_io_mutex_serializes_concurrent_read_and_window_exit(sys
                     open_read_handles -= 1
 
     def win32_guarded_remove(path, *, missing_ok=True):
-        if os.path.abspath(path) == str(lock_path):
+        if Path(path).absolute() == lock_path:
             assert maintenance_lock._LOCK_FILE_IO_MUTEX.locked()
             with handle_guard:
                 if open_read_handles > 0:

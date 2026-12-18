@@ -1,6 +1,7 @@
 """Bytes-only first-sheet XLSX read through the shared cell-value source, and typed output text."""
 
 from io import BytesIO
+from typing import cast
 
 from core.errors import ValidationError
 from core.models.workbench_batch_file import (
@@ -116,12 +117,13 @@ def write_batch_file(rows):
     from openpyxl.comments import Comment
     from openpyxl.styles import Font
     from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.worksheet import Worksheet
 
     # 导出行数由导出预检在签票时按 MAX_ROWS 把关（web/routes/workbench/batch_files.py），票里的范围写成文件前不再数。
     descriptor = table_descriptor()
     notes = cell_notes(descriptor)
     workbook = openpyxl.Workbook()
-    sheet = workbook.worksheets[0]
+    sheet = cast(Worksheet, workbook.worksheets[0])
     sheet.title = descriptor["sheet_name"]
     sheet.freeze_panes = "A2"
     headers = FILE_HEADERS

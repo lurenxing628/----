@@ -167,6 +167,7 @@ def test_material_xlsx_export_import_preserves_cr_and_crlf(app_client, monkeypat
 
         import openpyxl.cell._writer as cell_writer
         import openpyxl.worksheet._writer as worksheet_writer
+        import openpyxl.xml.functions as xml_functions
         from et_xmlfile import xmlfile
 
         # 离线包使用 et_xmlfile；宿主安装的 lxml 不能掩盖其字面 CR 归一化行为。
@@ -174,11 +175,12 @@ def test_material_xlsx_export_import_preserves_cr_and_crlf(app_client, monkeypat
         monkeypatch.setattr(cell_writer, "SubElement", ElementTree.SubElement)
         monkeypatch.setattr(worksheet_writer, "write_cell", cell_writer.etree_write_cell)
         monkeypatch.setattr(worksheet_writer, "xmlfile", xmlfile)
+        monkeypatch.setattr(xml_functions, "xmlfile", xmlfile)
 
     saved, _ = _create(app_client)
     ref = saved["data"]["entity_ref"]
     expected = {"spec": "规格一\r规格二", "unit": "kg", "stock_qty": 12.5,
-                "remark": "第一行\r\n第二行"}
+                "remark": "第一行\r\n第二行\n第三行\r\r\n第四行"}
     response = _write(app_client, ref, "update", _detail(app_client, ref)["write_context"],
                       {"fields": expected}, "material-cr-source-update")
     assert response.status_code == 200, response.get_data(as_text=True)

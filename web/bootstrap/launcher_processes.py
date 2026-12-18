@@ -2,12 +2,24 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from typing import Optional, Tuple
 
 from . import launcher_win32
 from .launcher_observability import launcher_log_warning
 
 _POWERSHELL_TIMEOUT_S = 8.0
+
+
+def current_process_executable() -> str:
+    """Use the same image identity as the process that will later inspect our lock."""
+    if os.name != "nt":
+        return sys.executable
+    # Windows venv redirects python.exe to a different executable in the base interpreter.
+    image = launcher_win32.executable_path(os.getpid())
+    if not image:
+        raise OSError("Cannot determine current Windows process image")
+    return image
 
 
 def _windows_pid_state(pid_i: int, *, state_dir: Optional[str]) -> Optional[bool]:

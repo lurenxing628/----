@@ -14,6 +14,7 @@ from core.models.workbench_terms import (
     COLUMN_FILTER_MODE_LABELS,
     SORT_DIRECTION_LABELS,
 )
+from core.services.common.excel_templates import configure_export_sheet
 from core.services.report.exporters.xlsx import append_write_only_row, close_workbook
 from core.services.workbench.calibration.table import MISSING_LABELS, SOURCE_LABELS, filter_value_label
 from core.services.workbench.facts.export_cells import csv_cell, detail_text, local_time_text, messages_text
@@ -123,7 +124,7 @@ def _xlsx(values, headers, output, metadata_rows):
     saved = False
     try:
         sheet = workbook.create_sheet("校准建议")
-        sheet.freeze_panes = "A2"
+        configure_export_sheet(sheet)
         append_write_only_row(sheet, headers, is_header=True)
         for row in values:
             append_write_only_row(sheet, row)

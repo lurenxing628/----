@@ -2,6 +2,7 @@
 
 from core.models.workbench_action_values import FileDownload
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
+from core.services.common.excel_templates import configure_export_sheet
 from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
 from core.services.workbench.facts.file_writer import check_capacity
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
@@ -318,15 +319,12 @@ def _value_type(value):
 
 def _xlsx(tables):
     import openpyxl
-    from openpyxl.utils import get_column_letter
 
     workbook = openpyxl.Workbook(write_only=True)
     try:
         for title, (headers, rows) in tables.items():
             sheet = workbook.create_sheet(title)
-            sheet.freeze_panes = "A2"
-            for index in range(1, len(headers) + 1):
-                sheet.column_dimensions[get_column_letter(index)].width = 24
+            configure_export_sheet(sheet, [24] * len(headers))
             append_excel_row(sheet, headers)
             for number, row in enumerate(rows, 1):
                 check_capacity(number, "xlsx")

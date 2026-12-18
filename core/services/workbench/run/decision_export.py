@@ -28,6 +28,7 @@ from core.models.workbench_terms import (
 )
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
 from core.services.common.excel_templates import (
+    configure_export_sheet,
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
     validate_xlsx_cell,
@@ -558,15 +559,12 @@ def append_sheet_row(
 
 def _xlsx(data, snapshot, tables):
     import openpyxl
-    from openpyxl.utils import get_column_letter
 
     wb = openpyxl.Workbook(write_only=True)
     try:
         for title, (headers, rows) in tables.items():
             sheet = wb.create_sheet(title)
-            sheet.freeze_panes = "D2"
-            for index in range(1, len(headers) + 1):
-                sheet.column_dimensions[get_column_letter(index)].width = 24
+            configure_export_sheet(sheet, [24] * len(headers), freeze="D2")
             append_sheet_row(sheet, headers)
             for row in rows:
                 append_sheet_row(sheet, row)

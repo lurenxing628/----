@@ -29,6 +29,7 @@ from web.bootstrap.launcher_contract_result import (
 from web.bootstrap.launcher_health import HealthProbeResult
 from web.bootstrap.launcher_lock_result import read_runtime_lock_result
 from web.bootstrap.launcher_paths import db_scope_lock_path, default_chrome_profile_dir, resolve_runtime_db_path
+from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_stop_state import RuntimeStopStatus
 from web.bootstrap.workbench_run_lifecycle import release_runtime_after_jobs
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
@@ -42,9 +43,26 @@ def _acquire(runtime_dir: Path, log_dir: Path, db: Path) -> Dict[str, Any]:
         str(runtime_dir),
         str(log_dir),
         owner=_OWNER,
-        exe_path=sys.executable,
+        exe_path=current_process_executable(),
         db_path=str(db),
     )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows venv redirects to the base interpreter")
+def test_windows_lock_tracks_the_process_image_not_the_venv_launcher(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "Scripts" / "python.exe"))
+    logs, db = tmp_path / "logs", tmp_path / "shared.db"
+    claim = _acquire(tmp_path, logs, db)
+    try:
+        image = lock_mod.launcher_win32.executable_path(os.getpid())
+        assert claim["exe_path"] == claim["db_lock"]["exe_path"] == image
+        assert lock_mod.is_runtime_lock_active(claim, local_probe_only=True)
+        with pytest.raises(lock_mod.ReusableRuntimeInstance):
+            _acquire(tmp_path, logs, db)
+        with pytest.raises(lock_mod.RuntimeLockError, match="数据库"):
+            _acquire(tmp_path / "other", tmp_path / "other/logs", db)
+    finally:
+        lock_mod.release_runtime_lock(str(logs), expected_payload=claim)
 
 
 def test_diverged_lock_namespace_same_db_second_instance_rejected(tmp_path: Path) -> None:
@@ -177,7 +195,7 @@ def _publish_claim(runtime_dir, logs, database, claim, instance_id):
     return contracts_mod.write_runtime_contract_file(
         str(runtime_dir), "127.0.0.1", 6322, db_path=str(database), shutdown_token="isolated-test-token",
         instance_id=instance_id, log_dir=str(logs), backup_dir=str(runtime_dir / "backups"),
-        excel_template_dir=str(runtime_dir / "templates"), owner=_OWNER, exe_path=sys.executable,
+        excel_template_dir=str(runtime_dir / "templates"), owner=_OWNER, exe_path=current_process_executable(),
         chrome_profile_dir=default_chrome_profile_dir(str(runtime_dir)), logger=_LOGGER, expected_lock=claim,
     )
 
@@ -321,7 +339,7 @@ def test_release_follows_the_database_lock_path_recorded_in_the_claim(tmp_path):
     runtime_dir, logs, database = tmp_path / "app", tmp_path / "app" / "logs", tmp_path / "aps.db"
     claim = _acquire(runtime_dir, logs, database)
     database_lock = Path(db_scope_lock_path(str(database)))
-    assert claim["db_lock"]["path"] == str(database_lock)
+    assert Path(claim["db_lock"]["path"]) == database_lock
     shell = read_runtime_lock_result(str(logs)).payload
     assert stop_mod.release_initial_runtime_locks(str(logs), shell, None)
     assert not (logs / "aps_runtime.lock").exists() and database_lock.exists()
@@ -381,7 +399,7 @@ def test_app_main_rejects_second_instance_on_db_conflict_before_create_app(tmp_p
         str(tmp_path / "inst1"),
         str(logs1),
         owner=_OWNER,
-        exe_path=sys.executable,
+        exe_path=current_process_executable(),
         db_path=str(db),
     )
 
@@ -418,7 +436,7 @@ def test_lock_exit_code_and_shared_error_ownership(tmp_path: Path, monkeypatch, 
     )
     monkeypatch.setenv("APS_DB_PATH", str(tmp_path / "different.db" if conflict == "different_database" else db))
     if conflict == "different_executable":
-        monkeypatch.setattr(sys, "executable", str(tmp_path / "another" / "aps.exe"))
+        monkeypatch.setattr(entrypoint_mod, "current_process_executable", lambda: str(tmp_path / "another" / "aps.exe"))
     if conflict == "broken_lock":
         (logs / "aps_runtime.lock").write_text("pid=bad\n", encoding="utf-8")
     try:
@@ -542,7 +560,7 @@ def test_reloader_propagates_second_child_database_lock_failure_before_create_ap
         str(tmp_path / "inst1"),
         str(logs1),
         owner=_OWNER,
-        exe_path=sys.executable,
+        exe_path=current_process_executable(),
         db_path=str(db),
     )
 

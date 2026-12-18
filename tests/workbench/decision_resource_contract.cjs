@@ -520,7 +520,8 @@ async function presentationContracts() {
   assert.deepEqual(clone(ranges[0]), { range_start: '2026-12-01T09:15:00.250000', range_end: rangeProps.scope.range_end }); assert.equal(returns.length, 1); assert.equal(returns[0].preventScroll, true);
   assert(!nodes(rangeTree).some(node => node.type === 'form'), '应用统计时间后收起表单并将焦点还入口');
 }
-const turns = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
+// Let fetch, response parsing and the query session drain before the next mock render.
+const turns = () => new Promise(resolve => setImmediate(resolve));
 async function paneContracts() {
   const { state, window: local } = runtime(), localResources = getMod(local, 'RunDecisionResources.jsx'), localHeatmap = getMod(local, 'RunDecisionResourceHeatmap.jsx'), calls = [], daily = [], signals = [];
   const overview = { data: { run: { run_ref: run }, scope: scope(common), metric_definitions: resourceDefinitions }, meta: { snapshot_ref: token } }, props = { result: overview, query: {}, onQuery: next => { props.query = next; }, onView: () => {}, onRange() {}, onDrill() {}, enabled: true };

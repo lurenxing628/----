@@ -17,7 +17,12 @@ from core.services.common.excel_instruction_sheet import (
     append_instruction_sheet,
     close_write_only_sheets,
 )
-from core.services.common.excel_templates import XLSX_MAX_ROWS, mark_xlsx_text_cell
+from core.services.common.excel_templates import (
+    XLSX_MAX_ROWS,
+    configure_export_sheet,
+    filter_export_rows,
+    mark_xlsx_text_cell,
+)
 from core.services.workbench.facts.bounded_export_stream import save_workbook_bytes
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
@@ -60,7 +65,6 @@ def write_xlsx(kind, rows, template):
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.comments import Comment
     from openpyxl.styles import Font
-    from openpyxl.utils import get_column_letter
 
     descriptor = table_descriptor(kind)
     columns = file_columns(kind)
@@ -68,7 +72,7 @@ def write_xlsx(kind, rows, template):
     ws = wb.create_sheet(descriptor["sheet_name"])
     notes, count = cell_notes(descriptor), 0
     try:
-        ws.freeze_panes = "A2"
+        configure_export_sheet(ws, (44 if field in ("route_raw", "remark") else 24 for field in columns))
         headers = []
         for index, field in enumerate(columns, 1):
             cell = WriteOnlyCell(ws, value=LABELS[field])
@@ -76,7 +80,6 @@ def write_xlsx(kind, rows, template):
             if template:
                 cell.comment = Comment(notes[index - 1], "APS")
             headers.append(cell)
-            ws.column_dimensions[get_column_letter(index)].width = 44 if field in ("route_raw", "remark") else 24
         ws.append(headers)
         for count, row in enumerate(rows, 1):
             cells = [
@@ -84,7 +87,7 @@ def write_xlsx(kind, rows, template):
                 for value in encode_export_row(columns, row, count + 1, "xlsx")
             ]
             ws.append(cells)
-        ws.auto_filter.ref = "A1:" + get_column_letter(len(headers)) + str(count + 1)
+        filter_export_rows(ws, len(headers), count)
         add_enum_dropdowns(ws, descriptor, count, write_only=True)
         # 这一步会关掉数据表并改写它的临时 XML，说明表要在它之后再建，各写各的。
         preserve_carriage_returns(ws)

@@ -1,7 +1,6 @@
 """Current startup checks structure only; restore admits the backup source before touching the database."""
 
 import logging
-import sys
 from contextlib import closing
 from datetime import datetime
 
@@ -183,6 +182,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
     from core.services.workbench.facts.system_journal import SystemMaintenanceJournal
     from web.bootstrap import factory, workbench_system_restore
     from web.bootstrap.launcher_paths import current_runtime_owner
+    from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.bootstrap.workbench_run_lifecycle import install_run_lifecycle
     from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
@@ -196,7 +196,7 @@ def test_startup_captures_journal_once_and_wsgi_only_observes_memory(db_env, tmp
 
     monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "launcher")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
+    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
     runtime = gate = None
     try:
         app = factory.create_app_core()
@@ -249,6 +249,7 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
     from core.services.workbench.facts.system_journal import SystemMaintenanceJournal, system_journal_directory
     from web.bootstrap import factory
     from web.bootstrap.launcher_paths import current_runtime_owner
+    from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.bootstrap.workbench_run_lifecycle import install_run_lifecycle, stop_run_runtime
     from web.bootstrap.workbench_system_restore_recovery import (
@@ -267,7 +268,7 @@ def test_lifecycle_enters_recovery_without_recapturing_startup_journal(db_env, t
 
     monkeypatch.setattr(SystemMaintenanceJournal, "_json_paths", count_scans)
     scope = str(tmp_path / "recovery-launcher")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
+    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
     runtime = None
     try:
         monkeypatch.setenv("APS_ENV", "production")
@@ -875,12 +876,13 @@ def test_restore_host_status_is_pure_read_and_never_deletes_stale_lock_or_probes
     from core.services.workbench.facts.system_journal import SystemMaintenanceJournal, system_journal_directory
     from web.bootstrap import factory, workbench_system_restore
     from web.bootstrap.launcher_paths import current_runtime_owner
+    from web.bootstrap.launcher_processes import current_process_executable
     from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
     from web.bootstrap.workbench_run_lifecycle import install_run_lifecycle
     from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 
     scope = str(tmp_path / "launcher-aod27")
-    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=sys.executable, db_path=db_env)
+    payload = acquire_runtime_lock(scope, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=db_env)
     runtime = gate = None
     try:
         monkeypatch.setenv("APS_ENV", "production")

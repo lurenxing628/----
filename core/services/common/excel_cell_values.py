@@ -26,7 +26,7 @@ import zlib
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
-from typing import Any, Tuple, Type
+from typing import Any, Tuple, Type, cast
 from xml.etree import ElementTree
 from zipfile import BadZipFile
 
@@ -316,7 +316,8 @@ def _decode_native_temporal(value: Any, number_format: Any, epoch: datetime) -> 
     """原生 ``<c t="d">`` ISO 日期时间格按工作簿纪元值域及显式套用的显示格式定型。"""
     from openpyxl.utils.datetime import from_excel, to_excel
 
-    serial = to_excel(value, epoch)
+    # Native date/time cells cannot contain pandas.NaT, the only nonnumeric return of to_excel.
+    serial = cast(float, to_excel(value, epoch))
     if not number_format or number_format in ("General", "@"):
         if type(value) is not time and is_invalid_excel_date_serial(serial, epoch):
             raise ExcelCellDecodeError(value, reason="invalid_serial_date")

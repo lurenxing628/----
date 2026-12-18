@@ -37,6 +37,7 @@ from .launcher_paths import (
     resolve_prelaunch_log_dir,
     resolve_runtime_db_path,
 )
+from .launcher_processes import current_process_executable
 from .launcher_runtime_lock import ReusableRuntimeInstance, acquire_runtime_lock, release_runtime_lock
 from .launcher_stop import stop_runtime_from_dir
 from .paths import runtime_base_dir
@@ -141,7 +142,7 @@ def configure_runtime_contract(
         log_dir=app.config["LOG_DIR"],
         backup_dir=app.config["BACKUP_DIR"],
         excel_template_dir=app.config["EXCEL_TEMPLATE_DIR"],
-        exe_path=sys.executable,
+        exe_path=runtime_lock["exe_path"],
         chrome_profile_dir=deps.default_chrome_profile_dir(runtime_dir),
         owner=owner,
         logger=app.logger,
@@ -401,7 +402,7 @@ def _acquire_runtime_lock_before_app(
             lock_scope_target,
             lock_scope_log_dir,
             owner=runtime_owner,
-            exe_path=sys.executable,
+            exe_path=current_process_executable(),
             db_path=runtime_db_path,
         )
     except ReusableRuntimeInstance:

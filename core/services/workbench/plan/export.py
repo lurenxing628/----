@@ -8,7 +8,7 @@ No plan lookup, widened scope, receipts or writes belong in this codec.
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.common.excel_templates import mark_xlsx_text_cell
+from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell
 from core.services.workbench.facts.bounded_export_stream import (
     bounded_export_stream,
     save_bounded_workbook,
@@ -123,7 +123,7 @@ def _xlsx(data, snapshot, row_count):
         wb = openpyxl.Workbook(write_only=True)
         ws = wb.create_sheet("计划任务")
         try:
-            ws.freeze_panes = "A2"
+            configure_export_sheet(ws)
             headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
             for cell in headers:
                 cell.font = Font(bold=True)

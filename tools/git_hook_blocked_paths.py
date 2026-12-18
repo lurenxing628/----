@@ -18,7 +18,7 @@ LOCAL_PRIVATE_DATA_PREFIXES: Tuple[str, ...] = (
     "模板数据/",
 )
 LOCAL_PRIVATE_DATA_FILES: Tuple[str, ...] = (
-    "模板数据.rar",
+    "模板数据*.rar",
     "tests/workbench/fixtures/solve_wire_wufenchang_greedy.json",
 )
 

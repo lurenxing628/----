@@ -1,6 +1,5 @@
 """BN fixtures use real disk SQLite, launcher locks, Flask and engine inputs."""
 
-import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -12,6 +11,7 @@ from core.infrastructure.database import get_connection
 from core.services.workbench.run import worker as run_worker
 from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
 from web.bootstrap.launcher_paths import current_runtime_owner
+from web.bootstrap.launcher_processes import current_process_executable
 from web.bootstrap.launcher_runtime_lock import acquire_runtime_lock, release_runtime_lock
 from web.bootstrap.workbench_run_runtime import install_workbench_run_runtime
 from web.routes.workbench.preflight import register_preflight_routes
@@ -59,7 +59,7 @@ def owned_case(job_case, tmp_path):
     case.app.config["DATABASE_PATH"] = str(case.path)
     case.runtime_dir = str(tmp_path / "launcher")
     case.lock_payload = acquire_runtime_lock(
-        case.runtime_dir, owner=current_runtime_owner(), exe_path=sys.executable, db_path=str(case.path)
+        case.runtime_dir, owner=current_runtime_owner(), exe_path=current_process_executable(), db_path=str(case.path)
     )
     try:
         yield case

@@ -8,7 +8,7 @@ from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES
 from core.models.workbench_terms import CANDIDATE_STATUS_LABELS, RETENTION_REASON_LABELS
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
-from core.services.common.excel_templates import mark_xlsx_text_cell
+from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell
 from core.services.workbench.facts.bounded_export_stream import (
     bounded_export_stream,
     save_bounded_workbook,
@@ -88,15 +88,13 @@ def _xlsx(data, snapshot):
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
     from openpyxl.styles import Font
-    from openpyxl.utils import get_column_letter
 
     with _export_stream() as buffer:
         wb = openpyxl.Workbook(write_only=True)
         ws = wb.create_sheet("候选任务")
         try:
-            ws.freeze_panes = "A2"
-            for index in range(1, len(HEADERS) + 1):
-                ws.column_dimensions[get_column_letter(index)].width = 24 if index not in (2, 3, 8, 12, 13, 14) else 52
+            widths = (52 if index in (2, 3, 8, 12, 13, 14) else 24 for index in range(1, len(HEADERS) + 1))
+            configure_export_sheet(ws, widths)
             headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
             for cell in headers:
                 cell.font = Font(bold=True)

@@ -314,7 +314,8 @@ _OVERVIEW_FORMAT = "资料总览的查询条件格式不对，请刷新页面后
       for literal in ("NaN", "Infinity", "-Infinity", "1e999")],
     ('{"domain": "material", "view": "entities"', _OVERVIEW_FORMAT),
     # 65536 is counted in UTF-8 bytes: 30000 Chinese characters stay under the old character count.
-    (json.dumps({"view": "entities", "query": "料" * 30000}, ensure_ascii=False), "主数据筛选范围过长。"),
+    pytest.param(json.dumps({"view": "entities", "query": "料" * 30000}, ensure_ascii=False),
+                 "主数据筛选范围过长。", id="oversized-utf8"),
 ])
 def test_overview_scope_rejects_duplicate_keys_nonfinite_numbers_and_oversized_utf8(overview_client, scope, message):
     response = overview_client.get(BASE, query_string={"scope": scope})

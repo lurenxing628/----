@@ -115,10 +115,11 @@ def system_api(tmp_path, monkeypatch):
     connect = sqlite3.connect
     connections = []
     def isolated(database, *args, **kwargs):
-        from urllib.parse import unquote, urlparse
+        from urllib.parse import urlparse
+        from urllib.request import url2pathname
         raw = os.fspath(database)
         if raw != ":memory:":
-            path = unquote(urlparse(raw).path) if raw.startswith("file:") else raw
+            path = url2pathname(urlparse(raw).path) if raw.startswith("file:") else raw
             Path(path).resolve().relative_to(tmp_path.resolve())
         connections.append(raw)
         return connect(database, *args, **kwargs)

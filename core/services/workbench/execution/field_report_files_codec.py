@@ -370,9 +370,9 @@ def _append_report(sheet, row):
 
 
 def _style(page, is_report):
-    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.styles import Alignment, Color, Font, PatternFill
 
-    header_font, header_fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor='38625A')
+    header_font, header_fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor=Color(rgb='38625A'))
     body_alignment = Alignment(vertical='top', wrap_text=True)
     # 每张表都从 A1 的表头写起，整张表就是 A1 到最后一行的最后一格。
     rows = tuple(page.iter_rows())

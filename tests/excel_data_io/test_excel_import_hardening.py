@@ -773,7 +773,8 @@ for fn in calls:
         TMP=str(openpyxl_temp_dir),
         PYTHONDONTWRITEBYTECODE="1",
     )
-    for limit_bytes in (256, 512, 1024, 4096):
+    # Windows has no resource.RLIMIT_FSIZE. Exercise the spool write failure below on every OS.
+    for limit_bytes in ((256, 512, 1024, 4096) if os.name == "posix" else ()):
         proc = subprocess.run(
             [sys.executable, "-c", probe_code, str(limit_bytes)],
             env=sub_env,

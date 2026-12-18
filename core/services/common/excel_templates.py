@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from io import BytesIO
-from typing import Any
+from typing import Any, Iterable, Iterator
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from core.models.workbench_command import WorkbenchCommandRejected
@@ -13,10 +14,45 @@ XLSX_MAX_ROWS = 1_048_576
 XLSX_MAX_CELL_CHARS = 32767
 
 
+def configure_export_sheet(sheet, widths: Iterable[int] = (), *, freeze: str = "A2") -> None:
+    """Set the shared worksheet layout before openpyxl streams the first row."""
+    from openpyxl.utils import get_column_letter
+
+    sheet.freeze_panes = freeze
+    for index, width in enumerate(widths, 1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+
+
+def filter_export_rows(sheet, columns: int, rows: int) -> None:
+    from openpyxl.utils import get_column_letter
+
+    sheet.auto_filter.ref = f"A1:{get_column_letter(columns)}{rows + 1}"
+
+
 def _is_xlsx_text_part(filename: str) -> bool:
     return filename == "xl/sharedStrings.xml" or (
         filename.startswith("xl/worksheets/") and filename.endswith(".xml")
     )
+
+
+def escaped_worksheet_blocks(blocks: Iterable[bytes]) -> Iterator[bytes]:
+    """Undo et_xmlfile's Windows text-mode newline expansion before escaping cell CRs."""
+    from et_xmlfile import xmlfile
+    from openpyxl.xml.functions import xmlfile as workbook_xmlfile
+
+    expand_lf = os.name == "nt" and workbook_xmlfile is xmlfile
+    pending = b""
+    for block in blocks:
+        if expand_lf:
+            # A translated CRLF may straddle the 64 KiB read boundary.
+            block = pending + block
+            pending = b"\r" if block.endswith(b"\r") else b""
+            if pending:
+                block = block[:-1]
+            block = block.replace(b"\r\n", b"\n")
+        yield block.replace(b"\r", b"&#13;")
+    if pending:
+        yield b"&#13;"
 
 
 def preserve_xlsx_archive_carriage_returns(xlsx_bytes: bytes) -> bytes:
@@ -28,7 +64,7 @@ def preserve_xlsx_archive_carriage_returns(xlsx_bytes: bytes) -> bytes:
             if _is_xlsx_text_part(item.filename):
                 raw = source.read(item.filename)
                 if b"\r" in raw:
-                    patched[item.filename] = raw.replace(b"\r", b"&#13;")
+                    patched[item.filename] = b"".join(escaped_worksheet_blocks((raw,)))
         if not patched:
             return xlsx_bytes
         output = BytesIO()

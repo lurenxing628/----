@@ -22,6 +22,8 @@ from core.services.common.excel_instruction_sheet import (
 )
 from core.services.common.excel_templates import (
     XLSX_MAX_ROWS,
+    configure_export_sheet,
+    filter_export_rows,
     has_invalid_xlsx_text,
     mark_xlsx_text_cell,
 )
@@ -150,7 +152,6 @@ def _headers(ws, template, descriptor):
 def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min_width=18):
     import openpyxl
     from openpyxl.cell import WriteOnlyCell
-    from openpyxl.utils import get_column_letter
 
     columns = descriptor["columns"]
     fields = [item["key"] for item in columns]
@@ -158,9 +159,7 @@ def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min
     ws = wb.create_sheet(descriptor["sheet_name"])
     count = 0
     try:
-        ws.freeze_panes = "A2"
-        for index, column in enumerate(columns, 1):
-            ws.column_dimensions[get_column_letter(index)].width = max(min_width, len(column["label"]) * 2 + 4)
+        configure_export_sheet(ws, (max(min_width, len(column["label"]) * 2 + 4) for column in columns))
         ws.append(_headers(ws, template, descriptor))
         for count, row in enumerate(rows, 1):
             cells = []
@@ -168,7 +167,7 @@ def write_template_xlsx(rows, filename, template, descriptor, *, cell_value, min
                 value = cell_value(row[field], field, count + 1)
                 cells.append(mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value))
             ws.append(cells)
-        ws.auto_filter.ref = "A1:" + get_column_letter(len(fields)) + str(count + 1)
+        filter_export_rows(ws, len(fields), count)
         add_enum_dropdowns(ws, descriptor, count, write_only=True)
         preserve_carriage_returns(ws)
         append_instruction_sheet(wb, descriptor)
