@@ -52,10 +52,10 @@ function ScopeSummary({ value }) {
     <small>排产范围 {number(value.batch_count)} 批 · 齐套{value.ready_check ? '开启' : '关闭'}</small>
     <small>主目标：{RunGenerationContract.objectiveLabel(options.primary_objective)}</small>
     <small>同时探索：{options.target_objectives.map(RunGenerationContract.objectiveLabel).join(' · ')}</small>
-    <small>总计算预算：{number(options.time_budget_seconds)} 秒 · {WorkbenchTerms.condition_value('algo_mode', options.algo_mode)}</small>
+    <small>搜索深度：{RunGenerationContract.depthTierLabel(options.search_depth_tier)} · {WorkbenchTerms.condition_value('algo_mode', options.algo_mode)}</small>
     <details><summary>排产设置</summary><small>缺资源：{WorkbenchTerms.missing_resource_policies[value.missing_resource_policy]} · {WorkbenchTerms.completed_policies[value.completed_policy]}</small>
       <small data-hold-window>不重排时段：{WorkbenchTerms.hold_window(value.hold_window)}</small>
-      <small>图分析：{WorkbenchTerms.condition_value('graph_analysis_mode', options.graph_analysis_mode)}</small></details></div>;
+      <small>工序图分析：{WorkbenchTerms.condition_value('graph_analysis_mode', options.graph_analysis_mode)}</small></details></div>;
 }
 // busy：重读期间照画上一次读回的列表（标 aria-busy），「查看」锁住，只在当前读取落定后可用。
 function Table({ runs, busy, onOpen }) {

@@ -30,7 +30,6 @@ import APSBatchAPI from './BatchAPI.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { ref48 } from './shared/contract/kit.js';
 
-const roles = { recommended: '计算时推荐', algorithm_baseline: '原算法', raw_score_best: '目标最优', health_reference: '健康比较原方案' };
 const EMPTY_PIN_ENTRIES = new Map();
 const EMPTY_PIN_ERRORS = new Set();
 const groups = { completeness: '工序安排', delivery: '批次交付', time: '时间与目标', preparation: '准备与工种切换', resources: '设备与人员', stability: '安排变化' };
@@ -132,7 +131,7 @@ function CandidateTable({ data, selectedRef, referenceRef, comparisonMode, onSel
 // disabled：完整读取或方案对比读取进行中，事实是上一次的展示值，跳转按钮保留位置但不可点。
 function CandidateFacts({ data, candidate, onCompletion, onProcess, disabled }) {
   return candidate ? <section className="rd-candidate-facts" aria-label="当前候选的完整保存依据"><h3>{candidate.label} · 保存依据</h3>
-    <p>{candidate.selection_role.map(role => roles[role] || (G.objective(role) ? G.objectiveLabel(role) + '代表方案' : null)).filter(Boolean).join(' · ')}</p>
+    <p>{candidate.selection_role.map(role => role === 'recommended' ? '计算时推荐' : G.objectiveLabel(role) + '代表方案').join(' · ')}</p>
     <C.GenerationMetadata value={candidate} runRef={data.run.run_ref} />
     <Coverage candidate={candidate} />
     {candidate.representative_objectives.map(name => <div key={name} className="rd-saved-score-scope"><strong>{G.objectiveLabel(name)}的保存评价范围</strong><C.ScoringScope value={candidate.evaluations[name].scoring_scope} /></div>)}

@@ -111,7 +111,7 @@ function Calendar({ resource }) {
     <U.Table label="占用时段" rows={resource.segments} rowKey={r => r.start + ':' + r.end} size={10}
     columns={[['开始', r => U.timeLabel(r.start), 'time'], ['结束', r => U.timeLabel(r.end), 'time'], ['同时安排工序', r => r.concurrent_operations, 'qty']]} />
     <h4>可排时段</h4>{calendar.windows === null ? <p>班表暂不可用</p> : <U.Table label="可排时段" rows={calendar.windows} rowKey={r => r.start + ':' + r.end} size={10}
-      columns={[['开始', r => U.timeLabel(r.start), 'time'], ['结束', r => U.timeLabel(r.end), 'time'], ['效率', r => U.number(r.efficiency), 'qty'], ['普通 / 急件', r => (r.allow_normal ? '允许' : '不允许') + ' / ' + (r.allow_urgent ? '允许' : '不允许'), 'status']]} />}
+      columns={[['开始', r => U.timeLabel(r.start), 'time'], ['结束', r => U.timeLabel(r.end), 'time'], ['效率', r => WorkbenchFormat.efficiency(r.efficiency), 'qty'], ['普通 / 急件', r => (r.allow_normal ? '允许' : '不允许') + ' / ' + (r.allow_urgent ? '允许' : '不允许'), 'status']]} />}
     <details><summary>折算标准工时</summary><dl className="tt-facts"><dt>普通件（小时）</dt><dd>{U.number(calendar.normal_effective_hours)}</dd><dt>急件（小时）</dt><dd>{U.number(calendar.urgent_effective_hours)}</dd></dl><p>各自按允许时段乘效率计算。同一时段可能同时允许普通件和急件，两项分别查看。</p></details>
     <ResourceControls.Issues issues={w.issues} />{calendar.downtime_windows.length > 0 && <><h4>停机时段</h4><U.Table label="停机时段" rows={calendar.downtime_windows} rowKey={r => r.start + ':' + r.end}
       columns={[['开始', r => WorkbenchFormat.dateTime(r.start, { seconds: true, fractions: true }), 'time'], ['结束', r => WorkbenchFormat.dateTime(r.end, { seconds: true, fractions: true }), 'time']]} /></>}</div></details>;
@@ -249,7 +249,7 @@ function Results({ data, adoptions, onSelect, onFocusGantt, onNavigate }) {
         return <U.Table label="全部工序安排" rows={data.tasks} rowKey={t => t.task_ref} size={50} columns={[
           ['批次 / 工序', t => <U.Button className="btn wb-code-btn" data-wb-print-value icon="arrow-right" onClick={() => onSelect(t.task_ref, { side: 'current' })}>{t.batch_id + ' · ' + t.process_label + ' ' + t.sequence}</U.Button>, 'code'],
           ['分件', t => t.piece_id || T.shared_operation, 'name'], ['目标量', t => U.number(t.quantity), 'qty'], ['设备 / 人员', t => arrangementExecutor(t), 'name'],
-          [hasAnchored ? '开工时间' : '预计开工', t => exactTime(t.start), 'time'], [hasAnchored ? '完工时间' : '预计完工', t => exactTime(t.end), 'time'], ['变更', t => t.changed ? '已调整' : '未变', 'status']]} />;
+          [hasAnchored ? '开工时间' : '预计开工', t => exactTime(t.start), 'time'], [hasAnchored ? '完工时间' : '预计完工', t => exactTime(t.end), 'time'], ['变更', t => <>{T.trial_change_kinds[t.change_kind]}{t.machine_change_pending && <div className="tt-muted">{T.trial_machine_change_pending}</div>}</>, 'status']]} />;
       })()}
       {tab === 'unplanned' && <U.Table label="未安排工序" rows={data.unplanned_operations} rowKey={r => r.operation_ref} columns={[
         ['工序顺序', r => <>{r.sequence}<br />{r.batch_id + ' · ' + r.process_label}</>, 'code'], ['分件', r => r.piece_id || T.shared_operation, 'name'], ['原因', r => r.reason.message, 'name'], ['编号', r => <WorkbenchReference value={r.operation_ref} label="工序编号" />, 'code']]} />}

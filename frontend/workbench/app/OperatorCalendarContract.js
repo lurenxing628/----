@@ -1,5 +1,4 @@
-import APSWorkPeriods from './WorkPeriods.js';
-import { workPart } from './CalendarContract.js';
+import { workPart, periodsText } from './CalendarContract.js';
 import { failure, dateRange } from './shared/contract/kit.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
@@ -31,10 +30,7 @@ function input(draft, original) {
       throw failure('请填写有效的效率。', { fields: [{ path: 'fields.eff', message: '请输入有效数字。' }] });
     if (!original.explicit || draft.eff !== effText(original.efficiency)) fields.eff = efficiency;
   }
-  const periods = draft.type === 'rest' ? [] : draft.periods;
-  const issue = APSWorkPeriods.validate(periods);
-  if (issue) throw failure(issue, { fields: [{ path: 'fields.periods', message: issue }] });
-  fields.periods = periods;
+  fields.periods = draft.type === 'rest' ? [] : draft.periods;
   const note = draft.note.trim();
   fields.note = note === '' ? null : note;
   return fields;
@@ -46,7 +42,7 @@ const schedulable = value => value.periods.length > 0 && (value.allow_normal ===
 function tag(value) {
   if (!value.explicit) return { tone: 'none', text: defaultText };
   if (!schedulable(value)) return { tone: 'rest', text: '休息' };
-  return { tone: 'cfg', text: APSWorkPeriods.describe(value.periods) };
+  return { tone: 'cfg', text: periodsText(value.periods) };
 }
 // 范围设置与单日保存同一份字段（input）：上班带齐工作时段、效率和两项许可；备注只在勾选「同时替换备注」时带上，
 // 不勾就逐日保留各天原来的备注。清除不带字段。
@@ -63,7 +59,7 @@ const allowText = value => value === 'yes' ? '允许' : '不允许';
 // 预检里一天的安排：上班写出登记的工作时段、效率和两项许可；登记为上班却没有工作时段、或两类都不允许时，写明这一天排不了产。
 function dayText(value) {
   if (!value.explicit) return defaultText;
-  const parts = value.day_type === 'holiday' ? ['休息'] : ['上班 ' + APSWorkPeriods.describe(value.periods),
+  const parts = value.day_type === 'holiday' ? ['休息'] : ['上班 ' + periodsText(value.periods),
     '效率 ' + effText(value.efficiency) + '%', '普通件' + allowText(value.allow_normal), '急件' + allowText(value.allow_urgent)];
   if (value.day_type !== 'holiday' && !schedulable(value)) parts.push('这一天排不了产');
   if (value.remark !== null) parts.push('备注：' + value.remark);

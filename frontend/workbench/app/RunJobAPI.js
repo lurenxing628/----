@@ -25,7 +25,6 @@ async function get(runRef, signal) {
   check(ref48(runRef));
   return (await T.read(BASE + '/runs/' + runRef, {}, { signal, timeout: 30000 })).data;
 }
-const pollDelay = attempt => Math.min(30000, 2000 * Math.pow(2, Math.min(4, Math.max(0, attempt))));
-const RunJobAPI = { preview, accept, get, terminal, pollDelay };
-export { RunJobAPI, preview, accept, get, terminal, pollDelay };
+const RunJobAPI = { preview, accept, get, terminal };
+export { RunJobAPI, preview, accept, get, terminal };
 export default RunJobAPI;

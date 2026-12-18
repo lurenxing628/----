@@ -21,11 +21,11 @@ const fieldLabels = Object.freeze({
   ready_status: '齐套状态', ready_date: '齐套日期', status: '状态', piece_id: '分件编号', seq: '工序顺序', source: '安排类型',
   op_type_id: '工种', setup_hours: '准备定额', unit_hours: '单件加工定额', machine_id: '指定设备',
   operator_id: '指定人员', supplier_id: '外协供应商', ext_days: '外协周期', target_quantity: '目标数量',
-  remaining_quantity: '剩余数量', objective: '优化目标', time_budget_seconds: '候选计算预算（秒）',
+  remaining_quantity: '剩余数量', objective: '优化目标', search_depth_tier: '搜索深度',
   batch_member: '所选批次成员', operation_member: '应排工序成员', frozen_member: '不重排时段成员', part_no: '所属零件', sort_strategy: '排产规则',
   priority_weight: '优先级权重', due_weight: '交期权重', ready_weight: '齐套权重',
   dispatch_mode: '工序派工方式', dispatch_rule: '工序派工规则', auto_assign_enabled: '未指定设备或人员时，系统自动分配', algo_mode: '算法模式',
-  graph_analysis_mode: '图分析方式', objective_name: '目标名称',
+  graph_analysis_mode: '工序图分析', objective_name: '目标名称',
   primary_objective: '主目标', target_objectives: '同时探索方向',
   material_ref: '物料标识', available_qty: '可用量', required_qty: '需求量', use_operation_ref: '用料工序',
   reviewed_quantity: '已核对批次数量', quantity_review_required: '待重新核对用料',
@@ -45,8 +45,6 @@ const scoreFieldLabels = Object.freeze({
   failed_ops: '未安排工序', overdue_count: '算法超期批次', total_tardiness_hours: '算法总拖期',
   weighted_tardiness_hours: '算法加权拖期', makespan_hours: '已排跨度', changeover_count: '算法工种切换',
 });
-const fieldLabel = row => row.entity.key === 'run_options' && row.field === 'time_budget_seconds' ? '总计算预算（秒）'
-  : fieldLabels[row.field];
 const number = (value, unit, precision = 0) => A.numberText(value, unit, precision);
 const localTime = value => value === null ? '未记录' : F.dateTime(value, { seconds: true, fractions: true });
 function Reason({ value }) { return value ? <p className="dh-note">{value.message}</p> : null; }
@@ -119,7 +117,7 @@ function PairRows({ rows, categories, label }) {
   const names = Object.fromEntries(categories.map(category => [category.key, category.label]));
   return rows.length ? <div className="wb-table-frame dh-condition-table" data-sticky-head data-wb-scroll-key={'decision-history-conditions:' + label} tabIndex={0} aria-label={label + '表格滚动区域'}><table className="wb-table" aria-label={label}>
     <caption className="wb-visually-hidden">{label}保存值</caption><thead><tr><th scope="col">对象</th><th scope="col">条件</th><th scope="col">对照记录</th><th scope="col">当前记录</th><th scope="col">结果</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.category + ':' + row.entity.key + ':' + row.field} data-history-condition-state={row.state}><td>{row.entity.label}<small className="dh-note">{names[row.category]}</small></td><th scope="row">{fieldLabel(row)}</th>
+    <tbody>{rows.map(row => <tr key={row.category + ':' + row.entity.key + ':' + row.field} data-history-condition-state={row.state}><td>{row.entity.label}<small className="dh-note">{names[row.category]}</small></td><th scope="row">{fieldLabels[row.field]}</th>
       <td><SavedSide value={row.before} row={row} /></td><td><SavedSide value={row.after} row={row} /></td><td>{pairLabels[row.state]}</td></tr>)}</tbody></table></div> : <p className="dh-note">本页没有{label}。</p>;
 }
 function ConditionSummary({ value }) {

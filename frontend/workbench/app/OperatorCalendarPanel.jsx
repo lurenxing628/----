@@ -1,6 +1,6 @@
 import React from './shared/runtime/react.js';
 import C from './resource-contract.js';
-import { sameWorkdaySchedule } from './CalendarContract.js';
+import { sameWorkdaySchedule, zeroHoursNote } from './CalendarContract.js';
 import O from './OperatorCalendarContract.js';
 import { useQuery } from './shared/session/query.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
@@ -9,9 +9,8 @@ import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
 import APSResourceAPI from './resource-api.js';
-import { Button, ErrorBox, Issues, Modal, Field, EmptyState, Pager } from './ResourceControls.jsx';
+import { Button, ErrorBox, Issues, Modal, Field, EmptyState, Pager, focusFirstInvalid } from './ResourceControls.jsx';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
-import APSWorkPeriods from './WorkPeriods.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { failure, monthRange, thisMonth, sameTrimText, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
@@ -42,7 +41,7 @@ function DayFields({ label, draft, setDraft, disabled, error, noteDisabled = fal
       onChange={type => setDraft({ ...draft, type })} />
     {!rest && <WorkPeriodFields value={draft.periods} path="fields.periods" error={error} disabled={disabled}
       onChange={periods => setDraft({ ...draft, periods })} />}
-    <Issues issues={zeroHours ? [APSWorkPeriods.zeroHoursNote] : []} />
+    <Issues issues={zeroHours ? [zeroHoursNote] : []} />
     <div className="fgrid">
       {!rest && <Field label="效率（%）" path="fields.eff" error={error} required>
         <input type="number" min="0" max="200" step="any" data-wb-step="5" value={draft.eff} disabled={disabled}
@@ -155,7 +154,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   const [rangeEdit, setRangeEdit] = React.useState(() => { const form = rangeFormOf(month, null); return { form, base: form }; });
   const [page, setPage] = React.useState(1);
   const [error, setError] = React.useState(null), [clearing, setClearing] = React.useState(false);
-  const lastResult = React.useRef(null), lastSubmitScopeRef = React.useRef('month');
+  const lastResult = React.useRef(null), lastSubmitScopeRef = React.useRef('month'), bodyRef = React.useRef(null);
   const guardId = 'operator-calendar-' + React.useId();
   // 范围设置与清除凭范围预检签的确认票；单日保存、清除凭月票。同一命令会话里，只有确认送出的正是这份范围预检的票被拒才撤下它；
   // 重检被服务端明确否决（含人员 404、带字段的 422）也撤下（规则见 preview-session.js）。
@@ -394,6 +393,8 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   const rangeSettingReason = rangeEdit.form.range.operation === 'upsert' && !rangeEdit.form.draft ? '还没读到这个月的默认工作时段，请先刷新本月，读到后再设置这些日期。' : '';
   const localError = error || rangePreviewSession.error;
   const shownError = localError || command.error;
+  // 本机与服务端 422 的字段错误同一条路：聚焦第一处标红的输入，草稿原样留着继续改。
+  React.useEffect(() => { if (shownError) focusFirstInvalid(bodyRef.current); }, [shownError]);
   const activePaths = mode === 'range'
     ? ['start_date', 'end_date'].concat(rangeEdit.form.draft && rangeEdit.form.range.operation === 'upsert' ? dayFieldPaths(rangeEdit.form.draft) : [])
     : !editorData ? []
@@ -401,7 +402,7 @@ function OperatorCalendarPanel({ entity, command, onClose, reloadList, Feedback,
   return <div className="plana resource-calendar wb-operator-calendar">
     <Modal title={entity.business_code + ' · ' + WorkbenchTerms.personal_calendar} icon="calendar-days" onClose={close} guardOwner={owner} locked={command.busy || settlement.loading}
       footer={<Button onClick={close} disabled={settlement.loading} reason={command.busy ? '正在提交，请稍候。' : ''}>{done ? '完成' : '关闭'}</Button>}>
-      <div className="modal-b scroll">
+      <div className="modal-b scroll" ref={bodyRef}>
         <p className="iohint">{WorkbenchTerms.personal_calendar}只管这一个人。某一天设了{WorkbenchTerms.personal_calendar}，这一天就整天按这里的安排排产，
           不再套用他的班次轮换，也不看全局工作日历。没有单独设置的日期显示「{O.defaultText}」：有班次的人按班次轮换，没选班次的人按全局工作日历。</p>
         <div className="cal-top">

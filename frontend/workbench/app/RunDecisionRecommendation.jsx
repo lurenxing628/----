@@ -51,10 +51,11 @@ function Differences({ items, onSupport }) {
       <td><Support targets={item.supporting_refs} onSupport={onSupport} /></td></tr>; })}</tbody>
   </table>{reasons.map((message, index) => <p className="rc-muted" key={message} id={'rd-recommend-reason-' + (index + 1)}>说明 {index + 1}：{message}</p>)}</div>;
 }
+// B 卡切点结论（后端 core/services/workbench/run/solve_outcome.py 的 _CUT_STATUSES 七态）：B 卡未产出可用方案时只写真实失败原因，
+// all_released_unmet 按超期与待确认急单分开说；其余五态查这张表。
 const cutStatusLabels = {
   latest_feasible: '按最小顺延找到可行解',
   relaxed_feasible: '松弛资源后急单全部按期',
-  budget_exhausted: '达到求解时长上限，取当前最好方案',
   reused_insert_only: '沿用 A 原计划不动·见缝插针方案',
   no_rush_reused_insert_only: '无急单，沿用 A 原计划不动·见缝插针方案',
   no_rush_recomputed: '无急单，已重新排出可用方案',
@@ -79,15 +80,17 @@ function SelectionEvidence({ basis, data }) {
   // 推荐与各方向代表都取自本次排产的候选，摘要列出全部候选，按编号必能找到。
   const name = reference => data.candidates.find(candidate => candidate.candidate_ref === reference).label;
   const G = RunGenerationContract;
-  const strategy = basis.strategy_cards || null;
+  const strategy = basis.strategy_cards;
   const rush = strategy && strategy.rush_minimal_shift;
   const rushSplit = rush ? splitRushUnmet(rush) : null;
   const globalOpt = strategy && strategy.global_reoptimize;
+  // 有在用正式计划时另列主目标方向代表：保存的主目标方向赢家，主目标没有赢家时不列（逐方向代表处写缺项说明）。
+  const primaryWinner = strategy ? basis.objective_winners[basis.primary_objective] : null;
   return <><h4>{strategy ? '推荐方案与选择依据' : '共同优化的推荐规则与数值'}</h4><dl className="rd-selection-facts">
     {basis.selected_candidate_ref !== null && <><div><dt>主目标</dt><dd>{G.objectiveLabel(basis.primary_objective)}</dd></div>
       <div><dt>本轮推荐</dt><dd>{name(basis.selected_candidate_ref)}<WorkbenchReference value={basis.selected_candidate_ref} label="候选永久编号" /></dd></div>
-      {strategy && strategy.objective_winner_candidate_ref && <div data-strategy-objective-winner><dt>主目标评分最优</dt><dd>{name(strategy.objective_winner_candidate_ref)}</dd></div>}
-      {rush && rush.cut_status && <div data-strategy-cut-status><dt>B 方案求解结论</dt><dd>{cutStatusText(rush, rushSplit.overdueIds)}{rush.machine_change_count > 0 ? ' · 换设备 ' + countText(rush.machine_change_count) + ' 道' : ''}</dd></div>}
+      {primaryWinner !== null && <div data-strategy-objective-winner><dt>主目标方向代表</dt><dd>{name(primaryWinner)}</dd></div>}
+      {rush && <div data-strategy-cut-status><dt>B 方案求解结论</dt><dd>{cutStatusText(rush, rushSplit.overdueIds)}{rush.machine_change_count > 0 ? ' · 较排产时正式计划换设备 ' + countText(rush.machine_change_count) + ' 道' : ''}</dd></div>}
       {rushSplit && rushSplit.overdueIds.length > 0 && <div data-strategy-unmet-rush><dt>未满足急单（超期）</dt><dd>{rushSplit.overdueIds.join('、')}</dd></div>}
       {rushSplit && rushSplit.unknownIds.length > 0 && <div data-strategy-unknown-rush><dt>急单交付待确认</dt><dd>{rushSplit.unknownIds.join('、')}</dd></div>}
       {globalOpt && globalOpt.reused_label && <div data-strategy-global-reused><dt>C 全厂统筹说明</dt><dd>{globalOpt.reused_label}</dd></div>}

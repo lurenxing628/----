@@ -11,7 +11,7 @@ function Export({ result, initialSection, filterQuery, onRefresh }) {
   const stale = Boolean(error && error.code === 'snapshot_stale');
   const labels = { overview: '方案总览', recommendation: '推荐说明与未安排工序', batches: '批次对照', operations: '工序变化', resources: '资源影响', 'resource-days': '资源逐日明细', preparation: '准备需求', changeovers: '工种切换', process: '优化过程' };
   const description = !data ? '' : section === 'all' ? '导出整份方案对照与本轮全部优化目标的过程记录，保留当前候选来源定位。'
-    : initialSection === 'process' ? '导出本轮共同优化的摘要、当前方向曲线、阶段和全部实际动作，保留候选来源定位。'
+    : initialSection === 'process' ? '导出本轮共同优化的摘要、当前方向曲线、阶段与评价范围，保留候选来源定位。'
       : section === 'recommendation' ? '导出推荐原因、相对当前基准的差值、批次工序安排和未安排工时。'
         : initialSection === 'overview' ? '导出本次全部 ' + data.candidates.length + ' 个候选和 ' + data.metric_definitions.length + ' 项指标。' : '导出当前筛选的全部明细。';
   React.useEffect(() => () => { if (active.current) active.current.abort(); }, []);

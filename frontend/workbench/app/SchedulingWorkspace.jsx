@@ -47,32 +47,45 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
   React.useEffect(() => {
     if (!validRef) return undefined;
     setRetryPaused(false);
-    let disposed = false, timer, controller, querying = false, done = false, attempt = 0, unsettledSince = null;
-    function schedule() { if (!disposed && !done && !document.hidden) timer = setTimeout(read, A.pollDelay(attempt++)); }
-    // Same rule as the candidate panel: 60 seconds of failed reads stop the automatic query; the refresh button restarts it.
-    function unresolved(started) {
-      if (unsettledSince === null) unsettledSince = started;
-      if (Date.now() - unsettledSince >= 60000) { done = true; setRetryPaused(true); }
+    // 每次没读到终态的读取按结果分类排下一次：带进度的运行（progress）每秒一读；排队或还没有进度的运行（slow）、读取失败（failure）
+    // 各按 2→4→8→16→30 秒退避。attempt 是当前类别已用的档位，换类别从头算，页面切回可见时也从头算。读到终态即停，不再排。
+    // 连续读取失败满 60 秒（从这一串失败里第一次失败的请求发出算起，切走页面也照算）就暂停自动读取：等待不越过这一刻，
+    // 每次发起读取前核对；已在途的读取照常收尾。「刷新本次排产」重新开始。
+    let disposed = false, timer, controller, querying = false, done = false;
+    let category = 'initial', attempt = 0, unsettledSince = null;
+    const deadline = () => unsettledSince + 60000;
+    function next(kind) {
+      if (category !== kind) attempt = 0;
+      category = kind;
+      return kind === 'progress' ? 1000 : Math.min(30000, 2000 * Math.pow(2, Math.min(4, attempt++)));
+    }
+    function schedule(delay) {
+      if (disposed || done || document.hidden) return;
+      timer = setTimeout(read, unsettledSince === null ? delay : Math.min(delay, deadline() - Date.now()));
     }
     async function read() {
       if (disposed || querying || document.hidden || done) return;
+      if (unsettledSince !== null && Date.now() >= deadline()) { done = true; setRetryPaused(true); return; }
       querying = true; const localController = new AbortController(); controller = localController; setChecking(true); setVerified(false); const started = Date.now();
+      let delay;
       try {
         const value = await A.get(runRef, localController.signal);
         if (disposed || localController.signal.aborted) return;
-        attempt = 0;
         setRecord(value); setVerified(true); setError(null); unsettledSince = null; done = A.terminal(value);
+        if (!done) delay = next(value.progress !== undefined ? 'progress' : 'slow');
       } catch (problem) {
         // 只读查询：错误对象原样交给显示层（后端或传输层的中文说明），不套用命令“结果未知”的说法。
-        if (!disposed && !localController.signal.aborted) { setError(problem); setVerified(false); unresolved(started); }
+        if (!disposed && !localController.signal.aborted) {
+          setError(problem); setVerified(false);
+          if (category !== 'failure') unsettledSince = started;
+          delay = next('failure');
+        }
       } finally {
-        if (controller === localController) {
-          querying = false;
-          if (!disposed) {
-            setChecking(false);
-            if (!localController.signal.aborted) schedule();
-            else if (!document.hidden && !done) read();
-          }
+        querying = false;
+        if (!disposed) {
+          setChecking(false);
+          if (!localController.signal.aborted) schedule(delay);
+          else if (!document.hidden && !done) read();
         }
       }
     }
@@ -87,7 +100,7 @@ function ReadRun({ runRef, onNavigate, initialContext, runHistoryReturn }) {
   const historyReturn = <HistoryReturn context={initialContext} onNavigate={onNavigate} />;
   const newRun = <U.Button icon="plus" onClick={() => onNavigate('run', {})}>新排产</U.Button>;
   const navigation = <Navigation>{historyReturn}<U.Button icon="history" onClick={() => onNavigate(runHistoryReturn.view, runHistoryReturn.context, runHistoryReturn.options)}>排产记录</U.Button>{newRun}</Navigation>;
-  if (record && verified && record.result_persisted && record.candidates.length > 0) return <RunCandidateWorkspace view="analysis"
+  if (record && verified && record.result_persisted) return <RunCandidateWorkspace view="analysis"
     initialContext={{ ...initialContext, run_ref: runRef }} onNavigate={onNavigate} runHistoryReturn={runHistoryReturn} navigation={<Navigation>{historyReturn}{newRun}</Navigation>} headerTitle="本次排产结果" runStatus={record.state} runTiming={record}
     renderAdoption={(candidateRef, metadata) => <RunAdoptionAction candidateRef={candidateRef} {...metadata} onNavigate={onNavigate} />}
     renderTrial={value => trialAction(onNavigate, value)} />;

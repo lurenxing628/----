@@ -6997,9 +6997,8 @@ html[data-density="compact"] .rd-workspace .rd-preparation-table,html[data-densi
 .rd-workspace .rd-process-gridline{stroke:var(--ui-border);stroke-width:1}
 .rd-workspace .rd-process-line{stroke:var(--ui-primary);stroke-width:2}
 .rd-workspace .rd-process-point{fill:var(--ui-primary);stroke:var(--ui-card-bg);stroke-width:1.5;cursor:pointer}
-.rd-workspace .rd-process-point[data-verified="false"],.rd-workspace .rd-process-point[data-verified="unknown"]{fill:var(--ui-card-bg);stroke:var(--ui-info-muted)}
 .rd-workspace .rd-process-point[data-progress-flags~="first_valid"]{stroke:var(--ui-info-text);stroke-width:3}
-.rd-workspace .rd-process-point[data-progress-flags~="first_expected_complete"]{fill:var(--ui-success-text);stroke:var(--ui-success-text);stroke-width:2.5}
+.rd-workspace .rd-process-point[data-progress-flags~="first_complete"]{fill:var(--ui-success-text);stroke:var(--ui-success-text);stroke-width:2.5}
 .rd-workspace .rd-process-point[data-progress-flags~="final"]{stroke:var(--ui-warning-text);stroke-width:3.5}
 .rd-workspace .rd-process-point[data-selected="true"]{stroke:var(--ui-text);stroke-width:2}
 .rd-workspace .rd-process-phase-marker{stroke:var(--ui-info-muted);stroke-width:1;stroke-dasharray:4 4}
@@ -7246,9 +7245,9 @@ html[data-theme="dark"] .rd-badge.rd-tier-yellow { color: #fef08a; background: #
 .rd-workspace .rd-process-objective{display:flex;flex-wrap:wrap;gap:var(--space-2);margin:var(--space-3) 0}
 .rd-workspace .rd-process-objective label{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-2);color:var(--ui-info-muted);min-width:0}
 .rd-workspace .rd-process-objective select{max-width:100%;min-width:0}
-.rd-workspace .rd-process-source-table,.rd-workspace .rd-process-action-table,.rd-workspace .rd-process-bridge-table{min-width:660px;font-size:var(--font-size-2)}
-.rd-workspace .rd-process-source-table td,.rd-workspace .rd-process-action-table td,.rd-workspace .rd-process-bridge-table td{vertical-align:top}
-.rd-workspace .rd-process-source-table small,.rd-workspace .rd-process-action-table small,.rd-workspace .rd-process-bridge-table small{display:block}
+.rd-workspace .rd-process-source-table{min-width:660px;font-size:var(--font-size-2)}
+.rd-workspace .rd-process-source-table td{vertical-align:top}
+.rd-workspace .rd-process-source-table small{display:block}
 .rd-workspace .rd-process-actions{justify-content:flex-end;margin:0;min-height:0}
 .rd-workspace .rd-process-actions .rd-detail-actions{padding:0}
 .rd-workspace .rd-process-heading{margin:0 0 var(--space-2)}

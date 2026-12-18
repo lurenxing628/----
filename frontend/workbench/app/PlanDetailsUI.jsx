@@ -37,7 +37,7 @@ function CalendarWindows({ windows, windowsComplete, loading, error, onRetry }) 
   const pages = Math.ceil(windows.length / 10), current = Math.min(page, Math.max(0, pages - 1));
   return <div><Button className="linkbtn" aria-expanded={open} onClick={() => setOpen(!open)}>{windows.length} 段</Button>
     {open && <>{windows.slice(current * 10, current * 10 + 10).map((item, index) => { const range = F.rangeWithTitle(item.start, item.end); return <div key={index} title={range.title}>{range.text}
-      <div className="plan-muted">普通件{item.allow_normal ? '允许' : '禁止'} · 急件{item.allow_urgent ? '允许' : '禁止'} · 效率 {F.percent(item.efficiency, { digits: 0 })}</div></div>; })}
+      <div className="plan-muted">普通件{item.allow_normal ? '允许' : '禁止'} · 急件{item.allow_urgent ? '允许' : '禁止'} · 效率 {F.efficiency(item.efficiency)}</div></div>; })}
       {windows.length > 10 && <div className="plan-pager"><Button className="btn plan-icon" icon="chevron-left" aria-label="可工作时段上一段" disabled={!current} onClick={() => setPage(current - 1)} />
         <span>{current + 1}</span><Button className="btn plan-icon" icon="chevron-right" aria-label="可工作时段下一段" disabled={(current + 1) * 10 >= windows.length} onClick={() => setPage(current + 1)} /></div>}</>}
   </div>;

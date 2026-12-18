@@ -80,7 +80,7 @@ function Rules({ value, bounds, effective, holdProblem, onChange, disabled, onIn
     <div className="pf-rule"><strong>缺资源工序</strong><Segment label="缺资源工序" value={value.missing_resource_policy} choices={Object.entries(WorkbenchTerms.missing_resource_policies)} disabled={disabled} onChange={missing_resource_policy => onChange({ missing_resource_policy })} /></div>
     <HoldWindow value={value} bounds={bounds} effective={effective} holdProblem={holdProblem} onChange={onChange} disabled={disabled} />
     <div className="pf-rule"><span className="pf-fixed">已开工工序：保留记录（不可修改）</span></div>
-    <div className="pf-rule pf-note">排产检查会记住本次选批与规则；确认窗的计算时间仅用于当次运行。</div>
+    <div className="pf-rule pf-note">排产检查会记住本次选批与规则；确认窗的搜索深度仅用于当次运行。</div>
   </div></section>;
 }
 function Metrics({ counts }) {

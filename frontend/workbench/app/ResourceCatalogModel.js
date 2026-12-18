@@ -1,4 +1,3 @@
-import APSWorkPeriods from './WorkPeriods.js';
 import { failure, isDate, sameNumText, sameTrimText, isBlankPySpace, hasSurroundingPySpace, samePeriods, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
 const names = { machine_group: '设备组', shift_profile: '班次档' };
@@ -20,19 +19,11 @@ function resized(pattern, length) {
   return Array.from({ length }, (_, day_offset) => pattern[day_offset] ||
     { day_offset, is_rest: null, periods: [] });
 }
-// 逐日规则的错误就地标在那一天：工作安排是 fields.pattern.<i>，休息日有时段、工作日缺时段和时段本身的问题是 fields.pattern.<i>.periods。
+// 逐日规则里还没选工作或休息的一天就地标在那一天（fields.pattern.<i>）。工作日缺时段、时段本身与相邻日期跨夜重叠
+// 都只由后端准入，422 落在 fields.pattern.<i>.periods，由那一天的时段控件整组认领。
 function patternErrors(pattern) {
-  const errors = [];
-  pattern.forEach((row, index) => {
-    const day = 'fields.pattern.' + index, bad = (path, message) => errors.push({ path, message });
-    // 跨日时段重叠等业务规则由后端校验，422 带字段路径。
-    if (typeof row.is_rest !== 'boolean') bad(day, '请明确选择工作或休息。');
-    if (row.is_rest === true && row.periods.length) bad(day + '.periods', '休息日不能填写工作时段。');
-    if (row.is_rest === false && !row.periods.length) bad(day + '.periods', '工作日请至少填写一个工作时段，或明确改为休息日。');
-    const issue = APSWorkPeriods.validate(row.periods);
-    if (issue) bad(day + '.periods', issue);
-  });
-  return errors;
+  return pattern.flatMap((row, index) => typeof row.is_rest === 'boolean' ? []
+    : [{ path: 'fields.pattern.' + index, message: '请明确选择工作或休息。' }]);
 }
 function samePattern(a, b) {
   if (a === b) return true;
@@ -99,7 +90,7 @@ function input(kind, value, original) {
     if (!isDate(value.anchor_date)) bad('fields.anchor_date', '请填写有效的周期起始日期。');
     if (length !== value.pattern.length) bad('fields.pattern', '轮换天数与逐日规则不一致，请先确认调整。');
     errors.push(...patternErrors(value.pattern));
-    // 校验通过的行已是 { day_offset: 序号, is_rest: 布尔, periods: 休息日为空 }，原样提交。
+    // 校验通过的行已是 { day_offset: 序号, is_rest: 布尔, periods: 休息日为空（切休息时清空、时段控件锁定） }，原样提交。
     fields.anchor_date = value.anchor_date; fields.cycle_days = length; fields.pattern = value.pattern;
   }
   if (errors.length) throw failure('请核对标红的项。', { fields: errors });

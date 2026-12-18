@@ -1,5 +1,6 @@
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchTerms from './WorkbenchTerms.js';
 
 function step(input, checked, chassisCount) {
   return checked ? 3 : !input || (!input.batch_refs.length && !chassisCount) ? 1 : 2;
@@ -30,9 +31,13 @@ function elapsed(run, now = Date.now()) {
   return (hours ? hours + ' 小时 ' : '') + (minutes || hours ? minutes + ' 分钟 ' : '')
     + WorkbenchFormat.number(seconds - hours * 3600 - minutes * 60, { digits: precision, trim: true }) + ' 秒';
 }
-// 排产任务只有共同优化一种生成方式，计算中直接按共同优化表述。
+// 排产任务只有共同优化一种生成方式，计算中直接按共同优化表述；收到求解进度后带上当前阶段与已完成的排法计算次数。
 function stage(run) {
-  return run.state === 'queued' ? '等待计算' : run.state === 'running' ? '正在共同优化方案' : '排产已结束';
+  if (run.state === 'queued') return '等待计算';
+  if (run.state !== 'running') return '排产已结束';
+  const progress = run.progress;
+  return progress ? '正在共同优化方案 · ' + WorkbenchTerms.search_stage(progress.stage) + '（' + progress.completed_decodes + ' / ' + progress.total_budget_decodes + '）'
+    : '正在共同优化方案';
 }
 function groupReasons(rows) {
   const byKey = new Map();

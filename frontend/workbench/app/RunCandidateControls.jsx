@@ -24,20 +24,19 @@ function ScoringScope({ value }) {
     <small>{labels[value.objective_scope]} · {value.is_complete ? '完整安排范围' : '部分安排范围'} · {value.components_known ? '评分分量已知' : '评分分量待确认'}</small>
   </div>;
 }
+// 首次发现是找到这份方案的那一次排法计算的序号；批次顺序派工不记派工规则（dispatch_rule 为 null），这一项不列。
 function GenerationMetadata({ value, runRef }) {
-  const G = RunGenerationContract, W = WorkbenchTerms, origin = value.origin, evidence = value.search_evidence_ref;
-  const elapsed = WorkbenchFormat.number(value.first_found_elapsed_ms / 1000, { digits: 6, trim: true });
+  const G = RunGenerationContract, W = WorkbenchTerms, origin = value.origin;
   return <dl className="rc-meta">
     <div><dt>搜索来源</dt><dd>本轮共同优化<small>由“{G.objectiveLabel(origin.search_objective)}”方向发现</small></dd></div>
     <div><dt>代表方向</dt><dd>{value.representative_objectives.map(G.objectiveLabel).join(' · ') || '本方案未标记代表方向'}</dd></div>
-    <div><dt>首次发现</dt><dd><span title={value.first_found_elapsed_ms + ' ms'} data-first-found-elapsed-ms={value.first_found_elapsed_ms}>本轮开始后 {elapsed} 秒</span></dd></div>
+    <div><dt>首次发现</dt><dd><span data-first-found-seq={value.first_found_seq}>第 {RunCandidateModel.number(value.first_found_seq)} 次排法计算</span></dd></div>
     <div><dt>生成与派工记录</dt><dd><WorkbenchReference label="查看实际来源记录" entries={{
-      '运行永久编号': runRef || evidence.run_ref, '来源事件编号': evidence.source_event_id,
-      '来源类型': W.search_stage(origin.origin), '生成阶段': W.search_stage(origin.phase), '生成策略': W.condition_value('sort_strategy', origin.strategy),
-      '派工模式': W.condition_value('dispatch_mode', origin.dispatch_mode), '派工规则': W.condition_value('dispatch_rule', origin.dispatch_rule),
-      '搜索方向': G.objectiveLabel(origin.search_objective),
-      '计算请求编号': origin.request_id, '执行方式': W.execution_kind(origin.execution_kind), '修整记录': origin.repair_decision ? '按工序图修整' : null
-    }} />{evidence.source_event_id === null && <small>来源事件未记录</small>}</dd></div>
+      '运行永久编号': runRef, '生成阶段': W.search_stage(origin.phase), '生成策略': W.condition_value('sort_strategy', origin.strategy),
+      '派工模式': W.condition_value('dispatch_mode', origin.dispatch_mode),
+      '派工规则': origin.dispatch_rule === null ? null : W.condition_value('dispatch_rule', origin.dispatch_rule),
+      '搜索方向': G.objectiveLabel(origin.search_objective)
+    }} /></dd></div>
   </dl>;
 }
 function Status({ candidate }) {
@@ -79,7 +78,7 @@ function Generation({ data, analysis, meta }) {
       <div><dt>计算方式</dt><dd>{g.algorithm.mode_label + ' · ' + g.algorithm.strategy_label}</dd></div>
       <div><dt>主目标</dt><dd>{RunGenerationContract.objectiveLabel(g.algorithm.primary_objective)}</dd></div>
       <div><dt>同时探索</dt><dd>{g.algorithm.target_objectives.map(RunGenerationContract.objectiveLabel).join(' · ')}</dd></div>
-      <div><dt>总计算预算</dt><dd>{M.number(input.time_budget_seconds)} 秒</dd></div>
+      <div><dt>搜索深度</dt><dd>{RunGenerationContract.depthTierLabel(input.search_depth_tier)}</dd></div>
       <div><dt>物料齐套规则</dt><dd>{WorkbenchTerms.material_strategy(input.material_strategy, input.ready_check)}</dd></div><div><dt>不重排时段</dt><dd data-hold-window>{WorkbenchTerms.hold_window(input.hold_window)}</dd></div><div><dt>齐套检查 / 缺资源</dt><dd>{input.ready_check ? '开启' : '关闭'} / {WorkbenchTerms.missing_resource_policies[input.missing_resource_policy]}</dd></div>
       <div><dt>{'已有执行 / ' + WorkbenchTerms.baseline_plan}</dt><dd>{WorkbenchTerms.completed_policies[input.completed_policy]}<small>{g.baseline.captured_task_count === null ? '正式计划安排数未记录' : '已保留 ' + g.baseline.captured_task_count + ' 道正式计划安排'}</small></dd></div></dl>
     <GenerationMetadata value={g.algorithm} runRef={g.run_ref} />

@@ -9,15 +9,14 @@ import { Reasons } from './PreflightControls.jsx';
 
 function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const [confirming, setConfirming] = React.useState(false);
-  const [confirmationData, setConfirmationData] = React.useState(null), [timeBudget, setTimeBudget] = React.useState(null);
-  const [editingBudget, setEditingBudget] = React.useState(false);
+  const [confirmationData, setConfirmationData] = React.useState(null);
   const [submitting, setSubmitting] = React.useState(false);
   const [failure, setFailure] = React.useState(NO_FAILURE);
   const [acceptedRun, setAcceptedRun] = React.useState(null);
   // 预览答复这份检查结果已经开始过排产（409 input_already_used）时记下它：这张检查票不能再核对，只能重新排产检查换新票。
   const [usedInput, setUsedInput] = React.useState(null);
   const runKey = useIntentKey('run');
-  const alive = React.useRef(false), locked = React.useRef(false), budgetSeq = React.useRef(0);
+  const alive = React.useRef(false), locked = React.useRef(false), tierSeq = React.useRef(0);
   const refreshLock = useRefreshLock(locked);
   const confirmationSession = React.useRef(null), activeInput = React.useRef(null);
   const inputRef = preflight ? preflight.input_ref : null;
@@ -27,14 +26,14 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   activeInput.current = inputRef;
   const unconfirmed = runKey.unconfirmed;
   const guardOwner = WorkbenchGuards.useDirtyGuard({
-    dirty: confirming && (editingBudget || submitting || unconfirmed),
-    message: submitting ? '正在提交排产请求，离开前请等待结果返回。' : unconfirmed ? '上次排产提交结果尚未确认，离开前请先核对排产记录。' : '排产计算预算修改尚未确认，离开会放弃本次调整。'
+    dirty: confirming && (submitting || unconfirmed),
+    message: submitting ? '正在提交排产请求，离开前请等待结果返回。' : '上次排产提交结果尚未确认，离开前请先核对排产记录。'
   });
   // 结束上一笔已确定的提交失败；结果未知（未决）时不清，原键与它的错误留给重放。
   const clearRejection = React.useCallback(() => {
     if (!runKey.isUnconfirmed()) setFailure(NO_FAILURE);
   }, [runKey.isUnconfirmed]);
-  // 排产预检经发布门：确认被明确拒绝（rejection）时按票撤下被拒的那份预检；重检（含改预算时先做的排产检查）被服务端明确否决
+  // 排产预检经发布门：确认被明确拒绝（rejection）时按票撤下被拒的那份预检；重检（含改搜索深度时先做的排产检查）被服务端明确否决
   // 或判旧也撤下，结果未知的失败保留；新预检发布即结束上一笔提交失败（clearRejection）。本次读取错误优先于上一笔提交错误显示。
   const runSession = React.useMemo(() => ({
     isUnconfirmed: runKey.isUnconfirmed,
@@ -55,13 +54,12 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   const effectiveBusy = submitting || previewSession.loading || refreshLock.refreshing;
 
   function clearConfirmation() {
-    budgetSeq.current++;
+    tierSeq.current++;
     confirmationSession.current = null;
     runKey.clear();
     previewSession.clear();
     setConfirming(false);
     setConfirmationData(null);
-    setEditingBudget(false);
     setFailure(NO_FAILURE);
   }
   async function closeConfirmation(detail) {
@@ -74,7 +72,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     alive.current = true;
     return () => {
       alive.current = false;
-      budgetSeq.current++;
+      tierSeq.current++;
       confirmationSession.current = null;
     };
   }, []);
@@ -83,7 +81,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
   }, [inputRef]);
   React.useEffect(() => {
     if (runKey.isUnconfirmed()) return;
-    // A budget check continues the same confirmation even while the parent clears its old result.
+    // A search depth check continues the same confirmation even while the parent clears its old result.
     // Its owner also prevents a closed confirmation from reopening when a check has already finished.
     if (preflightOwner) { if (confirmationSession.current !== preflightOwner) clearConfirmation(); return; }
     if (!inputRef && confirmationSession.current && confirmationSession.current.rechecking) return;
@@ -99,47 +97,47 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     confirmationSession.current = owner;
     if (preview && preview.input_ref !== inputRef) previewSession.clear();
     setConfirmationData(preflight);
-    setTimeBudget(preflight.run_options === null ? null : preflight.run_options.time_budget_seconds);
     setConfirming(false);
     await previewSession.run(signal => A.preview(preflight.input_ref, signal), {
       onCommit: applyPreviewValue,
       onError: problem => { if (problem.code === 'input_already_used') setUsedInput(preflight.input_ref); },
     });
   }
-  function handleEditingBudget(next) {
-    setEditingBudget(next);
+  // 选回已核对的搜索深度：撤下在途的重新检查，已发布的核对结果照旧可提交。
+  function cancelTierRecheck() {
     if (confirmationSession.current && confirmationSession.current.rechecking) {
-      budgetSeq.current++;
+      tierSeq.current++;
       confirmationSession.current.rechecking = false;
       previewSession.cancel();
     }
   }
-  async function recheckBudget(seconds) {
+  // 按档位重新检查并核对。chosen：用户在确认窗主动选了这一档，检查提交时由排产检查页随结果写进当前草稿（tierOverride）；
+  // 「重新核对」按这份检查的档位重做，不改草稿是否显式带档位，没指定档位的草稿不会被固化成默认档。
+  async function recheckTier(tier, chosen) {
     const owner = confirmationSession.current;
     if (locked.current || !owner) return false;
-    const seq = ++budgetSeq.current;
+    const seq = ++tierSeq.current;
     let checkedRecheck = null;
     const outcome = await previewSession.run(async (signal, { isCurrent }) => {
       owner.rechecking = true;
       const baseInput = owner.preflight.normalized_input;
-      const nextInput = { ...baseInput, batch_refs: owner.preflight.selected_batch_refs, time_budget_seconds: seconds };
-      const recheck = await onRecheck(nextInput, signal, owner);
-      if (!recheck || budgetSeq.current !== seq || !isCurrent()) return undefined;
+      const nextInput = { ...baseInput, batch_refs: owner.preflight.selected_batch_refs, search_depth_tier: tier };
+      const recheck = await onRecheck(nextInput, signal, owner, chosen ? tier : undefined);
+      if (!recheck || tierSeq.current !== seq || !isCurrent()) return undefined;
       const nextPreview = await A.preview(recheck.data.input_ref, signal);
-      if (budgetSeq.current !== seq || !isCurrent()) return undefined;
+      if (tierSeq.current !== seq || !isCurrent()) return undefined;
       checkedRecheck = recheck;
       return nextPreview;
     }, {
-      canCommit: () => budgetSeq.current === seq && checkedRecheck.commit(),
+      canCommit: () => tierSeq.current === seq && checkedRecheck.commit(),
       onCommit: nextPreview => {
         owner.preflight = checkedRecheck.data;
         owner.rechecking = false;
         setConfirmationData(checkedRecheck.data);
-        setTimeBudget(seconds);
         applyPreviewValue(nextPreview);
       },
     });
-    if (budgetSeq.current === seq && confirmationSession.current === owner) owner.rechecking = false;
+    if (tierSeq.current === seq && confirmationSession.current === owner) owner.rechecking = false;
     if (outcome.status === 'committed') return true;
     if (outcome.status === 'failed' || outcome.status === 'cancelled') return false;
     return null;
@@ -152,7 +150,7 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
       confirmationSession.current = null;
       previewSession.clear();
       if (alive.current) {
-        setSubmitting(false); setConfirming(false); setEditingBudget(false);
+        setSubmitting(false); setConfirming(false);
         setAcceptedRun({ inputRef: entry.payload, runRef: receipt.run_ref });
         WorkbenchGuards.clearOwner(guardOwner);
         onNavigate('run', { run_ref: receipt.run_ref });
@@ -202,8 +200,8 @@ function RunJobPanel({ preflight, preflightOwner, onRecheck, onNavigate }) {
     {matchedPreview && !confirming && <><U.Scope preview={matchedPreview} effective={effective} />{previewReasons.length > 0 && <Reasons key={'run-reasons-' + matchedPreview.input_ref} rows={previewReasons} data={preflight} className="rj-notice" />}</>}
     {confirming && confirmationData && <U.Confirmation preview={preview} preflight={confirmationData} effective={confirmationData.effective_config}
       batches={confirmationData.included_batches.concat(confirmationData.excluded_batches)} operationCount={confirmationData.counts.selected_tasks}
-      timeBudget={timeBudget} onBudgetChange={recheckBudget} onEditingBudget={handleEditingBudget} guardOwner={guardOwner} busy={effectiveBusy} submitting={submitting} unconfirmed={unconfirmed} error={error}
-      onConfirm={submit} onReplay={replay} onClose={closeConfirmation} onRetry={() => recheckBudget(timeBudget)} />}
+      onTierChange={tier => recheckTier(tier, true)} onCancelRecheck={cancelTierRecheck} guardOwner={guardOwner} busy={effectiveBusy} submitting={submitting} unconfirmed={unconfirmed} error={error}
+      onConfirm={submit} onReplay={replay} onClose={closeConfirmation} onRetry={() => recheckTier(confirmationData.run_options.search_depth_tier, false)} />}
   </section>;
 }
 export { RunJobPanel };

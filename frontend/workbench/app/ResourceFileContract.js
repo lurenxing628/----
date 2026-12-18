@@ -28,7 +28,7 @@ const detailFields = {
   machine_authorizations: { machine_code: '设备编号', operator_code: '工号', skill_level: '技能级别', is_primary: '是否主要', created_at: '创建时间' }
 };
 function displayValue(key, value) {
-  if (key === 'default_days') return WorkbenchFormat.number(value, { digits: 4, trim: true }) + ' 天';
+  if (key === 'default_days') return WorkbenchFormat.number(value, { exact: true }) + ' 天';
   if (!C.own(detailFields, key)) return undefined;
   if (!value.length) return '未选';
   return value.map(item => Object.keys(detailFields[key]).map(field => {

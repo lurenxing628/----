@@ -8,7 +8,6 @@ import { useWriteBasis } from './shared/session/write-basis.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { Button, ErrorBox, Issues, Modal, EmptyState } from './ResourceControls.jsx';
 import { Policy } from './CalendarFields.jsx';
-import APSWorkPeriods from './WorkPeriods.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
@@ -18,12 +17,13 @@ import CalendarRangeDialog from './CalendarRangeDialog.jsx';
 import { SavedNotice, savedNotice } from './ResourceForms.jsx';
 import { failure, thisMonth } from './shared/contract/kit.js';
 
-const statusLabels = { not_configured: '未填写', unknown: '未知', unavailable: '暂无数据' };
-// 默认规则只写班表汇总里真实读到的值：没有的项写“未填写 / 暂无数据”，不再把 8 小时、周末休息这类假设写死在图例里。
+// 假期默认效率不是 known 时查这张表，后端只产出这两种（calendar_summary.py 的 _holiday_efficiency）。
+const statusLabels = { not_configured: '未填写', unavailable: '暂无数据' };
+// 默认规则只写班表汇总里真实读到的值：标准工时恒有读数，假期默认效率没填写或读不懂时如实说明，不把 8 小时、周末休息这类假设写死在图例里。
 function DefaultRules({ value }) {
-  const standard = value.standard_hours, holiday = value.holiday_default_efficiency;
-  const standardText = standard.status === 'known' ? APSWorkPeriods.duration(standard.value) : standard.message || statusLabels[standard.status] || '暂无数据';
-  const holidayText = holiday.status === 'known' ? WorkbenchFormat.number(holiday.value * 100, { digits: 1, trim: true }) + '%' : statusLabels[holiday.status] || '暂无数据';
+  const holiday = value.holiday_default_efficiency;
+  const standardText = WorkbenchFormat.hoursMinutes(value.standard_hours.value);
+  const holidayText = holiday.status === 'known' ? WorkbenchFormat.efficiency(holiday.value) : statusLabels[holiday.status];
   return <><p>未单独设置的日期按默认规则排产。标准工时 / 日：{standardText}；假期录入默认效率：{holidayText}。</p><p className="muted">{value.basis}</p></>;
 }
 // summaryState 是宿主的资料汇总读取（含默认规则）；本页写入或导入日历后连同本月一起重读它（reloadAfterWrite）。
@@ -133,7 +133,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
       <div className="cal-panel cal-side"><h3>图例</h3><div className="cal-leg"><div><span className="sw cfg" />已单独设置工时</div>
         <div><span className="sw rest" />调休 / 加班</div><div><span className="sw we" />周末（默认非工作）</div></div>
         <h3>默认规则</h3>
-        {data && data.default_periods && <p>{APSWorkPeriods.describe(data.default_periods)} · {APSWorkPeriods.duration(APSWorkPeriods.hours(data.default_periods))}</p>}
+        {data && data.default_periods && <p>{K.periodsText(data.default_periods)} · {WorkbenchFormat.hoursMinutes(K.periodHours(data.default_periods))}</p>}
         <Button icon="square-pen" disabled={blocked || !data || request.loading}
           onClick={() => open({ mode: 'defaults' })}>修改默认工作时间</Button>
         {rules && rules.calendar ? <DefaultRules value={rules.calendar} /> : summary.loading ? <p role="status">正在读取默认规则…</p>

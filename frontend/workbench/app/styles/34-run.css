@@ -504,9 +504,8 @@ html[data-density="compact"] .rd-workspace .rd-preparation-table,html[data-densi
 .rd-workspace .rd-process-gridline{stroke:var(--ui-border);stroke-width:1}
 .rd-workspace .rd-process-line{stroke:var(--ui-primary);stroke-width:2}
 .rd-workspace .rd-process-point{fill:var(--ui-primary);stroke:var(--ui-card-bg);stroke-width:1.5;cursor:pointer}
-.rd-workspace .rd-process-point[data-verified="false"],.rd-workspace .rd-process-point[data-verified="unknown"]{fill:var(--ui-card-bg);stroke:var(--ui-info-muted)}
 .rd-workspace .rd-process-point[data-progress-flags~="first_valid"]{stroke:var(--ui-info-text);stroke-width:3}
-.rd-workspace .rd-process-point[data-progress-flags~="first_expected_complete"]{fill:var(--ui-success-text);stroke:var(--ui-success-text);stroke-width:2.5}
+.rd-workspace .rd-process-point[data-progress-flags~="first_complete"]{fill:var(--ui-success-text);stroke:var(--ui-success-text);stroke-width:2.5}
 .rd-workspace .rd-process-point[data-progress-flags~="final"]{stroke:var(--ui-warning-text);stroke-width:3.5}
 .rd-workspace .rd-process-point[data-selected="true"]{stroke:var(--ui-text);stroke-width:2}
 .rd-workspace .rd-process-phase-marker{stroke:var(--ui-info-muted);stroke-width:1;stroke-dasharray:4 4}

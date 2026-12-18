@@ -87,7 +87,8 @@ function failed(payload) {
 }
 
 const CONFIRMED_UNCOMMITTED_STATUSES = new Set([400, 404, 409, 413, 422]);
-// 失败信封唯一的解析点：web/api_responses.py 的 failure_payload、pages.py 的统一兜底与 run_decision.py 的内嵌资源失败。
+// 失败信封唯一的解析点：生产者是 web/api_responses.py 的 failure_payload、pages.py 的 normalize_read_failure
+// （把非信封的错误响应改写成失败信封）与 run_decision.py 的内嵌资源失败。
 // 仅 400/404/409/413/422 的合法失败信封（committed === false）证明服务端未提交（confirmedUncommitted: true）；
 // 500/503/超时/响应体读断/非法响应默认结果未知，仅无 request_key 的文件维护命令在收到 503 且带
 // X-Workbench-Maintenance-Admission: rejected 确证头时由 command() 提升为 confirmedUncommitted: true。

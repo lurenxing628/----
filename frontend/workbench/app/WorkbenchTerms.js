@@ -1,6 +1,6 @@
 // 用户可见文案的前端词表与句式模板。词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md
 import WorkbenchFormat from './WorkbenchFormat.js';
-import { objectiveLabel } from './RunGenerationContract.js';
+import { depthTiers, objectiveLabel } from './RunGenerationContract.js';
 import { isDate } from './shared/contract/kit.js';
 
 const sentence = text => /[。！？；]$/.test(text) ? text : text + '。';
@@ -80,15 +80,17 @@ const deliveryIssues = Object.freeze({
 });
 
 const yesNo = Object.freeze({ yes: '是', no: '否' });
-// 保存条件的受控取值按字段登记业务词表：排产配置（后端 scheduler/config/config_field_spec.py 的 choice_labels）、排产输入、
-// 批次、工序、物料外协、资源与报工。status 只保存在供应商、设备、人员资料行上，共用启停状态词表。
+// 保存条件的受控取值按字段登记业务词表：排产配置（生成策略、派工方式、派工规则与计算模式的取值域同后端 core/models/workbench_terms.py 的
+// SORT_STRATEGY_LABELS、DISPATCH_MODE_LABELS、DISPATCH_RULE_LABELS 与 ALGO_MODE_LABELS）、排产输入、批次、工序、物料外协、资源与报工。
+// status 只保存在供应商、设备、人员资料行上，共用启停状态词表。
 // 没登记的字段是数字、日期、编号或自由文本（图号、分件编号等），照原值显示；历史条件详情、候选来源记录、计算过程共用。
 const conditionValues = Object.freeze({
   sort_strategy: Object.freeze({ priority_first: '优先级优先', due_date_first: '交期优先', weighted: '综合优先级和交期', fifo: '先进先出' }),
   dispatch_mode: Object.freeze({ batch_order: '按批次顺序排', sgs: '智能派工' }),
   dispatch_rule: Object.freeze({ slack: '时间余量少的先做', cr: '交期更紧、剩余时间更吃紧的先做', atc: '综合判断更紧急的先做' }),
   algo_mode: Object.freeze({ greedy: '快速计算', improve: '精细计算' }),
-  graph_analysis_mode: Object.freeze({ off: '关闭', report: '只看分析报告', on: '参与排产' }),
+  graph_analysis_mode: Object.freeze({ off: '关闭', report: '关闭图搜索（不生成报告）', on: '参与排产' }),
+  search_depth_tier: depthTiers,
   auto_assign_enabled: yesNo, freeze_window_enabled: yesNo,
   material_strategy: materialStrategies, missing_resource_policy: missingResourcePolicies, completed_policy: completedPolicies,
   priority: batchPriorities, ready_status: readyStatuses, source: operationSources, merge_mode: mergeModes,
@@ -111,24 +113,15 @@ function conditionValue(field, value) {
   if (!Object.prototype.hasOwnProperty.call(conditionValues, field)) return String(value);
   return conditionValues[field][value] || '其他取值';
 }
-// 搜索阶段与候选来源类型（origin 与 phase 同一套取值）：计算过程、候选来源记录共用。
-// 末尾 7 个是共同优化实际会写的准备与收尾计时、随机构建与固定权重图档，叫法待确认。
-const searchStages = Object.freeze({ baseline: '起始排法', initial: '起始排法', multi_start: '尝试不同排法', multi_start_search: '尝试不同排法', profiles: '按规则生成排法',
-  elite_repair: '局部调整排法', iterated_greedy: '继续调整工序顺序', graph_ready: '按优先顺序安排工序', graph_ready_search: '按优先顺序安排工序',
-  graph_ready_elite_repair: '局部调整排法', graph_ready_iterated_greedy: '继续调整工序顺序', graph_ready_v2_generated: '生成优化排法',
-  graph_ready_v2_repaired: '修整优化排法', graph_ready_v2_iterated_greedy: '继续改进排法', heuristic_candidate_search: '尝试不同工序顺序',
-  grasp_ig_candidate_construction: '构建并调整排法', local_search: '调整已有排法', local_search_restart: '重新调整已有排法', completed: '计算结束',
-  preparation: '计算前准备', graph_features: '准备工序关系特征', prepare_view: '准备各方向的搜索', search_finalize: '结束搜索收尾',
-  grasp: '随机构建批次顺序', ig: '打散重排批次顺序', graph_ready_weight_grid: '按固定权重生成排法' });
-// 一次排法计算的执行方式（共享解码回执 execution_kind）。
-const executionKinds = Object.freeze({ new_decision: '新算一次', trial_decode: '尝试调整后重算', capture_checkpoints: '补记中间状态', validation_decode: '复核计算',
-  restore_parent: '恢复上一排法', decision_reused: '沿用已算结果', local_trial_reused: '沿用本轮计算', reference_reused: '沿用参照结果', decode_skipped: '未计算' });
+// 求解阶段：求解内核的 9 个阶段码（后端 core/infrastructure/solve_host.py 的 SOLVE_STAGE_CODES），运行进度、候选来源与计算过程共用。
+const searchStages = Object.freeze({ construct: '生成起始排法', insert_only: '只插入新批次', cutpoints: '按急单交付试切点', relax: '放宽资源后重排',
+  profiles: '按规则生成排法', graph_ready: '按优先顺序安排工序', repair: '局部调整排法', vns: '换着方式调整排法', iterated_greedy: '继续调整工序顺序' });
 // 排产记录状态（后端 RunState）：值班台、执行排产、排产记录、方案对比、历史与试调来源列表共用。
 // 键序就是排产记录状态筛选的选项顺序；WorkbenchHistoryEntries.state 与 WorkbenchRuns.state 均已由表结构 CHECK 约束。
 const runStatuses = Object.freeze({ queued: '等待计算', running: '正在计算', complete: '计算完成', partial: '已产出部分结果', failed: '计算失败', interrupted: '已中断' });
 // 候选方案状态（后端 facts/candidate_projection.py 按排齐程度派生 completed/partial）：候选目录、值班台、执行排产页头与
-// 试调来源列表共用；词表外的码显示“其他状态”，不显示原文。兜底的来源：候选目录读的是保存的
-// summary.catalog.status，读取只核身份和安排数、不准入状态取值（run/decision_source.py 的 _load_candidate_models、saved_candidate_catalog）。
+// 试调来源列表共用；词表外的码显示“其他状态”，不显示原文：候选目录读的是保存的 summary.catalog.status，
+// 读取只核身份和安排数、不准入状态取值（run/decision_source.py 的 _load_candidate_models、saved_candidate_catalog）。
 const candidateStatuses = Object.freeze({ completed: '计算完成', partial: '工序未排齐' });
 // 试调草稿状态：草稿表的 status 有枚举 CHECK（仅 editing / discarded）；已保存方案的状态走 trial_scenario_status。
 const trialDraftStatuses = Object.freeze({ editing: '可继续试调', discarded: '已放弃' });
@@ -136,7 +129,10 @@ const trialScenarioStatus = '已保存';
 // 试调约束检查结果（validation.constraints_status）：唯一写者是 core/models/workbench_trial.py 的 validation()；
 // 草稿头、调整记录（WorkbenchTrialChanges.validation_json）与试调方案快照存的都是它的结果。
 const trialConstraintStatuses = Object.freeze({ valid: '通过', warning: '有提示', blocked: '有冲突，不能采用' });
-const processFlags = Object.freeze({ first_valid: '首次有效结果', first_expected_complete: '本次计算范围首次排齐', final: '最终记录', strict_improvement: '评分改善', segment_start: '开始新的比较' });
+// 试调工序安排的变更类型（tasks[].change_kind）：唯一写者是后端 trial/arrangements.py 的 TrialOperationChange.change_kind。
+const trialChangeKinds = Object.freeze({ trial_edit: '试调改动', execution_change: '实绩变化', unchanged: '未变' });
+// 过程点标记：求解内核的 4 个标志位（后端 core/services/workbench/run/solve_outcome.py 的 _POINT_FLAGS），计算过程与导出共用。
+const processFlags = Object.freeze({ first_valid: '首次有效结果', first_complete: '本次计算范围首次排齐', strict_improvement: '评分改善', final: '最终记录' });
 
 const deltaStates = Object.freeze({ comparable: '可比较', different_coverage: '比较范围不同', unavailable: '资料待确认', not_applicable: '本范围不适用' });
 // 非工时 different_coverage 差值文案：固定保留状态主词“比较范围不同”，有具体原因时拼接原因原文；方案对比与候选分析共用。
@@ -248,12 +244,14 @@ const WorkbenchTerms = Object.freeze({
   trial_draft_status: code => trialDraftStatuses[code],
   trial_scenario_status: trialScenarioStatus,
   trial_constraint_status: code => trialConstraintStatuses[code],
+  // 试调结果「变更」一格：变更类型与报工未记设备时的换设备待核标记（tasks[].machine_change_pending）。
+  trial_change_kinds: trialChangeKinds,
+  trial_machine_change_pending: '换设备待核',
   material_strategies: materialStrategies,
   yes_no: yesNo,
   condition_value: conditionValue,
-  search_stage: value => value === null ? '阶段未记录' : searchStages[value] || '其他搜索阶段',
-  execution_kind: value => value === null ? '未记录' : executionKinds[value] || '其他执行方式',
-  process_flag: flag => processFlags[flag] || '其他标记',
+  search_stage: value => searchStages[value],
+  process_flag: flag => processFlags[flag],
   // 工种归属与外协周期规则：资料、工艺、候选工时依据共用。
   op_type_categories: Object.freeze({ internal: '自制', external: '外协', both: '自制和外协都可' }),
   merge_modes: mergeModes,

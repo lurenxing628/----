@@ -132,7 +132,10 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   // 上次检查按交付设置推算出的不重排时段（从开始日期起算）；开始日期没变时继续用它填显示值。
   const [holdDefault, setHoldDefault] = React.useState(null);
   // 已保存偏好给出的默认日期范围：偏好读回前是 null，它同时标记本页首读已落定（没有批次也能合法浏览已读回的偏好）。
+  // 首读落定前（含首读失败）草稿还没有可信的日期范围：范围、规则与检查一律不可操作，首读失败只给「刷新排产偏好」。
   const [defaultWindow, setDefaultWindow] = React.useState(null);
+  // 首读修订：「刷新排产偏好」递增它，按同一套初始化流程重读偏好、还原范围并检查。
+  const [firstReadRevision, rereadPreferences] = React.useReducer(revision => revision + 1, 0);
   const initialRef = React.useRef(initial), valueRef = React.useRef(value);
   initialRef.current = initial; valueRef.current = value;
   const serial = React.useRef(0), active = React.useRef(null), knownCodes = React.useRef(new Map());
@@ -186,18 +189,13 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     setSplitChild(split.child_ref);
   }
   async function change(patch) {
-    if (savingPrefRef.current || busy) return;
+    if (savingPrefRef.current || busy || prefKey.unconfirmed) return;
     const affectsSplit = splitExpanded && ('start_date' in patch || 'batch_refs' in patch || patch.ready_check === false);
-    const owners = [
-      ...(prefKey.unconfirmed ? [prefGuardOwner] : []),
-      ...(affectsSplit ? [splitGuardOwner] : []),
-    ];
     const transitionId = ++changeSeq.current;
-    if (owners.length) {
-      const leave = await WorkbenchGuards.confirmLeave(owners.length === 1 ? { owner: owners[0] } : { owners });
+    if (affectsSplit) {
+      const leave = await WorkbenchGuards.confirmLeave({ owner: splitGuardOwner });
       if (!leave || !alive.current || changeSeq.current !== transitionId || savingPrefRef.current) return;
     }
-    if (prefKey.unconfirmed) prefKey.abandon();
     if (affectsSplit && patch.ready_check === false) setSplitExpanded(false);
     // 日期、快捷周期、选批与排产规则都由用户在页面上改：排产输入草稿进侧栏记忆，解开回看或钻取进入时锁住的侧栏记忆。
     unlockSidebar();
@@ -229,7 +227,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     }
     open();
     return () => { controller.abort(); if (serial.current === id) serial.current++; };
-  }, [initialContext, resumed]);
+  }, [initialContext, resumed, firstReadRevision]);
   React.useEffect(() => {
     alive.current = true;
     return () => { alive.current = false; serial.current++; changeSeq.current++; savingPrefRef.current = false; if (active.current) active.current.abort(); };
@@ -241,13 +239,14 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     prefKey.abandon();
     setError(null);
   }
-  async function replayPref() {
-    if (busy || splitBusy || !prefKey.unconfirmed) return;
+  // 先记住长期偏好再检查：save 交出服务端确认的偏好接上这次意图的当次搜索深度（PreflightAPI 三条保存路径同一形状），
+  // 草稿与它不同（在用计划批次被扣掉）就按它改写，再用它检查。
+  async function saveThenCheck(save) {
     invalidate(); const id = ++serial.current, controller = new AbortController(); active.current = controller;
     savingPrefRef.current = true; setBusy(true); setSavingPref(true);
     let savedInput = null;
     try {
-      savedInput = await PreflightAPI.replayPreferences(prefKey);
+      savedInput = await save(controller.signal);
       prefKey.settle(null);
     } catch (problem) {
       prefKey.settle(problem);
@@ -256,11 +255,15 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       if (serial.current === id) { savingPrefRef.current = false; setSavingPref(false); }
     }
     if (savedInput && serial.current === id) {
-      if (!matchesCurrentScope(savedInput, false)) { valueRef.current = savedInput; setValue(savedInput); }
+      if (!equal(currentInput(), savedInput)) { valueRef.current = savedInput; setValue(savedInput); }
       try { await read(savedInput, controller, id); }
       catch (problem) { if (serial.current === id) setError(problem); }
     }
     if (serial.current === id) setBusy(false);
+  }
+  async function replayPref() {
+    if (busy || splitBusy || !prefKey.unconfirmed) return;
+    await saveThenCheck(() => PreflightAPI.replayPreferences(prefKey));
   }
   function currentInput() {
     const state = valueRef.current !== value ? C.admitDraft(valueRef.current) : admitted;
@@ -270,25 +273,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   async function runCheck(inputOverride) {
     if (busy || splitBusy || initial.error) return;
     if (prefKey.unconfirmed && !inputOverride) { await replayPref(); return; }
-    invalidate(); const id = ++serial.current, controller = new AbortController(); active.current = controller;
-    savingPrefRef.current = true; setBusy(true); setSavingPref(true);
-    let savedInput = null;
-    try {
-      const target = inputOverride !== undefined ? inputOverride : currentInput();
-      savedInput = await PreflightAPI.savePreferences(target, controller.signal, prefKey);
-      prefKey.settle(null);
-    } catch (problem) {
-      prefKey.settle(problem);
-      if (serial.current === id) setError(problem);
-    } finally {
-      if (serial.current === id) { savingPrefRef.current = false; setSavingPref(false); }
-    }
-    if (savedInput && serial.current === id) {
-      if (!matchesCurrentScope(savedInput, false)) { valueRef.current = savedInput; setValue(savedInput); }
-      try { await read(savedInput, controller, id); }
-      catch (problem) { if (serial.current === id) setError(problem); }
-    }
-    if (serial.current === id) setBusy(false);
+    await saveThenCheck(signal => PreflightAPI.savePreferences(inputOverride !== undefined ? inputOverride : currentInput(), signal, prefKey));
   }
   function check() { return runCheck(undefined); }
   async function adoptRecommendedEndDate(endDate) {
@@ -302,18 +287,13 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     await runCheck(nextState.input);
   }
   async function recomputeChassis() {
-    if (savingPrefRef.current || busy || splitBusy || initial.error || !chassisRefs.length) return;
-    const owners = [
-      ...(prefKey.unconfirmed ? [prefGuardOwner] : []),
-      ...(splitExpanded ? [splitGuardOwner] : []),
-    ];
+    if (savingPrefRef.current || busy || splitBusy || initial.error || !chassisRefs.length || prefKey.unconfirmed) return;
     const transitionId = ++changeSeq.current;
-    if (owners.length) {
-      const leave = await WorkbenchGuards.confirmLeave(owners.length === 1 ? { owner: owners[0] } : { owners });
+    if (splitExpanded) {
+      const leave = await WorkbenchGuards.confirmLeave({ owner: splitGuardOwner });
       if (!leave || !alive.current || changeSeq.current !== transitionId || savingPrefRef.current) return;
+      setSplitExpanded(false);
     }
-    if (prefKey.unconfirmed) prefKey.abandon();
-    if (splitExpanded) setSplitExpanded(false);
     unlockSidebar();
     invalidate();
     const next = { ...valueRef.current, batch_refs: [] };
@@ -323,23 +303,14 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     if (nextState.error) { setError(nextState.error); return; }
     await runCheck(nextState.input);
   }
-  function matchesCurrentScope(input, allowBudgetOverride) {
-    if (valueRef.current === input) return true;
-    let current;
-    try { current = currentInput(); }
-    catch (_) { return false; }
-    if (current === input) return true;
-    if (!allowBudgetOverride) return equal(current, input);
-    const { time_budget_seconds: _c, ...currentRest } = current;
-    const { time_budget_seconds: _t, ...targetRest } = input;
-    return equal(currentRest, targetRest);
-  }
-  function applyResult(input, response, confirmationOwner) {
+  // 检查结果的唯一发布出口：草稿的手选批次按服务端所选（扣掉在用计划批次）同步；确认窗里用户主动改的档位（tierOverride）
+  // 随同一次发布写进草稿，页面记忆、返回链与之后改日期重检都按它。「重新核对」与普通检查不带 tierOverride，草稿档位不变。
+  function applyResult(input, response, confirmationOwner, tierOverride) {
     const payload = response.data;
     setChassisRefs(payload.chassis_batch_refs);
-    const current = valueRef.current;
-    if (!equal(current.batch_refs, payload.selected_batch_refs)) {
-      const nextValue = { ...current, batch_refs: payload.selected_batch_refs };
+    const current = valueRef.current, nextValue = { ...current, batch_refs: payload.selected_batch_refs };
+    if (tierOverride !== undefined) nextValue.search_depth_tier = tierOverride;
+    if (!equal(nextValue, current)) {
       valueRef.current = nextValue;
       setValue(nextValue);
     }
@@ -349,12 +320,12 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
   }
   async function read(input, controller, id) {
     const response = await PreflightAPI.preflight(input, controller.signal);
-    if (serial.current === id && !controller.signal.aborted && matchesCurrentScope(input, false)) {
+    if (serial.current === id && !controller.signal.aborted) {
       return applyResult(input, response, null);
     }
     return null;
   }
-  async function recheckForRun(input, signal, confirmationOwner) {
+  async function recheckForRun(input, signal, confirmationOwner, tierOverride) {
     if (active.current) active.current.abort();
     const id = ++serial.current, controller = new AbortController(); active.current = controller;
     const cancel = () => { controller.abort(); if (serial.current === id) { serial.current++; setBusy(false); } };
@@ -362,12 +333,12 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     if (signal.aborted) cancel(); else signal.addEventListener('abort', cancel, { once: true });
     try {
       const response = await PreflightAPI.preflight(input, controller.signal);
-      if (serial.current === id && !controller.signal.aborted && matchesCurrentScope(input, true)) {
+      if (serial.current === id && !controller.signal.aborted) {
         return {
           data: response.data,
           commit() {
-            if (serial.current !== id || controller.signal.aborted || signal.aborted || !matchesCurrentScope(input, true)) return false;
-            applyResult(input, response, confirmationOwner);
+            if (serial.current !== id || controller.signal.aborted || signal.aborted) return false;
+            applyResult(input, response, confirmationOwner, tierOverride);
             return true;
           }
         };
@@ -398,7 +369,8 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     }
     return data.tasks.filter(row => blockedCodes.has(row.operation_code));
   }, [data]);
-  const inputDisabled = !!initial.error || busy || splitBusy || prefKey.unconfirmed;
+  const unread = defaultWindow === null;
+  const inputDisabled = unread || !!initial.error || busy || splitBusy || prefKey.unconfirmed;
   async function inspectMaterials() {
     if (inputDisabled || !value.ready_check) return;
     if (splitExpanded) {
@@ -424,7 +396,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     <div className="pf-heading"><h2 className="wb-page-title">执行排产</h2><span className="pf-muted wb-page-context">当前生产资料 · 单次排产范围</span>{actions && <div className="pf-tools">{actions}</div>}</div>
     <section className="pf-scope" aria-label="排产范围">
     <ol className="pf-stepper" aria-label="执行排产步骤">{['选批次和日期', '检查', '计算'].map((label, index) => <li key={label} aria-current={currentStep === index + 1 ? 'step' : undefined} data-step-state={currentStep > index + 1 ? 'complete' : currentStep === index + 1 ? 'current' : 'upcoming'}><span aria-hidden="true">{index + 1}</span>{label}</li>)}</ol>
-    <ErrorBox error={initial.error} />{initial.error && <Button icon="refresh-cw" onClick={() => { unlockSidebar(); const next = contextState(undefined, defaultWindow); invalidate(); initialRef.current = next; setInitial(next); valueRef.current = next.value; setValue(next.value); }}>重新选择范围</Button>}
+    <ErrorBox error={initial.error} />{initial.error && <Button icon="refresh-cw" disabled={unread} onClick={() => { unlockSidebar(); const next = contextState(undefined, defaultWindow); invalidate(); initialRef.current = next; setInitial(next); valueRef.current = next.value; setValue(next.value); }}>重新选择范围</Button>}
     {/* 排产检查与偏好保存的日期错误报 start_date / end_date（起止倒置报 end_date），标在对应的日期框上。 */}
     <div className="pf-window"><strong>排产日期范围</strong><label>开始日期<FieldCell path="start_date" error={error}><input type="date" aria-label="计划开始日期" min="1900-01-01" value={value.start_date} disabled={inputDisabled} onChange={event => change({ start_date: event.target.value })} /></FieldCell></label>
       <label>结束日期<FieldCell path="end_date" error={error}><input type="date" aria-label="计划结束日期" min="1900-01-01" value={value.end_date} disabled={inputDisabled} onChange={event => change({ end_date: event.target.value })} /></FieldCell></label>
@@ -448,7 +420,8 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
       <section aria-labelledby="pf-check-title"><h3 id="pf-check-title">排产检查</h3><div className="pf-rows">{checks.map(([title, description, kind, action]) => <div className="pf-check" key={title}>
         <div><strong>{title}</strong><p>{description}</p></div>{kind && <Button disabled={!data || busy || !(kind === 'resources' ? counts.missing_resource_tasks : kind === 'unready' ? counts.unready_batches : gapTasks.length + counts.no_route_batches)} onClick={() => navigate(kind)}>{action}</Button>}
       </div>)}</div></section></div>
-    <ErrorBox error={error} />{prefKey.unconfirmed && !busy && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={replayPref}>重试核对上次结果</Button>
+    <ErrorBox error={error} />{unread && !busy && error && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>刷新排产偏好</Button></div>}
+    {prefKey.unconfirmed && !busy && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={replayPref}>重试核对上次结果</Button>
       <Button icon="x" disabled={splitBusy} onClick={abandonPref}>放弃上次未确认保存并修改参数</Button></div>}{needsRecheck && <p className="pf-recheck" role="status">排产参数已变化，请重新检查后再开始计算。</p>}{busy && <p role="status">正在读取批次、设备人员和报工记录，还没开始排产。</p>}
     {data && <><p className="pf-muted" role="status">检查时间：{WorkbenchFormat.dateTime(result.response.meta.as_of)} · 结果有效至 {WorkbenchFormat.dateTime(data.input_expires_at)}</p>
       <CapacityOverview overview={data.capacity_overview} disabled={inputDisabled} onAdoptEndDate={adoptRecommendedEndDate} />
@@ -459,7 +432,7 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
         onOpenField={target => onNavigate('field', { operation_ref: target.operation_ref, return_to: runReturnTo })}
         onOpenMaintenance={target => onNavigate(target.view, { source: target.source, kind: target.kind, return_to: runReturnTo })} /></>}
     <div className="pf-footer"><span className="pf-muted">{data ? '排产检查不生成版本、不写入业务或审计数据。' : '点「开始排产检查」检查已选批次和在用计划；不额外选批时直接按在用计划检查。'}</span>
-      <div className="pf-tools"><Button icon="search" className={currentStep === 2 ? 'btn primary' : 'btn'} busy={busy} disabled={!!initial.error || splitBusy} onClick={check}>{data ? '重新检查' : '开始排产检查'}</Button></div></div></section>
+      <div className="pf-tools"><Button icon="search" className={currentStep === 2 ? 'btn primary' : 'btn'} busy={busy} disabled={unread || !!initial.error || splitBusy} onClick={check}>{data ? '重新检查' : '开始排产检查'}</Button></div></div></section>
     {renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner })}
   </div>;
 }

@@ -1,7 +1,7 @@
 import React from './shared/runtime/react.js';
 import M from './ResourceCatalogModel.js';
 import { Button, Field as SharedField, FieldCell, EmptyState } from './ResourceControls.jsx';
-import APSWorkPeriods from './WorkPeriods.js';
+import { periodsText } from './CalendarContract.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
@@ -33,7 +33,7 @@ function Pattern({ value, defaultPeriods, onChange, disabled, error, onValidatio
     } catch (failure) { onValidationError(failure); }
   }
   // 工作日改休息时记下这一天的工作时段草稿，用户明确清空的 [] 也照记，切回工作原样带回；
-  // 还没有工作草稿的一天（原本休息或刚生成未选）第一次切工作才带默认时段。工作日空时段由保存校验指在这一天。
+  // 还没有工作草稿的一天（原本休息或刚生成未选）第一次切工作才带默认时段。工作日空时段由后端 422 指在这一天的时段。
   function rowChange(index, key, next) {
     const rows = value.pattern.slice(), row = { ...rows[index] }; rows[index] = row; row[key] = next;
     if (key === 'is_rest' && next === true) {
@@ -68,7 +68,7 @@ function Facts({ kind, entity }) {
     <p>已关联{kind === 'machine_group' ? '设备' : '人员'}：{M.memberCount(kind, entity)}</p>
     {kind === 'shift_profile' && <><p>周期起始日期：{WorkbenchFormat.date(entity.fields.anchor_date)} · 轮换天数：{entity.fields.cycle_days}</p>
       <div className="wb-table-frame rc-pattern-scroll" data-sticky-head><table className="tbl wb-table"><caption className="wb-visually-hidden">班次档现有逐日轮换规则</caption><thead><tr><th scope="col" className="wb-col-key">轮换日</th><th scope="col">工作 / 休息</th><th scope="col">开始</th><th scope="col">结束</th></tr></thead><tbody>
-        {entity.fields.pattern.map(row => <tr key={row.day_offset}><td className="wb-col-key">第 {row.day_offset + 1} 天</td><td>{row.is_rest ? '休息' : '工作'}</td><td colSpan={2}>{APSWorkPeriods.describe(row.periods)}</td></tr>)}</tbody></table></div></>}
+        {entity.fields.pattern.map(row => <tr key={row.day_offset}><td className="wb-col-key">第 {row.day_offset + 1} 天</td><td>{row.is_rest ? '休息' : '工作'}</td><td colSpan={2}>{periodsText(row.periods)}</td></tr>)}</tbody></table></div></>}
     <p className="rc-wrap">备注：{entity.fields.remark || '未填写'}</p></section>;
 }
 // base：草稿所依据的那条记录（新增时为 null），由目录维护窗按当前读取给出。

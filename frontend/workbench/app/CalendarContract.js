@@ -1,16 +1,29 @@
 import C from './resource-contract.js';
-import APSWorkPeriods from './WorkPeriods.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import { failure, parseDecimalText, sameNumText, sameTrimText, samePeriods, reconcileDraft, reconcileNotice } from './shared/contract/kit.js';
 
 // 定型对象：transport 校验过的信封——数据在 .data，数据版本在 .meta.snapshot_ref，提示在 .warnings，其余元信息在 .meta。
 const path = '/api/workbench/v1/calendar';
 const keys = ['type', 'periods', 'eff', 'allowNormal', 'allowUrgent', 'note'];
 // 工厂日历日的判定与算术（isDate、monthDays、moveDay 等）统一在 shared/contract/kit.js。
-function displayNumber(value) {
-  if (!Number.isFinite(value)) return String(value);
-  const tidy = Number(value.toPrecision(15));
-  return String(Math.abs(value - tidy) <= Math.abs(value) * Number.EPSILON * 2 ? tidy : value);
+// 工作时段（全局日历、个人日历、默认工作时间与班次档共用）在前端只编辑与展示：段数、起止、重叠、跨度和首段从当天开始
+// 都只由后端准入（core/models/calendar_periods.py），422 带字段路径，由表单按路径整组标红。
+const clockMinutes = text => Number(text.slice(0, 2)) * 60 + Number(text.slice(3));
+// 一组时段逐段起止之差的合计（小时），只供实时展示；起止没填齐的一段不计。
+function periodHours(periods) {
+  return periods.reduce((total, row) => {
+    if (!row.start || !row.end) return total;
+    const start = clockMinutes(row.start), end = clockMinutes(row.end);
+    return total + end - start + (end <= start ? 1440 : 0);
+  }, 0) / 60;
 }
+function periodsText(periods) {
+  return periods.map(row => (row.day_offset ? '次日 ' : '') + row.start + '–'
+    + (row.end <= row.start ? '次日 ' : '') + row.end).join('、') || '无工作时段';
+}
+// 工作日却没有可排工时：全局日历和个人日历编辑这一天时按草稿实时显示，不拦保存。事实句与日历文件导入预检
+// （calendar_files/files.py 的 zero_hour_workday_note）相同，后半句的操作提示针对表单控件：只补时段、两项许可都不允许仍排不了产。
+const zeroHoursNote = '这一天是工作日，但可排工时是 0，排产时一道工序也排不进来。要上班请填写工作时间，并把要排的类别设为允许；要休息请改选休息。';
 // 一天草稿里的上班安排（工作时段与两项许可），全局与个人日历的草稿共用这一份。
 // 上班 / 休息来回切换只换 type，这份安排原样保留，含用户明确清空的空时段和手动改的许可。
 // 原本休息、自己没存工作时段的一天，先放默认工作时段，普通件和急件都可以，第一次改上班就用它；
@@ -24,7 +37,7 @@ function draft(value) {
   const fields = value.fields;
   return { type: fields.type,
     ...workPart(fields.type === 'rest', fields.periods, fields.allowNormal, fields.allowUrgent, value.default_periods),
-    eff: displayNumber(fields.eff), note: fields.note ?? '' };
+    eff: String(fields.eff), note: fields.note ?? '' };
 }
 function effNumber(value) {
   const result = parseDecimalText(value);
@@ -72,8 +85,6 @@ const storedRest = original => Boolean(original && original.explicit && original
 function input(value, original) {
   const keepExistingRestPeriods = storedRest(original) && value.type === 'rest';
   const periods = value.type === 'rest' ? [] : value.periods;
-  const issue = APSWorkPeriods.validate(periods);
-  if (issue) throw failure(issue, { fields: [{ path: 'fields.periods', message: issue }] });
   const note = value.note.trim();
   const converted = {
     type: value.type,
@@ -100,7 +111,7 @@ function input(value, original) {
   return output;
 }
 // 月历格子里的工时带单位显示，数字格式和单位统一走 WorkbenchFormat，不在这里手拼“小时”。
-const hoursText = value => APSWorkPeriods.duration(value);
+const hoursText = value => WorkbenchFormat.hoursMinutes(value);
 function tag(row) {
   const working = row.effective.is_working;
   let text = working ? hoursText(row.fields.hours) : '休';
@@ -112,6 +123,6 @@ function tag(row) {
   }
   return { tone, text };
 }
-const APSCalendarContract = { path, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag, displayNumber };
-export { APSCalendarContract, path, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag, displayNumber };
+const APSCalendarContract = { path, periodHours, periodsText, zeroHoursNote, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag };
+export { APSCalendarContract, path, periodHours, periodsText, zeroHoursNote, workPart, draft, sameWorkdaySchedule, sameDraft, reconcile, storedRest, input, tag };
 export default APSCalendarContract;

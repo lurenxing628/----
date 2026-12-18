@@ -31,17 +31,14 @@ function completionScope(runRef, query) {
   return value;
 }
 function processScope(runRef, query) {
-  const value = { ...scope(runRef, query), record_kind: 'attempts', order: 'asc', page: 1, size: 20 };
-  ['process_candidate_ref', 'objective', 'record_kind', 'sort', 'order', 'page', 'size'].forEach(key => {
+  const value = { ...scope(runRef, query), sort: 'seq', order: 'asc', page: 1, size: 20 };
+  ['process_candidate_ref', 'objective', 'sort', 'order', 'page', 'size'].forEach(key => {
     if (query[key] !== undefined && query[key] !== null && query[key] !== '') value[key] = query[key];
   });
   if (value.process_candidate_ref === undefined && value.selected_candidate_ref) value.process_candidate_ref = value.selected_candidate_ref;
-  if (value.sort === undefined) value.sort = value.record_kind === 'progress' ? 'elapsed_ms' : 'rank';
   check(value.process_candidate_ref === undefined || ref48(value.process_candidate_ref), '优化过程的方案选择已失效，请重新选择方案。');
   check(value.objective === undefined || G.objective(value.objective), '请选择有效的优化方向。');
-  check(['attempts', 'progress'].includes(value.record_kind)
-    && (value.record_kind === 'progress' ? ['event_index', 'elapsed_ms', 'primary_value'] : ['rank', 'elapsed_ms']).includes(value.sort)
-    && ['asc', 'desc'].includes(value.order), '优化过程的筛选或排序条件无效，请重新选择。');
+  check(['seq', 'primary_value'].includes(value.sort) && ['asc', 'desc'].includes(value.order), '优化过程的排序条件无效，请重新选择。');
   check(Number.isInteger(value.page) && value.page > 0 && [20, 50].includes(value.size), '优化过程每页支持 20 或 50 条，请重新选择页码。');
   return value;
 }

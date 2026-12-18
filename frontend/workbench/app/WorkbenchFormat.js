@@ -151,6 +151,9 @@ function percent(ratio, options) {
   return formatNumber(ratio, { digits, trim }, true);
 }
 
+// 日历效率（比值）：按万分比录入，百分数保留到两位小数并去掉多余的零，80.25% 与 0.01% 都照原值显示。
+function efficiency(ratio) { return percent(ratio, { digits: 2, trim: true }); }
+
 function hours(value, options) {
   if (empty(value)) return unknown;
   const { source, digits, trim } = numberOptions(options, '工时');
@@ -162,6 +165,12 @@ function hours(value, options) {
     return (value < 0 ? '-' : '') + part.text + HOURS_UNIT;
   }
   return formatNumber(value, { digits, trim, exact }) + HOURS_UNIT;
+}
+
+// 时长写成“X 小时 Y 分钟”（日历可排工时、默认工作时间与时段草稿合计）：先四舍五入到整分钟，整点不写分钟。
+function hoursMinutes(value) {
+  const total = Math.round(value * 60);
+  return Math.floor(total / 60) + HOURS_UNIT + (total % 60 ? ' ' + total % 60 + ' 分钟' : '');
 }
 
 // 非零量级与差值共用同一舍入判定：有限非零值按目标 digits 舍入为 0 时写“不到 <最小步长>”，避免真实变化显示成 0。
@@ -231,6 +240,6 @@ function resourceLabel(code, label) {
   return code + ' · ' + label;
 }
 
-const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
-export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, hours, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
+const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
+export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
 export default WorkbenchFormat;

@@ -38,23 +38,32 @@ function admit(value, normalizeHold) {
   const bounds = object(prepared) ? holdBounds(prepared.start_date, prepared.end_date) : null;
   const hasHold = Boolean(object(prepared) && own(prepared, 'hold_window'));
   const hold = hasHold ? checkHold(prepared.hold_window, bounds, normalizeHold) : { value: undefined, problem: '' };
-  const optional = ['hold_window', 'time_budget_seconds'].filter(key => object(prepared) && own(prepared, key)), keys = fields.concat(optional);
+  const optional = ['hold_window', 'search_depth_tier'].filter(key => object(prepared) && own(prepared, key)), keys = fields.concat(optional);
   const scopeInvalid = !object(prepared) || Object.keys(prepared).length !== keys.length || !keys.every(key => own(prepared, key))
     || !refs(prepared.batch_refs) || !bounds
     || !['strict', 'stage'].includes(prepared.material_strategy) || prepared.material_strategy === 'stage' && !prepared.ready_check
     || typeof prepared.ready_check !== 'boolean' || !['auto_assign', 'exclude'].includes(prepared.missing_resource_policy) || prepared.completed_policy !== 'preserve_actuals'
-    || own(prepared, 'time_budget_seconds') && !RunGenerationContract.budget(prepared.time_budget_seconds);
+    || own(prepared, 'search_depth_tier') && !RunGenerationContract.searchDepthTier(prepared.search_depth_tier);
   if (scopeInvalid || hold.problem) {
     const error = scopeInvalid ? failure(SCOPE_MESSAGE) : failure(hold.problem, { fields: ['hold_window'] });
     return { input: null, bounds, error, holdProblem: hold.problem };
   }
   const normalized = Object.fromEntries(fields.map(key => [key, key === 'batch_refs' ? prepared[key].slice().sort() : prepared[key]]));
   if (hasHold) normalized.hold_window = hold.value;
-  if (own(prepared, 'time_budget_seconds')) normalized.time_budget_seconds = prepared.time_budget_seconds;
+  if (own(prepared, 'search_depth_tier')) normalized.search_depth_tier = prepared.search_depth_tier;
   return { input: normalized, bounds, error: null, holdProblem: '' };
 }
 function admitDraft(value) {
   return admit(value, true);
+}
+// 运行草稿 = 长期排产偏好（排产范围与规则）+ 可选的当次搜索深度 search_depth_tier。排产偏好只记前者；当次档位只随
+// 这次排产检查（改期重排、明确返回链带回的草稿），全新进入和侧栏回来按偏好与运行配置的默认档位。
+function splitRunDraft(input) {
+  const { search_depth_tier: tier, ...preference } = input;
+  return { preference, tier };
+}
+function joinRunDraft(preference, tier) {
+  return tier === undefined ? preference : { ...preference, search_depth_tier: tier };
 }
 const QUICK_WINDOW_PRESETS = Object.freeze([
   ['7d', '近7天', 6],
@@ -79,7 +88,7 @@ function initialState(context, defaultWindow) {
     return { value, bounds: holdBounds(value.start_date, value.end_date) };
   }
   const value = defaults(defaultWindow);
-  fields.concat(['hold_window', 'time_budget_seconds']).forEach(key => { if (own(context, key)) value[key] = context[key]; });
+  fields.concat(['hold_window', 'search_depth_tier']).forEach(key => { if (own(context, key)) value[key] = context[key]; });
   if (context.scope !== undefined) {
     const scope = context.scope;
     if (!object(scope) || scope.source !== 'production' || !refs(scope.batch_refs) || Object.keys(scope).some(key => !['source', 'batch_refs'].includes(key)))
@@ -94,6 +103,6 @@ function initialState(context, defaultWindow) {
   if (admitted.error) throw admitted.error;
   return { value: admitted.input, bounds: admitted.bounds };
 }
-const PreflightContract = { admitDraft, initialState, windowEndForPreset, QUICK_WINDOW_PRESETS };
-export { PreflightContract, admitDraft, initialState, windowEndForPreset, QUICK_WINDOW_PRESETS };
+const PreflightContract = { admitDraft, initialState, splitRunDraft, joinRunDraft, windowEndForPreset, QUICK_WINDOW_PRESETS };
+export { PreflightContract, admitDraft, initialState, splitRunDraft, joinRunDraft, windowEndForPreset, QUICK_WINDOW_PRESETS };
 export default PreflightContract;

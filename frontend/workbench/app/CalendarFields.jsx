@@ -2,7 +2,7 @@ import React from './shared/runtime/react.js';
 import { Field, Issues } from './ResourceControls.jsx';
 import APSCalendarContract from './CalendarContract.js';
 import WorkPeriodFields from './WorkPeriodFields.jsx';
-import APSWorkPeriods from './WorkPeriods.js';
+import WorkbenchFormat from './WorkbenchFormat.js';
 
 // 表单就地显示错误的输入项：休息时上班安排整块不显示，只有备注；隐藏字段上的错误由弹窗底部的错误区显示。
 const fieldPaths = value => value.type === 'rest' ? ['fields.note'] : ['fields.eff', 'fields.note', 'fields.periods'];
@@ -29,7 +29,7 @@ function Fields({ value, onChange, disabled, error, noteEnabled = true, restNote
       {['allowNormal', 'allowUrgent'].map(key => <div className="field" key={key}><Segment label={key === 'allowNormal' ? '允许普通件排产' : '允许急件排产'} value={value[key]}
         options={[['yes', '是'], ['no', '否']]} onChange={next => change(key, next)} disabled={disabled} /></div>)}
     </div> : <p className="muted">{restNote}</p>}
-    <Issues issues={zeroHours ? [APSWorkPeriods.zeroHoursNote] : []} />
+    <Issues issues={zeroHours ? [APSCalendarContract.zeroHoursNote] : []} />
     <Field label="备注" path="fields.note" error={error} full><input id={id + '-note'} className="cal-note" value={value.note} disabled={disabled || !noteEnabled}
       onChange={event => change('note', event.target.value)} /></Field>
   </>;
@@ -40,8 +40,8 @@ function Policy({ value }) {
   const fields = value.fields, effective = value.effective;
   const allow = flag => flag === 'yes' ? '允许' : '不允许';
   return <div style={{ overflowWrap: 'anywhere', lineHeight: 1.65 }}>
-    <div><b>{value.explicit ? '单独设置' : '默认规则'}</b> · {effective.is_working ? '可排产' : '不排产'} · 可排工时 {APSWorkPeriods.duration(effective.is_working ? effective.hours : 0)}</div>
-    <div className="muted">{value.explicit ? '登记的安排' : '默认安排'}：{fields.type === 'work' ? '工作日' : '休息日'} · {APSWorkPeriods.describe(fields.periods)} · 效率 {APSCalendarContract.displayNumber(fields.eff)}% · 普通件{allow(fields.allowNormal)} · 急件{allow(fields.allowUrgent)}</div>
+    <div><b>{value.explicit ? '单独设置' : '默认规则'}</b> · {effective.is_working ? '可排产' : '不排产'} · 可排工时 {WorkbenchFormat.hoursMinutes(effective.is_working ? effective.hours : 0)}</div>
+    <div className="muted">{value.explicit ? '登记的安排' : '默认安排'}：{fields.type === 'work' ? '工作日' : '休息日'} · {APSCalendarContract.periodsText(fields.periods)} · 效率 {fields.eff}% · 普通件{allow(fields.allowNormal)} · 急件{allow(fields.allowUrgent)}</div>
     <div className="muted">备注：{fields.note || '未填写'}</div>
   </div>;
 }

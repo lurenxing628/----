@@ -41,7 +41,7 @@ function Summary({ data, definitions, section }) {
     return <div key={key}><strong>{def.label}</strong><div className="rd-effort-pair"><div><small>比较基准</small>{data.baseline.state !== 'available' ? <span>{referenceNotice(data)}</span> : <Metric metric={data.summary.before[key]} definition={def} />}</div>
       <div><small>当前方案</small><Metric metric={data.summary.after[key]} definition={def} delta={data.summary.deltas[key]} /></div></div></div>;
   })}</div><div className="rd-changeover-diagnostics">{['before', 'after'].map(side => {
-    // 换型汇总两侧恒带 issues 列表（decision_changeovers.py public_summary ← changeover_events.py 的 ChangeoverScan.details()）：
+    // 换型汇总两侧恒带 issues 列表（run/decision_changeovers.py 的 public_summary ← facts/changeover_scans.py 的 ChangeoverScan.issues()）：
     // 设备重叠逐对列出，不按同文合并；其余资料缺项按同文合并。
     const issues = data.summary[side].issues, owner = side === 'before' ? '基准' : '当前方案';
     if (!issues.length || side === 'before' && data.baseline.state !== 'available') return null;
