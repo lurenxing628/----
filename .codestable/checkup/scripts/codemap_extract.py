@@ -47,8 +47,6 @@ def _rel(path: str) -> str:
 
 def _layer_of(rel_path: str) -> str:
     p = rel_path
-    if p.startswith("core/services/scheduler/run/"):
-        return "core.services.scheduler.run"
     if p.startswith("core/services/scheduler/"):
         return "core.services.scheduler"
     if p.startswith("core/services/report/"):
@@ -57,8 +55,6 @@ def _layer_of(rel_path: str) -> str:
         return "core.services.other"
     if p.startswith("core/models/"):
         return "core.models"
-    if p.startswith("core/algorithms/"):
-        return "core.algorithms"
     if p.startswith("core/infrastructure/"):
         return "core.infrastructure"
     if p.startswith("core/shared/"):
@@ -285,9 +281,6 @@ def main() -> None:
     layering_violations: List[Dict[str, Any]] = []
     for e in import_edges:
         fl, tl = e["from_layer"], e["to"]
-        # 红线 1：算法层不得依赖 services
-        if fl == "core.algorithms" and tl.startswith("core.services"):
-            layering_violations.append({"rule": "algorithms->services", **e})
         # 红线 2：models 不得依赖 services / data / web
         if fl == "core.models" and (tl.startswith("core.services") or tl.startswith("data") or tl.startswith("web")):
             layering_violations.append({"rule": "models->upper", **e})

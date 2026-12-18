@@ -133,7 +133,9 @@ python .codestable/tools/validate-yaml.py --dir {目录} --require status --excl
 
 关键口径：
 
-- `--strict` 用 `tools.quality_gate_operations.architecture_silent_scan_entries(repo_root, collect_quality_rule_files(repo_root))`（`tools/quality_gate_scan.py` 里 `repo_root` 取 `ctx.repo_root`）的扫描结果与 `开发文档/技术债务治理台账.md` 静默回退的非 `fixed` 条目按 `(path, symbol, except_ordinal)` 逐键比较：身份集合、处理器内容（`handler_signature`/`handler_context`）与 `fallback_kind` 都要一致。`scripts/sync_debt_ledger.py check` 与 `refresh --mode refresh-auto-fields` 共用同一个范围视图函数，各自只决定扫描哪些文件。
+- 两个入口只各自决定扫描哪些文件、哪些扫描条目必须登记，比较统一交给 `tools.quality_gate_operations.reconcile_silent_entries`。`--strict` 扫 `collect_quality_rule_files(repo_root)` 的全部文件（`tools/quality_gate_scan.py` 里 `repo_root` 取 `ctx.repo_root`），每个扫描条目都必须登记；`scripts/sync_debt_ledger.py check` 扫启动链文件加台账登记且仍在磁盘上的文件，只要求启动链条目登记。登记文件已整个删除时不送扫描，在对账里按 `missing_in_scan` 报出；`refresh --mode refresh-auto-fields` 与 `set-entry-fields` 用同一个现存文件过滤，按处方跑 `refresh-auto-fields` 即可让这类条目退出台账（被 `accepted_risks` 引用的条目要先显式复核风险）。
+- 对账与 `开发文档/技术债务治理台账.md` 的静默回退条目按 `(path, symbol, except_ordinal)` 逐键比较，依次查：`fixed` 条目所在函数仍被扫描命中、扫描条目未登记（`missing_in_ledger`）、登记条目已消失（`missing_in_scan`）、处理器内容（`handler_signature`/`handler_context`）漂移、`fallback_kind` 漂移。漂移按业务键稳定排序，合并成一次报出，最多 10 行（`DRIFT_REPORT_LIMIT`），每行都是四段处方：`[SF-DRIFT] path:line｜事实：<类别>：…｜源头修法：…｜禁止修法：…`。
+- 静默回退对齐之后才校验启动链样本（`check` 还要先核完超长与复杂度条目），所以启动链新增未登记的宽泛吞错，会先报带行号的 `missing_in_ledger`，不会被没有行号的样本覆盖错误抢先。
 - `--strict` 成功时无输出；漂移或台账格式错误会向 stderr 打印 `ERROR:` 并以退出码 `2` 失败。
 - `--strict --json` 当前用于生成 `evidence/QualityGate/silent_fallback_inventory_acceptance/strict_scan_json.log`。
 - 2026-05-22 静默回退收口证据统一放在 `evidence/QualityGate/silent_fallback_inventory_acceptance/`，索引见 `.codestable/compound/2026-05-20-explore-current-silent-fallback-inventory.md`。

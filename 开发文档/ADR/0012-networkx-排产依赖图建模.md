@@ -1,6 +1,8 @@
 # ADR-0012: NetworkX 用于排产依赖图建模
 
-- **状态**：已采纳
+> **状态更新（2026-12-17，P7-B2）**：本 ADR 已被取代。NetworkX 排产依赖图分析、`core/services/scheduler/graph/` 与图准备链已随旧 Python 排产内核一起物理删除；排产求解（含工艺图就绪派工与整数化 GraphReady v2）由 Go 内核 `CMD_SOLVE`（`solver_go/internal/search`，宿主经 `core/infrastructure/solve_host.py` 调用）完成。`networkx` 已移出离线交付运行时（`requirements-optimizer-lite-win7.txt` 与 `vendor/wheels/` 已删除），只作为开发依赖留在 `requirements-dev.txt` 供宿主静态调用图工具使用。以下正文为当时的决策记录，不描述现行实现。
+
+- **状态**：已被取代（2026-12-17；原状态：已采纳）
 - **日期**：2026-05-16
 - **版本锁定**：networkx==3.1
 - **环境约束**：Windows 7 x64 + Python 3.8.x

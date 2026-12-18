@@ -14,12 +14,11 @@ app.py (create_app，无 import 副作用) / web/bootstrap/
   ↓
 web/routes/workbench/（可调用 web/viewmodels/page_manuals_registry.py）
   ↓
-core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessInput、事务裁决与命令回执）
+core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessInput、事务裁决与命令回执；排产准备与结果在 run/，日历管理端在 resource/calendar_admin.py）
   ├─→ core/services/workbench/facts/ + 各子域显式 *FactScope（按用途加载完整关系闭包）
-  ├─→ core/services/scheduler/（SolverInput/SolverResources、CalendarEngine、CalendarAdmin）
-  │     ↓
-  │   core/algorithms/ → core/algorithm_runtime/ → core/algorithm_contracts/
-  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 53）
+  ├─→ core/services/scheduler/（schedule_lock.py、template_lineage*.py、execution/、config/）
+  ├─→ core/infrastructure/solve_host.py（SolveHost）→ Go aps-solver 内核（CMD_SOLVE；run/ 编码请求、解码终帧）
+  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 54）
         ↑
       core/infrastructure/（连接、事务、Schema 契约、备份与安全文件边界）
 ```
@@ -29,7 +28,7 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
 - **ViewModel 层**（`web/viewmodels/`）当前仅保留 `page_manuals_registry.py` 纯说明书视图映射；**禁止**导入 `flask`、`core.services`、`data.repositories`、`web.routes`。
 - **Service 层**（`core/services/workbench/` 与 `core/services/scheduler/` 等）：
   - 工作台业务簇单向依赖（其间 `workbench/trial -> workbench/run` 单向共享 `candidate_adoption_constraints.py`、`schedule_occupancy_constraints.py` 与 `schedule_row_constraints.py` 公开原语，正式计划占用约束在 `plan/occupancy_constraints.py`，分件试调范围位于 `trial/piece_scope.py`），**禁止**包间循环依赖，**禁止**导入 `flask.request`、`flask.session` 或任何 Web 层对象。
-  - 预检与受理在 `core/services/workbench/run/input.py` 共享 `PreparedBusinessInput`；排产求解编排层 `core/services/scheduler/` 通过 `SolverInput` / `SolverResources` 消费单一无连接 `CalendarEngine(CalendarInputs)`，管理端日历规范化走 `CalendarAdmin`（已退役的 `CalendarService`、`ScheduleService`、`BatchService`、`GanttService`、`ExternalGroupService`、`schedule_orchestrator.py`、`schedule_execution_persistence_guard.py` 均不再保留）。
+  - 预检与受理在 `core/services/workbench/run/input.py` 共享 `PreparedBusinessInput`；排产求解只走 Go 内核：`run/compute.py` 经 `run/solve_wire.py` 编成一帧 `CMD_SOLVE`，由 `core/infrastructure/solve_host.py` 的 `SolveHost` 托管一次性 `aps-solver` 子进程求解，`run/solve_outcome.py` 解码、`run/solve_selection.py` 定型选择结果与业务拒绝；候选发布与正式采用共用的整体规则在 `run/candidate_payload_checks.py`，候选采用复核在 `run/candidate_adoption_validation.py`；管理端日历规范化走 `core/services/workbench/resource/calendar_admin.py` 的 `CalendarAdmin`（已退役的 `CalendarService`、`ScheduleService`、`BatchService`、`GanttService`、`ExternalGroupService`、`schedule_orchestrator.py`、`schedule_execution_persistence_guard.py` 与旧 Python 排产内核均不再保留）。
 - **Repository 层**（`data/repositories/*.py`）只负责参数化 SQL 查询与持久化（可继承 `BaseRepository` 或直接持有连接，按真实契约返回存储行映射字典/元组或具名模型，不强制统一继承 `BaseRepository` 或套用 `from_row`），**禁止**导入 `core.services`（含函数体内导入；需要服务协调的终态、历史写入放在服务层，如 `run/terminal.py`），**禁止**导入/抛出领域拒绝策略（`WorkbenchCommandRejected`、`reject` 等）或把函数形参当表名拼接 SQL。
 - **前端模块层**（`frontend/workbench/app/`）：100% 显式 ESM `import/export`，样式统一收口于 `frontend/workbench/app/styles/` 并按 `styles/index.css` 显式顺序登记，静态字体与图标位于 `frontend/workbench/app/assets/`，由 `scripts/workbench/build.py`（配合 `compile.cjs`）经宿主固定版本 `esbuild` 离线打包至 `static/workbench/`（含 `static/workbench/app/assets/`；已退役的 `frontend/workbench/prototype/` 与 `static/workbench/prototype/` 已清理）；**禁止**新增业务 `window.*` 全局导出，**禁止**在前端 `Contract` 中对本机受控 DTO 重复手写分页算术、字段表白名单或 SQL 排序重验。
 - **Template 层**（`templates/`）仅承载工作台壳页、说明书与错误/恢复页渲染，**禁止**在模板中编写业务逻辑。
@@ -47,7 +46,7 @@ core/services/workbench/<domain>/（轻量修订指纹核验、PreparedBusinessI
 - Service 层禁止出现 `from flask import request`、`request.form`、`request.args`。
 - 禁止跨模块导入单下划线私有符号（由 `tools/scan_private_imports.py` 阻断）；拆模块共享原语必须改为公开命名。
 - 禁止往实例上动态塞 `self._snapshot` 等临时私有属性偷渡状态（`try/finally` 置空）、用 `dict` 子类夹带仓储偷跑 SQL，或对内部受控结构写 `getattr`/`hasattr` 反射探测与 `.get()` 静默兜底（由 `tools/scan_over_defense.py` 阻断）。
-- **可变容器所有权**：请求、事务或快照内解码出的对象归该作用域，作用域内直接共享引用，不做防御拷贝。请求内缓存（`PlanReadContext`、`CandidateStore` 与 `DecisionSource` 的已读记录和 `cached_property`、`GenerationFacts.base_operation_labels` 的标签基底、`HistoryReader` 的读取缓存）的消费者只读；要原地改写的一方在改写点拷一次，只拷要改的那部分。公开 DTO 与存档投影直接序列化，不为“调用方可能会改”预先拷贝。比调用方活得久的共享对象（模块常量、优化会话的 `SharedScheduleArchive`）在公开出口隔离一次。禁止新增全局可变状态（模块级可变 `dict`/`list`，受控只读缓存与线程锁除外）。
+- **可变容器所有权**：请求、事务或快照内解码出的对象归该作用域，作用域内直接共享引用，不做防御拷贝。请求内缓存（`PlanReadContext`、`CandidateStore` 与 `DecisionSource` 的已读记录和 `cached_property`、`GenerationFacts.base_operation_labels` 的标签基底、`HistoryReader` 的读取缓存）的消费者只读；要原地改写的一方在改写点拷一次，只拷要改的那部分。公开 DTO 与存档投影直接序列化，不为“调用方可能会改”预先拷贝。比调用方活得久的共享对象（如模块常量）在公开出口隔离一次。禁止新增全局可变状态（模块级可变 `dict`/`list`，受控只读缓存与线程锁除外）。
 
 > 文件大小、函数复杂度、静默回退台账与五个共用棘轮、循环依赖扫描器规则见 `code-quality-gate.mdc`。
 

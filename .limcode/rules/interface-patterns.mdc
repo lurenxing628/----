@@ -13,7 +13,7 @@ alwaysApply: false
 - **有连接业务用例服务**（`core/services/workbench/<domain>/`）：内部按需创建 Repository、`TransactionManager(conn)` 或 `WorkbenchCommandService(conn, logger)`，外部传入 `conn`。
   - 读取入口遵循“**进门先验轻量修订指纹（`snapshot_ref` / `WorkbenchSourceRevisions`）→ 按实际用途取完整关系闭包（如单实例维护免拉全表、报表读取复用单一 `PlanReadContext` 上下文）→ 通过显式不可变事实作用域对象单向传参**”。
   - 严禁在服务实例上用 `self._snapshot` / `self._route_preview` 临时属性 + `try/finally` 偷渡状态，严禁用覆写 `dict.__getitem__` 的魔法字典夹带仓储查库或原地变异自身。
-- **无连接纯计算与验证核心**：如日历引擎 `CalendarEngine(CalendarInputs)`（管理端规范化走 `CalendarAdmin`）、排产业务准备 `PreparedBusinessInput`、求解输入 `SolverInput` / `SolverResources`（持有单一共享 `CalendarEngine`）以及统一安排约束验证 `evaluate_schedule_constraints`，均只消费已准备好的受控内存结构，不持有数据库连接。
+- **无连接纯计算与验证核心**：如排产业务准备 `PreparedBusinessInput`、求解请求编码与终帧解码（`run/solve_wire.py` / `run/solve_outcome.py`）、锁外影响账单 `RunOperationChanges`（`facts/plan_impacts.py`）以及候选发布与正式采用共用的整体规则（`run/candidate_payload_checks.py`），均只消费已准备好的受控内存结构，不持有数据库连接。
 
 ## Repository 层
 

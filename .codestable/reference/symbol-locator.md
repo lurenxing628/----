@@ -11,10 +11,10 @@ python3 -m tools.symbol_locator whereis compute_candidate_run
 python3 -m tools.symbol_locator callers compute_candidate_run
 python3 -m tools.symbol_locator callers compute_candidate_run --deep
 python3 -m tools.symbol_locator callees compute_candidate_run
-python3 -m tools.symbol_locator whereis normalize_objective_name --at core/services/scheduler/run/optimizer/shared_archive.py:151
+python3 -m tools.symbol_locator whereis admit_preflight_input --at core/models/workbench_preflight.py:135
 ```
 
-`--at` 用于 `whereis` 的同名消歧，位置必须来自当前源码中的实际定义或调用点；文件行号随修改重新定位。上面的候选计算和目标名称规范化均为当前保留符号。
+`--at` 用于 `whereis` 的同名消歧，位置必须来自当前源码中的实际定义或调用点；文件行号随修改重新定位。上面的候选计算和排产检查输入准入均为当前保留符号。
 
 选择规则：
 

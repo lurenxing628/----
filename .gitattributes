@@ -16,3 +16,7 @@
 # Historical migration fixtures are verified by their exact canonical hashes.
 /tests/workbench/fixtures/*.sql text eol=lf
 /schema.sql text eol=lf
+# wiregen --check compares generated Go and the Python codec byte for byte; keep LF on every checkout.
+/solver_go/**/*.go text eol=lf
+/solver_go/go.mod text eol=lf
+/core/infrastructure/wire_codec.py text eol=lf

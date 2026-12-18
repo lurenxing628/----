@@ -2,14 +2,17 @@
   "schema_version": 1,
   "rule": "over_defense",
   "scan_roots": [
+    "tests",
+    "tools/host_tests",
     "core",
     "data",
     "web",
     "desktop",
+    "solver_go",
     "app.py",
     "frontend/workbench/app"
   ],
-  "note": "反过度防御棘轮基线（内部反射字面量/参数进门覆盖/零引用与只被测试引用的函数/往外部对象写私有属性/前端 typeof command.reset）：条目只减不增，刷新走 --refresh。",
+  "note": "反过度防御棘轮基线（内部反射字面量/参数进门覆盖/零引用与只被测试引用的函数/往外部对象写私有属性/前端 typeof command.reset/开脱注释/屏蔽指令与待办注释/测试空跑断言）：条目只减不增，刷新走 --refresh。",
   "entries": [
     {
       "path": "core/services/common/excel_cell_values.py",

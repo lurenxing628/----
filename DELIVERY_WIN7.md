@@ -81,7 +81,7 @@ setup_win7_build.bat
 手工维护时的安装命令：`".venv-win7-build\Scripts\python.exe" -m pip install --no-index --find-links offline\win7\wheels -r requirements-win7-build.txt`。
 
 - 浏览器源目录：`tools\Chrome.109.0.5414.120.x64\chrome.exe`，或离线 `tools\ungoogled-chromium_109*.zip`。
-- 默认图分析需要 `networkx==3.1`：由 `setup_win7_build.bat` 离线安装到 `.venv-win7-build`，`build_win7_onedir.bat` 在构建前经 `check_win7_build.py` 核对版本及 `vendor/wheels` 离线轮子，并将其随包打入 `onedir`。
+- 离线交付运行时不含 `networkx`：排产工序图与搜索都由 Go 内核计算，`requirements-win7-build.txt` 与 `onedir` 都不带它；`networkx` 只在开发依赖 `requirements-dev.txt` 里供宿主静态调用图工具使用。
 - 不需要 Inno Setup、注册表写入或安装器权限配置。
 - 构建预检核对 Win7 SP1、Python 3.8 x64 和全部锁定依赖，在内存库实跑 `json_each` 与 `json_extract` 两个 JSON1 探针函数，并核对当前解释器确是隔离构建环境、`_sqlite3.pyd` 与进程实际加载的 `sqlite3.dll` 都来自该环境的 `DLLs\`；不符合时在清理 `build/dist` 前停止。onedir 完成后再确认 `dist\排产系统\` 里有 `sqlite3.dll` 和 `_sqlite3.pyd`。
 - 程序每个进程首次打开数据库前也跑同一 JSON1 探针，缺失时直接拒绝启动服务，不会先建出空库文件。

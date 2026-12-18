@@ -1,6 +1,8 @@
 # ADR-0012: NetworkX 工序图基础设施边界
 
-- **状态**: 已决策
+> **状态更新（2026-12-17，P7-B2）**：本 ADR 已被取代。NetworkX 排产依赖图分析、`core/services/scheduler/graph/` 与图准备链已随旧 Python 排产内核一起物理删除；排产求解（含工艺图就绪派工与整数化 GraphReady v2）由 Go 内核 `CMD_SOLVE`（`solver_go/internal/search`，宿主经 `core/infrastructure/solve_host.py` 调用）完成。`networkx` 已移出离线交付运行时（`requirements-optimizer-lite-win7.txt` 与 `vendor/wheels/` 已删除），只作为开发依赖留在 `requirements-dev.txt` 供宿主静态调用图工具使用。以下正文为当时的决策记录，不描述现行实现。
+
+- **状态**: 已被取代（2026-12-17；原状态：已决策）
 - **日期**: 2026-05-17
 - **关联文档**: [NetworkX 排产工序图分析引入路线](../../.codestable/roadmap/networkx-scheduler-graph-introduction/networkx-scheduler-graph-introduction-roadmap.md)
 
