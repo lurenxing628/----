@@ -5,7 +5,6 @@
 /setup_win7_build.bat text eol=crlf
 /build_win7_onedir.bat text eol=crlf
 # ASCII PowerShell sources keep LF so Windows core.autocrlf cannot rewrite them.
-/.limcode/skills/aps-package-win7/scripts/package_win7.ps1 text eol=lf
 /assets/*.ps1 text eol=lf
 /packaging/win7/*.ps1 text eol=lf
 

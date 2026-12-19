@@ -10,6 +10,7 @@ import { SavedResult } from './shared/ui/SavedResult.jsx';
 import { isEntityNotFound, useSubjectLifecycle } from './shared/session/subject-lifecycle.js';
 import E from './ProcessStageEditor.jsx';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
+import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import ProcessFileButtons from './ProcessControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -42,6 +43,12 @@ function Steps({ entity, stage, onStage, disabled, panelId, sharedPanel = false 
 // 工序明细随所在页显示：工时与汇总页带工时列、行内用工时章，路线与归属页行内用归属章；待选的工序整行高亮并在等待的那一列写明原因。
 // 已停用的历史工序按 E.HistoryRow 只显示原值。
 const operationTables = { route: '路线工序明细', source: '归属工序明细', hours: '工时工序明细', ready: '已就绪工序汇总' };
+function hourCell(source, value) {
+  if (source !== 'internal') return <td>不适用</td>;
+  if (value === null) return <td>未填写</td>;
+  const shown = WorkbenchFormat.hoursWithTitle(value, { unit: false });
+  return <td title={shown.title}>{shown.text}</td>;
+}
 function Operations({ entity, stage, focusRef = null }) {
   const paging = E.usePage(entity.operations, focusRef), groups = React.useMemo(() => P.groupIndex(entity.external_groups), [entity.external_groups]), root = React.useRef(null);
   const hours = stage === 'hours' || stage === 'ready';
@@ -55,7 +62,7 @@ function Operations({ entity, stage, focusRef = null }) {
         <td><b>{row.sequence}</b> {row.label}{row.ref === focusRef && <WorkbenchReference value={row.ref} />}</td><td>{row.op_type_label || '未选工种'}{P.pendingAt(pending, 'op_type') && <E.Pending pending={pending} />}</td>
         <td>{P.pendingAt(pending, 'source') ? <E.Pending pending={pending} /> : P.sourceLabel(row.source)}</td>
         <td>{row.source === 'internal' ? '不适用' : P.pendingAt(pending, 'supplier') ? <E.Pending pending={pending} /> : row.supplier_label || '未选供应商'}{group && <div>外协组 {group.start_sequence} 至 {group.end_sequence}</div>}</td>
-        {hours && <><td>{row.source === 'internal' ? E.value(row.setup_hours) : '不适用'}</td><td>{row.source === 'internal' ? E.value(row.unit_hours) : '不适用'}</td><td data-process-cycle-group={row.external_days_source === 'group' ? row.external_group_ref : undefined}>{row.source === 'external' ? P.groupCycle(row, groups) || E.value(row.external_days) : '不适用'}</td></>}
+        {hours && <>{hourCell(row.source, row.setup_hours)}{hourCell(row.source, row.unit_hours)}<td data-process-cycle-group={row.external_days_source === 'group' ? row.external_group_ref : undefined}>{row.source === 'external' ? P.groupCycle(row, groups) || E.value(row.external_days) : '不适用'}</td></>}
         <td>有效<div className="muted"><E.Confirmation record={row.confirmation[hours ? 'hours' : 'source']} /></div><Issues issues={row.issues} /></td></tr>; })}
         {!paging.rows.length && <tr><td colSpan={hours ? 8 : 5}>{entity.operations.length ? '没有匹配的工序。' : '尚无工序记录。'}</td></tr>}</tbody></table></div><E.Pager paging={paging} />
   </div>;

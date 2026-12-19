@@ -186,9 +186,10 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     const prior = Object.fromEntries(Object.entries(query).filter(([key]) => leafKeys.includes(key)));
     if (JSON.stringify(prior) !== storedKey) onQuery(stored);
   }, [enabled, stale, storedKey, JSON.stringify(query)]);
-  const [paused, setPaused] = React.useState(false), [daysPaused, setDaysPaused] = React.useState(false);
-  const consumed = React.useRef(null), qKey = JSON.stringify(q);
-  React.useEffect(() => { setPaused(false); }, [runRef, qKey, result]);
+  const consumed = React.useRef(null), qKey = JSON.stringify(q), queryDeps = [runRef, qKey, result];
+  const queryIdentity = React.useMemo(() => ({}), queryDeps);
+  const [pausedIdentity, setPausedIdentity] = React.useState(null);
+  const paused = pausedIdentity === queryIdentity;
   const read = useQuery(signal => {
     if (signal.aborted) throw new DOMException('读取已取消', 'AbortError');
     // 资源首屏顺带读回的资源结果只消费一次；失败信封由 APSWorkbenchTransport.envelopeFailure 统一解析。
@@ -200,7 +201,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
       return embedded;
     }
     return A.resources(runRef, q, signal);
-  }, [runRef, qKey, result], { enabled: enabled && !stale && !paused, keep: runRef + ':resources:' + q.selected_candidate_ref });
+  }, queryDeps, { enabled: enabled && !stale && !paused, keep: runRef + ':resources:' + q.selected_candidate_ref });
   // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出、翻页和续票只认 liveDetail——
   // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。逐日明细的 liveDays 同理。
   const detail = read.shown, liveDetail = stale ? null : read.result, drill = liveDetail ? onDrill : null;
@@ -219,10 +220,13 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
   const [revealIntent, setRevealIntent] = React.useState(null);
   const [dayOpener, setDayOpener] = React.useState(null);
   const revealSeq = React.useRef(0);
-  React.useEffect(() => { setDaysPaused(false); }, [runRef, dayKey, result]);
+  const dayQueryDeps = [runRef, dayKey, result];
+  const dayQueryIdentity = React.useMemo(() => ({}), dayQueryDeps);
+  const [daysPausedIdentity, setDaysPausedIdentity] = React.useState(null);
+  const daysPaused = daysPausedIdentity === dayQueryIdentity;
   // 同一资源（同一资源种类）的逐日明细换时段、换粒度、翻页以及父读取刷新的读取进行中，继续显示上一次逐日结果（days.shown，标 aria-busy）；
   // 导出、翻页、续票、查看整个范围与定位只认 liveDays（当前读取的结果），过渡展示或读取进行中时是 null。
-  const days = useQuery(signal => A.resourceDays(runRef, dayQ, signal), [runRef, dayKey, result],
+  const days = useQuery(signal => A.resourceDays(runRef, dayQ, signal), dayQueryDeps,
     { enabled: enabled && !stale && !!dayQ && !daysPaused, keep: JSON.stringify([runRef, dayRef, q.resource_kind]) });
   const liveDays = stale ? null : days.result;
   React.useEffect(() => {
@@ -251,13 +255,13 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     if (['page', 'heatmap'].includes(type) && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
     if (type === 'heatmap' && q.grain === 'hour') { next.page = 1; delete next.snapshot_ref; delete next.display_start; delete next.display_end; }
     if (value.resource_kind || value.grain) { if (value.resource_kind) delete next.resource_ref; delete next.display_start; delete next.display_end; delete next.day_resource_ref; delete next.day_snapshot_ref; delete next.day_bucket_start; delete next.day_bucket_end; delete next.day_grain; delete next.heatmap_focus; next.day_page = 1; next.heatmap_page = 1; setDayOpener(null); }
-    setRevealIntent(null); setPaused(false); onQuery(next);
+    setRevealIntent(null); setPausedIdentity(null); onQuery(next);
   }
   // An open day detail refreshes with the overview: a snapshot or pause change starts its one read, otherwise reload it.
-  function refresh() { const reloadDays = !!dayRef && stored.day_snapshot_ref === undefined && !daysPaused; change({}, 'refresh'); setDaysPaused(false); read.reload(); if (reloadDays) days.reload(); }
+  function refresh() { const reloadDays = !!dayRef && stored.day_snapshot_ref === undefined && !daysPaused; change({}, 'refresh'); setDaysPausedIdentity(null); read.reload(); if (reloadDays) days.reload(); }
   function refreshDays(forceResetPage = false) {
     setRevealIntent(null);
-    setDaysPaused(false);
+    setDaysPausedIdentity(null);
     if ((forceResetPage || days.error && days.error.code === 'snapshot_stale') && (stored.day_snapshot_ref !== undefined || (stored.day_page || 1) !== 1)) {
       const next = { ...stored, day_page: 1 }; delete next.day_snapshot_ref; onQuery(next);
     } else { days.reload(); }
@@ -269,10 +273,10 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     else { next.heatmap_focus = { resource_ref: row.resource_ref }; delete next.day_bucket_start; delete next.day_bucket_end; }
     setDayOpener({ resource_ref: row.resource_ref, bucket_key: cell ? cell.bucket_key : null, trigger: cell ? trigger : 'entry' });
     beginReveal(next);
-    unlockSidebar(); setDaysPaused(false); onQuery(next);
+    unlockSidebar(); setDaysPausedIdentity(null); onQuery(next);
   }
   // 打开、翻页、收起逐日明细与查看整个范围都由用户点击发起，同样解开侧栏锁；重试与刷新逐日（refreshDays）不解锁。
-  function dayQuery(value, paging = false) { unlockSidebar(); const next = { ...stored, day_page: paging ? value.page : 1, ...(value.size ? { day_size: value.size } : {}) }; delete next.day_snapshot_ref; if (paging && liveDays) next.day_snapshot_ref = liveDays.meta.snapshot_ref; setRevealIntent(null); setDaysPaused(false); onQuery(next); }
+  function dayQuery(value, paging = false) { unlockSidebar(); const next = { ...stored, day_page: paging ? value.page : 1, ...(value.size ? { day_size: value.size } : {}) }; delete next.day_snapshot_ref; if (paging && liveDays) next.day_snapshot_ref = liveDays.meta.snapshot_ref; setRevealIntent(null); setDaysPausedIdentity(null); onQuery(next); }
   function closeDays() {
     unlockSidebar();
     setRevealIntent(null);
@@ -299,7 +303,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     const next = { ...stored, day_page: 1, day_grain: 'day', heatmap_focus: { resource_ref: dayRef } };
     delete next.day_bucket_start; delete next.day_bucket_end; delete next.day_snapshot_ref;
     beginReveal(next);
-    unlockSidebar(); setDaysPaused(false); onQuery(next);
+    unlockSidebar(); setDaysPausedIdentity(null); onQuery(next);
   }
   const busy = stale || read.loading;
   // 标题的资源种类与下面的工时汇总同出屏上这份结果（data.filters）：设备切人员的读取进行中，不出现人员标题配设备工时；还没有结果时按要读的种类写。
@@ -309,7 +313,7 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     <div className="rd-detail-filters rres-primary-controls"><div className="rres-segment" role="group" aria-label="资源压力筛选">{[['all', '全部'], ['high_pressure', '高负荷'], ['conflicts', '冲突']].map(([value, label]) => <Button key={value} aria-pressed={q.pressure_filter === value} data-wb-print-value={q.pressure_filter === value ? '' : undefined} disabled={busy} onClick={() => change({ pressure_filter: value })}>{label}</Button>)}</div>
     <label>关注线<select aria-label="资源高负荷关注线" value={q.pressure_threshold} disabled={busy} onChange={event => change({ pressure_threshold: Number(event.target.value) })}>{Array.from(new Set([0.8, 0.85, 0.9, 0.95, 1, q.pressure_threshold])).sort((a, b) => a - b).map(value => <option key={value} value={value}>≥{F.percent(value)}</option>)}</select></label>
     <details className="rres-filter-details"><summary>更多筛选{activeFilters.length > 0 && ' · ' + activeFilters.join(' · ')}</summary><div className="rd-detail-filters">
-    <label>统计对象<select aria-label="资源贡献范围" value={scope.resource_view} disabled={busy} onChange={event => { setRevealIntent(null); setDayOpener(null); setPaused(false); setDaysPaused(false); onView(event.target.value); }}>{Object.entries(T.resource_views).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+    <label>统计对象<select aria-label="资源贡献范围" value={scope.resource_view} disabled={busy} onChange={event => { setRevealIntent(null); setDayOpener(null); setPausedIdentity(null); setDaysPausedIdentity(null); onView(event.target.value); }}>{Object.entries(T.resource_views).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
     <label>资源<select aria-label="资源影响筛选资源" value={q.resource_ref || ''} disabled={busy || !data} onChange={event => change({ resource_ref: event.target.value || undefined })}><option value="">全部{T.resource_kinds[q.resource_kind]}</option>{data && data.filter_options.resources.filter(row => row.kind === q.resource_kind).map(row => <option key={row.ref} value={row.ref}>{resourceText(data, row.ref, row.label)}</option>)}</select></label>
     <label>状态<select aria-label="资源全部状态筛选" value={q.pressure_filter} disabled={busy} onChange={event => change({ pressure_filter: event.target.value })}>{pressureFilters.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
     <label>排序<select aria-label="资源影响排序" value={q.sort} disabled={busy} onChange={event => change({ sort: event.target.value })}>{sorts.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
@@ -317,13 +321,13 @@ function Pane({ result, stale, query, onQuery, onView, onRange, onDrill, enabled
     <label>每页<select aria-label="资源影响每页条数" value={q.size} disabled={!liveDetail} onChange={event => change({ size: Number(event.target.value) })}><option value="20">20 个</option><option value="50">50 个</option></select></label></div></details>
     <div className="rc-tools rd-detail-actions">{data && <Export key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'} result={liveDetail} initialSection="resources" filterQuery={{ ...q, ...data.filters }} onRefresh={refresh} />}<Button icon="refresh-cw" aria-label="刷新资源影响" disabled={busy} onClick={refresh} /></div></div>
     {q.grain === 'hour' && stored.display_start && <Button className="btn link" disabled={busy} onClick={() => change({ display_start: undefined, display_end: undefined, heatmap_page: 1 })}>恢复整个统计范围</Button>}
-    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取所选时间范围的资源使用情况。</span><Button icon="x" onClick={() => setPaused(true)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">资源影响读取已取消，点击刷新继续。</p>}
+    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取所选时间范围的资源使用情况。</span><Button icon="x" onClick={() => setPausedIdentity(queryIdentity)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">资源影响读取已取消，点击刷新继续。</p>}
     {data && <><Reasons rows={detail.warnings} />
       <RunDecisionResourceHeatmap.Heatmap data={data} definitions={overview.metric_definitions} mode={stored.heatmap_mode || 'after'} focus={stored.heatmap_focus} onMode={heatmap_mode => change({ heatmap_mode }, 'presentation')} onCursor={heatmap_focus => change({ heatmap_focus }, 'cursor')} onFocus={focus} onPage={heatmap_page => change({ heatmap_page }, 'heatmap')} onSize={heatmap_size => change({ heatmap_size, heatmap_page: 1 }, 'heatmap')} disabled={!liveDetail} />
       <div className="rc-heading rres-resource-pages"><span className="rc-muted">当前筛选 {data.page.total} 个资源</span><Pager label="资源影响" page={data.page.number} pages={data.page.pages} disabled={!liveDetail} onPage={page => change({ page }, 'page')} /></div>
     </>}
-    <C.ErrorBox error={days.error} />{days.loading && <div className="rc-tools"><span role="status">正在读取资源逐日数值与重叠安排。</span><Button icon="x" onClick={() => { setRevealIntent(null); setDaysPaused(true); }}>取消逐日读取</Button></div>}
-    {daysPaused && <div className="rc-tools"><span role="status">资源逐日读取已取消。</span><Button icon="refresh-cw" disabled={stale} onClick={() => { setDaysPaused(false); days.reload(); }}>继续读取逐日</Button></div>}
+    <C.ErrorBox error={days.error} />{days.loading && <div className="rc-tools"><span role="status">正在读取资源逐日数值与重叠安排。</span><Button icon="x" onClick={() => { setRevealIntent(null); setDaysPausedIdentity(dayQueryIdentity); }}>取消逐日读取</Button></div>}
+    {daysPaused && <div className="rc-tools"><span role="status">资源逐日读取已取消。</span><Button icon="refresh-cw" disabled={stale} onClick={() => { setDaysPausedIdentity(null); days.reload(); }}>继续读取逐日</Button></div>}
     {days.error && <div className="rc-tools"><Button icon="refresh-cw" onClick={() => refreshDays(false)}>重试逐日读取</Button><Button onClick={closeDays}>关闭逐日明细</Button></div>}
     {days.shown && <SelectedWindow result={days.shown} live={liveDays} busy={days.loading} definitions={overview.metric_definitions} query={{ ...dayQ, focus_date: stored.heatmap_focus && stored.heatmap_focus.resource_ref === dayRef ? stored.heatmap_focus.date : null }} onQuery={dayQuery} onRefresh={() => refreshDays(true)} onClose={closeDays} onWhole={wholeDays} onDrill={liveDays ? onDrill : null} revealToken={activeReveal} onRevealed={consumeReveal} />}
     {data && <details className="rres-statistics"><summary>数据来源</summary><div className="rres-full-table"><h3>统计范围详细对照 · {data.page.total} 个资源</h3><Summary data={data} definitions={overview.metric_definitions} />

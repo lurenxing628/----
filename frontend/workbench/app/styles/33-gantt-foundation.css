@@ -142,7 +142,7 @@ body.aps-workbench .gantt-route-predecessor{height:auto;min-height:0;padding:1px
 .plan-swatch.critical { background:var(--wb-gantt-critical-fill); border-color:var(--wb-gantt-critical-edge); }
 .plan-swatch.conflict { background:var(--wb-gantt-overlap-stripe),var(--wb-gantt-primary-fill); border-style:dashed; }
 .plan-swatch.before { height:6px; background:var(--wb-gantt-plan-fill); border:1px dashed var(--wb-gantt-plan-edge); }
-.plan-inspector { position:sticky; top:76px; background:var(--ui-card-bg); padding:14px; border-left:1px solid var(--ui-border); max-height:calc(100vh - 96px); overflow:auto; }
+.plan-inspector { position:sticky; top:16px; background:var(--ui-card-bg); padding:14px; border-left:1px solid var(--ui-border); max-height:calc(100vh - var(--wb-header-height) - 32px); overflow:auto; }
 .plan-facts { display:grid; grid-template-columns:96px minmax(0,1fr); gap:7px var(--space-2); margin:var(--space-3) 0; }
 .plan-facts dt { color:var(--ui-info-muted); }.plan-facts dd { margin:0; overflow-wrap:anywhere; }
 .plan-workspace .plan-wrap { overflow-wrap:anywhere; }

@@ -329,7 +329,7 @@ def test_install_ps1_contract_verifies_manifest_marker_and_verifyonly_listing():
         < text.index("Write-Output ('SUCCESS: '+$files.Count+' files verified.")
         < text.index("Start-Process -FilePath 'explorer.exe'")
     )
-    package_ps1 = (ROOT / ".limcode/skills/aps-package-win7/scripts/package_win7.ps1").read_text(encoding="ascii")
+    package_ps1 = (ROOT / "packaging/win7/package_win7.ps1").read_text(encoding="ascii")
     assert "Resolve-DistDir" not in package_ps1
     assert "Get-DistAppExes" not in package_ps1
     assert package_ps1.count("25490, 20135, 31995, 32479") == 1

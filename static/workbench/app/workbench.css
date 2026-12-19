@@ -1470,7 +1470,8 @@ html[data-theme="dark"] .plana {
 
 .plana .field.full { grid-column: 1 / -1; }
 
-.plana .field > label { font-size: var(--font-size-2); line-height: 18px; font-weight: 600; color: var(--ui-text); }
+.plana .field > label,
+.plana .field > .wb-field-label { font-size: var(--font-size-2); line-height: 18px; font-weight: 600; color: var(--ui-text); }
 
 .plana .field > label .req { color: var(--ui-danger); margin-left: 2px; }
 
@@ -2936,7 +2937,7 @@ html[data-theme="light"] #aps-decision .d-modal-foot {background:var(--ui-surfac
 #aps-reporting .r-action.primary:hover {box-shadow:inset 0 0 0 2px var(--r-panel);}
 #aps-reporting .r-table .r-report-row > td {background:var(--r-soft);padding-top:10px;padding-bottom:10px;font-size:var(--font-size-2);}
 #aps-reporting .r-table .r-report-row.is-editing > td {background:var(--r-blue-soft);}
-#aps-reporting .r-report-row {scroll-margin-top:72px;scroll-margin-bottom:12px;}
+#aps-reporting .r-report-row {scroll-margin-bottom:12px;}
 #aps-reporting .r-report-row .r-report-label {font-size:var(--font-size-2);font-weight:500;}
 #aps-reporting .r-report-status {color:var(--r-muted);font-size:var(--font-size-1);white-space:nowrap;}
 #aps-reporting .r-report-status.r-amber {color:var(--r-amber);}
@@ -2957,7 +2958,7 @@ html[data-theme="light"] #aps-decision .d-modal-foot {background:var(--ui-surfac
 #aps-reporting .r-link-action[data-timeline] {border-radius:var(--wb-radius-control);}
 #aps-reporting .r-link-action:hover {text-decoration:underline;}
 #aps-reporting .r-entry-row > td {padding:0;background:var(--r-panel);}
-#aps-reporting .r-inline-editor {min-width:0;border:0;border-radius:var(--wb-radius-surface);box-shadow:none;scroll-margin-top:72px;scroll-margin-bottom:12px;}
+#aps-reporting .r-inline-editor {min-width:0;border:0;border-radius:var(--wb-radius-surface);box-shadow:none;scroll-margin-bottom:12px;}
 #aps-reporting .r-entry-heading {display:flex;align-items:baseline;gap:12px;margin:0;padding:8px 14px;background:var(--r-soft);}
 #aps-reporting .r-core-fields {display:grid;grid-template-columns:minmax(242px,1.25fr) repeat(2,minmax(185px,1fr)) minmax(104px,.6fr);gap:12px;align-items:start;}
 #aps-reporting .r-core-fields .r-field > input {height:38px;font-variant-numeric:tabular-nums;}
@@ -3992,7 +3993,7 @@ html, body { margin: 0; }
   .nav-item.active::before { content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 3px; border-radius: var(--wb-radius-control); background: var(--sidebar-active-accent); }
 
   .main-content { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-  .top-header { height: var(--header-height); background: var(--card-bg); border-bottom: 1px solid var(--border-color); display: flex; align-items: center; gap: 18px; padding: 0 24px; box-shadow: var(--shadow-sm); position: sticky; top: 0; z-index: 20; }
+  .top-header { height: var(--header-height); background: var(--card-bg); border-bottom: 1px solid var(--border-color); display: flex; align-items: center; gap: 18px; padding: 0 24px; box-shadow: var(--shadow-sm); flex: none; }
   .top-title { margin: 0; font-size: var(--font-size-4); font-weight: 600; white-space: nowrap; }
   .cap-rich { display: flex; align-items: center; gap: 8px; font-size: var(--font-size-2); color: var(--ui-text); white-space: nowrap; overflow: hidden; flex: 1 1 auto; min-width: 0; }
   .cap-rich strong { font-weight: 600; }
@@ -4244,7 +4245,7 @@ html, body { margin: 0; }
   --wb-z-popup: 12000;
   --wb-z-toast: 13000;
   --wb-header-height: 60px;
-  /* 矮屏阈值：视口高 ≤ 此值时启用“只滚表格”的应用式布局；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 22-shared-controls / 32-process-trial 里的 820px 要与此同步。 */
+  /* 矮屏阈值：视口高 ≤ 此值时收紧上下内距并启用表格填满视口链；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 32-process-trial 里的 820px 要与此同步。 */
   --wb-short-screen-max: 820px;
   --wb-sticky-top: 0px;
   --wb-sidebar-item-h: 32px;
@@ -4350,8 +4351,8 @@ body.aps-workbench .sidebar-nav .nav-item {
 body.aps-workbench .nav-item:active { background: var(--ui-info-bg); }
 body.aps-workbench .main-content { min-width: 0; max-width: calc(100% - var(--sidebar-width)); }
 body.aps-workbench .top-header {
-  height: var(--wb-header-height); min-height: var(--wb-header-height); flex: none;
-  gap: var(--space-3); padding: 0 var(--wb-content-padding); z-index: var(--wb-z-sticky);
+  height: var(--wb-header-height); min-height: var(--wb-header-height);
+  gap: var(--space-3); padding: 0 var(--wb-content-padding);
 }
 body.aps-workbench .top-title { font-size: var(--font-size-4); line-height: 24px; }
 body.aps-workbench .top-header .header-controls { display: flex; gap: var(--space-2); align-items: center; flex: none; }
@@ -4403,15 +4404,17 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
   body.aps-workbench .operations-shell .top-title { font-size: var(--font-size-3); }
 }
 
-/* 矮屏应用式布局（issue 2026-09-14-wbui-double-scroll-1366 方案 B）：带 .wb-fill-viewport 的工作区把主内容区撑成一列，
-   页面不再随窗口滚动，只有表格滚；表格之外的内容超过视口时 .page-content 仍可滚动兜底。阈值与 --wb-short-screen-max 同步。
-   填满链：.page-content 到 .wb-fill-viewport 之间的每一层祖先（包括未命名的包装 div）都变成弹性列，链外兄弟不伸缩；
-   链上各层只伸不缩（flex: 1 0 auto），最低就是自身内容高度，链尾 .wb-fill-viewport > .wb-table-frame 以 180px 为底吃掉剩余高度
-   （见 21-table-frame.css）。视口够高时表格框内滚、.page-content 不出滚动条；产能链等表格上方内容太高时整条链按内容撑开，
-   由 .page-content 外滚到表格底部。 */
+@media screen {
+  body.aps-workbench .main-content { height: 100vh; min-height: 0; overflow: hidden; }
+  body.aps-workbench .page-content { position: relative; flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+  body.aps-workbench .page-content:focus:not(:focus-visible) { outline: none; }
+  html[data-wb-scroll-lock="true"],
+  html[data-wb-scroll-lock="true"] body,
+  html[data-wb-scroll-lock="true"] body.aps-workbench .page-content { overflow: hidden; }
+}
+/* 矮屏填满链（阈值与 --wb-short-screen-max 同步）：收紧上下内距并把 .page-content 到 .wb-fill-viewport 的祖先链设为弹性列，让表格框以 180px 为底吃满剩余高度（见 21-table-frame.css）。 */
 @media screen and (max-height: 820px) {
-  body.aps-workbench .main-content:has(.wb-fill-viewport) { height: 100vh; max-height: 100vh; overflow: hidden; }
-  body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; padding-top: 12px; padding-bottom: 12px; }
+  body.aps-workbench .page-content:has(.wb-fill-viewport) { display: flex; flex-direction: column; padding-top: 12px; padding-bottom: 12px; }
   body.aps-workbench .page-content :has(.wb-fill-viewport),
   body.aps-workbench .page-content .wb-fill-viewport { flex: 1 0 auto; display: flex; flex-direction: column; }
   body.aps-workbench .page-content :has(.wb-fill-viewport) > :not(:has(.wb-fill-viewport), .wb-fill-viewport),
@@ -5097,10 +5100,10 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     /* override: 上面合同给按钮的 display:inline-flex !important; 打印时这些元素整体不出现。 */
     display: none !important;
   }
-  /* 主内容占满页宽；壳层与矮屏“只滚表格”链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
+  /* 主内容占满页宽；壳层与矮屏填满链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
   body.aps-workbench .app-container { display: block; min-height: 0; }
-  body.aps-workbench .main-content, body.aps-workbench .main-content:has(.wb-fill-viewport) { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
-  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { display: block; padding: 0; overflow: visible; }
+  body.aps-workbench .main-content { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
+  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .page-content:has(.wb-fill-viewport) { display: block; height: auto; max-height: none; padding: 0; overflow: visible; scrollbar-gutter: auto; }
   body.aps-workbench #wb-view-panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
   body.aps-workbench .page-content :has(.wb-fill-viewport), body.aps-workbench .page-content .wb-fill-viewport { display: block; }
   body.aps-workbench .main-content .page-content .wb-page-title { position: static; width: auto; height: auto; margin: 0 0 var(--space-3); padding: 0; overflow: visible; clip: auto; white-space: normal; }
@@ -5424,7 +5427,8 @@ body.aps-workbench .wb-guard-host > .modal-bg { z-index: var(--wb-z-popup); }
 
 /* workbench/app/styles/22-shared-controls.css */
 body.aps-workbench .wb-field { min-width: 0; }
-body.aps-workbench .wb-field > label { display: block; }
+body.aps-workbench .wb-field > label,
+body.aps-workbench .wb-field > .wb-field-label { display: block; }
 body.aps-workbench .wb-field .fhint,
 body.aps-workbench .wb-field-error { display: block; overflow-wrap: anywhere; margin-top: 5px; }
 body.aps-workbench .wb-field-error { color: var(--ui-danger-text); font-size: var(--font-size-1); }
@@ -5451,7 +5455,7 @@ body.aps-workbench .wb-pager-jump { display: flex; flex-wrap: wrap; align-items:
 body.aps-workbench .wb-pager-jump input { width: 84px; max-width: 100%; }
 body.aps-workbench .wb-detail-layout { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: var(--wb-detail-gap); }
 body.aps-workbench .wb-detail-layout > * { min-width: 0; }
-body.aps-workbench .wb-detail { scroll-margin-top: calc(var(--wb-header-height) + 16px); box-sizing: border-box; min-width: 0; width: var(--wb-detail-w); max-width: 100%; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); background: var(--ui-card-bg); color: var(--ui-text); }
+body.aps-workbench .wb-detail { scroll-margin-top: 16px; box-sizing: border-box; min-width: 0; width: var(--wb-detail-w); max-width: 100%; padding: var(--space-4); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); background: var(--ui-card-bg); color: var(--ui-text); }
 body.aps-workbench .wb-detail-header { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); padding-bottom: var(--space-3); border-bottom: 1px solid var(--ui-border); }
 body.aps-workbench .wb-detail-heading { flex: 1; min-width: 0; }
 body.aps-workbench .wb-detail-heading h2 { margin: 0; font-size: var(--font-size-4); line-height: var(--wb-line-body); overflow-wrap: anywhere; }
@@ -5462,10 +5466,6 @@ body.aps-workbench .wb-detail-body > :first-child { margin-top: 0; }
 /* data-detail-stacked 由 shared/ui/detail-stack.js 按容器实测内容宽与实际两栏间距写入（并排预算见 00-tokens 的 --wb-main-min / --wb-detail-w）。 */
 body.aps-workbench .wb-detail-layout[data-detail-stacked="true"] { grid-template-columns: minmax(0, 1fr); }
 body.aps-workbench .wb-detail-layout[data-detail-stacked="true"] .wb-detail { width: 100%; }
-/* 主纵向滚动区预留滚动条槽：并排 / 堆叠切换会改变页面高度，滚动条一显一隐就让布局容器宽度变化 17px 左右，在阈值附近来回切换。
-   常规布局由文档根滚动；矮屏应用式布局（10-shell.css 的 .wb-fill-viewport）改由 .page-content 滚动，根不再滚动，也不再留槽。 */
-html, body.aps-workbench .page-content { scrollbar-gutter: stable; }
-@media screen and (max-height: 820px) { html:has(.wb-fill-viewport) { scrollbar-gutter: auto; } }
 
 body.aps-workbench .wb-resource-detail { color: var(--ui-text); padding: 20px; }
 body.aps-workbench .wb-resource-identity { display: flex; align-items: flex-start; gap: var(--space-4); padding-bottom: var(--space-4); border-bottom: 1px solid var(--ui-border); }
@@ -5483,7 +5483,7 @@ body.aps-workbench .wb-resource-stock span { min-width: 0; color: var(--ui-info-
 body.aps-workbench .wb-resource-remark { margin: 0; padding: var(--space-4) 0; border-top: 1px solid var(--ui-border); }
 body.aps-workbench .wb-resource-links { padding: var(--space-4) 0; border-top: 1px solid var(--ui-border); }
 body.aps-workbench .wb-resource-identity + .wb-resource-links { border-top: 0; }
-body.aps-workbench .wb-resource-links .field > label { color: var(--ui-info-muted); font-size: var(--font-size-1); font-weight: 400; }
+body.aps-workbench .wb-resource-links .field > .wb-field-label { color: var(--ui-info-muted); font-size: var(--font-size-1); font-weight: 400; }
 body.aps-workbench .wb-resource-detail > .match-note { margin: 0 0 var(--space-4); }
 body.aps-workbench .wb-resource-read-time { margin: 0; padding-top: var(--space-3); border-top: 1px solid var(--ui-border); color: var(--ui-info-muted); font-size: var(--font-size-1); overflow-wrap: anywhere; }
 body.aps-workbench form.modal-b.form > .fgrid { margin-bottom: var(--space-4); }
@@ -6307,7 +6307,7 @@ body.aps-workbench .gantt-route-predecessor{height:auto;min-height:0;padding:1px
 .plan-swatch.critical { background:var(--wb-gantt-critical-fill); border-color:var(--wb-gantt-critical-edge); }
 .plan-swatch.conflict { background:var(--wb-gantt-overlap-stripe),var(--wb-gantt-primary-fill); border-style:dashed; }
 .plan-swatch.before { height:6px; background:var(--wb-gantt-plan-fill); border:1px dashed var(--wb-gantt-plan-edge); }
-.plan-inspector { position:sticky; top:76px; background:var(--ui-card-bg); padding:14px; border-left:1px solid var(--ui-border); max-height:calc(100vh - 96px); overflow:auto; }
+.plan-inspector { position:sticky; top:16px; background:var(--ui-card-bg); padding:14px; border-left:1px solid var(--ui-border); max-height:calc(100vh - var(--wb-header-height) - 32px); overflow:auto; }
 .plan-facts { display:grid; grid-template-columns:96px minmax(0,1fr); gap:7px var(--space-2); margin:var(--space-3) 0; }
 .plan-facts dt { color:var(--ui-info-muted); }.plan-facts dd { margin:0; overflow-wrap:anywhere; }
 .plan-workspace .plan-wrap { overflow-wrap:anywhere; }
@@ -7102,7 +7102,7 @@ body.aps-workbench .rd-workspace .rres-heatmap-table .rres-total-column,body.aps
 .rd-workspace .rres-continuation small{display:block;font-size:var(--font-size-1);color:var(--ui-info-muted)}
 .rd-workspace .rres-selected-window{margin:var(--space-3) 0;padding:var(--space-3);border:1px solid var(--ui-border);border-radius:var(--wb-radius-control)}
 .rd-workspace .rres-selected-window .rc-heading{align-items:flex-start;gap:var(--space-2)}
-.rd-workspace .rres-selected-window h3{margin:0;font-size:var(--font-size-3);scroll-margin-top:calc(var(--wb-header-height) + 16px)}
+.rd-workspace .rres-selected-window h3{margin:0;font-size:var(--font-size-3);scroll-margin-top:16px}
 .rd-workspace .rres-contribution-summary{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-3);margin:var(--space-3) 0}
 .rd-workspace .rres-contribution-summary>div{display:grid;gap:var(--space-1);line-height:var(--wb-line-relaxed);font-size:var(--font-size-1);color:var(--ui-info-muted)}
 .rd-workspace .rres-contribution-summary strong{color:var(--ui-text);font-size:var(--font-size-2);font-weight:500;font-variant-numeric:tabular-nums}
@@ -7353,7 +7353,7 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-chart-missing-entry[aria-pressed="true"]{background:var(--ui-primary-soft)}
 .dh-chart-missing-entry small{display:block;color:var(--ui-info-muted);font-size:var(--font-size-2);line-height:1.5;margin-top:var(--space-1)}
 .dh-selection-prompt{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-2) 0;color:var(--ui-info-muted)}
-.decision-history-workspace [data-history-detail-title]{scroll-margin-top:calc(var(--wb-header-height) + 16px)}
+.decision-history-workspace [data-history-detail-title]{scroll-margin-top:16px}
 .dh-list-title{margin:var(--space-3) 0 var(--space-2);font-size:var(--font-size-3)}
 /* 历史数值表按内容排列宽（排产记录区表格默认 table-layout:fixed，指标一多就把各列均分成窄列）：发生时间、来源与状态、业务范围、各指标数值列和对照操作列
    各以常用列最小可读宽为下限，框比各列下限合计还窄时整表横滚；数值格不换行，长指标名表头在列宽内折行。 */
@@ -7473,7 +7473,7 @@ body.aps-workbench .field-workspace .field-detail .field-table { min-width: 900p
 .field-workspace .field-detail-title { max-width: 100%; overflow-wrap: anywhere; }
 .field-editor-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
 .field-workspace .field-detail,
-.field-workspace .field-editor { scroll-margin-top: 76px; }
+.field-workspace .field-editor { scroll-margin-top: 16px; }
 .field-workspace .field-suggestion { margin: 0 0 var(--space-2); padding: 10px; border: 1px solid var(--ui-warning-border); background: var(--ui-warning-bg); color: var(--ui-warning-text); line-height: 1.55; }
 .field-workspace .field-save-status { margin: 0; padding: 10px 18px; }
 .field-workspace .field-metrics > span > small { display: block; margin-top: var(--space-1); }
@@ -7820,7 +7820,7 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
       .ca-table .ca-number{font-variant-numeric:tabular-nums}.ca-table .ca-deviation-over{color:var(--ui-danger-text)}.ca-table .ca-deviation-within{color:var(--ui-info-muted)}
       .ca-table button{max-width:100%}
       .ca-table td small{display:block;color:var(--ui-info-muted);line-height:18px}
-      .ca-detail{border-top:1px solid var(--ui-border);padding:var(--space-4) 0;min-width:0;scroll-margin-top:72px}.ca-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);margin:var(--space-3) 0}
+      .ca-detail{border-top:1px solid var(--ui-border);padding:var(--space-4) 0;min-width:0}.ca-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);margin:var(--space-3) 0}
       .ca-facts div{min-width:0}.ca-facts dt{font-size:var(--font-size-1);color:var(--ui-info-muted)}.ca-facts dd{margin:var(--space-1) 0;overflow-wrap:anywhere;font-size:var(--font-size-2)}
       .ca-evidence{border-top:1px solid var(--ui-border);padding:var(--space-2) 0;min-width:0;font-size:var(--font-size-2);overflow-wrap:anywhere}
       .ca-evidence summary{white-space:normal}.ca-evidence details{margin:var(--space-2) 0 var(--space-2) var(--space-4)}.ca-evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;font:var(--font-size-1)/20px var(--font-family);color:var(--ui-text)}
@@ -7981,12 +7981,12 @@ body.aps-workbench .wb-gantt-detail-layout[data-details-open=true] {
 .wb-gantt-detail-layout .wb-gantt-main-column { min-width:0; }
 body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel {
   position:sticky;
-  top:76px;
+  top:16px;
   display:flex;
   flex-direction:column;
   min-width:0;
   min-height:0;
-  max-height:calc(100vh - 96px);
+  max-height:calc(100vh - var(--wb-header-height) - 32px);
   padding:0;
   overflow:hidden;
   border:1px solid var(--ui-border);

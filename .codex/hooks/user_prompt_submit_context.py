@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import sys
 from typing import Any, Dict
@@ -41,8 +40,7 @@ KEYWORDS = (
 )
 
 CONTEXT = """APS 项目导航：遵守当前仓库 AGENTS.md。
-项目注意事项位于 .codestable/attention.md，本轮已读且未变化时复用。
-项目技能在 .limcode/skills/<技能名>/SKILL.md，按当前任务选择；只有介绍或选择完整流程时才读 .codestable/reference/system-overview.md。
+项目注意事项位于 .codestable/attention.md，本轮已读且未变化时复用；现状架构见 .codestable/architecture/ARCHITECTURE.md。
 验证命令与证明边界按需查 开发文档/README.md 的“质量治理入口”。本提醒只提供路径，不增加授权、初始化、修复或全量测试要求。"""
 
 
@@ -58,7 +56,7 @@ def _load_payload() -> Dict[str, Any]:
 
 def _should_add_context(prompt: str) -> bool:
     lowered = prompt.lower()
-    return any(keyword.lower() in lowered for keyword in KEYWORDS) or bool(re.search(r"\bcs-\w+", lowered))
+    return any(keyword.lower() in lowered for keyword in KEYWORDS)
 
 
 def main() -> int:

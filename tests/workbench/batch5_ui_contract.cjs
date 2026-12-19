@@ -35,9 +35,10 @@ function makeReact(ctx) {
   };
   const host = createTreeHost(baseReact, {
     refNode: () => {
+      const pageContent = { getBoundingClientRect: () => ({ top: 60, bottom: 900 }) };
       const dom = {
-        getBoundingClientRect: () => ({ top: 100 }),
-        closest: () => null,
+        getBoundingClientRect: () => ({ top: 100, bottom: 260 }),
+        closest: selector => (selector === '.page-content' ? pageContent : null),
         scrollIntoView() {},
         focus() { ctx.document.activeElement = dom; },
         reportValidity() { return true; },
@@ -985,7 +986,7 @@ async function testFieldDetailProgressAndPinGuard() {
   await replayMount.settle();
   assert(!replayMount.nodes.some(n => n.props && n.props['data-field-progress-replay-rejected']), 'P5: 刷新后撤下一次性重放终态结论');
 
-  // R2-A3 (pinned plan): unpinning ("回到当前正式计划") also guards dirty progress draft (cancel preserves input with 0 reads; confirm clears & unpins).
+  // R2-A3 (pinned plan): unpinning ("跟随最新正式计划") also guards dirty progress draft (cancel preserves input with 0 reads; confirm clears & unpins).
   currentTask = { ...currentTask, execution: { ...partialExecution } };
   replayMount.nodes.find(n => n.props && n.props['aria-label'] === '刷新现场记录').props.onClick();
   await replayMount.settle();
@@ -2511,7 +2512,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
     WorkbenchGuards.resolvePrompt(prompt.id, nextPromptDecision);
   });
 
-  // 1. 跟随最新态挂载：不反写 plan_ref / task_ref 到页面记忆，不展示历史徽章或“回到当前正式计划”。
+  // 1. 跟随最新态挂载：不反写 plan_ref / task_ref 到页面记忆，不展示历史徽章或“跟随最新正式计划”。
   const mounted = host.mount(FieldWorkspace, { initialContext: {}, onNavigate() {} });
   await mounted.settle();
   const searchInput = () => mounted.nodes.find(n => n.type === 'input' && n.props['aria-label'] === '搜索批次或工序');
@@ -2526,7 +2527,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert.equal(snapshots.at(-1).plan_ref, undefined, '跟随态页面记忆不写入顶层 plan_ref');
   assert.equal(snapshots.at(-1).scope.plan_ref, undefined, '跟随态页面记忆不写入 scope.plan_ref');
   assert.equal(snapshots.at(-1).task_ref, undefined, '跟随态页面记忆不写入版本专属 task_ref');
-  assert(!mounted.nodes.some(n => n.props && n.props['data-field-action'] === 'follow-latest'), '跟随最新态不显示回到当前正式计划按钮');
+  assert(!mounted.nodes.some(n => n.props && n.props['data-field-action'] === 'follow-latest'), '跟随最新态不显示跟随最新正式计划按钮');
 
   // 真实 FieldFilters 输入未提交搜索词后点开/收起工序行：viewScope 引用稳定，未提交输入不被清空。
   searchInput().props.onChange({ target: { value: '未提交搜索词' } });
@@ -2580,9 +2581,9 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert.equal(lastTableProps.opened, taskV2A, '用户取消后保留原版打开任务');
   assert(mounted.nodes.some(n => n.props && n.props['data-field-plan-status'] === 'historical' && text(n).includes('历史版本 v2')), '取消后页头展示历史版本 v2');
   const followBtnAfterCancel = mounted.nodes.find(n => n.props && n.props['data-field-action'] === 'follow-latest');
-  assert(followBtnAfterCancel && !followBtnAfterCancel.props.disabled, '取消后页头提供可点击的回到当前正式计划按钮');
+  assert(followBtnAfterCancel && !followBtnAfterCancel.props.disabled && text(followBtnAfterCancel).trim() === '跟随最新正式计划', '取消后页头提供可点击的跟随最新正式计划按钮');
 
-  // 3b) 点击“回到当前正式计划”：先取消留在 v2（同样重读归档读票返 200 保草稿），再确认后原子清空草稿与脏守卫并切回跟随最新态读到 v3。
+  // 3b) 点击“跟随最新正式计划”：先取消留在 v2（同样重读归档读票返 200 保草稿），再确认后原子清空草稿与脏守卫并切回跟随最新态读到 v3。
   nextPromptDecision = false;
   followBtnAfterCancel.props.onClick();
   await mounted.settle();
@@ -2593,10 +2594,10 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   mounted.nodes.find(n => n.props && n.props['data-field-action'] === 'follow-latest').props.onClick();
   await mounted.settle();
   assert.equal(prompts.length, 3);
-  assert.equal(WorkbenchGuards.hasDirty(), false, '确认回到当前正式计划后原子清空旧版 drafts.current 与脏守卫');
+  assert.equal(WorkbenchGuards.hasDirty(), false, '确认跟随最新正式计划后原子清空旧版 drafts.current 与脏守卫');
   assert.equal(lastTableProps.opened, null, '确认切版清空旧打开任务');
-  assert.equal(viewCalls.at(-1).plan_ref, undefined, '回到当前正式计划后恢复省略 plan_ref 的跟随态');
-  assert.equal(viewCalls.at(-1).query, 'B2', '回到当前正式计划后保留独立筛选');
+  assert.equal(viewCalls.at(-1).plan_ref, undefined, '跟随最新正式计划后恢复省略 plan_ref 的跟随态');
+  assert.equal(viewCalls.at(-1).query, 'B2', '跟随最新正式计划后保留独立筛选');
   assert(!mounted.nodes.some(n => n.props && n.props['data-field-action'] === 'follow-latest'), '切回最新正式版后隐藏历史退出按钮');
 
   // 4. 在 v3 上留存另一任务的脏草稿（当前无打开编辑器），点“查看最后排程 v1”：取消保稿，确认原子清稿并切到历史 v1。
@@ -2645,7 +2646,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert.equal(lastTableProps.tasks[0].task_ref, taskV4A);
   mounted.unmount();
 
-  // 6. 固定在当前最新版 v4 时点击“回到当前正式计划”：服务端仍为 v4，0 弹窗解除固定并完整保住打开任务、编辑器与脏草稿。
+  // 6. 固定在当前最新版 v4 时点击“跟随最新正式计划”：服务端仍为 v4，0 弹窗解除固定并完整保住打开任务、编辑器与脏草稿。
   const pinnedLatest = host.mount(FieldWorkspace, { initialContext: { plan_ref: planV4, plan_pinned: true, task_ref: taskV4A }, onNavigate() {} });
   await pinnedLatest.settle();
   assert(pinnedLatest.nodes.some(n => n.props && n.props['data-field-plan-status'] === 'pinned' && text(n).includes('固定版本 v4')));
@@ -2657,7 +2658,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   const promptsBeforeUnpin = prompts.length;
   pinnedLatest.nodes.find(n => n.props && n.props['data-field-action'] === 'follow-latest').props.onClick();
   await pinnedLatest.settle();
-  assert.equal(prompts.length, promptsBeforeUnpin, '固定在当前最新版点回到当前正式计划必须 0 次弹窗');
+  assert.equal(prompts.length, promptsBeforeUnpin, '固定在当前最新版点跟随最新正式计划必须 0 次弹窗');
   assert.equal(viewCalls.at(-1).plan_ref, undefined, '解除固定后发送省略 plan_ref 的跟随读取');
   assert.equal(detailCalls.at(-1).status, 200, '同版解除固定后详情按新读票正常返回 200');
   assert.equal(WorkbenchGuards.hasDirty(), true, '同版解除固定完整保住未保存草稿与离开守卫');
@@ -2665,7 +2666,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert(pinnedLatest.nodes.some(n => n.props && n.props['data-field-editor'] === taskV4A), '同版解除固定保住编辑器');
   assert.equal(lastEditorProps.retained.draft.completed_quantity, '3', '同版解除固定保住草稿内容');
   assert(!pinnedLatest.nodes.some(n => n.props && n.props['data-field-plan-status']), '同版解除固定后移除固定版本徽章');
-  assert(!pinnedLatest.nodes.some(n => n.props && n.props['data-field-action'] === 'follow-latest'), '同版解除固定后隐藏回到当前正式计划按钮');
+  assert(!pinnedLatest.nodes.some(n => n.props && n.props['data-field-action'] === 'follow-latest'), '同版解除固定后隐藏跟随最新正式计划按钮');
   pinnedLatest.unmount();
 
   // 7. 按 operation_ref 定位落到第 2 页 + 暂存草稿收起行 + 升版取消留在归档第 2 页，重开行恢复草稿。
@@ -2702,7 +2703,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert.equal(lastEditorProps.retained.draft.completed_quantity, '6', '重新点开后完整恢复原暂存草稿');
   pagedFollow.unmount();
 
-  // 8. 历史版已结案工序维护保存后点“回到当前正式计划”跨版清除旧保存横幅。
+  // 8. 历史版已结案工序维护保存后点“跟随最新正式计划”跨版清除旧保存横幅。
   const FieldContract = ctx.__wbRuntime.getModule('FieldContract.js').default;
   const histReportRef = ref(541), histRevisionRef = ref(542);
   const histReport = {
@@ -2750,7 +2751,7 @@ async function testFieldWorkspaceVersionLifecycleAndDraftReset() {
   assert.equal(histSaveStatus(), '已保存并刷新最新报工。', '历史版已结案维护保存后展示保存成功横幅');
   histMounted.nodes.find(n => n.props && n.props['data-field-action'] === 'follow-latest').props.onClick();
   await histMounted.settle();
-  assert.equal(viewCalls.at(-1).plan_ref, undefined, '点回到当前正式计划后切回跟随最新态');
+  assert.equal(viewCalls.at(-1).plan_ref, undefined, '点跟随最新正式计划后切回跟随最新态');
   assert.equal(histSaveStatus(), '', '跨版切回当前正式计划后旧版保存成功横幅原子清除');
   assert(!histMounted.nodes.some(n => n.props && String(n.props.className || '').includes('field-save-status')), '新版页面不残留旧版 field-save-status 节点');
 
@@ -2890,7 +2891,7 @@ async function testActualGanttFollowLatestAndRunAdoption() {
   assert.equal(snapshots.at(-1).plan_ref, undefined, '跟随态页面记忆不写入顶层 plan_ref');
   assert.equal(snapshots.at(-1).scope.plan_ref, undefined, '跟随态页面记忆不写入 scope.plan_ref');
   assert.equal(snapshots.at(-1).scope.plan_finish_date_from, '2026-10-12', '跟随态页面记忆保留独立筛选');
-  assert(!follow.nodes.some(n => n.props && n.props['data-actual-action'] === 'follow-latest'), '跟随态不显示回到当前正式计划');
+  assert(!follow.nodes.some(n => n.props && n.props['data-actual-action'] === 'follow-latest'), '跟随态不显示跟随最新正式计划');
 
   // 导出仍使用当次读快照的 plan_ref。
   lastToolbarProps.onExport();
@@ -2970,7 +2971,7 @@ async function testActualGanttFollowLatestAndRunAdoption() {
   assert.deepEqual(loadCalls.at(-1), { plan_ref: planV2, plan_finish_date_from: '2026-10-12', plan_finish_date_to: '2026-10-13' });
   oversized.unmount();
 
-  // 2. 固定查看历史版 v1：页头显示“历史版本 v1”与“回到当前正式计划”，点击后清 plan_ref/task_ref 切回跟随最新读到 v2。
+  // 2. 固定查看历史版 v1：页头显示“历史版本 v1”与“跟随最新正式计划”，点击后清 plan_ref/task_ref 切回跟随最新读到 v2。
   const pinned = host.mount(ActualGanttSession, {
     initialContext: { plan_ref: planV1, task_ref: taskV1, scope: { plan_finish_date_from: '2026-10-12', plan_finish_date_to: '2026-10-13' } },
     onNavigate() {},
@@ -2980,11 +2981,11 @@ async function testActualGanttFollowLatestAndRunAdoption() {
   const metaNode = pinned.nodes.find(n => n.props && n.props.className === 'fg-heading-meta');
   assert(metaNode && text(metaNode).includes(' 历史版本 v1') && !text(metaNode).includes('00历史版本'), 'ActualGanttWorkspace 顶栏刷新时间与状态间保留显式空格分隔');
   const returnCurrentBtn = pinned.nodes.find(n => n.props && n.props['data-actual-action'] === 'follow-latest');
-  assert(returnCurrentBtn && !returnCurrentBtn.props.disabled, '历史版实际甘特展示回到当前正式计划按钮');
+  assert(returnCurrentBtn && !returnCurrentBtn.props.disabled && text(returnCurrentBtn).trim() === '跟随最新正式计划', '历史版实际甘特展示跟随最新正式计划按钮');
   returnCurrentBtn.props.onClick();
   await pinned.settle();
   assert.deepEqual(loadCalls.at(-1), { plan_ref: planV2, plan_finish_date_from: '2026-10-12', plan_finish_date_to: '2026-10-13' });
-  assert.equal(snapshots.at(-1).plan_ref, undefined, '回到当前正式计划后不再把 plan_ref 写入记忆');
+  assert.equal(snapshots.at(-1).plan_ref, undefined, '跟随最新正式计划后不再把 plan_ref 写入记忆');
   assert(!pinned.nodes.some(n => n.props && n.props['data-actual-action'] === 'follow-latest'));
   pinned.unmount();
 

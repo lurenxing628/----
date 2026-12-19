@@ -41,6 +41,7 @@ function opColumns(category) {
 }
 function ResourceTables({ kind, category, entities, selected = [], onSelect, onOpen, onDelete, disabled = false, headerDisabled = disabled,
   loading = false, error, onRetry, onClear, scope, matchingCount, sort = 'business_code', direction = 'asc', sortActive = true, onSort, onColumnFilter }) {
+  const id = React.useId();
   const selectedSet = React.useMemo(() => new Set(selected), [selected]);
   const selectAll = React.useRef(null), all = entities.length > 0 && entities.every(item => selectedSet.has(item.ref));
   const table = React.useRef(null), [widths, setWidths] = React.useState(null);
@@ -64,7 +65,7 @@ function ResourceTables({ kind, category, entities, selected = [], onSelect, onO
   return <div className="card"><div className="wb-table-frame wb-table-shell" data-sticky-head data-sticky-actions style={{ '--wb-table-min': tableWidth + 'px' }}><table ref={table} className="tbl wb-table" aria-label={C.resourceName(kind, category) + '列表'}
     style={widths ? { width: tableWidth } : undefined} aria-busy={loading}>
     <caption className="wb-visually-hidden">{C.resourceName(kind, category)}列表，编号与操作列固定。</caption>
-    <thead><tr><th scope="col" className="cbx" data-column="__selection" style={{ width: widths ? widths.__selection : FIXED_WIDTHS.selection }}><input ref={selectAll} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !entities.length} onChange={event => {
+    <thead><tr><th scope="col" className="cbx" data-column="__selection" style={{ width: widths ? widths.__selection : FIXED_WIDTHS.selection }}><input id={id + '-select-all'} ref={selectAll} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !entities.length} onChange={event => {
       if (event.target.checked) {
         const next = new Set(selected);
         entities.forEach(item => next.add(item.ref));
@@ -82,7 +83,7 @@ function ResourceTables({ kind, category, entities, selected = [], onSelect, onO
       <th scope="col" className="actcol wb-col-actions" data-column="__actions" style={{ width: widths ? widths.__actions : FIXED_WIDTHS.actions }}>操作</th></tr></thead>
     <tbody>{entities.map(entity => {
       const issueCount = entity.issues.reduce((n, issue) => n + (issue.scope !== 'collection' ? 1 : 0), 0);
-      return <tr key={entity.ref}><td className="cbx"><input type="checkbox" aria-label={'选择 ' + entity.business_code + ' ' + entity.label} checked={selectedSet.has(entity.ref)} disabled={disabled}
+      return <tr key={entity.ref}><td className="cbx"><input id={id + '-row-' + entity.ref} type="checkbox" aria-label={'选择 ' + entity.business_code + ' ' + entity.label} checked={selectedSet.has(entity.ref)} disabled={disabled}
       onChange={event => onSelect(event.target.checked ? selected.concat(entity.ref) : selected.filter(ref => ref !== entity.ref))} /></td>
       {cols.map(col => <td key={col.key} className={col.key === 'business_code' ? 'wb-col-key' : col.numeric ? 'r' : ''} style={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{col.render(entity)}
         {col.key === 'label' && issueCount > 0 && <span className="muted" style={{ display: 'block', fontSize: 12 }}>待核对 {issueCount} 项</span>}</td>)}

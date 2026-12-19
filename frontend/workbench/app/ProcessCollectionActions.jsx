@@ -3,6 +3,7 @@ import A from './ProcessActionContract.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { useGuardedRun, usePublishedPreview } from './shared/session/preview-session.js';
+import { useWriteExpiry } from './shared/session/write-basis.js';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -15,7 +16,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   const [base, setBase] = React.useState(() => basis.current);
   const [draft, setDraft] = React.useState({ business_code: '', label: '', route_raw: '', remark: '' });
   const [error, setError] = React.useState(null);
-  const [ackedPreview, setAckedPreview] = React.useState(null), [now, setNow] = React.useState(Date.now()), [opening, setOpening] = React.useState(false);
+  const [ackedPreview, setAckedPreview] = React.useState(null), [opening, setOpening] = React.useState(false);
   const notified = React.useRef(null), controller = React.useRef(null), formId = React.useId();
   const guardId = 'process-collection-' + React.useId();
   const create = request.mode === 'create';
@@ -44,6 +45,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   // 两者都守提交在途与结果未决。
   const dirty = !done && ((create && Object.values(draft).some(value => value !== '')) || command.busy || Boolean(command.unconfirmed));
   const locked = command.busy || opening || reread.loading, editLocked = locked || Boolean(command.unconfirmed);
+  const { expired, checkExpired } = useWriteExpiry(!create && data ? data.expires_at : null);
   const runPreview = signal => ticket.withFresh(snap => {
     const body = A.deleteBody({ ...request, snapshot_ref: snap });
     return APSProcessAPI.bulkPreview(body, signal);
@@ -62,11 +64,6 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
   React.useEffect(() => {
     if (command.stale) ticket.markStale();
   }, [command.stale, ticket]);
-  React.useEffect(() => {
-    if (!data) return undefined;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Date.parse(data.expires_at) - Date.now() + 1));
-    return () => clearTimeout(timer);
-  }, [data]);
   async function close(detail) {
     if (locked) return;
     const confirmed = Boolean(detail && detail.guardConfirmed === true && detail.guardOwner === guardOwner);
@@ -82,9 +79,6 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
       signal => {
         setError(null);
         return runPreview(signal);
-      },
-      {
-        onCommit: () => setNow(Date.now())
       }
     );
   }
@@ -113,7 +107,6 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     } catch (problem) { if (!abort.signal.aborted) setError(problem); }
     finally { if (controller.current === abort) { controller.current = null; if (!abort.signal.aborted) setOpening(false); } }
   }
-  const expired = Boolean(!create && data && now >= Date.parse(data.expires_at));
   let reason = create ? A.createReason(base.data.create_context) : A.blocked(result);
   if (!create && !reason && expired) reason = '预检已过期，请重新预检。';
   if (!create && !reason && !ack) reason = '请先核对并勾选完整删除范围。';
@@ -134,7 +127,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
     if (event) event.preventDefault();
     if (locked || done || preview.loading) return;
     if (command.unconfirmed) { replay(); return; }
-    if (reason) return;
+    if (reason || (!create && checkExpired())) return;
     setError(null);
     preview.clearError();
     try {
@@ -158,7 +151,7 @@ function ProcessCollectionActions({ request, command, basis, onClose, onCommitte
         {preview.loading && <p role="status">正在检查完整删除范围，尚未删除…</p>}
         <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
         {/* 整批不能提交（can_confirm 为假）时只列各行事实与原因，不引导勾选。 */}
-        {data && <><ProcessActionPreview data={data} />{!done && data.can_confirm && <label className="rm-check"><input type="checkbox" checked={ack} disabled={editLocked || preview.loading || expired} onChange={event => setAckedPreview(event.target.checked ? result : null)} />已核对全部明细，确认删除这些零件。</label>}</>}
+        {data && <><ProcessActionPreview key={data.preview_ref} data={data} />{!done && data.can_confirm && <label className="rm-check"><input type="checkbox" checked={ack} disabled={editLocked || preview.loading || expired} onChange={event => setAckedPreview(event.target.checked ? result : null)} />已核对全部明细，确认删除这些零件。</label>}</>}
         <Feedback command={command} onReplay={replay} />
         {done && <p role="status">{create ? '零件已登记，工艺资料待补齐。打开详情前会先刷新这条零件。' : '已确认删除 ' + saved.deleted_count + ' 个零件。'}</p>}
       </div></Modal>

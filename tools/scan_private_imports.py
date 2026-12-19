@@ -1,6 +1,6 @@
 """私有名越界扫描器（private_import 棘轮规则）。
 
-口径见 .codestable/roadmap/foundation-boundary-governance §4.2，扫描 core/、web/、data/，私有名指单下划线开头、非 dunder：
+扫描 core/、web/、data/，私有名指单下划线开头、非 dunder：
 - kind=private_symbol：`from <模块> import _name`。豁免：目标模块最后一段本身以 `_` 开头（私有模块）、
   `_frozen_import_anchor`、`from __future__`。
 - kind=private_name_exported：模块作用域（含 if/try/with/for/while 控制块，不进函数体与类体）里赋给 `__all__`

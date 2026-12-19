@@ -100,11 +100,13 @@ function Pane({ result, stale, query, onQuery, enabled }) {
   const q = RunDecisionAPI.processScope(runRef, { ...stored, ...shared }), key = JSON.stringify(q);
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const paneRef = React.useRef(null), recordsRef = React.useRef(null), catalogRef = React.useRef(null), pendingFocus = React.useRef(null);
-  const [paused, setPaused] = React.useState(false);
-  React.useEffect(() => { setPaused(false); }, [runRef, key, result.meta.snapshot_ref]);
+  const queryDeps = [runRef, key, result.meta.snapshot_ref];
+  const queryIdentity = React.useMemo(() => ({}), queryDeps);
+  const [pausedIdentity, setPausedIdentity] = React.useState(null);
+  const paused = pausedIdentity === queryIdentity;
   // 换方向、换来源定位、排序、翻页以及父读取刷新换首屏票的读取进行中，继续显示上一次过程（read.shown，面板标 aria-busy）；
   // 首屏票只在读取依赖里触发重读，不进保留身份。
-  const read = useQuery(signal => RunDecisionAPI.process(runRef, q, signal), [runRef, key, result.meta.snapshot_ref],
+  const read = useQuery(signal => RunDecisionAPI.process(runRef, q, signal), queryDeps,
     { enabled: enabled && !stale && !paused && hasCandidates, keep: runRef });
   // 导出、翻页、续票、换方向和来源定位只认 liveDetail（当前读取的结果）：方案对比页过渡展示（stale）或本面板读取进行中时是 null；
   // 排序与刷新在过渡展示和读取期间同样锁住。
@@ -159,7 +161,7 @@ function Pane({ result, stale, query, onQuery, enabled }) {
     const next = { ...q, ...change, page: paging ? change.page : 1 }; delete next.snapshot_ref;
     if (liveDetail && !next.objective) next.objective = liveDetail.data.selected_objective.name;
     if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
-    setPaused(false); onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
+    setPausedIdentity(null); onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
   // 用户改方向、来源定位、排序、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
   function update(change, paging = false) { unlockSidebar(); apply(change, paging); }
@@ -172,7 +174,7 @@ function Pane({ result, stale, query, onQuery, enabled }) {
     <div className="rd-detail-filters rd-process-actions">
       <div className="rc-tools rd-detail-actions">{data && <Export key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'} result={liveDetail} initialSection="process" filterQuery={{ ...q, process_candidate_ref: data.candidate.candidate_ref }} onRefresh={reload} />}<Button icon="refresh-cw" aria-label="刷新优化过程" disabled={stale || read.loading} onClick={reload} /></div>
     </div>
-    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取保存的优化过程。</span><Button icon="x" onClick={() => setPaused(true)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">过程读取已取消，点击刷新继续。</p>}
+    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取保存的优化过程。</span><Button icon="x" onClick={() => setPausedIdentity(queryIdentity)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">过程读取已取消，点击刷新继续。</p>}
     {data && <><Summary data={data} /><Reasons rows={shown.warnings} /></>}
     <div className="rd-process-objective"><label>优化方向<select aria-label="优化方向" value={selectedObjective} disabled={!liveDetail} onChange={event => update({ objective: event.target.value })}>{data ? data.objectives.map(descriptor => <option key={descriptor.name} value={descriptor.name}>{descriptor.label}</option>) : <option value={selectedObjective}>{statusText}</option>}</select></label></div>
     {data && <RunDecisionProcessChart.Chart key={`${runRef}:${data.selected_objective.name}:${data.candidate.candidate_ref}`} progress={data.progress} objective={data.selected_objective} consumedDecodes={data.budget.consumed_decodes}

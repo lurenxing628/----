@@ -65,6 +65,18 @@ PRESCRIPTIONS: Dict[str, Prescription] = {
         "命令对象来自 shared/session/command-session.js 的共同命令会话，reset 恒存在，直接调用 command.reset()",
         "禁止换成 command.reset && command.reset()、可选链 command.reset?.() 或 try/catch 继续探测",
     ),
+    "js_raw_fetch": Prescription(
+        "OD-JSFETCH",
+        "传输层之外裸调用 {symbol}",
+        "所有前端请求统一经 frontend/workbench/app/shared/network/transport.js 的受控入口发起",
+        "禁止改用 window.fetch / globalThis.fetch / self.fetch 或在业务模块内另起 fetch 包装壳绕过传输层",
+    ),
+    "js_raw_write_expiry": Prescription(
+        "OD-JSEXPIRY",
+        "在 write-basis.js 之外手写写票预检过期解析 {symbol}",
+        "统一复用 frontend/workbench/app/shared/session/write-basis.js 的 useWriteExpiry(expiresAt) 获取 expired 与实时 checkExpired()",
+        "禁止手写 setTimeout + Date.parse(...expires_at) 或把过期解析挪进局部 helper 绕过实时校验",
+    ),
     "excuse_comment": Prescription(
         "OD-C2",
         "注释含开脱说法“{symbol}”",

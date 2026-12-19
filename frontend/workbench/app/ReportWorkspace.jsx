@@ -1,6 +1,7 @@
 import React from './shared/runtime/react.js';
 import { Scope, Tabs, Sort, Page, Button, ErrorBox } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import { readPagedPage } from './shared/session/paged-read.js';
 import { Table, Metrics } from './ReportTable.jsx';
 import ReportAPI from './ReportAPI.js';
@@ -11,7 +12,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import ReviewCharts from './ReviewCharts.jsx';
 import { NoFeedback } from './ReportEvidence.jsx';
 import ReportDetail from './ReportDetail.jsx';
-import ReportCatalog, { useExport } from './ReportCatalog.jsx';
+import ReportCatalog from './ReportCatalog.jsx';
 import { EmptyState } from './ResourceControls.jsx';
 import { failure, object, ref48 } from './shared/contract/kit.js';
 
@@ -47,7 +48,8 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
     [catalog, setCatalog] = React.useState(!!initialContext.catalogOpen), [chartsOpen, setChartsOpen] = React.useState(!!initialContext.chartsOpen);
   // 导出归属绑查询身份：范围（每次提交都换新对象）、专题与刷新次数，任一项换了就放弃在途导出并撤下提示；
   // 翻页、排序不改导出范围，在途导出照常结束。
-  const exported = useExport([scope, state.topic, revision]);
+  const exported = useAsyncAction([scope, state.topic, revision]);
+  const exportStale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const [resourceView, setResourceView] = React.useState(initialResourceView);
   const [detailView, setDetailView] = React.useState(initialDetailView);
   const [lastChoices, setLastChoices] = React.useState({});
@@ -123,9 +125,12 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
   // 导出按当前结果读回的范围（requestScope，含所读计划）绑定所读版本；工序详情绑屏上那次结果（shown）的范围与票，
   // 其他报表绑最近一次落定的读取（catalogBasis）。
   function download(exportFormat) {
+    if (exportStale) return;
     const total = data.page.total;
-    return exported.run(signal => ReportAPI.download(data.exports.url, { ...ReportAPI.requestScope(data.scope), ...state, topic: data.topic, snapshot_ref: response.meta.snapshot_ref, format: exportFormat }, signal),
-      result => WorkbenchTerms.download_started(result.filename) + '（当前筛选全部 ' + total + ' 项）。');
+    return exported.run(async signal => {
+      const result = await ReportAPI.download(data.exports.url, { ...ReportAPI.requestScope(data.scope), ...state, topic: data.topic, snapshot_ref: response.meta.snapshot_ref, format: exportFormat }, signal);
+      return WorkbenchTerms.download_started(result.filename) + '（当前筛选全部 ' + total + ' 项）。';
+    });
   }
   // 执行复盘以图表分析为主体：图表直接展开放最前，不显示报表子页签和导出范围，表格放在后面；报表中心保持原样。
   const review = mode === 'review';
@@ -186,7 +191,7 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
       {review && <ReviewCharts data={view} loading={request.loading && !view} disabled={locked} expanded resourceView={resourceView} onResourceView={changeResourceView} onDrill={drill} onActualResource={drillActualResource} />}
       <div className="rw-results wb-surface">
         {!review && <Tabs topic={state.topic} onChange={changeTopic} disabled={locked} />}
-        <ErrorBox error={request.error || exported.error} />{(request.error || exported.stale) && <Button icon="refresh-cw" onClick={reload}>刷新报表数据</Button>}
+        <ErrorBox error={request.error || exported.error} />{(request.error || exportStale) && <Button icon="refresh-cw" onClick={reload}>刷新报表数据</Button>}
         {exported.notice && <p className="rw-notice" role="status">{exported.notice}</p>}
         {request.loading && !shown && <EmptyState kind="loading" title="正在读取当前范围" />}
         <div id="report-topic-panel" role={review ? undefined : 'tabpanel'} aria-labelledby={review ? undefined : 'report-tab-' + state.topic}>
@@ -195,8 +200,8 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
           <div className="rw-table-heading wb-surface-row wb-surface-divider"><div className="rw-table-title"><h3>{state.topic === 'records' ? '逐次报工记录' : ['machines', 'people'].includes(state.topic) ? '实际资源记录' : '范围内工序'}</h3>{view && <span>{view.page.total} 项</span>}</div>
             <div className="rw-filters"><Sort topic={state.topic} state={state} onChange={changePage} disabled={locked} />
               {!review ? <><label>格式<select aria-label="导出格式" value={format} disabled={locked || exported.busy} onChange={event => { if (!exported.busy) setFormat(event.target.value); }}><option value="csv">CSV</option><option value="xlsx">XLSX</option></select></label>
-                <Button transfer="export" busy={exported.busy} disabled={locked || exported.stale} reasonDisplay="inline" reason={exported.stale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download(format)}>导出范围</Button></>
-                : <Button transfer="export" busy={exported.busy} disabled={locked || exported.stale} reasonDisplay="inline" reason={exported.stale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download('xlsx')}>导出 XLSX</Button>}</div></div>
+                <Button transfer="export" busy={exported.busy} disabled={locked || exportStale} reasonDisplay="inline" reason={exportStale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download(format)}>导出范围</Button></>
+                : <Button transfer="export" busy={exported.busy} disabled={locked || exportStale} reasonDisplay="inline" reason={exportStale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download('xlsx')}>导出 XLSX</Button>}</div></div>
           <div className={'rw-result-content' + (selected && shown ? ' wb-detail-layout' : '')}><div className="rw-list-pane">
             {view && <Table data={view} title={view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]} onDetail={selectOperation} busy={locked} primary />}
             <Page page={view ? view.page : { number: state.page, size: state.size }} onChange={changePage} busy={locked} /></div>

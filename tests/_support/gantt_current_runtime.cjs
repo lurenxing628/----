@@ -8,7 +8,7 @@ const { memoryStorage } = require('./memory_storage.cjs');
 const { commandStub } = require('./command_stub.cjs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
 const root = path.resolve(input.root), loaded = [];
-const document = {body: {style: {}}, documentElement: {setAttribute() {}}, addEventListener() {}, removeEventListener() {}, elementFromPoint: () => null,
+const document = {body: {style: {}}, documentElement: {setAttribute() {}, removeAttribute() {}, getAttribute: () => null}, addEventListener() {}, removeEventListener() {}, elementFromPoint: () => null,
   querySelector: () => null, querySelectorAll: () => [], activeElement: null};
 const runtime = vm.createContext({console, document, URL, URLSearchParams, Map, Set, Date,
   setTimeout, clearTimeout, queueMicrotask, AbortController, DOMException, FormData, Blob, Headers, Response, TextEncoder, TextDecoder, innerWidth: 1280, innerHeight: 800});
@@ -38,14 +38,15 @@ function load(relative) {
 load('static/workbench/vendor/react-18.3.1.production.min.js');
 const realReact = runtime.React;
 const fixtureAsOf = '2026-05-11T12:00:00';
-// Stub DOM nodes for object refs: the harness has no parent chain, so ancestor lookups find nothing.
+// Stub DOM nodes for object refs: the harness provides the shell .page-content scroll viewport for visibility checks.
+const pageContentViewport = { getBoundingClientRect: () => ({ left: 0, top: 60, right: 1280, bottom: 800, width: 1280, height: 740 }) };
 const stubNode = () => {
   const node = {
     scrollLeft: 0, scrollTop: 0, clientWidth: 1000, clientHeight: 440,
     focus() { document.activeElement = node; },
     scrollIntoView() {},
     contains: other => other === node,
-    closest: () => null,
+    closest: sel => (sel === '.page-content' ? pageContentViewport : null),
     getBoundingClientRect: () => ({left:0, top:0, width:1000, height:440}),
     querySelector: () => null, querySelectorAll: () => [],
     getContext: () => canvasContext,

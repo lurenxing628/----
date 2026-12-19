@@ -48,7 +48,7 @@ body.aps-workbench .field-workspace .field-detail .field-table { min-width: 900p
 .field-workspace .field-detail-title { max-width: 100%; overflow-wrap: anywhere; }
 .field-editor-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
 .field-workspace .field-detail,
-.field-workspace .field-editor { scroll-margin-top: 76px; }
+.field-workspace .field-editor { scroll-margin-top: 16px; }
 .field-workspace .field-suggestion { margin: 0 0 var(--space-2); padding: 10px; border: 1px solid var(--ui-warning-border); background: var(--ui-warning-bg); color: var(--ui-warning-text); line-height: 1.55; }
 .field-workspace .field-save-status { margin: 0; padding: 10px 18px; }
 .field-workspace .field-metrics > span > small { display: block; margin-top: var(--space-1); }

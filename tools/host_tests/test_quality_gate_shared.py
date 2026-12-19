@@ -190,7 +190,6 @@ def test_gate_check_specs_and_registry_cover_all_production_sources(tmp_path, mo
     check_ids = [spec.check_id for spec in specs]
     assert len(check_ids) == len(set(check_ids))
     assert "py38_syntax_check" in check_ids
-    assert "roadmap_yaml_validation" in check_ids
     clean_full = next(spec for spec in specs if spec.check_id == shared.ENTRY_FULL_TEST_DEBT)
     dirty_full = next(spec for spec in dirty_specs if spec.check_id == shared.ENTRY_FULL_TEST_DEBT)
     assert "--allow-dirty-worktree-proof" not in clean_full.args
@@ -202,7 +201,6 @@ def test_gate_check_specs_and_registry_cover_all_production_sources(tmp_path, mo
         "ruff_version_probe": "none",
         "pyright_version_probe": "none",
         "radon_import_probe": "none",
-        shared.ENTRY_ROADMAP_YAML_VALIDATION: "none",
         shared.ENTRY_PY38_SYNTAX_CHECK: "none",
         shared.ENTRY_DEAD_PATH_LITERALS: "none",
     }

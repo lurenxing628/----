@@ -113,18 +113,42 @@ function explicit(boot, current) {
   return { raw: values[0], context: boot.navigation.context };
 }
 
-function read(boot) {
+function normalizedEntry(saved) {
+  let entry = saved;
+  if (own(saved, 'scroll')) entry = { ...entry, scroll: normalizedScroll(saved.scroll) };
+  if (own(saved, 'return_scrolls')) {
+    check(Array.isArray(saved.return_scrolls));
+    entry = { ...entry, return_scrolls: saved.return_scrolls.map(normalizedScroll) };
+  }
+  return entry;
+}
+
+function readState(boot) {
   const current = view(boot), saved = history.state && history.state.workbench;
   check(own(boot.titles, current));
   const target = explicit(boot, current);
   // 冷深链按跨页钻取对待：带 entry 的定位一进来就锁住侧栏（见 writeEntry 上方说明）。
-  if (target && (!object(saved) || saved.entry_nav !== target.raw)) return { view: current, context: target.context, key: 0, entry_nav: target.raw,
-    ...(drilling(boot, current, target.context) ? { sidebar_locked: true } : {}) };
-  if (!history.state || !own(history.state, 'workbench')) return { view: current, context: {}, key: 0 };
+  if (target && (!object(saved) || saved.entry_nav !== target.raw)) {
+    return {
+      entry: { view: current, context: target.context, key: 0, entry_nav: target.raw,
+        ...(drilling(boot, current, target.context) ? { sidebar_locked: true } : {}) },
+      resumed: false,
+    };
+  }
+  if (!history.state || !own(history.state, 'workbench')) return { entry: { view: current, context: {}, key: 0 }, resumed: false };
   check(object(saved) && saved.view === current && object(saved.context)
     && Number.isSafeInteger(saved.key) && saved.key >= 0);
   admit(boot, saved.view, saved.context);
-  return saved;
+  return { entry: normalizedEntry(saved), resumed: true };
+}
+
+function read(boot) {
+  return readState(boot).entry;
+}
+
+function readPage(boot) {
+  const { entry, resumed } = readState(boot);
+  return { ...entry, resumed };
 }
 
 function href(boot, target) {
@@ -167,16 +191,14 @@ function containerPositions(main) {
   return result;
 }
 
+const PAGE_SCROLL_KEY = 'page-content';
+
 function captureScroll() {
   const main = document.querySelector('.main-content');
-  return {
-    windowTop: position(window.scrollY), windowLeft: position(window.scrollX),
-    mainTop: main ? position(main.scrollTop) : 0, mainLeft: main ? position(main.scrollLeft) : 0,
-    containers: containerPositions(main)
-  };
+  return { containers: containerPositions(main) };
 }
 // 新导航（侧栏记忆没有滚动位置、返回链没记下来源位置、普通下钻）从顶部开始，不记任何容器。
-const TOP = Object.freeze({ windowTop: 0, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: Object.freeze({}) });
+const TOP = Object.freeze({ containers: Object.freeze({}) });
 
 function normalizedScroll(value) {
   check(object(value) && object(value.containers));
@@ -185,10 +207,12 @@ function normalizedScroll(value) {
     const saved = value.containers[key]; check(!!key && Array.isArray(saved) && saved.length === 2);
     containers[key] = [position(saved[0]), position(saved[1])];
   });
-  return {
-    windowTop: position(value.windowTop), windowLeft: position(value.windowLeft),
-    mainTop: position(value.mainTop), mainLeft: position(value.mainLeft), containers
-  };
+  const legacyLeft = position(value.windowLeft), legacyTop = position(value.windowTop);
+  const current = containers[PAGE_SCROLL_KEY];
+  if ((legacyLeft > 0 || legacyTop > 0) && (!current || (current[0] === 0 && current[1] === 0))) {
+    containers[PAGE_SCROLL_KEY] = [legacyLeft, legacyTop];
+  }
+  return { containers };
 }
 
 // 计划中心是一个页面的三个页签：选择排产方案、计划甘特、交付风险共用一份侧栏记忆（槽位 analysis），在哪个页签固定的版本、
@@ -200,7 +224,13 @@ function sidebarSlot(view) {
 
 function sidebarPages() {
   const raw = sessionStorage.getItem(SIDEBAR_KEY);
-  return raw === null ? {} : JSON.parse(raw);
+  if (raw === null) return {};
+  const pages = JSON.parse(raw);
+  Object.keys(pages).forEach(slot => {
+    const saved = pages[slot];
+    if (object(saved) && own(saved, 'scroll')) pages[slot] = { ...saved, scroll: normalizedScroll(saved.scroll) };
+  });
+  return pages;
 }
 
 // 条目身份（同一条目跨 F5 不变）：侧栏记忆记下由哪个条目发布。最初进入的条目没有 uid，不参与这项比对。
@@ -240,7 +270,7 @@ function followSidebarScroll(entry) {
 // followSidebarScroll 跟进侧栏记忆（只在它正是记忆的发布者、且仍是发布时的普通态时）。返回写入后的条目。
 function rememberHistory(boot, page, captured, context, unlock) {
   check(context === undefined || object(context));
-  const scroll = captured === undefined ? captureScroll() : normalizedScroll(captured);
+  const scroll = captured === undefined ? captureScroll() : captured;
   const entry = writeEntry(boot, page, current => released({ ...current, ...(context === undefined ? {} : { context }), scroll }, unlock));
   if (entry.sidebar_locked) followSidebarScroll(entry);
   return entry;
@@ -255,9 +285,15 @@ function replaceContext(boot, page, context, unlock) {
 
 // 条目经浏览器前进后退进入：锁住侧栏（见 writeEntry），F5 后锁仍在条目上。captured 是这一条目在节流窗口里
 // 还没写进去的快照（{ context?, scroll? }），一并写入；视口此时还是离开的那一页，不取当前视口。返回写入后的条目。
-function lockSidebar(boot, page, captured) {
-  return writeEntry(boot, page, current => ({ ...current, ...(captured.context === undefined ? {} : { context: captured.context }),
-    ...(captured.scroll === undefined ? {} : { scroll: normalizedScroll(captured.scroll) }), sidebar_locked: true }));
+function lockSidebar(page, captured) {
+  const entry = {
+    ...page,
+    ...(captured.context === undefined ? {} : { context: captured.context }),
+    ...(captured.scroll === undefined ? {} : { scroll: captured.scroll }),
+    sidebar_locked: true,
+  };
+  history.replaceState({ ...history.state, workbench: entry }, '', location.href);
+  return entry;
 }
 
 // 侧栏记忆的唯一写口：页面主读已落定、页面允许发布时由壳层调用，entry 是刚写好的当前条目。锁住的条目和没固定的跨页钻取
@@ -301,7 +337,7 @@ function navigate(boot, page, target, supplied, preferSaved = false, returnBack 
   const stack = leaving.return_scrolls === undefined ? [] : leaving.return_scrolls;
   const depth = returnDepth(context), leavingDepth = returnDepth(leaving.context);
   const scroll = resume ? (saved.view === target && saved.scroll !== undefined ? saved.scroll : TOP)
-    : (returning && depth < stack.length ? normalizedScroll(stack[depth]) : TOP);
+    : (returning && depth < stack.length ? stack[depth] : TOP);
   const scrolls = returning ? stack.slice(0, depth)
     : depth === leavingDepth + 1 ? stack.concat(Array(leavingDepth - stack.length).fill(TOP), [leaving.scroll])
     : (depth === leavingDepth && depth > 0 && same(context.return_to, leaving.context.return_to) ? stack : []);
@@ -318,7 +354,7 @@ function savedScroll(page, key) {
   return page.scroll !== undefined && own(page.scroll.containers, key);
 }
 
-// 恢复条目记下的滚动位置：窗口、.main-content 与各 data-wb-scroll-key 容器逐个写回，直到全部就绪、用户先动手
+// 恢复条目记下的滚动位置：主滚动区 page-content（未记时归零到顶部）与各 data-wb-scroll-key 容器逐个写回，直到全部就绪、用户先动手
 // （滚轮、触摸、按键、按下指针）或 3 秒上限（只防读取挂死）。pending() 说明页面还有没读完的数据（query.js 的 hasPendingReads）。
 // 一个目标到了记下的位置当帧就绪。读取在途时，内容还不够长宽、或还没挂进页面的容器一律接着等，不按夹断结案，也不累计可达范围的
 // 稳定帧（已累计的清零，容器中途卸载同样清零）；读取全部落定后可达范围连续两帧没变，内容不够长宽的按夹到可达最远处就绪，
@@ -359,11 +395,12 @@ function restore(page, pending, done) {
     const idle = !pending();
     idleFrames = idle ? idleFrames + 1 : 0;
     const main = document.querySelector('.main-content');
-    window.scrollTo(scroll.windowLeft, scroll.windowTop);
-    let reached = settled('window', [scroll.windowLeft, scroll.windowTop], [window.scrollX, window.scrollY], [window.scrollX, window.scrollY], idle);
-    if (main && !settleNode('main', main, scroll.mainLeft, scroll.mainTop, idle)) reached = false;
     const mounted = {};
     scrollContainers(main).forEach(node => { mounted[node.getAttribute('data-wb-scroll-key')] = node; });
+    let reached = true;
+    if (own(mounted, PAGE_SCROLL_KEY) && !own(scroll.containers, PAGE_SCROLL_KEY)) {
+      if (!settleNode('pane:' + PAGE_SCROLL_KEY, mounted[PAGE_SCROLL_KEY], 0, 0, idle)) reached = false;
+    }
     Object.keys(scroll.containers).forEach(key => {
       const [left, top] = scroll.containers[key];
       if (own(mounted, key)) { if (!settleNode('pane:' + key, mounted[key], left, top, idle)) reached = false; }
@@ -401,7 +438,7 @@ function guardHistory(boot, { hasDirty, confirmLeave, onRestore, onError }) {
     history.replaceState(accepted.state, '', accepted.url);
     onError(error);
   }
-  function accept(page) { pending = null; accepted = capture(page); onRestore(); }
+  function accept(page) { pending = null; accepted = capture(page); onRestore(page); }
   function confirm(entry) {
     entry.phase = 'confirm';
     Promise.resolve().then(confirmLeave).then(allowed => {
@@ -434,6 +471,6 @@ function guardHistory(boot, { hasDirty, confirmLeave, onRestore, onError }) {
   return { sync, busy: () => !!pending, dispose: () => { disposed = true; window.removeEventListener('popstate', pop); } };
 }
 
-const WorkbenchNavigation = { PLAN_CENTER, read, href, helpUrl, rememberHistory, replaceContext, lockSidebar, publishSidebar, navigate, restore, savedScroll, title, historyView, variant, admit, sidebarProjection, hasEntry, origin, same, owner, guardHistory, scrollMemory, captureScroll };
-export { PLAN_CENTER, read, href, helpUrl, rememberHistory, replaceContext, lockSidebar, publishSidebar, navigate, restore, savedScroll, title, historyView, variant, admit, sidebarProjection, hasEntry, origin, same, owner, guardHistory, scrollMemory, captureScroll, WorkbenchNavigation };
+const WorkbenchNavigation = { PLAN_CENTER, read, readPage, href, helpUrl, rememberHistory, replaceContext, lockSidebar, publishSidebar, navigate, restore, savedScroll, title, historyView, variant, admit, sidebarProjection, hasEntry, origin, same, owner, guardHistory, scrollMemory, captureScroll };
+export { PLAN_CENTER, read, readPage, href, helpUrl, rememberHistory, replaceContext, lockSidebar, publishSidebar, navigate, restore, savedScroll, title, historyView, variant, admit, sidebarProjection, hasEntry, origin, same, owner, guardHistory, scrollMemory, captureScroll, WorkbenchNavigation };
 export default WorkbenchNavigation;

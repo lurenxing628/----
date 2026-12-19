@@ -118,6 +118,7 @@ function input(entity, draft) {
 // 工时直写消费详情的写票；归属未齐时详情没有写入上下文。
 const hoursToken = read => read.data.write_context && read.data.write_context.write_token;
 function ProcessHoursEditor({ basis, command, guardOwner, disabled, subjectRetired, onDirty, onOverlay, onFileAction, onReloadPart, reloadingPart }) {
+  const id = React.useId();
   const model = E.useDraft({ basis, command, token: hoursToken, stage: 'hours', build, reconcile, onDirty, sameDraft: sameHoursDraft, reloadingPart, subjectRetired });
   const retired = model.retired;
   const entity = model.base.data, draft = model.draft, paging = E.usePage(entity.operations), [groupsOpen, setGroupsOpen] = React.useState(false);
@@ -184,7 +185,7 @@ function ProcessHoursEditor({ basis, command, guardOwner, disabled, subjectRetir
   function record(row) { return <><E.Confirmation record={row.confirmation.hours} /><Issues issues={row.issues} /></>; }
   function cell(row, key, title, positive = false) {
     const current = draft.operations[row.ref];
-    return <FieldCell path={'operations.' + row.ref + '.' + key} error={shownError}><input className="wt-in" type="number" step="any" min="0" aria-label={'工序 ' + row.sequence + ' ' + title} placeholder={positive ? '大于 0' : '未填写'} value={current[key]} disabled={editBlocked}
+    return <FieldCell path={'operations.' + row.ref + '.' + key} error={shownError}><input id={id + '-' + row.ref + '-' + key} className="wt-in" type="number" step="any" min="0" aria-label={'工序 ' + row.sequence + ' ' + title} placeholder={positive ? '大于 0' : '未填写'} value={current[key]} disabled={editBlocked}
       onChange={event => change(row.ref, { [key]: event.target.value })} /></FieldCell>;
   }
   return <section data-process-hours-editor><div className="toolbar"><E.Search paging={paging} disabled={blocked} /><span>共 {active.length} 道有效工序</span><span className="tb-spacer" /><ProcessFileButtons disabled={blocked || retired || Boolean(command.unconfirmed)} hoursOnly onAction={onFileAction} /></div>

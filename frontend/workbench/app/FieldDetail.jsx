@@ -285,7 +285,8 @@ function FieldDetail({ taskRef, scope, returnContext, snapshot, parentError, com
     if (!current || !detail.current || editor || nextDraft) return;
     // Only bring the detail into view when it is off screen; scrolling an already visible detail pushed the toolbar away.
     const box = detail.current.getBoundingClientRect();
-    if (box.top < 0 || box.top > window.innerHeight - 120) detail.current.scrollIntoView({ block: 'start', inline: 'nearest' });
+    const bounds = detail.current.closest('.page-content').getBoundingClientRect();
+    if (box.top < bounds.top || box.top > bounds.bottom - 120) detail.current.scrollIntoView({ block: 'start', inline: 'nearest' });
   }, [current, editor, nextDraft]);
   const keepVoidEditor = Boolean(editor && editor.action === 'report_void' && !taskOutOfScope && !isReportRetired);
   const detailError = waiting || task ? null : request.error || parentError;

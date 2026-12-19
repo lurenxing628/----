@@ -8,7 +8,8 @@ import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
 function Search({ className = '', ...props }) {
-  return <label className={'search wb-search ' + className}><Icon name="search" /><input {...props} type="search" /></label>;
+  const generated = React.useId(), id = props.id || generated;
+  return <label htmlFor={id} className={'search wb-search ' + className}><Icon name="search" /><input {...props} id={id} type="search" /></label>;
 }
 // The Button activated most recently. A busy commit may disable (and Chrome then blurs) a launcher before the dialog
 // it asked for opens, so Modal falls back to this element when focus has already dropped to <body>.
@@ -60,7 +61,7 @@ function Field({ label, path, error, required, full, hint, children }) {
 function FieldCell({ path, error, children }) {
   const generated = React.useId(), child = React.Children.only(children), id = child.props.id || generated;
   const messages = C.fieldMessages(C.fieldErrors(error), path);
-  if (!messages.length) return child;
+  if (!messages.length) return React.cloneElement(child, { id });
   return <>{React.cloneElement(child, { id, 'aria-invalid': true,
     'aria-describedby': [child.props['aria-describedby'], id + '-error'].filter(Boolean).join(' ') })}
     <span id={id + '-error'} className="wb-field-error">{messages.join(' ')}</span></>;
@@ -93,41 +94,43 @@ function Status({ kind, entity }) {
   return <span className={'pill wb-status ' + tone}><span className="dot" />{C.statusLabel(kind, value)}</span>;
 }
 const ModalFocusParent = React.createContext(null), modalStack = [];
-const modalSelector = 'button,input,select,textarea,a[href],[tabindex]';
+const FOCUSABLE_SELECTOR = 'button,input,select,textarea,a[href],summary,[tabindex]';
 let modalFocusQueued = false, modalRestores = [];
-let scrollLockCount = 0, savedScrollStyles = [], releaseModalScroll = null;
+let scrollLockCount = 0, releaseModalScroll = null;
 function acquireScrollLock() {
-  if (scrollLockCount === 0) {
-    savedScrollStyles = [document.documentElement, document.body].map(node => {
-      const properties = Array.from(node.style).filter(name => /^overflow(?:-[xy])?$/.test(name))
-        .map(name => [name, node.style.getPropertyValue(name), node.style.getPropertyPriority(name)]);
-      node.style.setProperty('overflow', 'hidden', 'important');
-      return { node, properties };
-    });
-  }
+  if (scrollLockCount === 0) document.documentElement.setAttribute('data-wb-scroll-lock', 'true');
   scrollLockCount += 1;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     scrollLockCount -= 1;
-    if (scrollLockCount === 0) {
-      savedScrollStyles.forEach(({ node, properties }) => {
-        node.style.removeProperty('overflow');
-        properties.forEach(([name, value, priority]) => node.style.setProperty(name, value, priority));
-      });
-      savedScrollStyles = [];
-    }
+    if (scrollLockCount === 0) document.documentElement.removeAttribute('data-wb-scroll-lock');
   };
 }
-function modalVisible(node) {
-  return !!(node && node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
-    !['hidden', 'collapse'].includes(getComputedStyle(node).visibility));
+function inClosedDetails(node) {
+  for (let cur = node, parent = cur.parentElement; parent; cur = parent, parent = parent.parentElement) {
+    if (parent.tagName !== 'DETAILS' || parent.open) continue;
+    const isDisclosureSummary = cur.tagName === 'SUMMARY'
+      && Array.prototype.find.call(parent.children, child => child.tagName === 'SUMMARY') === cur;
+    if (!isDisclosureSummary) return true;
+  }
+  return false;
 }
-function modalFocusable(node) { return modalVisible(node) && node.matches(modalSelector) && !node.matches(':disabled'); }
-function topModal() { return modalStack.slice().reverse().find(entry => !entry.suspended && modalVisible(entry.root)); }
+function isFocusVisible(node) {
+  return !!(node && node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
+    !['hidden', 'collapse'].includes(getComputedStyle(node).visibility) && !inClosedDetails(node));
+}
+function focusableItems(container) {
+  return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR)).filter(node => node.tabIndex >= 0 && !node.matches(':disabled') && isFocusVisible(node));
+}
+function hasScrollLockModal() {
+  return modalStack.some(entry => !entry.suspended && entry.root && entry.root.isConnected && !entry.root.closest('[hidden],[inert],[aria-hidden="true"]'));
+}
+function modalFocusable(node) { return isFocusVisible(node) && node.matches(FOCUSABLE_SELECTOR) && !node.matches(':disabled'); }
+function topModal() { return modalStack.slice().reverse().find(entry => !entry.suspended && isFocusVisible(entry.root)); }
 function hasOpenModal() { return Boolean(topModal()); }
-function modalItems(entry) { return Array.from(entry.root.querySelectorAll(modalSelector)).filter(node => node.tabIndex >= 0 && modalFocusable(node)); }
+function modalItems(entry) { return focusableItems(entry.root); }
 function focusModal(entry, preferred) {
   const items = modalItems(entry);
   const target = [preferred, entry.last].find(node => modalFocusable(node) && entry.root.contains(node)) ||
@@ -162,9 +165,9 @@ function syncModalFocus() {
   queueMicrotask(() => {
     modalFocusQueued = false;
     const restores = modalRestores.reverse(); modalRestores = [];
-    const top = topModal();
-    if (top && !releaseModalScroll) releaseModalScroll = acquireScrollLock();
-    else if (!top && releaseModalScroll) { const release = releaseModalScroll; releaseModalScroll = null; release(); }
+    const top = topModal(), lockModal = hasScrollLockModal();
+    if (lockModal && !releaseModalScroll) releaseModalScroll = acquireScrollLock();
+    else if (!lockModal && releaseModalScroll) { const release = releaseModalScroll; releaseModalScroll = null; release(); }
     if (top) {
       const previous = restoreCandidate(restores, true, node => modalFocusable(node) && top.root.contains(node));
       if (previous || !top.root.contains(document.activeElement) || !modalFocusable(document.activeElement)) focusModal(top, previous);
@@ -489,17 +492,18 @@ function Choice({ field, value, original, selectedMeta, refreshedMeta, onChange,
     if (pagingDisabled) return;
     setApplied(current => ({ ...current, page: next, snapshot: response.meta.snapshot_ref }));
   };
+  const labelId = id + '-label';
   return <div className={'field wb-field wb-choice' + (field.multiple ? ' full' : '') + (invalid ? ' err' : '')} data-field-path={'relationships.' + field.key}>
-    <label htmlFor={id}>{field.label}</label>
+    {field.multiple ? <span id={labelId} className="wb-field-label">{field.label}</span> : <label htmlFor={id}>{field.label}</label>}
     <div className="search wb-choice-search"><span className="ic"><Icon name="search" /></span>
-      <input type="search" aria-label={'搜索' + field.label} value={search} disabled={disabled}
+      <input id={id + '-search'} type="search" aria-label={'搜索' + field.label} value={search} disabled={disabled}
         onChange={handleSearchChange} onCompositionStart={handleCompositionStart}
         onCompositionEnd={handleCompositionEnd} onKeyDown={handleSearchKeyDown} /></div>
-    {field.multiple ? <div id={id} role="group" aria-label={field.label} aria-invalid={invalid || undefined} aria-describedby={describedBy} tabIndex={invalid ? -1 : undefined} className="fchips wb-choice-options">
+    {field.multiple ? <div id={id} role="group" aria-labelledby={labelId} aria-invalid={invalid || undefined} aria-describedby={describedBy} tabIndex={invalid ? -1 : undefined} className="fchips wb-choice-options">
       {options.map(item => {
-        const isSelected = selectedSet.has(item.ref), blocked = unavailable(item);
-        return <label key={item.ref} className={'fchip wb-choice-option' + (isSelected ? ' on' : '')}>
-          <input type="checkbox" className="wb-choice-check" checked={isSelected}
+        const isSelected = selectedSet.has(item.ref), blocked = unavailable(item), optionId = id + '-opt-' + item.ref;
+        return <label key={item.ref} htmlFor={optionId} className={'fchip wb-choice-option' + (isSelected ? ' on' : '')}>
+          <input id={optionId} type="checkbox" className="wb-choice-check" checked={isSelected}
             disabled={disabled || (!isSelected && blocked)} onChange={event => choose(item.ref, event.target.checked)} />
           <span className="wb-choice-label">{WorkbenchFormat.resourceLabel(item.business_code, item.label)}{blocked ? '（停用 / 未确认）' : ''}</span></label>;
       })}</div> :
@@ -542,7 +546,7 @@ function Pager({ page = 1, pages, total, size, sizes, unit = '项', onPage, onSi
   const number = data.number || 1, count = data.total == null ? total : data.total, perPage = data.size || size;
   const pageCount = data.pages ?? pages;
   const [jump, setJump] = React.useState(String(number)), [jumpError, setJumpError] = React.useState(false);
-  const jumpErrorId = React.useId();
+  const id = React.useId(), jumpErrorId = id + '-jump-error';
   React.useEffect(() => { setJump(String(number)); setJumpError(false); }, [number]);
   if (!['pages', 'cursor'].includes(mode)) throw new TypeError('pager_mode_unknown: ' + mode);
   const locked = disabled || busy;
@@ -559,14 +563,14 @@ function Pager({ page = 1, pages, total, size, sizes, unit = '项', onPage, onSi
   return <nav className="wb-pager" aria-label={label + '分页'} aria-busy={busy || undefined}>
     <span className="wb-pager-summary">{mode === 'cursor' ? '按读取顺序翻页' : <>{count != null && <>共 {count} {unit} · </>}第 {number}{pageCount != null && <> / {pageCount}</>} 页</>}</span>
     <div className="wb-pager-actions">
-      {mode === 'pages' && showPageSelect && onPage && <label className="wb-pager-size">页码<select aria-label={label + '页码'} value={number} disabled={locked || pageCount == null} onChange={event => onPage(Number(event.target.value))}>
+      {mode === 'pages' && showPageSelect && onPage && <label htmlFor={id + '-page'} className="wb-pager-size">页码<select id={id + '-page'} aria-label={label + '页码'} value={number} disabled={locked || pageCount == null} onChange={event => onPage(Number(event.target.value))}>
         {(pageCount ? Array.from({ length: pageCount }, (_, index) => index + 1) : [number]).map(value => <option key={value} value={value}>{value}</option>)}</select></label>}
       {mode === 'pages' && showPageJump && onPage && <div className="wb-pager-jump">
-        <input type="number" aria-label={jumpLabel} aria-invalid={jumpError || undefined} aria-describedby={jumpError ? jumpErrorId : undefined} min={1} max={pageCount} step={1} value={jump} disabled={locked || pageCount == null}
+        <input id={id + '-jump'} type="number" aria-label={jumpLabel} aria-invalid={jumpError || undefined} aria-describedby={jumpError ? jumpErrorId : undefined} min={1} max={pageCount} step={1} value={jump} disabled={locked || pageCount == null}
           onChange={event => { setJump(event.target.value); setJumpError(false); }} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); goToPage(); } }} />
         <Button aria-label={jumpActionLabel} disabled={locked || pageCount == null} onClick={goToPage}>跳转</Button>
         {jumpError && <span id={jumpErrorId} role="status" className="wb-field-error">请输入 1 到 {pageCount} 之间的页码。</span>}</div>}
-      {onSize && <label className="wb-pager-size">每页<select aria-label={sizeLabel || label + '每页条数'} value={perPage} disabled={locked} onChange={event => onSize(Number(event.target.value))}>
+      {onSize && <label htmlFor={id + '-size'} className="wb-pager-size">每页<select id={id + '-size'} aria-label={sizeLabel || label + '每页条数'} value={perPage} disabled={locked} onChange={event => onSize(Number(event.target.value))}>
         {!sizes.includes(perPage) && <option value={perPage} disabled>{perPage} {unit}（当前）</option>}
         {sizes.map(value => <option key={value} value={value}>{value} {unit}</option>)}</select></label>}
       <Button icon="chevron-left" aria-label={label + '上一页'} disabled={locked || !previous || !previousAction} onClick={previousAction}>上一页</Button>
@@ -590,7 +594,7 @@ function TimelineZoom({ zoom, max, scope = '', onZoom, onFit, disabled, classNam
     <Button icon="plus" className={className} aria-label={'放大' + axis} title={'放大' + axis + ' (+)'} disabled={disabled || zoom >= max} onClick={() => onZoom(timelineZoomStep(zoom, 1, max))} />
     <Button icon="unfold-vertical" className={(fitClassName || className) + ' wb-zoom-fit'} aria-label={'显示完整' + range} title={'显示完整' + range + ' (F)'} disabled={disabled || zoom <= 1} onClick={onFit} /></>;
 }
-const ResourceControls = { Icon, Button, Search, ErrorBox, Issues, Status, Modal, hasOpenModal, acquireScrollLock, Relation, Choice, Field, FieldCell, focusFirstInvalid, MetricValue, EmptyState, Pager, TimelineZoom, timelineZoomKey, timelineZoomStep, focusOrigin, restoreCandidate };
+const ResourceControls = { Icon, Button, Search, ErrorBox, Issues, Status, Modal, hasOpenModal, acquireScrollLock, focusableItems, Relation, Choice, Field, FieldCell, focusFirstInvalid, MetricValue, EmptyState, Pager, TimelineZoom, timelineZoomKey, timelineZoomStep, focusOrigin, restoreCandidate };
 
 export {
   ResourceControls,
@@ -603,6 +607,7 @@ export {
   Modal,
   hasOpenModal,
   acquireScrollLock,
+  focusableItems,
   Relation,
   Choice,
   Field,

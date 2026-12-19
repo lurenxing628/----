@@ -94,7 +94,7 @@ function ProcessRouteEntry({ basis, command, guardOwner, onClose, onDirty, onRel
   const stale = !command.ledger.usable(context, context.meta.snapshot_ref);
   // Read the op_type catalog once on entry so the row inputs can suggest real names. Free text stays allowed and
   // the server route preflight remains the only authority on what is recognized.
-  const opTypeListId = React.useId();
+  const id = React.useId(), opTypeListId = id + '-op-types';
   const opTypes = useQuery(signal => APSResourceAPI.forNamespace('resources').list('op_type', { query: '', page: 1, size: OP_TYPE_PAGE_SIZE }, signal),
     [], { enabled: mode === 'rows' });
   const opTypeNames = React.useMemo(() => opTypes.result ? Array.from(new Set(opTypes.result.data.entities.map(item => item.label).filter(Boolean))) : [],
@@ -322,13 +322,13 @@ function ProcessRouteEntry({ basis, command, guardOwner, onClose, onDirty, onRel
         {[['text', '整条录入'], ['rows', '逐行表格']].map(([value, label]) => <Button key={value} aria-pressed={mode === value} className={mode === value ? 'on' : ''} disabled={editLocked || !!review || loadFailed || stale || busy} onClick={() => switchMode(value)}>{label}</Button>)}
       </div>
       <p className="muted">整条和逐行维护的是同一条路线。可直接填写“10: 车削；20: 热处理；30: 精磨”；原来的“10车削20热处理”也能识别。名称含数字或空格时，保留工序号后的冒号即可。</p>
-      {mode === 'text' ? <label className="field full">路线文字<textarea aria-label="路线文字" className="re-text" rows={5} value={routeRaw} disabled={editLocked} onChange={event => { edited(); setProjectedRows(null); setRouteRaw(event.target.value); }} style={{ width: '100%', resize: 'vertical' }} /></label> : <>
+      {mode === 'text' ? <label htmlFor={id + '-text'} className="field full">路线文字<textarea id={id + '-text'} aria-label="路线文字" className="re-text" rows={5} value={routeRaw} disabled={editLocked} onChange={event => { edited(); setProjectedRows(null); setRouteRaw(event.target.value); }} style={{ width: '100%', resize: 'vertical' }} /></label> : <>
         {opTypeNames.length > 0 && <datalist id={opTypeListId}>{opTypeNames.map(name => <option key={name} value={name} />)}</datalist>}
         {opTypeNames.length > 0 && <p className="muted">工种输入会提示已登记的工种{opTypes.result.data.page.total > opTypeNames.length ? '，现有工种较多，只提示前 ' + opTypeNames.length + ' 个' : ''}；未登记的工种也可以直接输入。</p>}
         <div className="wb-table-frame wb-table-shell" data-sticky-head><table className="tbl wb-table wb-table--editable" aria-label="逐行路线录入" style={{ minWidth: 620, tableLayout: 'fixed' }}><caption className="wb-visually-hidden">{'逐行路线录入'}</caption>
           <thead><tr><th scope="col" style={{ width: 125 }}>工序号</th><th scope="col">工种</th><th scope="col" style={{ width: 140 }}>归属</th><th scope="col" style={{ width: 100 }}>操作</th></tr></thead><tbody>
-            {paging.rows.map((row, index) => <tr key={row.key}><td><input type="text" inputMode="numeric" aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工序号'} value={row.seq} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { seq: event.target.value })} /></td>
-              <td><input type="text" list={opTypeNames.length ? opTypeListId : undefined} aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工种'} value={row.op_type_name} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { op_type_name: event.target.value })} /></td>
+            {paging.rows.map((row, index) => <tr key={row.key}><td><input id={id + '-seq-' + row.key} type="text" inputMode="numeric" aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工序号'} value={row.seq} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { seq: event.target.value })} /></td>
+              <td><input id={id + '-op-' + row.key} type="text" list={opTypeNames.length ? opTypeListId : undefined} aria-label={'第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行工种'} value={row.op_type_name} disabled={editLocked} className="wt-in" style={{ width: '100%' }} onChange={event => changeRow(row.key, { op_type_name: event.target.value })} /></td>
               <td className="muted">待预检</td><td><Button className="mini danger" icon="trash-2" aria-label={'删除第 ' + ((paging.page.number - 1) * paging.page.size + index + 1) + ' 行'} disabled={editLocked} onClick={() => { edited(); setRows(current => current.filter(item => item.key !== row.key)); }}>删除</Button></td></tr>)}
           </tbody></table></div>
         <E.Pager paging={paging} disabled={blocked} /><Button icon="plus" disabled={editLocked} onClick={() => { edited(); setRows(current => current.concat({ key: ++sequence.current, seq: '', op_type_name: '' })); paging.setNumber(Math.ceil((rows.length + 1) / paging.page.size)); }}>新增工序</Button>
@@ -339,7 +339,7 @@ function ProcessRouteEntry({ basis, command, guardOwner, onClose, onDirty, onRel
       <Button icon="refresh-cw" disabled={blocked || retired || busy} onClick={reloadDetail}>{WorkbenchTerms.refresh_latest}</Button>
       {review && !retired && <E.Review before={context.data} after={review.data} disabled={blocked || busy || !basis.usable(review.meta.snapshot_ref)} onAccept={acceptLatest} />}
       {mergeReview && <section className="match-note is-block" role="alert"><p>以下工序同时被本次草稿和最新资料修改，请逐项选择后，再点“已核对，继续编辑”。其余工序会保留本地修改并采用最新资料。</p>
-        {mergeReview.conflicts.map(row => <fieldset key={row.seq}><legend>工序 {row.seq}</legend>{[['local', '保留我的修改'], ['latest', '采用最新资料']].map(([choice, label]) => <label key={choice} style={{ display: 'block' }}><input type="radio" name={'route-conflict-' + row.seq} checked={mergeChoices[row.seq] === choice} disabled={editLocked} onChange={() => setMergeChoices(current => ({ ...current, [row.seq]: choice }))} />{label}：{row[choice] ? row[choice].op_type_name : '移除这道工序'}</label>)}</fieldset>)}</section>}
+        {mergeReview.conflicts.map(row => <fieldset key={row.seq}><legend>工序 {row.seq}</legend>{[['local', '保留我的修改'], ['latest', '采用最新资料']].map(([choice, label]) => <label key={choice} htmlFor={id + '-conflict-' + row.seq + '-' + choice} style={{ display: 'block' }}><input id={id + '-conflict-' + row.seq + '-' + choice} type="radio" name={'route-conflict-' + row.seq} checked={mergeChoices[row.seq] === choice} disabled={editLocked} onChange={() => setMergeChoices(current => ({ ...current, [row.seq]: choice }))} />{label}：{row[choice] ? row[choice].op_type_name : '移除这道工序'}</label>)}</fieldset>)}</section>}
       {previewResult && <Preview result={previewResult} />}
       {published && <E.Groups title="受影响外协组" empty="本次预检未发现受影响外协组。" rows={affected} affected={affected.map(row => row.ref)} discarded={discarded} onDiscard={setDiscarded} disabled={editLocked || busy} />}
       <Feedback command={command} onReplay={replayRoute} settlement={settlement} />

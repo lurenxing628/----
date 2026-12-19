@@ -5,6 +5,7 @@ import APSResourceAPI from './resource-api.js';
 import C from './resource-contract.js';
 import { useQuery, useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview } from './shared/session/preview-session.js';
+import { useWriteExpiry } from './shared/session/write-basis.js';
 import { Button, Modal, ErrorBox, Issues } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchGuards from './WorkbenchGuards.js';
@@ -40,7 +41,6 @@ async function loadAllSuppliers(signal) {
 
 function ReassignPreview({ data }) {
   const [filter, setFilter] = React.useState('all'), [page, setPage] = React.useState(1);
-  React.useEffect(() => { setPage(1); setFilter('all'); }, [data.preview_ref]);
   const rows = data.rows.filter(row => filter === 'all' || row.result === filter);
   const pages = Math.max(1, Math.ceil(rows.length / 50)), current = Math.min(page, pages);
   const summary = data.summary;
@@ -92,7 +92,6 @@ function ReassignPreview({ data }) {
 function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted }) {
   const [fromRef, setFromRef] = React.useState(''), [toRef, setToRef] = React.useState('');
   const [error, setError] = React.useState(null);
-  const [now, setNow] = React.useState(Date.now());
   const notified = React.useRef(null);
   const guardId = 'process-reassign-' + React.useId();
   const suppliersQuery = useQuery(loadAllSuppliers, []);
@@ -118,7 +117,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
   // 改派选区就是草稿（预检只在选好两家供应商后由用户发起，换选区即作废预检）；预检读取本身是只读的，不单独算未保存（R13）。
   const dirty = !done && (Boolean(fromRef) || Boolean(toRef) || command.busy || Boolean(command.unconfirmed));
   const locked = command.busy, editLocked = locked || Boolean(command.unconfirmed);
-  const expired = Boolean(data && now >= Date.parse(data.expires_at));
+  const { expired, checkExpired } = useWriteExpiry(data ? data.expires_at : null);
 
   const guardOwner = WorkbenchGuards.useDirtyGuard({
     owner: guardId,
@@ -137,12 +136,6 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
   React.useEffect(() => {
     if (command.stale) ticket.markStale();
   }, [command.stale, ticket]);
-
-  React.useEffect(() => {
-    if (!data) return undefined;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, Date.parse(data.expires_at) - Date.now() + 1));
-    return () => clearTimeout(timer);
-  }, [data]);
 
   function invalidateSelection() {
     preview.clear();
@@ -173,9 +166,6 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
       signal => {
         setError(null);
         return ticket.withFresh(snap => APSProcessAPI.reassignSupplierPreview({ ...draftCheck, snapshot_ref: snap }, signal), { isAlive: () => !signal.aborted, signal });
-      },
-      {
-        onCommit: () => setNow(Date.now())
       }
     );
   }
@@ -194,7 +184,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
   function confirm() {
     if (locked || done || preview.loading) return;
     if (command.unconfirmed) { replay(); return; }
-    if (!data || reason) return;
+    if (!data || reason || checkExpired()) return;
     setError(null);
     preview.clearError();
     command.submit('process_bulk', 'reassign_supplier', data.preview_ref, data.write_context, { preview_ref: data.preview_ref });
@@ -228,7 +218,7 @@ function ProcessSupplierReassignDialog({ request, command, onClose, onCommitted 
         {suppliersQuery.error && <Button icon="refresh-cw" disabled={locked} onClick={suppliersQuery.reload}>刷新供应商列表</Button>}
         {preview.loading && <p role="status">正在预检批量改派范围，尚未修改工艺…</p>}
         <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
-        {data && <ReassignPreview data={data} />}
+        {data && <ReassignPreview key={data.preview_ref} data={data} />}
         <Feedback command={command} onReplay={replay} />
         {done && <p role="status">已改派 {saved.updated_part_count} 个零件、{saved.updated_operation_count} 道工序{saved.summary.unchanged > 0 ? '，' + saved.summary.unchanged + ' 项不改派' : ''}；系统已自动更新工艺资料状态。</p>}
       </div>

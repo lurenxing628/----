@@ -6,7 +6,7 @@
   --wb-z-popup: 12000;
   --wb-z-toast: 13000;
   --wb-header-height: 60px;
-  /* 矮屏阈值：视口高 ≤ 此值时启用“只滚表格”的应用式布局；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 22-shared-controls / 32-process-trial 里的 820px 要与此同步。 */
+  /* 矮屏阈值：视口高 ≤ 此值时收紧上下内距并启用表格填满视口链；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 32-process-trial 里的 820px 要与此同步。 */
   --wb-short-screen-max: 820px;
   --wb-sticky-top: 0px;
   --wb-sidebar-item-h: 32px;

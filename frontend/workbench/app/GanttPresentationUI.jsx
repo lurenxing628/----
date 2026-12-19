@@ -1,5 +1,5 @@
 import React from './shared/runtime/react.js';
-import { acquireScrollLock, hasOpenModal } from './ResourceControls.jsx';
+import { acquireScrollLock, focusableItems, hasOpenModal } from './ResourceControls.jsx';
 
 function Axis({ axis, width, offset = 0, printing = false }) {
   const x = value => printing ? value / width * 100 + '%' : value - offset;
@@ -8,26 +8,58 @@ function Axis({ axis, width, offset = 0, printing = false }) {
     {axis.ticks.map(tick => <div className="wb-gantt-axis-tick" key={tick.at} style={{ left: x(tick.x) }}>{tick.label}</div>)}
   </div>;
 }
-function useExpanded() {
-  const [expanded, setExpanded] = React.useState(false), trigger = React.useRef(null);
+function ExpandableFrame({ frameRef, className = '', render, ...props }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const trigger = React.useRef(null);
   React.useEffect(() => {
     if (!expanded) return;
     const releaseScroll = acquireScrollLock();
-    const close = event => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !hasOpenModal()
-          && !(event.target && event.target.closest && event.target.closest('input,textarea,select,[data-wb-table-filter],.wb-control-popup'))) {
+    const node = frameRef.current;
+    if (document.activeElement && !node.contains(document.activeElement)) {
+      (focusableItems(node)[0] || node).focus({ preventScroll: true });
+    }
+    const onKeyDown = event => {
+      if (event.defaultPrevented || hasOpenModal()) return;
+      if (event.key === 'Escape') {
+        if (event.target.closest && event.target.closest('input,textarea,select,[data-wb-table-filter],.wb-control-popup')) return;
         event.preventDefault();
         setExpanded(false);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      if (event.target.closest && event.target.closest('[data-wb-table-filter],.wb-control-popup')) return;
+      const items = focusableItems(node), start = items[0] || node, end = items[items.length - 1] || node;
+      const active = document.activeElement;
+      if (event.shiftKey && (active === start || active === node || !node.contains(active))) {
+        event.preventDefault();
+        end.focus();
+      } else if (!event.shiftKey && (active === end || active === node || !node.contains(active))) {
+        event.preventDefault();
+        start.focus();
       }
     };
-    document.addEventListener('keydown', close);
+    const onFocusIn = event => {
+      if (hasOpenModal() || node.contains(event.target)) return;
+      if (event.target.closest && event.target.closest('[data-wb-table-filter],.wb-control-popup')) return;
+      (focusableItems(node)[0] || node).focus({ preventScroll: true });
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusin', onFocusIn);
     return () => {
       releaseScroll();
-      document.removeEventListener('keydown', close);
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusin', onFocusIn);
       if (trigger.current && trigger.current.isConnected) trigger.current.focus();
     };
   }, [expanded]);
-  return { expanded, toggle: event => { if (!expanded) trigger.current = event.currentTarget; setExpanded(value => !value); } };
+  const toggle = event => {
+    if (!expanded) trigger.current = event.currentTarget;
+    setExpanded(value => !value);
+  };
+  return <div {...props} ref={frameRef} tabIndex={expanded ? -1 : undefined}
+    className={className + (expanded ? ' wb-gantt-expanded' : '')}>
+    {render({ expanded, toggle })}
+  </div>;
 }
 // 同一指针位置盖住多条安排时的消歧列表：pick = { x, y, options, trigger }，options 按时间先后（GanttPresentation.pickOption），
 // 在指针附近展开。鼠标点选，或 ArrowUp / ArrowDown / Home / End 移动、Enter / 空格选定，交给 onChoose(item)；Escape、Tab 离开或点在
@@ -66,6 +98,6 @@ function PickList({ pick, onChoose, onClose }) {
     </div>)}
   </div>;
 }
-const GanttPresentationUI = { Axis, useExpanded, PickList };
-export { GanttPresentationUI, Axis, useExpanded, PickList };
+const GanttPresentationUI = { Axis, ExpandableFrame, PickList };
+export { GanttPresentationUI, Axis, ExpandableFrame, PickList };
 export default GanttPresentationUI;

@@ -28,7 +28,7 @@ import 四分类(决定一条 import 边进哪张图):
   2  工具自身错误、基线缺失或异常、正式模式下源码解析失败
   --all-scopes 两档各自照常判定并报告，退出码取两档中最大的一个。
 
-口径要点(经 Codex 对抗核验修正,详见 .codestable/audits/2026-06-28-circular-imports/):
+口径要点：
   - `from . import 兄弟模块` 不连"包根"假边:仅当确有 name 来自 __init__/包符号时才连包根。
   - TYPE_CHECKING 的 else 归运行时(此前整块跳过会漏 else 边)。
   - 动态 importlib.import_module("字面量") 按顶层/函数内定 hard/lazy。

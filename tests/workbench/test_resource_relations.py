@@ -725,3 +725,323 @@ try {
 }
 return true;
 """)["result"] is True
+
+
+def test_form_field_cell_choice_and_filter_id_semantics():
+    """真实穿透 FieldCell（含 ProcessSourceEditor 待选供应商格）、Choice 单/多选三态及列筛选稳定 ID 契约。"""
+    assert run_current_js(r"""
+h.runtime.ReactDOM = { createPortal: node => node };
+const ResourceControls = h.module('ResourceControls.jsx');
+const ProcessSourceEditor = h.module('ProcessSourceEditor.jsx').default;
+const BatchTable = h.module('BatchTable.jsx');
+const ResourceTableFilter = h.module('ResourceTableFilter.jsx').default;
+const ResourceTableFilterModel = h.module('ResourceTableFilterModel.js');
+const { createBasisLedger, useWriteBasis } = h.module('shared/session/write-basis.js');
+const R = h.runtime.React;
+
+function assertValidUniqueIds(tree, tag) {
+  const ids = h.walk(tree).filter(n => n && n.props && n.props.id != null).map(n => n.props.id);
+  assert(ids.length > 0 && ids.every(v => typeof v === 'string' && v.length > 0 && !/\s/.test(v)), tag + ': ' + JSON.stringify(ids));
+  assert.strictEqual(new Set(ids).size, ids.length, tag + ': duplicate ids ' + JSON.stringify(ids));
+}
+
+// 1. 真实 FieldCell（普通输入）：常态 / 报错 / 清错三态均输出同一非空 id，仅报错态附带 aria-invalid 与 aria-describedby。
+const fieldCellHost = h.mount(ResourceControls.FieldCell, {
+  path: 'operations.op1.setup_hours',
+  error: null,
+  children: R.createElement('input', { type: 'number', value: '1', onChange() {} }),
+});
+let tree = fieldCellHost.tree;
+assert(tree.type === 'input' && typeof tree.props.id === 'string' && tree.props.id.length > 0, 'FieldCell 常态即注入非空 id');
+assert.strictEqual(tree.props['aria-invalid'], undefined);
+assert.strictEqual(tree.props['aria-describedby'], undefined);
+const stableCellId = tree.props.id;
+
+fieldCellHost.render({
+  path: 'operations.op1.setup_hours',
+  error: { fields: [{ path: 'operations.op1.setup_hours', message: '换型工时不能为负。' }] },
+  children: R.createElement('input', { type: 'number', value: '-1', onChange() {} }),
+});
+tree = fieldCellHost.tree;
+const cellErrInput = h.walk(tree).find(n => n.type === 'input');
+const cellErrSpan = h.walk(tree).find(n => n.type === 'span' && n.props.className === 'wb-field-error');
+assert.strictEqual(cellErrInput.props.id, stableCellId);
+assert.strictEqual(cellErrInput.props['aria-invalid'], true);
+assert(cellErrSpan && cellErrSpan.props.id && cellErrInput.props['aria-describedby'] === cellErrSpan.props.id);
+
+fieldCellHost.render({
+  path: 'operations.op1.setup_hours',
+  error: null,
+  children: R.createElement('input', { type: 'number', value: '2', onChange() {} }),
+});
+tree = fieldCellHost.tree;
+assert.strictEqual(tree.props.id, stableCellId);
+assert.strictEqual(tree.props['aria-invalid'], undefined);
+assert.strictEqual(tree.props['aria-describedby'], undefined);
+assert(!h.walk(tree).some(n => n.props && n.props.className === 'wb-field-error'));
+fieldCellHost.unmount();
+
+// 2. 真实 ProcessSourceEditor + 真实 FieldCell（A5 回归）：清除外协供应商进入 E.Pending 待选态并保存报错时，
+//    外层原生 <span> 稳定承载 id / aria-invalid / aria-describedby，切回自制或选回供应商清错后恢复常态。
+const partRef = h.reference(801), opRef = h.reference(802), otRef = h.reference(803), supRef = h.reference(804);
+const sourceRead = {
+  meta: { snapshot_ref: 's'.repeat(32) },
+  data: {
+    ref: partRef,
+    business_code: 'P-801',
+    label: '轴承座',
+    write_context: { write_token: 'wt-801', capabilities: {} },
+    workflow: { route: { state: 'confirmed' }, source: { state: 'confirmed' }, hours: { state: 'unconfirmed' } },
+    supplier_candidates: { [otRef]: [supRef] },
+    external_groups: [],
+    operations: [{
+      ref: opRef, sequence: 10, label: '热处理', status: 'active',
+      source: 'external', op_type_ref: otRef, op_type_label: '热处理', op_type_category: 'both',
+      supplier_ref: supRef, supplier_label: '华兴热处理', external_group_ref: null,
+      confirmation: { source: { state: 'confirmed', confirmed_at: '2026-05-11T08:00:00Z' } },
+      issues: [],
+    }],
+  },
+};
+const sourceLedger = createBasisLedger();
+const sourceCommand = {
+  phase: 'idle', busy: false, refreshing: false, unconfirmed: false, error: null, result: null,
+  ledger: sourceLedger,
+  clearRejection() {},
+  async submit() {},
+  async replay() {},
+};
+function SourceEditorHost() {
+  const basis = useWriteBasis(sourceLedger, sourceRead);
+  return R.createElement(ProcessSourceEditor, {
+    basis, command: sourceCommand, guardOwner: 'src-guard', disabled: false, subjectRetired: false,
+    onDirty() {}, onOverlay() {}, onResourceCommitted() {}, onReloadPart: async () => null, reloadingPart: false,
+  });
+}
+const sourceMount = h.mount(SourceEditorHost, {});
+tree = await sourceMount.settle();
+const supplierCellOf = root => {
+  const row = h.walk(root).find(n => n.type === 'tr' && n.props['data-process-location'] === opRef);
+  return row.children[3];
+};
+const supplierSpanOf = cell => h.walk(cell).find(n => n.type === 'span' && n.props && n.props.id && n.props.className !== 'wb-field-error');
+
+// 常态（已有供应商）：FieldCell 直接子元素为带稳定 id 的原生 <span>，无错误属性。
+let supCell = supplierCellOf(tree);
+let supSpan = supplierSpanOf(supCell);
+assert.strictEqual(supSpan.type, 'span');
+assert(typeof supSpan.props.id === 'string' && supSpan.props.id.length > 0, '供应商格常态有稳定 id');
+assert.strictEqual(supSpan.props['aria-invalid'], undefined);
+assert.strictEqual(supSpan.props['aria-describedby'], undefined);
+const supplierFieldId = supSpan.props.id;
+
+// 清除供应商进入 E.Pending（supplier_choice_required）并点保存触发校验报错。
+h.walk(tree).find(n => n.type === 'button' && n.props['aria-label'] === '清除工序 10 供应商').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await sourceMount.settle();
+h.walk(tree).find(n => n.type === 'button' && h.text(n) === '保存归属').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await sourceMount.settle();
+supCell = supplierCellOf(tree);
+supSpan = supplierSpanOf(supCell);
+const supErrSpan = h.walk(supCell).find(n => n.type === 'span' && n.props.className === 'wb-field-error');
+const supPendingPill = h.walk(supSpan).find(n => n.props && n.props['data-process-pending'] === 'supplier_choice_required');
+assert.strictEqual(supSpan.type, 'span', '待选态下外层仍为原生 <span>');
+assert.strictEqual(supSpan.props.id, supplierFieldId, '报错态保持同一 id');
+assert.strictEqual(supSpan.props['aria-invalid'], true, 'A5: 待选供应商报错 DOM 必带 aria-invalid=true');
+assert(supErrSpan && supErrSpan.props.id && supSpan.props['aria-describedby'] === supErrSpan.props.id, 'A5: aria-describedby 指向同行错误节点');
+assert(supPendingPill, '待选徽标仍保留在原生 <span> 内');
+
+// 清错：打开选商并重新采用供应商后，错误提示与 aria-invalid/aria-describedby 全部清除。
+h.serve({
+  'GET /api/workbench/v1/entities/supplier': () => h.route.envelope({
+    entities: [{ ref: supRef, business_code: 'S-01', label: '华兴热处理', status: 'active', fields: {}, relationships: { op_types: [{ ref: otRef, label: '热处理' }] } }],
+    page: { number: 1, pages: 1, total: 1, size: 50 },
+  }),
+});
+h.walk(tree).find(n => n.type === 'button' && n.props['aria-label'] === '选择工序 10 供应商').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await sourceMount.settle();
+h.walk(tree).find(n => n.type === 'button' && n.props['aria-label'] === '采用 华兴热处理').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await sourceMount.settle();
+supCell = supplierCellOf(tree);
+supSpan = supplierSpanOf(supCell);
+assert.strictEqual(supSpan.props.id, supplierFieldId);
+assert.strictEqual(supSpan.props['aria-invalid'], undefined);
+assert.strictEqual(supSpan.props['aria-describedby'], undefined);
+assert(!h.walk(supCell).some(n => n.props && n.props.className === 'wb-field-error'));
+sourceMount.unmount();
+
+// 3. 真实 Choice（单选与多选）：常态 / 报错 / 清错三态下的 id、aria-invalid、aria-describedby 与 label/aria-labelledby。
+const refG1 = h.reference(810), refOt1 = h.reference(811), refOt2 = h.reference(812);
+h.serve({
+  'GET /api/workbench/v1/entities/machine_group': () => h.route.envelope({
+    entities: [{ ref: refG1, business_code: 'G1', label: '一组', status: 'active', fields: {} }],
+    page: { number: 1, pages: 1, total: 1, size: 50 },
+  }),
+  'GET /api/workbench/v1/entities/op_type': () => h.route.envelope({
+    entities: [
+      { ref: refOt1, business_code: 'OT1', label: '车削', status: 'active', fields: { category: 'internal' } },
+      { ref: refOt2, business_code: 'OT2', label: '磨削', status: 'active', fields: { category: 'internal' } },
+    ],
+    page: { number: 1, pages: 1, total: 2, size: 50 },
+  }),
+});
+
+const singleProps = { field: { key: 'group_ref', label: '设备组', kind: 'machine_group' }, value: '', error: null, onChange() {} };
+const singleMount = h.mount(ResourceControls.Choice, singleProps);
+tree = await singleMount.settle();
+assertValidUniqueIds(tree, 'Choice-single-normal');
+let sel = h.walk(tree).find(n => n.type === 'select');
+let lbl = h.walk(tree).find(n => n.type === 'label' && n.props.htmlFor === sel.props.id);
+assert(sel && typeof sel.props.id === 'string' && sel.props.id.length > 0);
+assert(lbl && lbl.props.htmlFor === sel.props.id && sel.props['aria-invalid'] === undefined && sel.props['aria-describedby'] === undefined);
+const singleId = sel.props.id;
+
+singleMount.render({ ...singleProps, error: { fields: [{ path: 'relationships.group_ref', message: '请选择设备组。' }] } });
+tree = await singleMount.settle();
+sel = h.walk(tree).find(n => n.type === 'select');
+lbl = h.walk(tree).find(n => n.type === 'label' && n.props.htmlFor === sel.props.id);
+let choiceErr = h.walk(tree).find(n => n.type === 'span' && n.props.className === 'wb-field-error');
+assert.strictEqual(sel.props.id, singleId);
+assert(lbl && lbl.props.htmlFor === sel.props.id, 'B-03: 单选报错态 label.htmlFor 仍精确等于 select.id');
+assert.strictEqual(sel.props['aria-invalid'], true);
+assert(choiceErr && typeof choiceErr.props.id === 'string' && choiceErr.props.id.length > 0);
+assert.strictEqual(sel.props['aria-describedby'], choiceErr.props.id);
+
+singleMount.render({ ...singleProps, error: null });
+tree = await singleMount.settle();
+sel = h.walk(tree).find(n => n.type === 'select');
+lbl = h.walk(tree).find(n => n.type === 'label' && n.props.htmlFor === sel.props.id);
+assert.strictEqual(sel.props.id, singleId);
+assert(lbl && lbl.props.htmlFor === sel.props.id);
+assert.strictEqual(sel.props['aria-invalid'], undefined);
+assert.strictEqual(sel.props['aria-describedby'], undefined);
+assert(!h.walk(tree).some(n => n.props && n.props.className === 'wb-field-error'));
+singleMount.unmount();
+
+const multiProps = { field: { key: 'skill_refs', label: '技能工种', kind: 'op_type', multiple: true }, value: [refOt1], error: null, onChange() {} };
+const multiMount = h.mount(ResourceControls.Choice, multiProps);
+tree = await multiMount.settle();
+assertValidUniqueIds(tree, 'Choice-multi-normal');
+const assertMultiChecks = root => {
+  const optionLabels = h.walk(root).filter(n => n.type === 'label' && n.props.className && n.props.className.includes('wb-choice-option'));
+  assert.strictEqual(optionLabels.length, 2, '多选应渲染 2 个复选框选项');
+  return optionLabels.map(node => {
+    const input = h.walk(node).find(child => child.type === 'input' && child.props.type === 'checkbox');
+    assert(input && typeof input.props.id === 'string' && input.props.id.length > 0, 'B-03: 多选复选框 input 具备非空 id');
+    assert.strictEqual(node.props.htmlFor, input.props.id, 'B-03: 多选 label.htmlFor 精确匹配复选框 input.id');
+    return input.props.id;
+  });
+};
+let grp = h.walk(tree).find(n => n.type === 'div' && n.props.role === 'group');
+let grpTitle = h.walk(tree).find(n => n.type === 'span' && n.props.className === 'wb-field-label');
+assert(grp && typeof grp.props.id === 'string' && grp.props.id.length > 0, 'B-03: 多选组 div[role="group"] 具备非空 id');
+assert(grpTitle && grpTitle.props.id && grp.props['aria-labelledby'] === grpTitle.props.id);
+assert(!h.walk(tree).some(n => n.type === 'label' && n.props.htmlFor === grp.props.id), '多选 Choice 绝不把 label htmlFor 指向 div');
+const multiCheckIds = assertMultiChecks(tree);
+assert.strictEqual(grp.props['aria-invalid'], undefined);
+assert.strictEqual(grp.props['aria-describedby'], undefined);
+const multiGroupId = grp.props.id;
+
+multiMount.render({ ...multiProps, error: { fields: [{ path: 'relationships.skill_refs', message: '至少选一项技能。' }] } });
+tree = await multiMount.settle();
+grp = h.walk(tree).find(n => n.type === 'div' && n.props.role === 'group');
+choiceErr = h.walk(tree).find(n => n.type === 'span' && n.props.className === 'wb-field-error');
+assert.strictEqual(grp.props.id, multiGroupId);
+assert.deepStrictEqual(assertMultiChecks(tree), multiCheckIds);
+assert.strictEqual(grp.props['aria-invalid'], true);
+assert(choiceErr && typeof choiceErr.props.id === 'string' && choiceErr.props.id.length > 0);
+assert.strictEqual(grp.props['aria-describedby'], choiceErr.props.id);
+
+multiMount.render({ ...multiProps, error: null });
+tree = await multiMount.settle();
+grp = h.walk(tree).find(n => n.type === 'div' && n.props.role === 'group');
+assert.strictEqual(grp.props.id, multiGroupId);
+assert.deepStrictEqual(assertMultiChecks(tree), multiCheckIds);
+assert.strictEqual(grp.props['aria-invalid'], undefined);
+assert.strictEqual(grp.props['aria-describedby'], undefined);
+assert(!h.walk(tree).some(n => n.props && n.props.className === 'wb-field-error'));
+multiMount.unmount();
+
+// 4. 列筛选搜索过滤后稳定 ID 不漂移（B8/B-03 回归）：同时核验 BatchTable.ColumnFilter 与 ResourceTableFilter 的 label.htmlFor 与 input.id。
+const checkboxPairsBy = (root, predicate, keyOf) => {
+  const pairs = new Map();
+  for (const label of h.walk(root).filter(predicate)) {
+    const input = h.walk(label).find(child => child.type === 'input' && child.props.type === 'checkbox');
+    assert(input && typeof input.props.id === 'string' && input.props.id.length > 0 && !/\s/.test(input.props.id), '列筛选复选框具备有效非空 input.id');
+    assert.strictEqual(label.props.htmlFor, input.props.id, '列筛选 label.htmlFor 必等于实际 input.id');
+    pairs.set(keyOf(label), { htmlFor: label.props.htmlFor, inputId: input.props.id });
+  }
+  return pairs;
+};
+h.serve({
+  'POST /api/workbench/v1/entities/batch/facets': () => h.route.envelope({ field: 'status', values: ['pending', 'processing', 'completed'], count: 3 }),
+});
+const cfMount = h.mount(BatchTable.ColumnFilter, {
+  scope: { query: '', status: '', ready_status: '', focus: '', batch_ids: '', column_filters: {} },
+  field: 'status',
+  onApply() {},
+  onClose() {},
+});
+tree = await cfMount.settle();
+assertValidUniqueIds(tree, 'BatchColumnFilter-before');
+const cfPairs = root => checkboxPairsBy(root, n => n.type === 'label' && n.props.htmlFor, n => h.text(n));
+const beforeBatchIds = cfPairs(tree);
+assert.strictEqual(beforeBatchIds.size, 3);
+const secondLabel = Array.from(beforeBatchIds.keys())[1];
+const secondOriginalPair = beforeBatchIds.get(secondLabel);
+assert.ok(beforeBatchIds.has(secondLabel) && secondOriginalPair && secondOriginalPair.inputId);
+h.walk(tree).find(n => n.type === 'input' && n.props.type === 'search').props.onChange({ target: { value: secondLabel } });
+tree = cfMount.update();
+const afterBatchIds = cfPairs(tree);
+assert.strictEqual(afterBatchIds.size, 1);
+assert.ok(afterBatchIds.has(secondLabel) && afterBatchIds.get(secondLabel).inputId);
+assert.deepStrictEqual(afterBatchIds.get(secondLabel), secondOriginalPair, 'B8/B-03: BatchTable.ColumnFilter 过滤后同一列值 htmlFor 与 input.id 均不漂移');
+cfMount.unmount();
+
+const facetAll = [
+  { key: '10 mm', label: '10 mm', count: 3 },
+  { key: '外径 20/碳钢', label: '外径 20/碳钢', count: 5 },
+];
+h.serve({
+  'POST /api/workbench/v1/entities/material/facets': call => {
+    const q = (call.body && call.body.query) || '';
+    const opts = q ? facetAll.filter(item => item.label.includes(q)) : facetAll;
+    return h.route.envelope({ options: opts, page: { number: 1, pages: 1, total: opts.length, size: 100 } });
+  },
+});
+const ownerStub = {
+  isConnected: true, disabled: false, scrollLeft: 0, scrollTop: 0, parentElement: null,
+  style: { getPropertyValue: () => '', getPropertyPriority: () => '', setProperty() {} },
+  closest: () => null, contains: () => false,
+  getClientRects: () => [{ width: 10, height: 10 }],
+  getBoundingClientRect: () => ({ left: 10, top: 10, bottom: 30, right: 80 }),
+};
+const rtfMount = h.mount(ResourceTableFilter, {
+  column: { key: 'spec', title: '规格' },
+  kind: 'material',
+  baseScope: {},
+  scopeKey: 'k1',
+  preparedRule: { rule: ResourceTableFilterModel.ruleSet(null), error: null },
+  matchingCount: 8,
+  owner: ownerStub,
+  onFilter() {},
+  onClose() {},
+});
+tree = await rtfMount.settle();
+assertValidUniqueIds(tree, 'ResourceTableFilter-before');
+const rtfPairs = root => checkboxPairsBy(root, n => n.type === 'label' && n.props['data-facet-key'], n => n.props['data-facet-key']);
+const beforeRtfIds = rtfPairs(tree);
+assert.strictEqual(beforeRtfIds.size, 2);
+assert.ok(beforeRtfIds.has('外径 20/碳钢') && beforeRtfIds.get('外径 20/碳钢').inputId);
+h.walk(tree).find(n => n.type === 'input' && n.props.type === 'text').props.onChange({ target: { value: '碳钢' } });
+tree = rtfMount.update();
+h.walk(tree).find(n => n.type === 'button' && n.props['aria-label'] === '搜索列值').props.onClick({ currentTarget: {}, preventDefault() {} });
+tree = await rtfMount.settle();
+assertValidUniqueIds(tree, 'ResourceTableFilter-after');
+const afterRtfIds = rtfPairs(tree);
+assert.strictEqual(afterRtfIds.size, 1);
+assert.ok(afterRtfIds.has('外径 20/碳钢') && afterRtfIds.get('外径 20/碳钢').inputId);
+assert.deepStrictEqual(afterRtfIds.get('外径 20/碳钢'), beforeRtfIds.get('外径 20/碳钢'), 'B8/B-03: ResourceTableFilter 搜索后同一 option.key 的 htmlFor 与 input.id 均不漂移且不含空白');
+rtfMount.unmount();
+
+return true;
+""")["result"] is True

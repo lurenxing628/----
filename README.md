@@ -58,7 +58,7 @@ py -3.8 -m venv .venv
 .venv\Scripts\python scripts/run_daily_quality_gate.py
 ```
 
-它会先看本次改了哪些文件（重命名同时算旧路径和新路径），本地产物拦截每次都跑。pytest 按改动选组：只改 README、开发文档（治理台账与 `开发文档/阶段留痕与验收记录.md` 也按文档处理）或 CodeStable 记录时，pytest 只跑一小组重点冒烟测试；改了 Python 文件时，对还存在的改动文件跑 `ruff check`，并把受影响的测试文件（含工作台 Node `vm.Context` UI 契约 `tests/workbench/test_ui_refinement_node_contracts.py`）与重点冒烟用例合成一次 pytest；公共配置、门禁工具配置或改动范围无法判断时，使用全仓静态检查和保留的业务回归。“只跑重点冒烟”说的只是 pytest 选组：七个扫描器、台账同步检查 `debt_ledger_sync` 与 Go 内核门禁 `solver_go_gate` 不看这个分类，按下面的规则另行判断（扫描器在有 Python 改动或全量 `ruff check` 时全跑，其余情况与另两项一样按各自 `GateCheckSpec` 声明的范围触发），纯文档改动落在这些范围里照样会跑。有 Python 改动（含删除的文件）或要全量跑 `ruff check` 时，七个扫描器全跑：五个共用棘轮（`scan_sql_boundary`、`scan_private_imports`、`scan_dead_path_literals`、`scan_over_defense`、`scan_dead_code_islands`）加循环依赖扫描器 `scan_import_cycles` 的生产、含测试两档；没有 Python 改动时，改动文件落在哪个扫描器规格声明的范围（它读取的输入、它的基线、工具与依赖，以及只看是否存在的路径）里就跑哪个，例如只改前端 JS 或模板会跑 `scan_over_defense`，改动 `docs/`、`开发文档/`、`frontend/` 等顶层目录下带路径扩展名的文件（含增删）会跑 `scan_dead_path_literals`，只改某个扫描器的基线会跑该扫描器，与所有扫描器范围都无关的文档不触发；`debt_ledger_sync` 在改动落在治理台账本身、它对账时读取的 Python 源码与工具里时跑，所以只改治理台账也会跑 `scan_dead_path_literals` 与 `debt_ledger_sync`；`solver_go_gate` 在改动落在 Go 源码与 `go.mod`/`go.sum`、Go 测试语料、与 Go 同表的 Python 编解码器、Go 工具链解析入口或它自己的门禁脚本里时跑；改动范围无法判断时三类检查全跑。细节见 `开发文档/README.md` 的“质量治理入口”。日常门禁不再另跑全仓收集检查，也不重复执行已经包含在目标文件里的重点用例。
+它会先看本次改了哪些文件（重命名同时算旧路径和新路径），本地产物拦截每次都跑。pytest 按改动选组：只改 README、开发文档（含治理台账）或 `.codestable/` 文档时，pytest 只跑一小组重点冒烟测试；改了 Python 文件时，对还存在的改动文件跑 `ruff check`，并把受影响的测试文件（含工作台 Node `vm.Context` UI 契约 `tests/workbench/test_ui_refinement_node_contracts.py`）与重点冒烟用例合成一次 pytest；公共配置、门禁工具配置或改动范围无法判断时，使用全仓静态检查和保留的业务回归。“只跑重点冒烟”说的只是 pytest 选组：七个扫描器、台账同步检查 `debt_ledger_sync` 与 Go 内核门禁 `solver_go_gate` 不看这个分类，按各自 `GateCheckSpec` 声明的范围触发（扫描器在有 Python 改动或全量 `ruff check` 时全跑），细节见 `开发文档/README.md` 的“质量治理入口”。日常门禁不再另跑全仓收集检查，也不重复执行已经包含在目标文件里的重点用例。
 
 请注意：这条命令只用来尽快挡住明显问题，**不是最终 clean proof**。它不声明 full-test-debt proof，也不声明干净工作区证明。`.pre-commit-config.yaml` 的 pre-push hook 现在默认调用这条快门禁，所以日常推送不会每次都被完整 full-test-debt 执行拖住。
 
@@ -78,7 +78,7 @@ py -3.8 -m venv .venv
 .venv\Scripts\python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache
 ```
 
-如果已经激活 `.venv`，也可以把上面的 `.venv\Scripts\python` 简写成 `python`。这个入口由 `tools/quality_gate_shared.py` 中的单一 `GateCheckSpec` 清单驱动，统一串联 `ruff`、循环依赖扫描、测试收集、Python 3.8 语法检查、速查表路由核对（`check_quickref_vs_routes.py`）、主链与工具脚本 `pyright`（锁步核对 `pyrightconfig.tools.json` 与 `QUALITY_GATE_TOOL_PATHS`）、治理台账、full-test-debt proof 与 required 回归核销；架构自测、启动链独立重复回归及历史临时扫描脚本已经退役。本地与托管环境都以这条入口为准。维护者想完全不复用 long gate cache 手动重跑时，可以去掉 `--long-gate-cache`，或显式加 `--no-long-gate-cache`。
+如果已经激活 `.venv`，也可以把上面的 `.venv\Scripts\python` 简写成 `python`。这个入口由 `tools/quality_gate_shared.py` 中的单一 `GateCheckSpec` 清单驱动，统一串联 `ruff`、循环依赖扫描、五个共用棘轮、Go 内核门禁、测试收集、Python 3.8 语法检查、主链与工具脚本 `pyright`（锁步核对 `pyrightconfig.tools.json` 与 `QUALITY_GATE_TOOL_PATHS`）、治理台账、full-test-debt proof 与 required 回归核销。本地与托管环境都以这条入口为准。维护者想完全不复用 long gate cache 手动重跑时，可以去掉 `--long-gate-cache`，或显式加 `--no-long-gate-cache`。
 
 full-test-debt proof 的意思是：当前全量 pytest 没有任何失败、收集错误或 xfail。全量零 xfail 是硬禁令，治理台账不再登记测试债务。
 
@@ -103,7 +103,7 @@ full-test-debt proof 的意思是：当前全量 pytest 没有任何失败、收
 - 上面这些常用定向命令只适合定位问题，不能当成最终 clean proof。最终 clean proof 需要在干净工作区跑完整质量门禁，并且门禁结束后工作区仍然干净。
 - 质量门禁里的 full pytest 收口检查由 `.venv\Scripts\python tools/check_full_test_debt.py` 完成，它要求全量 pytest 没有任何失败与 xfail，见到 xfail 信号直接拒绝。
 - 单独运行 `.venv\Scripts\python tools/check_full_test_debt.py` 只会在 `evidence/QualityGate/v4/` 下生成本次 full-test-debt 的 current/summary 证明（payload 当前为 schema 3，取消了 `importable` / `importable_blockers` 字段，旧 v2 payload 首次明确失效、重跑生成），不会写 `evidence/QualityGate/long_gate/` 下的 long gate success cache。也就是说，它能帮你定位 full-test-debt 本身是否通过，但不会让下一次完整门禁自动复用 long gate 缓存。
-- 长耗时门禁缓存需要显式传 `.venv\Scripts\python scripts/run_quality_gate.py --long-gate-cache` 才会尝试复用。当前 enabled long gate entry 是 `pytest_collect_all`、`full_test_debt`、`ruff_check_full`、`pyright_gate_full`、`pyright_tools_full`、`required_regressions`、`debt_ledger_sync`、`quickref_vs_routes`、`import_cycles_production`、`import_cycles_with_tests`、`sql_boundary`、`private_imports`、`over_defense`、`dead_code_islands` 和 `solver_go_gate`。
+- 长耗时门禁缓存需要显式传 `.venv\Scripts\python scripts/run_quality_gate.py --long-gate-cache` 才会尝试复用。当前 enabled long gate entry 是 `pytest_collect_all`、`full_test_debt`、`ruff_check_full`、`pyright_gate_full`、`pyright_tools_full`、`required_regressions`、`debt_ledger_sync`、`import_cycles_production`、`import_cycles_with_tests`、`sql_boundary`、`private_imports`、`over_defense`、`dead_code_islands` 和 `solver_go_gate`。
 - 要预热最终完整门禁会用到的 long gate 缓存，请跑完整门禁链：`.venv\Scripts\python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache`。这条命令成功后，才会留下 long gate success cache。
 - `.github/workflows/quality.yml` 当前只通过 `workflow_dispatch` 手动触发。GitHub Actions 在完整门禁前先按 `scripts/workbench/esbuild-manifest.json` 缓存并校验安装固定版本宿主 `esbuild`，再恢复 long gate cache，成功后按 workflow 条件保存；当前实际保存入口也是手动运行。restore/save 使用同一 `quality-long-gate-v2` key，由系统、Python 3.8、`github.ref`、既有提交号 `github.sha`、`github.run_id` 和 `github.run_attempt` 定位；restore-prefix 使用同一系统、Python 和 ref。运输范围收口为 `evidence/QualityGate/long_gate/`、`evidence/QualityGate/v4/` 与 `evidence/QualityGate/collect_nodeids.v2.json`。恢复后的运行产物仍由仓库内完整内容和真实环境判断是否可复用。
 - 当前 shared proof/receipt 使用 schema 7，manifest、专项 proof、receipts 和日志写入 `evidence/QualityGate/v4/`（目录名不随 schema 变）；long gate cache 记录使用 schema 3，成功/失败结果文件名仍为 `<entry>.v2.success.json` / `<entry>.v2.failure.json`。这些门禁证据 JSON 统一由 `tools/long_gate_records.py` 读入并做结构准入，`NaN`/`Infinity` 与溢出数字一律拒绝。命中前比较完整 command、源码原字节、登记内容、公开环境、工具 metadata、runner/tooling 源内容、stdout/stderr 日志、输出 proof、schema 和 repo identity；receipt 以 `run_id`、`command_index`、路径和完整 receipt JSON 绑定本次执行。`--allow-dirty-worktree` 续跑时按命令序号逐步复用：上次失败步骤之前、已校验通过的步骤直接复用（某步命令自写产物已不在磁盘上时，从该步起照常执行），`reuse_policy=none` 的探针步骤每次照常执行，失败步骤及之后照常执行，续跑期间不读写 long gate cache。原字节用可逆 Base64 保存，结构内容用规范 JSON 比较。缺证据或内容变化就重跑对应命令；实际失败继续失败。
@@ -132,11 +132,10 @@ full-test-debt proof 的意思是：当前全量 pytest 没有任何失败、收
 - `frontend/workbench/`：工作台前端显式 ESM 源码（`app/`，含 `app/styles/index.css` 显式级联样式集与 `app/assets/` 本地字体图标；已退役的 `prototype/` 目录已清理）及固定版本 React `18.3.1` vendor，由 `scripts/workbench/build.py`（配合 `compile.cjs`）经宿主固定版本 `esbuild` 离线构建至 `static/workbench/`（含 `static/workbench/app/assets/`）。
 - `templates/`、`static/`：工作台与说明书/错误恢复模板及本地离线静态资源。
 - `templates_excel/`：运行时的 Excel 模板目录，随包不再附带示例文件；业务表模板由工作台按表描述现生成。
-- `tests/`：精简后的业务回归，按业务目录放置标准 `test_*.py` 用例；`tests/gate_meta/` 只保留速查表检查工具。
-- `开发文档/`：开发说明、系统速查表、页面与接口清单、设计资料。
-- `AGENTS.md`：AI 协作约定、CodeStable 分流规则和 APS 硬约束。
-- `.codestable/`：现行项目需求、架构、路线图、任务、决定与审计报告事实源（具体见 `AGENTS.md` 与 `.codestable/attention.md`，本地缓存及临时产物的忽略规则见 `.gitignore`）。
-- `.limcode/`：现行项目技能入口（`.limcode/skills/`）、架构不变量规则（`.limcode/rules/`）及历史设计/规划/审查兼容存档（目录分工见 `.limcode/README.md` 与 `AGENTS.md`，保留与忽略范围见 `.gitignore`）。
+- `tests/`：精简后的业务回归，按业务目录放置标准 `test_*.py` 用例；宿主工具测试在 `tools/host_tests/`。
+- `开发文档/`：开发总入口、用户视角业务流程地图、技术债务治理台账与 `ADR/`。
+- `AGENTS.md`：AI 协作约定、工程铁律和 APS 硬约束。
+- `.codestable/`：现行架构地图（`architecture/`）、能力愿景（`requirements/`）、体检基线（`checkup/`）、注意事项（`attention.md`）与工具参考（`reference/`）。
 - `audit/`、`evidence/`、`reports/`：本机运行与历史证据输出目录，默认忽略模式及保留例外见 `.gitignore`。
 
 ## 文档导航
@@ -144,9 +143,9 @@ full-test-debt proof 的意思是：当前全量 pytest 没有任何失败、收
 | 文档 | 用途 |
 | --- | --- |
 | `开发文档/README.md` | 开发文档总入口、开发基线、质量治理入口、测试命名契约 |
-| `AGENTS.md` | AI 协作约定、CodeStable 默认分流规则、Win7 / Python 3.8 硬约束 |
-| `开发文档/系统速查表.md` | 术语、枚举、接口、数据库字段、Excel 模板、打包交付关键点 |
-| `开发文档/面板与接口清单.md` | 2026-09-18 已退役经典多页 HTML 面板、路由、按钮与文案历史对照记录（现行工作台见 `开发文档.md`、`系统速查表.md` 与 `static/docs/scheduler_manual.md`） |
+| `开发文档/用户视角业务流程地图.md` | 计划员与现场端到端操作闭环（对应 `tools.verify_dynamic_site_e2e`） |
+| `.codestable/architecture/ARCHITECTURE.md` | 系统架构总入口、分层不变量、排产与工作台现状地图 |
+| `AGENTS.md` | AI 协作约定、工程铁律、Win7 / Python 3.8 硬约束 |
 | `DELIVERY_WIN7.md` | Win7 绿色便携版构建、使用、升级、数据迁移和 PowerShell 5.1 约定 |
 
 ## Win7 / Python 3.8 兼容边界

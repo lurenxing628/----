@@ -199,11 +199,22 @@ async function main() {
   // Run the actual App publication closure with a fake clock/history, including
   // navigation before the trailing write and immediate Back/Forward restoration.
   const appHooks = hooks(), timers = new Map(), animation = new Map(), events = new Map(), documentEvents = new Map(); let timerId = 0, animationId = 0, writes = 0, index = 0;
+  const pageContent = {
+    _left: 0, _top: 0, clientWidth: 1000, clientHeight: 600, scrollWidth: 1600, scrollHeight: 5000,
+    get scrollLeft() { return this._left; },
+    set scrollLeft(v) { this._left = Math.max(0, Math.min(v, this.scrollWidth - this.clientWidth)); },
+    get scrollTop() { return this._top; },
+    set scrollTop(v) { this._top = Math.max(0, Math.min(v, this.scrollHeight - this.clientHeight)); },
+    getAttribute: name => (name === 'data-wb-scroll-key' ? 'page-content' : null),
+  };
+  const scrollPage = (left, top) => { pageContent.scrollLeft = left; pageContent.scrollTop = top; };
+  const mainContent = { querySelectorAll: selector => (selector === '[data-wb-scroll-key]' ? [pageContent] : []) };
+  let windowScrollCalls = 0;
   const location = { href: 'http://localhost/workbench?view=reports', origin: 'http://localhost', pathname: '/workbench' },
-    savedScroll = { windowTop: 80, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: {} },
+    savedScroll = { containers: { 'page-content': [0, 80] } },
     entries = [{ state: { workbench: { view: 'reports', key: 0, context: { selected: 'old' }, scroll: savedScroll } }, href: location.href }];
   const setLocation = href => { const url = new URL(href, location.origin); location.href = url.href; location.pathname = url.pathname; };
-  const window = { scrollX: 0, scrollY: 0, scrollTo(x, y) { this.scrollX = x; this.scrollY = y; }, dispatchEvent(event) { (events.get(event.type) || []).forEach(fn => fn(event)); },
+  const window = { scrollX: 0, scrollY: 0, scrollTo(x, y) { windowScrollCalls++; this.scrollX = x; this.scrollY = y; }, dispatchEvent(event) { (events.get(event.type) || []).forEach(fn => fn(event)); },
     addEventListener(name, fn) { if (!events.has(name)) events.set(name, []); events.get(name).push(fn); }, removeEventListener() {} };
   // 壳层滚动恢复只认在途读取探针（shared/session/query.js 的 hasPendingReads）；appReads.pending 由各段按需切换。
   const appReads = { pending: false };
@@ -217,7 +228,7 @@ async function main() {
     replaceState(state, _, href) { writes++; setLocation(href); entries[index] = { state, href: location.href }; },
     pushState(state, _, href) { entries.splice(++index); setLocation(href); entries.push({ state, href: location.href }); },
     go(delta) { index += delta; setLocation(entries[index].href); window.dispatchEvent({ type: 'popstate' }); } };
-  const appDocument = { querySelector: () => null, addEventListener(name, fn) { documentEvents.set(name, fn); }, removeEventListener() {} };
+  const appDocument = { querySelector: selector => selector === '.main-content' ? mainContent : selector === '.page-content' ? pageContent : null, addEventListener(name, fn) { documentEvents.set(name, fn); }, removeEventListener() {} };
   const appContext = vm.createContext({ window, __wbStubs: appStubs, document: appDocument, history, location, React: appHooks.React, Event, sessionStorage: memoryStorage(),
     boot: { view: 'reports', titles: { reports: '报表', review: '复盘', field: '现场', fieldgantt: '实际甘特', trial: '试调', analysis: '方案', gantt: '计划', delay: '交付', batches: '批次', run: '排产' },
       view_aliases: { gantt: 'analysis', delay: 'analysis', review: 'reports' }, entry_url: '/workbench', trial_url: '/trial', navigation_rules: navigationRules }, root: { setAttribute() {} },
@@ -263,7 +274,7 @@ async function main() {
   }
   const mainSource = source('shell/main.jsx'), importsEnd = mainSource.indexOf('const root ='), start = mainSource.indexOf('  function App() {'), end = mainSource.indexOf('  function mountWorkbench() {');
   const TestApp = load(appContext, 'shell/main.jsx', mainSource.slice(0, importsEnd) + 'function href(view) { return WorkbenchNavigation.href(boot, view); }\n' + mainSource.slice(start, end) + '\nexport default App;');
-  const find = (node, type, matches = () => true) => { if (!node || !node.props) return null; if (node.type === type && matches(node.props)) return node.props; for (const child of node.props.children.flat(Infinity)) { const result = find(child, type, matches); if (result) return result; } return null; };
+  const find = (node, type, matches = () => true) => { if (!node || !node.props) return null; if (node.type === type && matches(node.props)) return node.props; const children = node.type === 'expandable-frame' && typeof node.props.render === 'function' ? [node.props.render({ expanded: false, toggle() {} })] : node.props.children.flat(Infinity); for (const child of children) { const result = find(child, type, matches); if (result) return result; } return null; };
   const finishRestore = () => { while (animation.size) { const [id, fn] = animation.entries().next().value; animation.delete(id); fn(); } };
   const renderApp = (completeRestore = true) => { const node = appHooks.render(() => TestApp()); appHooks.flush(); if (completeRestore) finishRestore(); return node; };
   // 侧栏记忆在当前标签页的 sessionStorage；flushSave 跑完壳层节流的那次记忆写入。
@@ -272,7 +283,7 @@ async function main() {
   // 壳层收到的页面快照是 remember(context, publish)：useSnapshot 默认 publishSidebar=true，页面主读落定才发布侧栏。
   let appNode = renderApp(false), remember = find(appNode, 'remember').remember, publish = context => remember(context, true);
   publish({ selected: 'restoring-latest' }); window.dispatchEvent({ type: 'pagehide' });
-  assert.equal(history.state.workbench.context.selected, 'restoring-latest'); assert.deepEqual(history.state.workbench.scroll, savedScroll);
+  assert.equal(history.state.workbench.context.selected, 'restoring-latest'); assert.deepEqual(plain(history.state.workbench.scroll), savedScroll);
   finishRestore(); timers.values().next().value(); timers.clear(); writes = 0;
   for (let n = 0; n < 60; n++) publish({ selected: n });
   assert.equal(writes, 0); assert.equal(timers.size, 1);
@@ -339,12 +350,12 @@ async function main() {
   // R7-A4: WorkbenchNavigation.restore dispose 不误调 done，App navigate({ locateBoard: true }) 下发一次性 locateBoard 与 scrollRestored，且不向 history.state.context 塞未登记键。
   {
     let doneCount = 0;
-    const disposePending = WorkbenchNavigation.restore({ scroll: { windowTop: 40, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: {} } }, () => false, () => { doneCount++; });
+    const disposePending = WorkbenchNavigation.restore({ scroll: { containers: { 'page-content': [0, 40] } } }, () => false, () => { doneCount++; });
     disposePending();
     finishRestore();
     assert.equal(doneCount, 0, 'WorkbenchNavigation.restore 的 dispose 清理绝不触发 done 回调');
     let wheelDone = 0;
-    WorkbenchNavigation.restore({ scroll: { windowTop: 40, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: {} } }, () => false, () => { wheelDone++; });
+    WorkbenchNavigation.restore({ scroll: { containers: { 'page-content': [0, 40] } } }, () => false, () => { wheelDone++; });
     window.dispatchEvent({ type: 'wheel' });
     assert.equal(wheelDone, 1, '用户交互中断滚动恢复触发一次 done 回调');
     const taskRef = 'c'.repeat(48);
@@ -446,7 +457,7 @@ async function main() {
     assert(!('field' in (sidebarPages() || {})), 'R10 锁住的条目上快照值变了也不按值猜解锁');
     locate().unlockSidebar(); publish(pinned); flushSave();
     assert.deepEqual(sidebarPages().field.context, pinned, 'R10 用户在页内主动固定的版本（plan_pinned）解锁后随侧栏记忆保留');
-    assert.equal(typeof sidebarPages().field.scroll.windowTop, 'number', 'R10 快照没剔掉键时滚动位置随侧栏记忆记下');
+    assert.equal(Array.isArray(sidebarPages().field.scroll.containers['page-content']), true, 'R10 快照没剔掉键时滚动位置随侧栏记忆记下');
     await shell().navigate('gantt', { plan_ref: planB }); appNode = renderApp();
     await shell().navigate('field'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), pinned);
@@ -523,7 +534,7 @@ async function main() {
     publish(fieldDrill); flushSave(); window.dispatchEvent({ type: 'pagehide' });
     await shell().navigate('field'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), completed, '钻过现场后点侧栏「现场记录」仍回到用户原来的已完工筛选');
-    // 计划中心：跨页带来的 plan_ref 是 entry，不进侧栏；用户在目录里主动点选（plan_pinned）才进侧栏；回到当前正式计划写 follow_latest。
+    // 计划中心：跨页带来的 plan_ref 是 entry，不进侧栏；用户在目录里主动点选（plan_pinned）才进侧栏；跟随最新正式计划写 follow_latest。
     //   选择排产方案、计划甘特、交付风险三个页签共用侧栏槽位 analysis。
     await shell().navigate('gantt', { plan_ref: planA }); appNode = renderApp();
     assert.equal(history.state.workbench.sidebar_locked, true, '带外来版本跨页进入计划甘特：锁住侧栏');
@@ -535,10 +546,10 @@ async function main() {
     await shell().navigate('field'); appNode = renderApp();
     await shell().navigate('analysis'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), { plan_ref: planA, plan_pinned: true, query: 'q' }, '离开后点左侧「计划中心」回来，在计划甘特固定的版本与搜索完整保留');
-    assert.deepEqual(plain(history.state.workbench.scroll), { windowTop: 0, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: {} }, '换了页签不套用甘特页签记下的滚动位置');
+    assert.deepEqual(plain(history.state.workbench.scroll), { containers: {} }, '换了页签不套用甘特页签记下的滚动位置');
     await shell().navigate('delay', { plan_ref: planA, plan_pinned: true, query: 'q' }); appNode = renderApp();
     publish({ follow_latest: true }); flushSave();
-    assert.deepEqual(sidebarPages().analysis.context, { follow_latest: true }, '交付风险页签回到当前正式计划同样写共用槽位');
+    assert.deepEqual(sidebarPages().analysis.context, { follow_latest: true }, '交付风险页签跟随最新正式计划同样写共用槽位');
     assert(!('delay' in sidebarPages()), '交付风险不另占侧栏槽位');
     assert.throws(() => WorkbenchNavigation.admit(appContext.boot, 'gantt', { plan_pinned: true }), invalidRestore, 'plan_pinned 必须跟着 plan_ref');
     assert.throws(() => WorkbenchNavigation.admit(appContext.boot, 'gantt', { follow_latest: true, plan_ref: planA, plan_pinned: true }), invalidRestore);
@@ -584,14 +595,16 @@ async function main() {
     appNode = renderApp(); appContext.sessionStorage.removeItem(sidebarKey);
     const shell = () => find(appNode, 'shell'), publish = (context, allowed = true) => find(appNode, 'remember').remember(context, allowed);
     const reloadPage = () => { const reload = hooks(); appContext.React = reload.React; const node = reload.render(() => TestApp()); appContext.React = appHooks.React; return node; };
-    const tops = () => plain(history.state.workbench.return_scrolls).map(item => item.windowTop);
+    const pageTop = scroll => (scroll && scroll.containers['page-content'] ? scroll.containers['page-content'][1] : 0);
+    const tops = () => plain(history.state.workbench.return_scrolls).map(pageTop);
     const X = { scope: { query: 'X' } }, Y = { scope: { query: 'Y' } };
     await shell().navigate('field', X); appNode = renderApp(); publish(X); flushSave();
-    window.scrollTo(0, 300);
+    scrollPage(0, 300);
     await shell().navigate('fieldgantt', { plan_ref: planA, return_to: { view: 'field', context: X } }); appNode = renderApp();
     assert.deepEqual(tops(), [300], '下钻一层压入来源条目离开时的滚动位置');
+    assert.equal(pageContent.scrollTop, 0, '新下钻页面（scroll=TOP）把主滚动区复位到顶部');
     const drillContext = plain(history.state.workbench.context);
-    window.scrollTo(0, 0);
+    scrollPage(0, 0);
     await shell().navigate('batches', { return_to: drillContext.return_to }); appNode = renderApp();
     assert.equal(shell().navigationError, null); assert.equal(history.state.workbench.view, 'batches');
     assert.deepEqual(tops(), [300], '同层带着同一个 return_to 往下转送时原样继承，不被中间页的位置覆盖');
@@ -602,72 +615,113 @@ async function main() {
     assert.deepEqual(plain(history.state.workbench.context), drillContext);
     await shell().navigate('field', X); appNode = renderApp(false);
     assert.equal(shell().page.resumed, false, '页内返回仍是显式定位');
-    assert.equal(shell().page.scroll.windowTop, 300, '页内返回恢复来源条目的滚动位置');
+    assert.equal(pageTop(shell().page.scroll), 300, '页内返回恢复来源条目的滚动位置');
     assert.equal(history.state.workbench.sidebar_locked, true, '页内返回锁住侧栏');
     assert.equal(history.state.workbench.return_scrolls, undefined, '回到根入口后返回栈清空');
-    finishRestore(); assert.equal(window.scrollY, 300);
+    finishRestore(); assert.equal(pageContent.scrollTop, 300);
     publish(X); flushSave();
     assert.deepEqual(sidebarPages().field.context, Y, '返回后的被动首读不覆盖更新过的侧栏记忆');
     // F5 后再点「返回」：返回栈随钻取条目保存在 history.state 里。
     history.go(-1); appNode = renderApp();
     { const reloaded = reloadPage(); await find(reloaded, 'shell').navigate('field', X); }
-    assert.equal(history.state.workbench.scroll.windowTop, 300, 'F5 后页内返回仍恢复来源滚动');
+    assert.equal(pageTop(history.state.workbench.scroll), 300, 'F5 后页内返回仍恢复来源滚动');
     assert.equal(history.state.workbench.sidebar_locked, true);
     // 返回目标经页面规范化（上下文与 return_to 不再逐字相等）时，页面声明 returnBack。
     history.go(-1); appNode = renderApp();
     await shell().navigate('field', { scope: { query: 'X', page: 1 } }, { returnBack: true }); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 300, 'returnBack 声明的返回同样恢复来源滚动');
+    assert.equal(pageTop(shell().page.scroll), 300, 'returnBack 声明的返回同样恢复来源滚动');
     finishRestore();
     // 三层嵌套返回链：现场 1500 → 实际甘特 400 → 批次 2600 → 试调。逐级返回各层取回自己的位置，第一层返回不覆盖上层坐标。
     const F = { scope: { query: 'F' } }, G = { plan_ref: planA, return_to: { view: 'field', context: F } };
     const Bt = { focus: 'gaps', return_to: { view: 'fieldgantt', context: G } }, T = { scenario_ref: '1'.repeat(48), return_to: { view: 'batches', context: Bt } };
     await shell().navigate('field', F); appNode = renderApp();
-    window.scrollTo(0, 1500); await shell().navigate('fieldgantt', G); appNode = renderApp();
-    window.scrollTo(0, 400); await shell().navigate('batches', Bt); appNode = renderApp();
-    window.scrollTo(0, 2600); await shell().navigate('trial', T); appNode = renderApp();
+    scrollPage(0, 1500); await shell().navigate('fieldgantt', G); appNode = renderApp();
+    scrollPage(0, 400); await shell().navigate('batches', Bt); appNode = renderApp();
+    scrollPage(0, 2600); await shell().navigate('trial', T); appNode = renderApp();
     assert.deepEqual(tops(), [1500, 400, 2600], '三层下钻逐层压栈');
     const deepest = history.state.workbench.uid;
-    window.scrollTo(0, 0);
+    scrollPage(0, 0);
     await shell().navigate('batches', Bt); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 2600, '逐级返回：批次页回到 2600'); assert.deepEqual(tops(), [1500, 400]);
-    finishRestore(); window.scrollTo(0, 90);
+    assert.equal(pageTop(shell().page.scroll), 2600, '逐级返回：批次页回到 2600'); assert.deepEqual(tops(), [1500, 400]);
+    finishRestore(); scrollPage(0, 90);
     await shell().navigate('fieldgantt', G); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 400, '逐级返回：实际甘特回到 400，不被批次页离开时的 90 覆盖'); assert.deepEqual(tops(), [1500]);
+    assert.equal(pageTop(shell().page.scroll), 400, '逐级返回：实际甘特回到 400，不被批次页离开时的 90 覆盖'); assert.deepEqual(tops(), [1500]);
     finishRestore();
     await shell().navigate('field', F); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 1500, '逐级返回到根入口回到 1500'); assert.equal(history.state.workbench.return_scrolls, undefined);
+    assert.equal(pageTop(shell().page.scroll), 1500, '逐级返回到根入口回到 1500'); assert.equal(history.state.workbench.return_scrolls, undefined);
     finishRestore();
     history.go(-3); appNode = renderApp();
     assert.equal(history.state.workbench.uid, deepest);
     await shell().navigate('field', F); appNode = renderApp(false);
-    assert.deepEqual([shell().page.scroll.windowTop, history.state.workbench.sidebar_locked], [1500, true], '从最深层带着根入口的状态直接回去：按严格祖先链认出页内返回，取栈底坐标并锁侧栏');
+    assert.deepEqual([pageTop(shell().page.scroll), history.state.workbench.sidebar_locked], [1500, true], '从最深层带着根入口的状态直接回去：按严格祖先链认出页内返回，取栈底坐标并锁侧栏');
     finishRestore();
     history.go(-1); appNode = renderApp();
     assert.equal(history.state.workbench.uid, deepest);
     await shell().navigate('fieldgantt', G); appNode = renderApp(false);
-    assert.deepEqual([shell().page.scroll.windowTop, tops(), history.state.workbench.sidebar_locked], [400, [1500], true], '跳过中间层回到祖先链上的实际甘特：取那一层的坐标并截断返回栈');
+    assert.deepEqual([pageTop(shell().page.scroll), tops(), history.state.workbench.sidebar_locked], [400, [1500], true], '跳过中间层回到祖先链上的实际甘特：取那一层的坐标并截断返回栈');
     finishRestore();
     // 冷深链：带嵌套返回链进入、没记下祖先位置的条目（这里去掉批次条目的返回栈模拟），下钻时先按顶部补齐祖先层再压入离开位置，
     //   返回栈深度始终与返回链一致：回到批次页取回离开时的 2600，再往上一层没有记下的位置从顶部开始。
     await shell().navigate('batches', Bt); appNode = renderApp(); finishRestore();
     const coldBatch = { ...history.state.workbench }; delete coldBatch.return_scrolls;
     history.replaceState({ ...history.state, workbench: coldBatch }, '', location.href);
-    window.scrollTo(0, 2600); await shell().navigate('trial', T); appNode = renderApp();
+    scrollPage(0, 2600); await shell().navigate('trial', T); appNode = renderApp();
     assert.deepEqual(tops(), [0, 0, 2600], '冷深链下钻：缺的祖先层按顶部补齐，离开位置落在离开页深度那一格');
     await shell().navigate('batches', Bt); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 2600, '冷深链下钻后返回：回到离开时的位置');
+    assert.equal(pageTop(shell().page.scroll), 2600, '冷深链下钻后返回：回到离开时的位置');
     finishRestore();
     await shell().navigate('field', F); appNode = renderApp(); finishRestore();
     // 同层切子签：选择排产方案（滚到 60）切到计划甘特，返回现场仍回到下钻前的 700。
-    window.scrollTo(0, 700);
+    scrollPage(0, 700);
     const P = { plan_ref: planA, plan_pinned: true, return_to: { view: 'field', context: F } };
     await shell().navigate('analysis', P); appNode = renderApp();
-    window.scrollTo(0, 60);
+    scrollPage(0, 60);
     await shell().navigate('gantt', P); appNode = renderApp();
     assert.deepEqual(tops(), [700], '同层切子签原样继承来源坐标，不被中间页的 60 覆盖');
     await shell().navigate('field', F); appNode = renderApp(false);
-    assert.equal(shell().page.scroll.windowTop, 700, '切过子签后返回仍恢复来源坐标');
+    assert.equal(pageTop(shell().page.scroll), 700, '切过子签后返回仍恢复来源坐标');
     finishRestore();
+    assert.equal(windowScrollCalls, 0, '生产导航恢复绝不调用 window.scrollTo');
+
+    // 旧滚动记忆兼容：外部存储读取边界（history.state / sessionStorage / return_scrolls）一次性迁移定型，
+    // 完整覆盖首次无 scroll、旧高屏 windowTop>0 && containers['page-content']===[0,0]、非零容器优先三分支，且保持 resumed 判定与真实横向溢出恢复。
+    const curKey = history.state.workbench.key;
+    const freshEntry = { view: 'field', context: F, key: curKey };
+    history.replaceState({ workbench: freshEntry }, '', location.href);
+    const freshPage = WorkbenchNavigation.readPage(appContext.boot);
+    assert.equal(freshPage.resumed, true, '历史里已有条目时 readPage 判定 resumed=true');
+    assert.equal(freshPage.scroll, undefined, '首次无 scroll 的历史条目保持 scroll=undefined');
+    const legacySaved = Object.freeze({
+      view: 'field', context: F, key: curKey,
+      scroll: Object.freeze({ windowTop: 420, windowLeft: 18, mainTop: 0, mainLeft: 0, containers: Object.freeze({ 'page-content': [0, 0] }) }),
+    });
+    history.replaceState({ workbench: legacySaved }, '', location.href);
+    const migratedPage = WorkbenchNavigation.readPage(appContext.boot);
+    assert.equal(migratedPage.resumed, true, '迁移旧快照不破坏 resumed 判定');
+    assert.deepEqual(plain(migratedPage.scroll), { containers: { 'page-content': [18, 420] } }, '旧高屏 [0,0] 占位在 read 边界一次性迁移为新结构');
+    assert.equal(WorkbenchNavigation.savedScroll(migratedPage, 'page-content'), true, 'savedScroll 直接消费已定型快照的 page-content');
+    scrollPage(0, 0);
+    WorkbenchNavigation.restore(migratedPage, () => false, () => {});
+    finishRestore();
+    assert.deepEqual([pageContent.scrollLeft, pageContent.scrollTop], [18, 420], '旧 history.state 横纵坐标在真实溢出容器内恢复到 .page-content');
+    // 旧 sessionStorage 侧栏记忆在读取边界一次性迁移，且已有非零 page-content 时不被旧 windowTop 覆盖。
+    const legacySidebar = sidebarPages() || {};
+    legacySidebar.batches = { view: 'batches', context: {}, auxiliary: {}, scroll: { windowTop: 330, windowLeft: 12, mainTop: 0, mainLeft: 0, containers: { 'page-content': [0, 0] } } };
+    legacySidebar.reports = { view: 'reports', context: {}, auxiliary: {}, scroll: { windowTop: 330, windowLeft: 12, mainTop: 0, mainLeft: 0, containers: { 'page-content': [0, 240] } } };
+    appContext.sessionStorage.setItem(sidebarKey, JSON.stringify(legacySidebar));
+    await shell().navigate('batches'); appNode = renderApp();
+    assert.deepEqual(plain(history.state.workbench.scroll), { containers: { 'page-content': [12, 330] } }, '旧 sessionStorage 记忆一次性迁移并只产出新结构');
+    assert.deepEqual([pageContent.scrollLeft, pageContent.scrollTop], [12, 330]);
+    await shell().navigate('reports'); appNode = renderApp();
+    assert.deepEqual(plain(history.state.workbench.scroll), { containers: { 'page-content': [0, 240] } }, '已有非零 page-content 时不被旧 windowTop 覆盖');
+    // 旧 return_scrolls 在读取边界一次性迁移并只产出新结构。
+    const legacyDrill = { plan_ref: planA, return_to: { view: 'field', context: F } };
+    await shell().navigate('fieldgantt', legacyDrill); appNode = renderApp();
+    history.replaceState({ ...history.state, workbench: { ...history.state.workbench, return_scrolls: [{ windowTop: 615, windowLeft: 24, mainTop: 0, mainLeft: 0, containers: { 'page-content': [0, 0] } }] } }, '', location.href);
+    await shell().navigate('field', F); appNode = renderApp();
+    assert.deepEqual(plain(history.state.workbench.scroll), { containers: { 'page-content': [24, 615] } }, '旧 return_scrolls 一次性迁移并只产出新结构');
+    assert.deepEqual([pageContent.scrollLeft, pageContent.scrollTop], [24, 615]);
+    assert.equal(windowScrollCalls, 0, '旧记忆迁移恢复同样绝不调用 window.scrollTo');
   }
   // F5 后新文档的条目 uid 从头编号：壳层页面身份带上文档实例 boot_id，与上一份文档留下的同号同视图条目不撞，新导航照常跑滚动恢复。
   {
@@ -706,7 +760,7 @@ async function main() {
     await find(appNode, 'shell').navigate('field', {}); appNode = renderApp();
     const leftState = entries[index - 1].state;
     entries[index - 1] = { ...entries[index - 1], state: { ...leftState, workbench: { ...leftState.workbench,
-      scroll: { windowTop: 0, windowLeft: 0, mainTop: 0, mainLeft: 0, containers: { 'report-primary-table': [0, 400] } } } } };
+      scroll: { containers: { 'report-primary-table': [0, 400] } } } } };
     const stepFrame = () => { const [id, fn] = animation.entries().next().value; animation.delete(id); fn(); };
     appReads.pending = true; history.go(-1); appNode = renderApp(false);
     for (let n = 0; n < 20; n++) stepFrame();
@@ -726,7 +780,7 @@ async function main() {
     const main = { scrollLeft: 0, scrollTop: 0, scrollWidth: 0, scrollHeight: 0, clientWidth: 0, clientHeight: 0, querySelectorAll: () => mounted };
     const hostQuery = appDocument.querySelector; appDocument.querySelector = selector => selector === '.main-content' ? main : null;
     const step = () => { const [id, fn] = animation.entries().next().value; animation.delete(id); fn(); };
-    const run = (containers, done) => WorkbenchNavigation.restore({ scroll: { windowTop: 0, windowLeft: 0, mainTop: 0, mainLeft: 0, containers } }, () => reading, done);
+    const run = (containers, done) => WorkbenchNavigation.restore({ scroll: { containers } }, () => reading, done);
     let finished = 0;
     run({ 'report-primary-table': [512, 220] }, () => { finished++; });
     for (let n = 0; n < 20; n++) step();
@@ -1535,7 +1589,7 @@ async function main() {
     'ResourceControls.jsx': { Button: 'button', ErrorBox: 'error', Issues: 'issues' }, 'PlanCatalogUI.jsx': { Catalog: 'catalog', useCatalog: options => { routeCatalog = options; return {}; } },
     'PlanDetailsUI.jsx': { TaskDetail: 'task-detail', ProjectionTables: 'projection-tables', Conflicts: 'conflicts' },
     'PlanGantt.jsx': { default: 'plan-gantt', PlanGantt: 'plan-gantt', PlanGanttSource: 'plan-source' }, 'PlanExportUI.jsx': 'plan-export',
-    'GanttPresentationUI.jsx': { useExpanded: () => ({ expanded: false, toggle() {} }), Axis: 'axis' },
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' },
     'WorkbenchTerms.js': { current_official: '当前正式计划', plan_version: String }, 'FieldContract.js': { quantityReasons: {} }, 'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ unlockSidebar() {}, scrollRestored: true, savedScroll: () => false, locateBoard: false, consumeLocateBoard() {} }) }, 'WorkbenchCaption.jsx': { useCaption() {} }, 'WorkbenchControls.jsx': { EmptyState: 'empty' } };
   let routeDateParses = 0, currentTaskDateParses = 0;
   const currentTaskTimestamps = new Set([timeScope.range_start, timeScope.range_end, ...tasks.flatMap(task => [task.start, task.end])].map(value => value.slice(0, 19) + 'Z'));
@@ -1668,7 +1722,7 @@ async function main() {
   routeWindow.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
   stub(routeContext, {
     'GanttPresentation.js': { axis: () => ({ ticks: [] }), laneResource: () => '', taskLines: () => ({ primary: '路线工序', secondary: '' }) },
-    'GanttPresentationUI.jsx': { useExpanded: () => ({ expanded: false, toggle() {} }), Axis: 'axis' },
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' },
     'GanttGraphLayer.jsx': { Controls: 'graph-controls', Lines: 'graph-lines' },
     'PlanGanttCanvas.jsx': { DenseRow: 'dense-row', Overview: 'overview' }
   });
@@ -1883,7 +1937,7 @@ async function main() {
     'ResourceControls.jsx': { Button: 'button', ErrorBox: 'error', Issues: 'issues' },
     'PlanDetailsUI.jsx': { TaskDetail: 'task-detail', ProjectionTables: 'projection-tables', Conflicts: 'conflicts', Facts: 'facts' },
     'PlanGantt.jsx': { default: 'plan-gantt', PlanGantt: 'plan-gantt', PlanGanttSource: 'plan-source' }, 'PlanExportUI.jsx': 'plan-export',
-    'GanttPresentationUI.jsx': { useExpanded: () => ({ expanded: false, toggle() {} }), Axis: 'axis' },
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' },
     'WorkbenchReferences.jsx': { default: 'reference', WorkbenchReference: 'reference' },
     'WorkbenchTerms.js': { current_official: '当前正式', historical_official: '历史正式', plan_version: v => '正式 v' + v },
     'WorkbenchPageContext.jsx': { useSnapshot(value, ready, { publishSidebar }) {
@@ -1959,16 +2013,16 @@ async function main() {
   assert.notStrictEqual(catalogPage.inner, pickerSession); assert.equal(picker(catalogTree).value, ref(1));
   assert.deepEqual(focused, ['[aria-label="切换所选计划"]'], 'Choosing from the picker hands focus back to the remounted picker');
   assert.equal(catalogReads.length, 2);
-  // B4 Bug 1：固定在历史版 v1 时出现「回到当前正式计划」按钮；发布 v5 后点击它清除固定 plan_ref 并跟上最新 v5。
-  const backToLatestBtn = find(catalogView(catalogTree), 'button', props => Array.isArray(props.children) && props.children.includes('回到当前正式计划'));
-  assert(backToLatestBtn, 'Pinned historical plan exposes 回到当前正式计划 button');
+  // B4 Bug 1：固定在历史版 v1 时出现「跟随最新正式计划」按钮；发布 v5 后点击它清除固定 plan_ref 并跟上最新 v5。
+  const backToLatestBtn = find(catalogView(catalogTree), 'button', props => Array.isArray(props.children) && props.children.includes('跟随最新正式计划'));
+  assert(backToLatestBtn, 'Pinned historical plan exposes 跟随最新正式计划 button');
   catalogTopVersion = 5;
   backToLatestBtn.onClick(); catalogTree = await settleCatalog();
   assert.equal(catalogPage.session.pinned, false);
   assert.equal(JSON.stringify(catalogPage.session.initialContext), JSON.stringify({ follow_latest: true }), 'Returning to follow-latest sets explicit follow_latest and clears pinned plan_ref');
   assert.equal(catalogPage.session.planRef, ref(5), 'Returning to follow-latest picks up newly published v5');
   assert.equal(workspaceReads.at(-1).planRef, ref(5));
-  assert(!find(catalogView(catalogTree), 'button', props => Array.isArray(props.children) && props.children.includes('回到当前正式计划')), 'Follow-latest hides 回到当前正式计划');
+  assert(!find(catalogView(catalogTree), 'button', props => Array.isArray(props.children) && props.children.includes('跟随最新正式计划')), 'Follow-latest hides 跟随最新正式计划');
   // B4 Bug 1：跟随态下发布 v6 后点「刷新所选计划」自动跟上最新 v6，不锁死在旧版。
   catalogTopVersion = 6;
   find(find(catalogTree, CatalogUI.Catalog).actions, 'button', props => props['aria-label'] === '刷新所选计划').onClick();
@@ -1991,12 +2045,12 @@ async function main() {
   emptyPage.unmount();
   {
     // 外来 plan_ref（跨页带来、不带 plan_pinned）照这一版读：首读落定前快照只写历史条目、不发布侧栏，落定后照样不带 plan_pinned；
-    // 单选不勾在外来版本上，给出「回到当前正式计划」；点同一版交给 onSelect 固定它，快照随之带上 plan_pinned。
+    // 单选不勾在外来版本上，给出「跟随最新正式计划」；点同一版交给 onSelect 固定它，快照随之带上 plan_pinned。
     catalogTopVersion = 4; catalogSnapshots.length = 0;
     const entryPage = planPage(catalogContext, CatalogWorkspace);
     const settleEntry = async props => { let tree; for (let i = 0; i < 4; i++) { tree = entryPage.render(props); entryPage.flush(); await turns(); } return tree; };
     const entryRadio = tree => find(catalogView(tree), 'input', props => props['aria-label'] === '选择 正式采用方案 · 正式 v3');
-    const followButton = tree => find(catalogView(tree), 'button', props => [].concat(props.children).includes('回到当前正式计划'));
+    const followButton = tree => find(catalogView(tree), 'button', props => [].concat(props.children).includes('跟随最新正式计划'));
     const entryContext = { plan_ref: ref(3), query: '轴' };
     catalogUnlocks = 0;
     let entryTree = await settleEntry({ view: 'analysis', renderTrial: () => null, initialContext: entryContext });
@@ -2006,7 +2060,7 @@ async function main() {
     assert.deepEqual([entryLast.ready, entryLast.publishSidebar, entryLast.value.plan_ref, 'plan_pinned' in entryLast.value], [true, true, ref(3), false],
       'The settled incoming plan keeps plan_ref and is not pinned');
     assert.deepEqual([entryPage.session.hasExplicitPlan, entryPage.session.pinned, entryPage.session.planRef], [true, false, ref(3)]);
-    assert(followButton(entryTree), 'An incoming plan_ref offers 回到当前正式计划');
+    assert(followButton(entryTree), 'An incoming plan_ref offers 跟随最新正式计划');
     assert.equal(catalogUnlocks, 0, 'The passive first read of an incoming plan never unlocks the sidebar');
     // 外来版本的钻取态里翻分析表不解锁侧栏（侧栏记忆不收钻取定位出来的页码）。
     find(entryTree, 'projection-tables').onPage(3); entryTree = await settleEntry({ view: 'analysis', renderTrial: () => null, initialContext: entryContext });
@@ -2028,7 +2082,7 @@ async function main() {
     catalogButton(entryTree, '展开计划列表').onClick(); entryTree = await settleEntry({ view: 'analysis', renderTrial: () => null, initialContext: entryContext });
     assert.equal(entryRadio(entryTree).checked, true, 'The pinned plan is checked');
     entryPage.unmount();
-    // 侧栏记忆恢复的固定版本点「回到当前正式计划」：写出 follow_latest: true，plan_ref 与 plan_pinned 一并去掉，快照不再带它们。
+    // 侧栏记忆恢复的固定版本点「跟随最新正式计划」：写出 follow_latest: true，plan_ref 与 plan_pinned 一并去掉，快照不再带它们。
     catalogSnapshots.length = 0; catalogUnlocks = 0;
     const restoredPinProps = { view: 'analysis', renderTrial: () => null, initialContext: { plan_ref: ref(3), plan_pinned: true } };
     entryTree = await settleEntry(restoredPinProps);
@@ -2099,7 +2153,7 @@ async function main() {
   assert.equal(lastCatalogSnapshot.selected_task_ref, v6Task.task_ref);
   assert.equal(lastCatalogSnapshot.selected_segment_index, 0);
   pinnedPage.unmount();
-  // R1-2：固定在当前最新正式版（is_current_official=true）且带 return_to 时也提供「回到当前正式计划」出口；
+  // R1-2：固定在当前最新正式版（is_current_official=true）且带 return_to 时也提供「跟随最新正式计划」出口；
   // 点击后写入 follow_latest:true 并保留 return_to，离开恢复后仍自动跟进新版，且下钻试调与目录选版会自动剔除互斥的 follow_latest。
   lastCatalogSnapshot = null;
   lastTrialArg = null;
@@ -2108,8 +2162,8 @@ async function main() {
   const pinnedLatestPage = planPage(catalogContext, CatalogWorkspace);
   const pinnedLatestProps = { view: 'gantt', renderTrial: arg => { lastTrialArg = arg; return null; }, initialContext: { plan_ref: ref(7), return_to: pinnedLatestBack } };
   let pinnedLatestTree = await settleFollow(pinnedLatestPage, pinnedLatestProps);
-  const unpinCurrentBtn = find(catalogView(pinnedLatestTree), 'button', props => Array.isArray(props.children) && props.children.includes('回到当前正式计划'));
-  assert(unpinCurrentBtn, 'R1-2: 固定在当前最新版时也提供「回到当前正式计划」按钮');
+  const unpinCurrentBtn = find(catalogView(pinnedLatestTree), 'button', props => Array.isArray(props.children) && props.children.includes('跟随最新正式计划'));
+  assert(unpinCurrentBtn, 'R1-2: 固定在当前最新版时也提供「跟随最新正式计划」按钮');
   unpinCurrentBtn.onClick();
   pinnedLatestTree = await settleFollow(pinnedLatestPage, pinnedLatestProps);
   assert.equal(pinnedLatestPage.session.pinned, false);
@@ -2144,7 +2198,7 @@ async function main() {
   assert.equal(restoredFollowReturnPage.session.planRef, ref(8), 'R1-2: 带 follow_latest:true + return_to 恢复后自动跟上新版 v8');
   assert.deepEqual(restoredFollowReturnPage.session.initialContext.return_to, pinnedLatestBack);
   restoredFollowReturnPage.unmount();
-  // R2-1 正交回归 1：固定在 v3（选中工序并落定快照）后将 v5 主读挂起，点击「回到当前正式计划」未等读回即立即更新快照为 follow_latest:true，
+  // R2-1 正交回归 1：固定在 v3（选中工序并落定快照）后将 v5 主读挂起，点击「跟随最新正式计划」未等读回即立即更新快照为 follow_latest:true，
   // 点「取消计划读取」后仍保持该跟随意图；携带该快照重新挂载 CatalogWorkspace 仍跟随最新 v5 而不会钉回 v3。
   lastCatalogSnapshot = null;
   catalogTopVersion = 5;
@@ -2159,7 +2213,7 @@ async function main() {
   assert.equal(lastCatalogSnapshot.selected_task_ref, v3Task.task_ref);
   WorkbenchNavigation.admit(ruleBoot, 'gantt', lastCatalogSnapshot);
   workspaceGate = planRef => planRef === ref(5);
-  find(catalogView(cancelFollowTree), 'button', props => Array.isArray(props.children) && props.children.includes('回到当前正式计划')).onClick();
+  find(catalogView(cancelFollowTree), 'button', props => Array.isArray(props.children) && props.children.includes('跟随最新正式计划')).onClick();
   cancelFollowTree = await settleFollow(cancelFollowPage, cancelFollowProps);
   assert.equal(cancelFollowPage.session.pinned, false);
   assert.equal(cancelFollowPage.session.planRef, ref(5));
@@ -2355,7 +2409,8 @@ async function main() {
     'TrialSession.js': { useCommands: () => trialCommands }, 'shared/session/query.js': { useQuery: () => ({ result: { data: trialData, meta: {} }, loading: false, error: null }) },
     'WorkbenchGuards.js': { useDirtyGuard() {}, confirmLeave: async () => { guardCalls++; return mayLeave; } }, 'WorkbenchReferences.jsx': { default: 'reference', WorkbenchReference: 'reference' },
     'WorkbenchCaption.jsx': { useCaption() {} }, 'WorkbenchFormat.js': { dateTime: String, compactRange: () => '时间范围', rangeWithTitle: () => ({ text: '时间范围', title: '时间范围' }) }, 'WorkbenchTerms.js': { delivery_coverage: () => '', actions: { query_result: '查询结果' }, trial_draft_status: String, trial_constraint_status: String },
-    'TrialCatalog.jsx': { Directory: 'trial-directory', Create: 'trial-create' }, 'TrialGantt.jsx': 'trial-gantt', 'TrialDetails.jsx': 'trial-details', 'TrialResults.jsx': { Summary: 'trial-summary', Results: 'trial-results' } };
+    'TrialCatalog.jsx': { Directory: 'trial-directory', Create: 'trial-create' }, 'TrialGantt.jsx': 'trial-gantt', 'TrialDetails.jsx': 'trial-details', 'TrialResults.jsx': { Summary: 'trial-summary', Results: 'trial-results' },
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' } };
   const trialContext = vm.createContext({ window: trialWindow, __wbStubs: trialStubs, React: trialHooks.React, document: { documentElement: {} } });
   const TrialWorkspace = load(trialContext, 'TrialWorkspace.jsx');
   trialCommands.ledger = mod(trialContext, 'shared/session/write-basis.js').createBasisLedger();
@@ -4096,6 +4151,7 @@ async function main() {
     'ResourceControls.jsx': { Button: 'button', ErrorBox: 'error', Issues: 'issues' }, 'PlanCatalogUI.jsx': { Catalog: 'catalog', useCatalog: options => { formalCatalog = options; return {}; } },
     'PlanDetailsUI.jsx': { TaskDetail: 'task-detail', ProjectionTables: 'projection-tables', Conflicts: 'conflicts', Facts: 'facts' },
     'PlanGantt.jsx': { default: 'plan-gantt', PlanGantt: 'plan-gantt', PlanGanttSource: 'plan-source' }, 'PlanExportUI.jsx': 'plan-export',
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' },
     'WorkbenchReferences.jsx': { default: 'reference', WorkbenchReference: 'reference' },
     'WorkbenchTerms.js': { current_official: '当前正式计划', plan_version: String }, 'FieldContract.js': { quantityReasons: {} },
     'WorkbenchPageContext.jsx': { useSnapshot: (value, ready) => { if (ready) formalSnapshots.push(value); }, usePageLocate: () => ({ unlockSidebar() {}, scrollRestored: true, savedScroll: () => false, locateBoard: false, consumeLocateBoard() {} }) }, 'WorkbenchCaption.jsx': { useCaption() {} }, 'WorkbenchControls.jsx': { EmptyState: 'empty' } };
@@ -4366,7 +4422,7 @@ async function main() {
     groupCount: 0, height: 0, barLocations: new Map(), collapsedBarGroups: new Map(), conflicts: new Set(), labels: {}, taskOrder: new Map() }; }, visibleRows: rows => rows });
   stub(overviewContext, { 'ResourceControls.jsx': { Button: 'button', Icon: 'icon', TimelineZoom: 'plan-zoom', timelineZoomKey: () => null },
     'WorkbenchFormat.js': { compactDateTime: String }, 'WorkbenchControls.jsx': { usePrintLayout: () => printing, EmptyState: 'empty' },
-    'GanttPresentationUI.jsx': { useExpanded: () => ({ expanded: false }), Axis: 'axis' }, 'GanttGraphLayer.jsx': { Controls: 'graph-controls', Lines: 'graph-lines' },
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' }, 'GanttGraphLayer.jsx': { Controls: 'graph-controls', Lines: 'graph-lines' },
     'GanttGraph.js': { create: () => ({}), selection: () => ({ related: new Set(), critical: new Set() }), locations: () => new Map(), locationIndex: () => ({}), paths: () => ({}) } });
   OverviewPresentation.axis = () => ({ ticks: [] });
   const OverviewPlanGantt = load(overviewContext, 'PlanGantt.jsx');
@@ -4618,7 +4674,7 @@ async function main() {
   const trialValues = { mode: 'machine', baseline: false, only_changed: false, query: '' }, trialPreferencePatches = [], trialLaneLabels = new Set();
   const trialGanttStubs = { 'TrialControls.jsx': { Button: 'button', Tabs: 'tabs', Pager: 'pager', timeLabel: String, number: String },
     'ResourceControls.jsx': { TimelineZoom: 'zoom', timelineZoomKey: () => null, timelineZoomStep: z => z }, 'WorkbenchControls.jsx': { usePrintLayout: () => false }, 'TrialViewState.js': { useView: () => ({ value: trialValues, change(patch) { trialPreferencePatches.push(patch); Object.assign(trialValues, patch); return true; } }), Notice: 'notice' },
-    'GanttPresentationUI.jsx': { useExpanded: () => ({ expanded: false }), Axis: 'axis' }, 'GanttPresentation.js': { axis: () => ({ ticks: [] }),
+    'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' }, 'GanttPresentation.js': { axis: () => ({ ticks: [] }),
       laneResource: (mode, label) => { trialLaneLabels.add(label('machine') + ' / ' + label('operator')); return ''; },
       taskLines: (fields, mode, width) => { trialLineWidths.push(width); return { primary: '加工', secondary: '' }; } },
     'PointGantt.jsx': { Marker: 'point' }, 'FieldContract.js': { quantityReasons: {} } };
@@ -6501,6 +6557,7 @@ async function main() {
         'PlanDetailsUI.jsx': { TaskDetail: 'task-detail', ProjectionTables: 'projection-tables', Conflicts: 'conflicts', Facts: 'facts' },
         'PlanGantt.jsx': { default: 'plan-gantt', PlanGantt: 'plan-gantt', PlanGanttSource: 'plan-source' },
         'PlanExportUI.jsx': 'plan-export',
+        'GanttPresentationUI.jsx': { ExpandableFrame: 'expandable-frame', Axis: 'axis' },
         'WorkbenchPageContext.jsx': { useSnapshot() {}, usePageLocate: () => ({ unlockSidebar() {}, scrollRestored: true, savedScroll: () => false, locateBoard: false, consumeLocateBoard() {} }) },
         'WorkbenchCaption.jsx': { useCaption() {} },
         'WorkbenchControls.jsx': { Pager: 'pager', EmptyState: 'empty' },

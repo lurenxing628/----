@@ -7,7 +7,8 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 // 表单就地显示错误的输入项：休息时上班安排整块不显示，只有备注；隐藏字段上的错误由弹窗底部的错误区显示。
 const fieldPaths = value => value.type === 'rest' ? ['fields.note'] : ['fields.eff', 'fields.note', 'fields.periods'];
 function Segment({ label, value, options, onChange, disabled }) {
-  return <div className="field full"><label>{label}</label><div className="seg" role="group" aria-label={label} style={{ flexWrap: 'wrap', maxWidth: '100%' }}>
+  const labelId = React.useId();
+  return <div className="field full"><span id={labelId} className="wb-field-label">{label}</span><div className="seg" role="group" aria-labelledby={labelId} style={{ flexWrap: 'wrap', maxWidth: '100%' }}>
     {options.map(([key, text]) => <button type="button" key={key} className={value === key ? 'on' : ''} aria-pressed={value === key}
       disabled={disabled} onClick={() => onChange(key)}>{text}</button>)}</div></div>;
 }

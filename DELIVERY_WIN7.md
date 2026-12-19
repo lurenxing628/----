@@ -12,7 +12,7 @@
 
 两个脚本的 `--name` 都在读取载荷之前，按生成的编号 ZIP 名（`<name>_01.zip` 起）核对 Win32 合法性：拒绝控制字符、`<>:"/\|?*`，以及第一个点之前的主名是 `CON`、`PRN`、`AUX`、`NUL`、`COM1`～`COM9`、`LPT1`～`LPT9` 的名字（例如 `CON.v1` 被拒，`CON` 生成 `CON_01.zip` 可用）。`ready_portable_delivery.py` 随包的初始库按系统维护恢复同一条准入（`admit_backup`）只读核验，必须是当前数据库结构版本且结构完整的库（无表、0 字节、版本不同或结构残缺的无效库直接拒绝出包；已初始化且结构完整的当前版本空业务库允许通过），核验通过后从该只读连接复制一份一致的 SQLite 快照打入压缩包。
 
-> **历史基线归档说明**：[2026-09-28 用户交付记录](.codestable/audits/2026-09-28-win7-user-delivery.md)、[2026-10-07 用户交付记录](.codestable/audits/2026-10-07-win7-user-delivery.md) 及 [2026-10-07 实机验收](.codestable/audits/2026-10-07-win7-latest-native-acceptance.md) 属于旧版 Schema 与旧版打包/安装脚本阶段的历史实机基线归档，仅作演进备查，**不代表**当前交付包与现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）的实机终验结果。
+> **历史基线归档说明**：`2026-09-28` 与 `2026-10-07` 的 Win7 用户交付及实机验收记录（已随历史审计包封存）属于旧版 Schema 与旧版打包/安装脚本阶段的历史实机基线归档，仅作演进备查，**不代表**当前交付包与现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）的实机终验结果。
 
 ## 使用与数据位置
 
@@ -96,7 +96,7 @@ build_win7_portable.bat
 在 Windows PowerShell 5.1 里的等价命令（脚本只使用 `.venv-win7-build\Scripts\python.exe`，缺失时提示先运行 `setup_win7_build.bat` 并返回 1）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .limcode/skills/aps-package-win7/scripts/package_win7.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File packaging/win7/package_win7.ps1
 ```
 
 `build_win7_portable.bat` 不接受参数，向调用方原样返回脚本退出码：成功为 0，构建失败为 1，PowerShell 低于 5.1 时打印原因并返回 2（例如 Win7 自带的 2.0）。判断本次是否出包看退出码和当次生成的 ZIP，不能只看目录里有没有同名旧文件。
@@ -138,7 +138,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .limcode/skills/aps-package-
 - 浏览器最小冒烟只证明 APS 专用浏览器可以拉起并短时存活；不能代替目标机完整使用验收。
 - **当前版本实机验收范围**：Win7 / PowerShell 5.1 现场须针对当前成品及现行 `Install.ps1`（前置目录与归档准入 + 同卷暂存原子迁入）执行验证：中文＋空格目录解压/部署、双击启动、再次启动、正常退出、备份恢复、关闭后整目录搬迁、存在旧安装记录及切换账户后的路径隔离。
 - **历史基线与专项实测归档（勿与当前版本全量实机验收混同）**：
-  - `2026-09-28` 与 `2026-10-07` 的 Win7 交付及实机审计记录（`.codestable/audits/2026-09-28-win7-user-delivery.md`、`2026-10-07-win7-user-delivery.md`、`2026-10-07-win7-latest-native-acceptance.md`）属于旧版 Schema 与旧版安装脚本阶段的历史基线归档。
+  - `2026-09-28` 与 `2026-10-07` 的 Win7 交付及实机审计记录（已封存历史归档）属于旧版 Schema 与旧版安装脚本阶段的历史基线归档。
   - `2026-11-18` 修复版 Win7 SP1 x64 专项实测仅验证当时启动器行为：5000 被占用时改用 5705，两个并发 BAT 复用同一后台，放回旧契约后新实例正常打开 Chrome（2026-11-18 Win7 原生验收修复版现场实测记录）。复测当前及后续版本时，须重新核对实际监听、运行契约、启动日志与完整验收表；Windows 专属自动化及其余边界见 `开发文档/技术债务治理台账.md` 的 `risk:launcher-bind-host-port-win7`。
 - 启动失败先看 `user-data/logs/launcher.log`，再看同目录 `aps_launch_error.txt`；不要通过删除运行锁来强行开启第二个实例。
 - macOS 上的路径、打包合同、静态编码测试不等于 Windows EXE 或 PowerShell 5.1 真机通过。

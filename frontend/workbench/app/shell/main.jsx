@@ -53,8 +53,35 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
   const view = page.view, active = boot.view_aliases[view] || view;
   // The plan-center tab strip only describes the plan views; inside 排产历史 it would contradict the header and content.
   const planTabs = WorkbenchNavigation.PLAN_CENTER, showPlanTabs = planTabs.includes(view) && !WorkbenchNavigation.historyView(boot, page);
-  const content = React.useRef(null);
+  const content = React.useRef(null), scroller = React.useRef(null);
   React.useEffect(() => WorkbenchScrollShadows.attach(content.current), []);
+  React.useEffect(() => {
+    const isIdleNode = node => !node || node === document.body || node === document.documentElement;
+    const onKeyDown = event => {
+      if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.shiftKey && event.key !== ' ') return;
+      if (!isIdleNode(document.activeElement) || !isIdleNode(event.target)) return;
+      if (ResourceControls.hasOpenModal() || document.documentElement.getAttribute('data-wb-scroll-lock') === 'true') return;
+      if (document.querySelector('[data-wb-table-filter],.wb-control-popup,[role="dialog"][aria-modal="true"]')) return;
+      if (content.current.closest('[inert]')) return;
+      const node = scroller.current, maxTop = Math.max(0, node.scrollHeight - node.clientHeight);
+      if (maxTop <= 0) return;
+      const pageStep = Math.max(40, Math.round(node.clientHeight * 0.875)), lineStep = 40;
+      let nextTop;
+      if (event.key === 'PageDown') nextTop = node.scrollTop + pageStep;
+      else if (event.key === 'PageUp') nextTop = node.scrollTop - pageStep;
+      else if (event.key === 'ArrowDown') nextTop = node.scrollTop + lineStep;
+      else if (event.key === 'ArrowUp') nextTop = node.scrollTop - lineStep;
+      else if (event.key === 'Home') nextTop = 0;
+      else if (event.key === 'End') nextTop = maxTop;
+      else if (event.key === ' ') nextTop = node.scrollTop + (event.shiftKey ? -pageStep : pageStep);
+      else return;
+      event.preventDefault();
+      node.scrollTop = Math.max(0, Math.min(nextTop, maxTop));
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   return <div className="app-container operations-shell">
     <a className="wb-skip-link" href="#wb-view-panel" onClick={event => {
       // A fragment jump would push a history entry without workbench state and replay the page; focus the panel directly.
@@ -83,7 +110,7 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
           <span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span>切换{theme === 'dark' ? '浅色' : '深色'}</button>
         <button type="button" className="hdr-pill" aria-pressed={density === 'compact'}
           onClick={() => WorkbenchDensity.set(density === 'compact' ? 'comfortable' : 'compact')}>紧凑表格</button></div>
-    </header><main className="page-content" data-wb-scroll-key="page-content">
+    </header><main className="page-content" ref={scroller} data-wb-scroll-key="page-content" tabIndex={-1}>
       {messages.length > 0 && <section className="wb-server-messages" aria-label="操作结果">{messages.map((value, index) =>
         <div className="wb-server-message" data-kind={value.category} key={index} role={['error', 'danger', 'warning'].includes(value.category) ? 'alert' : 'status'}>
           <span className="wb-server-badge">{{error: '失败', danger: '失败', warning: '注意', success: '成功'}[value.category] || '提示'}</span>
@@ -104,12 +131,8 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
   </div>;
 }
   function App() {
-    function currentPage(forceResumed = false) {
-      try {
-        const saved = history.state && history.state.workbench;
-        const entry = WorkbenchNavigation.read(boot);
-        return { ...entry, resumed: forceResumed || entry === saved };
-      }
+    function currentPage() {
+      try { return WorkbenchNavigation.readPage(boot); }
       catch (error) { return { view: boot.view, context: {}, key: 0, resumed: false, error }; }
     }
     // 页面身份：带 uid 的条目用完整条目身份（文档实例 boot_id + uid，F5 后新文档的 uid 从头编号也不会撞上旧条目），最初进入的条目用历史 key。
@@ -127,7 +150,7 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
       }
       return false;
     }
-    const [page, setPage] = React.useState(() => currentPage(false));
+    const [page, setPage] = React.useState(() => currentPage());
     const [restoredPage, setRestoredPage] = React.useState(null);
     const [locateBoardFor, setLocateBoardFor] = React.useState(() => (hasDeepLinkLocate(page) ? pageTokenOf(page) : null));
     const [messages, setMessages] = React.useState(boot.messages);
@@ -196,16 +219,14 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
       // 浏览器前进后退回到的条目只写当前历史条目并锁住侧栏（lockSidebar）：回看、F5 这一条目不把它的状态倒灌进侧栏记忆，
       // 直到用户在它上面主动改了侧栏记忆键、改键后的新读取落定（unlockSidebar 登记的意图经 persist 消费）。这一 key 上次留下的
       // 快照随条目写入后撤销发布资格，残留的解锁意图作废。
-      const restore = () => { restoring.current = true; memory.cancel(); setMessages([]); setNavigationError(null);
-        let next = currentPage(true);
-        if (!next.error) {
-          try {
-            const captured = pageSnapshots.current.get(next.key);
-            next = { ...WorkbenchNavigation.lockSidebar(boot, next, captured || {}), resumed: true };
-            if (captured) pageSnapshots.current.set(next.key, { ...captured, publish: false, unlock: undefined });
-          }
-          catch (error) { setNavigationError(error); }
+      const restore = entry => { restoring.current = true; memory.cancel(); setMessages([]); setNavigationError(null);
+        let next = { ...entry, resumed: true };
+        try {
+          const captured = pageSnapshots.current.get(entry.key);
+          next = { ...WorkbenchNavigation.lockSidebar(entry, captured || {}), resumed: true };
+          if (captured) pageSnapshots.current.set(entry.key, { ...captured, publish: false, unlock: undefined });
         }
+        catch (error) { setNavigationError(error); }
         activePage.current = next; setRestoredPage(null); setLocateBoardFor(null); setPage(next); };
       if (!activePage.current.error) historyGuard.current = WorkbenchNavigation.guardHistory(boot, {
         hasDirty: () => WorkbenchGuards.hasDirty(), confirmLeave: () => WorkbenchGuards.confirmLeave(),

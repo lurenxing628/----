@@ -6,8 +6,19 @@ import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 
-// 浏览态工时最多展示 3 位小数（非零极小值写“不到 0.001 小时”），精确原值在 title 与编辑窗保留；外协天数保持原精度。
-const READ_HOURS = { digits: 3, trim: true, magnitude: true }, EXACT_HOURS = { exact: true }, ENTERED_DAYS = { exact: true };
+// 外协天数保持原精度；浏览态自制工时统一走 WorkbenchFormat.hoursWithTitle。
+const ENTERED_DAYS = { exact: true };
+function operationResourceCell(op) {
+  if (op.source !== 'internal') {
+    const days = op.external_group && op.external_group.merge_mode === 'merged'
+      ? '整组 ' + WorkbenchFormat.number(op.external_group.total_days, ENTERED_DAYS)
+      : '本序 ' + WorkbenchFormat.number(op.external_days, ENTERED_DAYS);
+    return <><div>{op.resources.supplier ? op.resources.supplier.label : '供应商未选'}</div><div>{days} 天</div></>;
+  }
+  const setup = WorkbenchFormat.hoursWithTitle(op.setup_hours), unit = WorkbenchFormat.hoursWithTitle(op.unit_hours);
+  return <><div>{op.resources.machine ? op.resources.machine.label : '设备未选'} · {op.resources.operator ? op.resources.operator.label : '人员未选'}</div>
+    <div title={'精确原值：换型 ' + setup.title + ' / 单件 ' + unit.title}>换型 {setup.text} / 单件 {unit.text}</div></>;
+}
 // 拆批关系：本批层级、原批（可点开）与本批拆出的卡（可点开，数量是拆出时的件数）。
 function lineageView(lineage, onOpenBatch, disabled) {
   const link = row => <Button key={row.ref} className="linkbtn" disabled={disabled} onClick={() => onOpenBatch(row.ref)}>{row.business_code}</Button>;
@@ -68,8 +79,7 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
     <section className="batch-band"><h3>批次工序</h3><div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 1060 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
       {['工序编码', '工序', '工种', '归属', '资源补充', '执行状态', '操作'].map((name, index) => <th key={name} scope="col" className={index === 0 ? 'wb-col-key' : index === 6 ? 'wb-col-actions' : undefined} style={{ width: [160, 80, 130, 80, 330, 100, 130][index] }}>{name}</th>)}</tr></thead><tbody>
       {entity.operations.map(op => <tr key={op.business_code}><td className="wb-col-key">{op.business_code}</td><td>{op.sequence}</td><td>{op.label}</td><td>{WorkbenchTerms.operation_sources[op.source]}</td>
-        <td>{op.source === 'internal' ? <><div>{op.resources.machine ? op.resources.machine.label : '设备未选'} · {op.resources.operator ? op.resources.operator.label : '人员未选'}</div><div title={'精确原值：换型 ' + WorkbenchFormat.hours(op.setup_hours, EXACT_HOURS) + ' / 单件 ' + WorkbenchFormat.hours(op.unit_hours, EXACT_HOURS)}>换型 {WorkbenchFormat.hours(op.setup_hours, READ_HOURS)} / 单件 {WorkbenchFormat.hours(op.unit_hours, READ_HOURS)}</div></>
-          : <><div>{op.resources.supplier ? op.resources.supplier.label : '供应商未选'}</div><div>{op.external_group && op.external_group.merge_mode === 'merged' ? '整组 ' + WorkbenchFormat.number(op.external_group.total_days, ENTERED_DAYS) : '本序 ' + WorkbenchFormat.number(op.external_days, ENTERED_DAYS)} 天</div></>}<Issues issues={op.issues} /></td>
+        <td>{operationResourceCell(op)}<Issues issues={op.issues} /></td>
         <td>{WorkbenchTerms.execution_states[op.execution_state]}</td>
         <td className="wb-col-actions"><Button icon="square-pen" aria-label="补充资料" reasonDisplay="tooltip" onClick={() => onOperation(op.ref)} disabled={disabled} reason={operationReason}>补充资料</Button></td></tr>)}
       {!entity.operations.length && <tr><td colSpan={7}><EmptyState kind="empty" title="尚未生成工序" /></td></tr>}

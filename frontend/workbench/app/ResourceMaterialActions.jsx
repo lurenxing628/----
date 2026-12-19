@@ -3,6 +3,7 @@ import S from './shared/session/command-session.js';
 import APSResourceAPI from './resource-api.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview, useOneStepExport, useIssueSheet } from './shared/session/preview-session.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { ImportFormatToggle, ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import APSResourceMaterial from './ResourceMaterialContract.js';
@@ -88,19 +89,9 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     sourceRef.current = next;
     setSourceState(next);
   }
-  const [download, setDownload] = React.useState({ busy: false, name: null });
   const [staleLocal, setStaleLocal] = React.useState(false);
-  const command = S.useCommand(api), alive = React.useRef(true), downloadAbort = React.useRef(null);
-  function cancelDownload() {
-    if (downloadAbort.current) {
-      downloadAbort.current.abort();
-      downloadAbort.current = null;
-    }
-  }
-  function resetDownload() {
-    cancelDownload();
-    setDownload({ busy: false, name: null });
-  }
+  const command = S.useCommand(api), alive = React.useRef(true);
+  const template = useAsyncAction();
   const guardId = 'resource-file-' + React.useId();
   // 导入与批量删除的确认送这份预检签出的确认票；确认被拒或重检被服务端明确否决时由预检会话撤下预检（规则见 preview-session.js），
   // 导入是文件型预检，重检任何失败都撤下旧预检。导出不经预检会话：一次点击走 useOneStepExport。
@@ -121,7 +112,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
       if (endedRetained) {
         setError(null);
         preview.clearError();
-        resetDownload();
+        template.reset();
         command.clearRejection({ includeStale: true });
         setSource({ kind: 'ended', name: currentSource.name, size: currentSource.size });
       }
@@ -143,10 +134,10 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
   const sourceEnded = mode === 'import' && Boolean(source && source.kind === 'ended');
   const retainedExpiresAt = mode === 'import' && source && source.kind === 'retained' ? source.job.expiresAt : null;
   const deadline = data ? data.expires_at : retainedExpiresAt;
-  const controlsDisabled = command.busy || done || activeRead || download.busy || exporter.busy, editLocked = controlsDisabled || command.unconfirmed;
+  const controlsDisabled = command.busy || done || activeRead || template.busy || exporter.busy, editLocked = controlsDisabled || command.unconfirmed;
   // 清理当前预检会话与旧反馈（更换合规新文件、换导出范围共用）；未决命令原键由 clearRejection 保留。
   function clearSession() {
-    preview.clear(); sheet.reset(); exporter.clearError(); setAcknowledged(false); setStaleLocal(false); setError(null); resetDownload();
+    preview.clear(); sheet.reset(); exporter.clearError(); setAcknowledged(false); setStaleLocal(false); setError(null); template.reset();
     command.clearRejection({ includeStale: true });
   }
   const flow = useImportFlow({
@@ -163,7 +154,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     onCleanup: () => {
       exporter.cancel();
       sheet.reset();
-      cancelDownload();
+      template.cancel();
     }
   });
   const { templateFormat, setTemplateFormat, guardOwner } = flow;
@@ -187,7 +178,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     preview.clearError();
     sheet.reset();
     setAcknowledged(false);
-    resetDownload();
+    template.reset();
     setSource({ kind: 'ended', name: cur.name, size: cur.size });
   }
   function endExpiredRetainedSource(cur) {
@@ -211,7 +202,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     setStaleLocal(true);
     setError(failure('预检结果已过期，没有剔除报错行。原文件仍在，请点「重新预检」重新核对。'));
   }
-  React.useEffect(() => () => { alive.current = false; cancelDownload(); }, []);
+  React.useEffect(() => () => { alive.current = false; }, []);
   // 保留源按自身服务端 expiresAt 独立到期（即使 data 已被断连或确认 409 stale_write 撤下）：
   // 在途请求（activeRead）由请求代次裁定，结果未知的未决确认（command.unconfirmed）继续保留原键重放；
   // 若与到期同时结算的是刚到达的明确终拒（freshTerminal），结束来源但保留该次服务端终拒及其诊断。
@@ -254,6 +245,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     await preview.run(
       async signal => {
         setError(null);
+        template.clear();
         setStaleLocal(false);
         sheet.reset();
         if (nextJob.prune) {
@@ -272,7 +264,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         onCommit: value => {
           setError(null);
           setAcknowledged(false);
-          resetDownload();
+          template.reset();
           if (nextJob.prune) {
             const cur = sourceRef.current;
             setSource({
@@ -293,7 +285,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
             if (pastDeadline) flow.checkExpired();
             if (endsRetainedSource(problem) || (pastDeadline && !command.isUnconfirmed())) {
               setError(null);
-              resetDownload();
+              template.reset();
               command.clearRejection({ includeStale: true });
               setSource({ kind: 'ended', name: cur.name, size: cur.size });
             }
@@ -339,6 +331,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     // 点击时冻结范围与格式：在途改选不影响这一次导出。
     const job = { selection, format: templateFormat };
     setError(null);
+    template.clear();
     return exporter.start({
       ticket: listKind === null ? null : ticket,
       attempt: async (snap, signal) => {
@@ -369,6 +362,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
   function replayConfirm() {
     if (controlsDisabled || !command.unconfirmed) return;
     setError(null);
+    template.clear();
     preview.clearError();
     return command.replay();
   }
@@ -377,28 +371,21 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
     if (command.unconfirmed) { replayConfirm(); return; }
     if (confirmReason || !data || flow.checkExpired()) return;
     setError(null);
+    template.clear();
     preview.clearError();
     command.submit(M.kind + (mode === 'import' ? '_import' : '_bulk'), 'confirm', data.preview_ref,
       data.write_context, { preview_ref: data.preview_ref });
   }
-  async function downloadTemplate() {
+  function downloadTemplate() {
     if (editLocked) return;
-    cancelDownload();
-    const controller = new AbortController(); downloadAbort.current = controller;
-    setDownload({ busy: true, name: null }); setError(null);
-    try {
+    setError(null);
+    return template.run(async (signal, isCurrent) => {
       const scope = { format: templateFormat };
       if (M.kind === 'op_type') scope.category = M.category(request);
-      const response = await api.download(M.paths.template, scope, controller.signal);
-      if (controller.signal.aborted || !alive.current || downloadAbort.current !== controller) return;
-      const name = M.saveDownload(response, templateFormat);
-      if (alive.current && downloadAbort.current === controller) setDownload({ busy: false, name });
-    } catch (problem) {
-      if (alive.current && !controller.signal.aborted && downloadAbort.current === controller && problem.name !== 'AbortError') {
-        setDownload({ busy: false, name: null });
-        setError(problem);
-      }
-    } finally { if (downloadAbort.current === controller) downloadAbort.current = null; }
+      const response = await api.download(M.paths.template, scope, signal);
+      if (!isCurrent()) return;
+      return WorkbenchTerms.download_started(M.saveDownload(response, templateFormat));
+    });
   }
   // 问题清单与剔错重检只对导入预检：有任何行不能提交（预检汇总 summary.rejected）才给下载；还剩能提交的行才给剔除。
   const rejectedCount = mode === 'import' && data ? data.summary.rejected : 0;
@@ -444,8 +431,8 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         : command;
   return <div className={'plana rm-actions' + (data ? ' rm-wide' : '')}>
     <Modal title={title} icon={mode === 'bulk' ? 'trash-2' : isExport ? 'file-output' : 'file-input'} onClose={close} guardOwner={guardOwner} locked={command.busy || settlement.loading}
-      footer={<><Button onClick={() => close()} disabled={settlement.loading} reason={command.busy ? '正在提交，请稍候。' : ''}>{done || download.name ? '完成' : '取消'}</Button>
-        {!isExport && !done && !command.busy && !sourceEnded && <Button icon="check" onClick={preflight} busy={activeRead} disabled={download.busy || retainedExpired}>{data || preview.error || sheet.error || staleLocal || (source && source.kind === 'retained') || command.phase === 'rejected' ? '重新预检' : '开始预检'}</Button>}
+      footer={<><Button onClick={() => close()} disabled={settlement.loading} reason={command.busy ? '正在提交，请稍候。' : ''}>{done || template.notice ? '完成' : '取消'}</Button>
+        {!isExport && !done && !command.busy && !sourceEnded && <Button icon="check" onClick={preflight} busy={activeRead} disabled={template.busy || retainedExpired}>{data || preview.error || sheet.error || staleLocal || (source && source.kind === 'retained') || command.phase === 'rejected' ? '重新预检' : '开始预检'}</Button>}
         {isExport && <Button transfer="export" className="btn primary wb-action wb-primary" busy={exporter.busy} disabled={controlsDisabled} onClick={exportFile}>导出</Button>}
         {!done && data && <Button icon={mode === 'bulk' ? 'trash-2' : 'check'} className={'btn ' + (mode === 'bulk' ? 'danger' : 'primary wb-action wb-primary')} busy={command.busy} disabled={controlsDisabled} reason={confirmReason} onClick={confirm}>{mode === 'bulk' ? '确认删除' : '确认导入'}</Button>}</>}>
       <div className="modal-b scroll rm-body">
@@ -495,7 +482,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
         {!done && mode === 'bulk' && <p>本次勾选了 <b>{request.refs.length}</b> 条{label}，含非当前页和当前筛选外的勾选项。</p>}
         {activeRead && <p role="status">{command.unconfirmed ? '正在重新预检，上次提交结果仍待确认…' : '正在读取完整预检结果，尚未写入数据…'}</p>}
         {exporter.busy && <p role="status">正在核对导出范围并读取文件…</p>}
-        <ErrorBox error={error} excludePaths={scopePaths} /><ErrorBox error={shownPreviewError} excludePaths={scopePaths} /><ErrorBox error={exporter.error} excludePaths={scopePaths} />
+        <ErrorBox error={error || template.error} excludePaths={scopePaths} /><ErrorBox error={shownPreviewError} excludePaths={scopePaths} /><ErrorBox error={exporter.error} excludePaths={scopePaths} />
         <ErrorBox error={sheet.error} /><Issues issues={result ? result.warnings : undefined} />
         {data && <><Preview data={data} mode={mode} contract={M} label={label} /><p className="iohint">本批整体确认；任意一行校验不通过，全部不写入。</p>
           {issues && !done && <div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span>
@@ -505,7 +492,7 @@ function ResourceFileActionFlow({ mode, request, settlement, onClose, onCommitte
           {needsAcknowledgement && !done && <label className="rm-check"><input type="checkbox" checked={acknowledged} disabled={editLocked || expired} onChange={event => setAcknowledged(event.target.checked)} /><span>{mode === 'bulk' ? '已核对完整删除范围及明细，确认删除这些' + label + '。' : M.acknowledgeHint}</span></label>}
         </>}
         {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
-        {download.busy && <p role="status">正在读取下载文件…</p>}{download.name && <p role="status">{WorkbenchTerms.download_started(download.name)}</p>}
+        {template.busy && <p role="status">正在读取下载文件…</p>}{template.notice && <p role="status">{template.notice}</p>}
         {!isExport && <Feedback command={feedbackCommand} onReplay={replayConfirm} settlement={importSettlement} />}
         {command.intent && <WorkbenchReference entries={{ '操作编号': command.intent.request_key }} />}
         {done && mode === 'bulk' && <p role="status">{'已删除 ' + command.result.data.deleted_count + ' 条。'}</p>}

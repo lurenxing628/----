@@ -114,16 +114,18 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
     ...(scope.comparison_mode === 'candidates' ? { reference_candidate_ref: scope.reference.candidate_ref } : {}) };
   const stored = Object.fromEntries(Object.entries(query).filter(([key]) => queryKeys.includes(key))), q = RunDecisionAPI.preparationScope(runRef, { ...stored, ...shared }, section);
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const [paused, setPaused] = React.useState(false), key = JSON.stringify(q);
-  React.useEffect(() => { setPaused(false); }, [runRef, key, section, result.meta.snapshot_ref]);
-  const read = useQuery(signal => RunDecisionAPI[section](runRef, q, signal), [runRef, key, section, result.meta.snapshot_ref], { enabled: enabled && !stale && !paused, keep: runRef + ':' + section + ':' + q.selected_candidate_ref });
+  const key = JSON.stringify(q), queryDeps = [runRef, key, section, result.meta.snapshot_ref];
+  const queryIdentity = React.useMemo(() => ({}), queryDeps);
+  const [pausedIdentity, setPausedIdentity] = React.useState(null);
+  const paused = pausedIdentity === queryIdentity;
+  const read = useQuery(signal => RunDecisionAPI[section](runRef, q, signal), queryDeps, { enabled: enabled && !stale && !paused, keep: runRef + ':' + section + ':' + q.selected_candidate_ref });
   // detail 是展示值：本面板换范围、换筛选的读取进行中继续显示上一次结果。定位甘特、导出、翻页和续票只认 liveDetail——
   // 方案对比页在过渡展示（stale）或本面板读取进行中（read.result 为 null）时都是 null。
   const detail = read.shown, data = detail && detail.data, liveDetail = stale ? null : read.result, drill = liveDetail ? onDrill : null;
   function apply(change, paging = false) {
     const next = { ...q, ...change, page: paging ? change.page : 1 }; delete next.snapshot_ref;
     if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref;
-    setPaused(false); onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
+    setPausedIdentity(null); onQuery(Object.fromEntries(Object.entries(next).filter(([name]) => queryKeys.includes(name))));
   }
   // 用户改需求范围、批次、设备、安排状态、方案侧、排序、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
   function update(change, paging = false) { unlockSidebar(); apply(change, paging); }
@@ -143,7 +145,7 @@ function Pane({ result, stale, section, query, onQuery, onDrill, enabled }) {
     <label>顺序<select aria-label="准备与切换排序顺序" value={q.order} disabled={stale || read.loading} onChange={event => update({ order: event.target.value })}><option value="asc">升序</option><option value="desc">降序</option></select></label>
     </div></details>
     <div className="rc-tools rd-detail-actions">{data && <Export key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'} result={liveDetail} initialSection={section} filterQuery={q} onRefresh={reload} />}<Button icon="refresh-cw" aria-label="刷新准备与切换明细" disabled={stale || read.loading} onClick={reload} /></div></div>
-    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取{preparation ? '工序准备需求' : '设备工种切换'}。</span><Button icon="x" onClick={() => setPaused(true)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">读取已取消，点击刷新继续。</p>}
+    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取{preparation ? '工序准备需求' : '设备工种切换'}。</span><Button icon="x" onClick={() => setPausedIdentity(queryIdentity)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">读取已取消，点击刷新继续。</p>}
     {data && <><Summary data={data} definitions={overview.metric_definitions} section={section} /><Reasons rows={detail.warnings} />
       {data.items.length ? preparation ? <PreparationTable data={data} onDrill={drill} /> : <ChangeoverTable data={data} onDrill={drill} />
         : <div className="rc-empty"><p>当前筛选下没有{preparation ? '准备需求工序' : '工种切换事件'}。</p>{!preparation && q.machine_ref ? <Button disabled={stale || read.loading} onClick={() => update({ machine_ref: undefined })}>查看全部设备</Button> : hasFilter && <Button disabled={stale || read.loading} onClick={() => update(preparation ? { machine_ref: undefined, batch_ref: undefined, work_scope: 'all', allocation_state: 'all' } : { event_side: 'all' })}>清除筛选</Button>}</div>}

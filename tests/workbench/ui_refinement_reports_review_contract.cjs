@@ -30,7 +30,7 @@ const context = {
   },
 };
 vm.createContext(context);
-const files = ['ResourceControls.jsx', 'ReportEvidence.jsx', 'ArrangementExecutor.js', 'ReportTable.jsx', 'ReportControls.jsx', 'CalibrationControls.jsx', 'DashboardPanels.jsx', 'ReportAPI.js', 'ReportDetail.jsx', 'ReportWorkspace.jsx', 'ReportCatalog.jsx', 'ReviewCharts.jsx'];
+const files = ['shared/session/async-action.js', 'ResourceControls.jsx', 'ReportEvidence.jsx', 'ArrangementExecutor.js', 'ReportTable.jsx', 'ReportControls.jsx', 'CalibrationControls.jsx', 'DashboardPanels.jsx', 'ReportAPI.js', 'ReportDetail.jsx', 'ReportWorkspace.jsx', 'ReportCatalog.jsx', 'ReviewCharts.jsx'];
 const built = compile({
   sources: files.map(file => ({ path: file, code: fs.readFileSync(path.join(base, file), 'utf8') })), check_combined: true });
 for (const output of built.outputs) {
@@ -205,7 +205,7 @@ Object.assign(workbenchTermsStub, {
   data_as_of: value => '数据截至 ' + value
 });
 controlMocks.EmptyState = function EmptyState() { return null; };
-// 其他报表只桩掉组件本身，报表中心与它共用的导出归属 useExport 取真实模块。
+// 其他报表只桩掉组件本身，报表中心与它共用的单步动作原语 useAsyncAction 取真实模块。
 const reportCatalogStub = function ReportCatalog() { return null; };
 let lastSnapshot = null;
 context.__wbRuntime.setStubs({
@@ -434,9 +434,8 @@ async function workspaceExportOwnership() {
 async function catalogExportOwnership() {
   context.__wbRuntime.setStub('ReportCatalog.jsx', undefined);
   vm.runInContext(built.outputs.find(o => o.path === 'ReportCatalog.jsx').code, context, { filename: path.join(base, 'ReportCatalog.jsx') });
-  const { default: Catalog, useExport } = context.__wbRuntime.getModule('ReportCatalog.jsx'), downloads = [];
+  const { default: Catalog } = context.__wbRuntime.getModule('ReportCatalog.jsx'), downloads = [];
   states.length = 0; cursor = 0;
-  assert.equal('fail' in useExport(['overdue']), false, 'useExport 只暴露实际在用的会话接口');
   context.__wbRuntime.setStub('ReportAPI.js', pendingDownloads(downloads));
   context.__wbRuntime.setStub('shared/session/query.js', { useQuery: (load, [kind]) => settledQuery({
     meta: { snapshot_ref: 'catalog-' + kind },

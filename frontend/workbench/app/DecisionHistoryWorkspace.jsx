@@ -6,6 +6,7 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 import WorkbenchDatePickerModel from './WorkbenchDatePickerModel.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import DecisionHistoryChart from './DecisionHistoryChart.jsx';
 import DecisionHistoryDetails from './DecisionHistoryDetails.jsx';
@@ -74,31 +75,27 @@ function Table({ data, metricKey, selectedEntryRef, onSelect, onReference, busy 
     </tr>)}</tbody></table></div>;
 }
 function Export({ result, query, busy: reading, onRefresh }) {
-  const [format, setFormat] = React.useState(null), [section, setSection] = React.useState('entries'), [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null), [done, setDone] = React.useState(''), active = React.useRef(null);
-  const stale = Boolean(error && error.code === 'snapshot_stale');
-  React.useEffect(() => () => { if (active.current) active.current.abort(); }, []);
-  function cancel() { if (active.current) active.current.abort(); active.current = null; setBusy(false); setFormat(null); }
-  async function save() {
-    if (active.current || !format || stale) return;
-    const controller = new AbortController(); active.current = controller; setBusy(true); setError(null);
-    try {
-      const file = await A.historyExport(query, result.meta.snapshot_ref, format, controller.signal, section);
-      if (controller.signal.aborted || active.current !== controller) return;
-      APSWorkbenchTransport.saveBlob(file.filename, file.blob); setDone(WorkbenchTerms.download_started(file.filename) + ' · ' + file.row_count + ' 条记录'); setFormat(null);
-    } catch (problem) {
-      if (!controller.signal.aborted && active.current === controller && problem.name !== 'AbortError') {
-        setError(problem);
-      }
-    }
-    finally { if (active.current === controller) { active.current = null; setBusy(false); } }
+  const [format, setFormat] = React.useState(null), [section, setSection] = React.useState('entries');
+  const exported = useAsyncAction();
+  const stale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
+  function cancel() { exported.cancel(); setFormat(null); }
+  function save() {
+    if (exported.busy || !format || stale) return;
+    return exported.run(async (signal, isCurrent) => {
+      const file = await A.historyExport(query, result.meta.snapshot_ref, format, signal, section);
+      if (!isCurrent()) return;
+      APSWorkbenchTransport.saveBlob(file.filename, file.blob);
+      setFormat(null);
+      return WorkbenchTerms.download_started(file.filename) + ' · ' + file.row_count + ' 条记录';
+    });
   }
-  return <><C.Button icon="download" disabled={reading || busy} onClick={() => { setFormat('xlsx'); setSection('entries'); if (!stale) setError(null); setDone(''); }}>导出历史</C.Button>{done && <span role="status">{done}</span>}
-    {format && <C.Modal title="导出历史走势" icon="download" onClose={cancel} footer={<><C.Button onClick={cancel}>{busy ? '取消导出' : '取消'}</C.Button>
+  return <><C.Button icon="download" disabled={reading || exported.busy} onClick={() => { setFormat('xlsx'); setSection('entries'); if (!stale) exported.clear(); }}>导出历史</C.Button>{exported.notice && <span role="status">{exported.notice}</span>}
+    {format && <C.Modal title="导出历史走势" icon="download" onClose={cancel} footer={<><C.Button onClick={cancel}>{exported.busy ? '取消导出' : '取消'}</C.Button>
       {stale && <C.Button icon="refresh-cw" onClick={() => { cancel(); onRefresh(); }}>刷新后重新核对</C.Button>}
-      <C.Button transfer="export" className="btn primary" busy={busy} disabled={stale} reason={stale ? '历史数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={save}>下载 {format.toUpperCase()}</C.Button></>}><div className="modal-b dh-export-fields">
-      <label>文件格式<select aria-label="历史导出文件格式" value={format} disabled={busy || stale} onChange={event => { setFormat(event.target.value); if (event.target.value === 'csv' && section === 'all') setSection('entries'); }}><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label>
-      <label>导出内容<select aria-label="历史导出内容" value={section} disabled={busy || stale} onChange={event => setSection(event.target.value)}><option value="entries">当前筛选的全部历史条目</option><option value="conditions">选中条目与基准的生产条件</option><option value="configurations">选中条目与基准的算法配置</option>{format === 'xlsx' && <option value="all">全部分区及指标口径、范围和缺项</option>}</select></label>
-      <p>条目文件包含当前筛选的全部页面；记录含指标值、范围引用和指标覆盖引用，永久编号按明细行完整保留。生产条件与算法配置对应当前选中条目和明确基准。</p><ErrorBox error={error} /></div></C.Modal>}</>;
+      <C.Button transfer="export" className="btn primary" busy={exported.busy} disabled={stale} reason={stale ? '历史数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={save}>下载 {format.toUpperCase()}</C.Button></>}><div className="modal-b dh-export-fields">
+      <label>文件格式<select aria-label="历史导出文件格式" value={format} disabled={exported.busy || stale} onChange={event => { setFormat(event.target.value); if (event.target.value === 'csv' && section === 'all') setSection('entries'); }}><option value="xlsx">XLSX</option><option value="csv">CSV</option></select></label>
+      <label>导出内容<select aria-label="历史导出内容" value={section} disabled={exported.busy || stale} onChange={event => setSection(event.target.value)}><option value="entries">当前筛选的全部历史条目</option><option value="conditions">选中条目与基准的生产条件</option><option value="configurations">选中条目与基准的算法配置</option>{format === 'xlsx' && <option value="all">全部分区及指标口径、范围和缺项</option>}</select></label>
+      <p>条目文件包含当前筛选的全部页面；记录含指标值、范围引用和指标覆盖引用，永久编号按明细行完整保留。生产条件与算法配置对应当前选中条目和明确基准。</p><ErrorBox error={exported.error} /></div></C.Modal>}</>;
 }
 function Session({ start, pageContext, navigation, onNavigate, renderTopics }) {
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();

@@ -13,12 +13,12 @@ body.aps-workbench .wb-gantt-detail-layout[data-details-open=true] {
 .wb-gantt-detail-layout .wb-gantt-main-column { min-width:0; }
 body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel {
   position:sticky;
-  top:76px;
+  top:16px;
   display:flex;
   flex-direction:column;
   min-width:0;
   min-height:0;
-  max-height:calc(100vh - 96px);
+  max-height:calc(100vh - var(--wb-header-height) - 32px);
   padding:0;
   overflow:hidden;
   border:1px solid var(--ui-border);

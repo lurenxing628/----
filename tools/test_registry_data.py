@@ -283,14 +283,6 @@ ESBUILD_SCOPES = (
 )
 
 
-#: `.codestable/tools/` 下受 git 跟踪的 CodeStable 检索/校验工具；同目录其余文件是本机忽略产物，不进门禁范围。
-CODESTABLE_TOOL_FILES = (
-    ".codestable/tools/_yaml_frontmatter.py",
-    ".codestable/tools/search-yaml.py",
-    ".codestable/tools/validate-yaml.py",
-)
-
-
 class RegistryGroup(TypedDict):
     group_id: str
     label: str
@@ -402,7 +394,6 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'APS_HOST', 'APS_PORT', 'APS_SHARED_DATA_ROOT', 'APS_STATIC_VERSION', 'WERKZEUG_RUN_MAIN', 'APS_TEST_POWERSHELL',
             'PATH', 'powershell_executable_realpath', 'powershell_version', 'APS_GO_WIN7_BIN', 'APS_SOLVER_BIN',
         ),
-        tool_file_scopes=('.limcode/skills/aps-package-win7/scripts/package_win7.ps1',),
     ),
     _group(
         'data_io', 'Configuration and atomic Excel imports', _DATA_IO_TESTS,
@@ -464,7 +455,7 @@ REQUIRED_REGRESSION_COMMON_SCOPES = {
         "pyproject.toml", "pytest.ini", "setup.cfg", "tox.ini", ".gitignore",
         "pyrightconfig*.json", ".pre-commit-config.yaml", ".github/workflows/*.yml",
     ),
-    "tool_file_scopes": ("tools/**/*.py", "scripts/**/*.py", *CODESTABLE_TOOL_FILES),
+    "tool_file_scopes": ("tools/**/*.py", "scripts/**/*.py"),
     "dependency_file_scopes": ("requirements*.txt", "poetry.lock", "uv.lock", "Pipfile.lock"),
     "env_keys": (
         "python_executable_realpath", "python_version", "pytest_version",

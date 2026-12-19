@@ -22,15 +22,6 @@
  "runtime_file_cycles": [],
  "unresolved_dynamic_imports": [
   {
-   "file": "tests/gate_meta/check_quickref_vs_routes.py",
-   "scope": "_load_app_for_scan",
-   "context": "lazy",
-   "loader_kind": "spec_from_file_location",
-   "expression": "spec_from_file_location(module_name)",
-   "call_ast": "Call(func=Attribute(value=Attribute(value=Name(id='importlib'), attr='util'), attr='spec_from_file_location'), args=[Name(id='module_name'), Name(id='app_path')], keywords=[])",
-   "count": 1
-  },
-  {
    "file": "tests/web_pages/test_system_health_route.py",
    "scope": "_load_module",
    "context": "lazy",
@@ -46,15 +37,6 @@
    "loader_kind": "import_module",
    "expression": "name",
    "call_ast": "Call(func=Attribute(value=Name(id='importlib'), attr='import_module'), args=[Name(id='name')], keywords=[])",
-   "count": 1
-  },
-  {
-   "file": "tools/host_tests/test_start_and_rerun_route_script.py",
-   "scope": "_load_route_script_module",
-   "context": "lazy",
-   "loader_kind": "spec_from_file_location",
-   "expression": "spec_from_file_location('run_start_and_rerun_route_test_mod')",
-   "call_ast": "Call(func=Attribute(value=Attribute(value=Name(id='importlib'), attr='util'), attr='spec_from_file_location'), args=[Constant(value='run_start_and_rerun_route_test_mod'), Name(id='_SCRIPT_PATH')], keywords=[])",
    "count": 1
   }
  ]

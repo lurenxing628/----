@@ -20,7 +20,6 @@ function formatDays(value) {
 
 function MatchPreview({ data }) {
   const [filter, setFilter] = React.useState('all'), [page, setPage] = React.useState(1);
-  React.useEffect(() => { setPage(1); setFilter('all'); }, [data.preview_ref]);
   const rows = data.rows.filter(row => filter === 'all' || row.result === filter);
   const pages = Math.max(1, Math.ceil(rows.length / 50)), current = Math.min(page, pages);
   const summary = data.summary;
@@ -185,7 +184,7 @@ function ProcessOpTypeMatchDialog({ request, command, onClose, onCommitted }) {
         <p>{scopeHint}只对待补工种的活跃工序原地补齐已登记同名工种、归属及可用默认外协信息；已绑工序与已录工时保持不变，也不会重切原紧凑路线。</p>
         {preview.loading && <p role="status">正在检查可匹配的已登记工种，尚未修改工艺…</p>}
         <ErrorBox error={error} /><ErrorBox error={preview.error} /><Issues issues={result && result.warnings || []} />
-        {data && <MatchPreview data={data} />}
+        {data && <MatchPreview key={data.preview_ref} data={data} />}
         <Feedback command={command} onReplay={replay} />
         {done && <p role="status">已匹配 {saved.updated_part_count} 个零件、{saved.updated_operation_count} 道工序；系统已自动更新工艺资料状态。</p>}
       </div>

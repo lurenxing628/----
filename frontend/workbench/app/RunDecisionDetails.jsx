@@ -205,16 +205,18 @@ function BatchChain({ result, stale, batch, difference, defaultChangeKind, query
   const stored = Object.fromEntries(Object.entries(query).filter(([key]) => detailKeys.includes(key) && !['delivery_filter', 'color_tier', 'batch_ref'].includes(key)));
   const q = RunDecisionAPI.detailScope(runRef, { ...stored, comparison_mode: scope.comparison_mode, resource_view: scope.resource_view, selected_candidate_ref: scope.selected_candidate_ref, ...(scope.comparison_mode === 'candidates' ? { reference_candidate_ref: scope.reference.candidate_ref } : {}), range_start: scope.range_start, range_end: scope.range_end, batch_ref: batch.batch_ref, change_kind: difference ? stored.change_kind || defaultChangeKind : 'all', sort: stored.sort || 'sequence', order: stored.order || 'asc' }, 'operations');
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const [paused, setPaused] = React.useState(false), key = JSON.stringify(q);
+  const key = JSON.stringify(q), queryDeps = [runRef, key, result.meta.snapshot_ref];
+  const queryIdentity = React.useMemo(() => ({}), queryDeps);
+  const [pausedIdentity, setPausedIdentity] = React.useState(null);
+  const paused = pausedIdentity === queryIdentity;
   // 同一批次、同一筛选（变化类型、资源）下翻页、排序、改每页条数，以及同一比较刷新换首屏票的读取进行中，继续显示上一页工序链（read.shown）；
   // 首屏票只在读取依赖里触发重读，不进保留身份。
   const facetKey = JSON.stringify([runRef, q.change_kind, q.resource_ref || null]);
-  React.useEffect(() => { setPaused(false); }, [runRef, key, result.meta.snapshot_ref]);
-  const read = useQuery(signal => RunDecisionAPI.decisionDetails(runRef, q, 'operations', signal), [runRef, key, result.meta.snapshot_ref], { enabled: enabled && !stale && !paused, keep: facetKey }), detailResult = read.result;
+  const read = useQuery(signal => RunDecisionAPI.decisionDetails(runRef, q, 'operations', signal), queryDeps, { enabled: enabled && !stale && !paused, keep: facetKey }), detailResult = read.result;
   const shownResult = read.shown, data = shownResult && shownResult.data;
   // 工序行的定位、导出、翻页和续票只认本面板当前身份的结果 liveDetail；批次头的定位认当前比较与时间窗一致的 batchDrill。
   const liveDetail = stale ? null : detailResult, drill = liveDetail ? onDrill : null;
-  function apply(change, paging = false) { const next = { ...stored, batch_ref: batch.batch_ref, ...change, page: paging ? change.page : 1 }; delete next.snapshot_ref; if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref; setPaused(false); onQuery(next); }
+  function apply(change, paging = false) { const next = { ...stored, batch_ref: batch.batch_ref, ...change, page: paging ? change.page : 1 }; delete next.snapshot_ref; if (paging && liveDetail) next.snapshot_ref = liveDetail.meta.snapshot_ref; setPausedIdentity(null); onQuery(next); }
   // 用户改工序链筛选、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
   function update(change, paging = false) { unlockSidebar(); apply(change, paging); }
   function refreshChain() { apply({}); read.reload(); onRefreshPinActions(); }
@@ -224,7 +226,7 @@ function BatchChain({ result, stale, batch, difference, defaultChangeKind, query
     <div className="rd-detail-filters">{difference && <label>工序变化<select aria-label="选中批次工序变化类型" value={q.change_kind} disabled={stale || read.loading} onChange={event => update({ change_kind: event.target.value })}>{operationChanges.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>}
       {difference && data && <label>资源<select aria-label="选中批次变化资源" value={q.resource_ref || ''} disabled={stale || read.loading} onChange={event => update({ resource_ref: event.target.value || undefined })}><option value="">全部设备 / 人员</option>{data.filter_options.resources.map(row => <option key={row.ref} value={row.ref}>{row.kind === 'machine' ? '设备' : '人员'} · {resourceText(data.resource_business_codes, row.ref, row.label)}</option>)}</select></label>}
       {shownResult && <Export key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'} result={liveDetail} initialSection="operations" filterQuery={q} onRefresh={refreshChain} />}</div>
-    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取选中批次的工序安排。</span><Button icon="x" onClick={() => setPaused(true)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">工序链读取已取消，点击刷新继续。</p>}
+    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取选中批次的工序安排。</span><Button icon="x" onClick={() => setPausedIdentity(queryIdentity)}>取消读取</Button></div>}{paused && <p className="rc-muted" role="status">工序链读取已取消，点击刷新继续。</p>}
     {data && <><Reasons rows={shownResult.warnings} />{data.items.length ? <OperationChain data={data} difference={difference} onDrill={drill} /> : <div className="rc-empty"><p>{data.page.total > 0 ? '当前页没有工序。' : difference ? '没有符合筛选的变化。' : '当前筛选下没有工序资料。'}</p><Button disabled={!liveDetail} onClick={() => data.page.total > 0 ? update({ page: 1 }, true) : update({ change_kind: 'all', resource_ref: undefined })}>{data.page.total > 0 ? '返回第 1 页' : '清除工序筛选'}</Button></div>}</>}
     {(!data || data.items.length > 0) && <div className="rc-heading rd-detail-pages">{data && <span className="rc-muted">当前工序筛选 {data.page.total} 道 · 本页 {data.items.length} 道</span>}<label>每页<select aria-label="工序链每页条数" value={q.size} disabled={!liveDetail} onChange={event => update({ size: Number(event.target.value) })}><option value="20">20 条</option><option value="50">50 条</option></select></label><Pager label="选中批次工序链" page={data ? data.page.number : q.page} pages={data ? data.page.pages : undefined} disabled={!liveDetail} onPage={page => update({ page }, true)} /></div>}
   </section>;
@@ -260,11 +262,14 @@ function Pane({ result, stale, subjectSwitching, section, query, onQuery, select
   ]);
   const needsAnchorResolve = Boolean(selectedBatchRef && (!selectedBatch || !selectedBatchWindowMatch));
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
-  const [paused, setPaused] = React.useState(false), headingRef = React.useRef(null), focusRequested = React.useRef(false);
-  React.useEffect(() => { setPaused(false); }, [runRef, key, section, result.meta.snapshot_ref]);
+  const queryDeps = [runRef, key, section, result.meta.snapshot_ref];
+  const queryIdentity = React.useMemo(() => ({}), queryDeps);
+  const [pausedIdentity, setPausedIdentity] = React.useState(null);
+  const paused = pausedIdentity === queryIdentity;
+  const headingRef = React.useRef(null), focusRequested = React.useRef(false);
   const read = useQuery(
     signal => RunDecisionAPI.decisionDetails(runRef, needsAnchorResolve ? { ...q, selected_batch_ref: selectedBatchRef } : q, 'batches', signal),
-    [runRef, key, section, result.meta.snapshot_ref],
+    queryDeps,
     { enabled: enabled && !stale && !paused && !sameCandidate, keep: facetKey }
   );
   // 批次列表、筛选选项、汇总与数据来源显示 read.shown：同分面翻页、排序、切档位的读取进行中继续显示上一页，不卸载列表。
@@ -335,7 +340,7 @@ function Pane({ result, stale, subjectSwitching, section, query, onQuery, select
       if (preferClosedOut) closedOutIntent.arm(result.meta.snapshot_ref, JSON.stringify(buildBatchScope(nextStored)));
       else closedOutIntent.cancel();
     }
-    setPaused(false); onQuery(nextStored);
+    setPausedIdentity(null); onQuery(nextStored);
   }
   // 用户改批次筛选、档位、排序、翻页或每页条数：明细条件随方案对比页进侧栏记忆，解开侧栏锁；刷新只回第 1 页重读，不解锁。
   function update(change, paging = false, preferClosedOut = false) { unlockSidebar(); apply(change, paging, preferClosedOut); }
@@ -352,7 +357,7 @@ function Pane({ result, stale, subjectSwitching, section, query, onQuery, select
         <label>顺序<select aria-label="影响明细排序顺序" value={q.order} disabled={stale || read.loading} onChange={event => update({ order: event.target.value })}><option value="desc">降序</option><option value="asc">升序</option></select></label></div></details>
       <div className="rc-tools rd-detail-actions">{data && <Export key={liveDetail ? liveDetail.meta.snapshot_ref : 'unavailable'} result={liveDetail} initialSection="batches" filterQuery={batchExportQuery} onRefresh={reload} />}<Button icon="refresh-cw" aria-label="刷新影响明细" disabled={stale || read.loading} onClick={reload} /></div></div>
       <ImpactSummaryStrip summary={impactSummary} activeTier={q.color_tier} onSelectTier={tier => update({ color_tier: tier })} disabled={stale || read.loading} ariaLabel={difference ? '方案差异影响档位统计' : '交期与未排影响档位统计'} /></>}
-    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取{difference ? '方案差异' : '当前交期与未排'}批次。</span><Button icon="x" onClick={() => { if (difference) closedOutIntent.cancel(); setPaused(true); }}>取消读取</Button></div>}
+    <C.ErrorBox error={read.error} />{read.loading && <div className="rc-tools"><span role="status">正在读取{difference ? '方案差异' : '当前交期与未排'}批次。</span><Button icon="x" onClick={() => { if (difference) closedOutIntent.cancel(); setPausedIdentity(queryIdentity); }}>取消读取</Button></div>}
     {paused && <p className="rc-muted" role="status">明细读取已取消，点击刷新继续。</p>}
     {data && <><Reasons rows={shownResult.warnings} />
       {!sameCandidate && <>{arrangementsEqual && <div className="rc-empty"><p>{closedOut > 0 ? '未结案工序安排一致（已结案退出 ' + amount(closedOut, ' 批') + '）。' : '工序安排一致。'}</p>{data.items.length === 0 && <Button disabled={!liveDetail} onClick={() => {

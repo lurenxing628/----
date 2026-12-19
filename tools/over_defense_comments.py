@@ -24,7 +24,7 @@ from __future__ import annotations
 import io
 import re
 import tokenize
-from typing import Callable, Dict, List, Match, Optional, Pattern, Tuple
+from typing import Callable, Dict, List, Match, NamedTuple, Optional, Pattern, Tuple
 
 from tools.over_defense_findings import Hit
 
@@ -52,6 +52,12 @@ _JSX_TAG_START_RE = re.compile(r"[A-Za-z_$>]")
 # 片段末尾的有效记号：（可带成员访问点的）单词，或 ++/--/单个运算符。
 _JS_TAIL_RE = re.compile(r"(?:(\.)\s*)?([\w$]+)\s*\Z|(\+\+|--|\S)\s*\Z")
 _VALUE_OPERATORS = frozenset({"]", "++", "--"})
+_JS_GAP_TOKEN_RE = re.compile(
+    r"([A-Za-z_$][\w$]*)"
+    r"|(\d+(?:\.\d+)?|\.\d+)"
+    r"|(\.\.\.|\?\.(?!\d)|[.\[\]])"
+    r"|([^\sA-Za-z_$.\[\]?0-9]+|\?)"
+)
 _CONTROL_WORDS = frozenset({"if", "while", "for", "with", "switch", "catch"})
 _JS_REGEX_AFTER_WORDS = frozenset({
     "return", "typeof", "case", "default", "do", "else", "in", "of", "new", "delete", "void", "throw", "instanceof",
@@ -80,14 +86,45 @@ def _tail(fragment: str) -> Tuple[Optional[str], str]:
     return (START if word in _JS_REGEX_AFTER_WORDS else VALUE), word
 
 
+class JsToken(NamedTuple):
+    kind: str
+    value: str
+    line: int
+
+
 class _JsLexer:
-    def __init__(self, text: str) -> None:
+    def __init__(self, text: str, collect_tokens: bool = False) -> None:
         self.text = text
         self.comments: List[Tuple[int, str]] = []
+        self.tokens: List[JsToken] = []
+        self.collect_tokens = collect_tokens
         self.stack: List[str] = []
         self.mode, self.prev, self.index = JS, START, 0
         self.word = ""
         self.line, self.counted = 1, 0
+
+    def _line_at(self, offset: int) -> int:
+        if offset > self.counted:
+            self.line += self.text.count("\n", self.counted, offset)
+            self.counted = offset
+        return self.line
+
+    def _emit_token(self, kind: str, value: str, offset: int) -> None:
+        if self.collect_tokens:
+            self.tokens.append(JsToken(kind, value, self._line_at(offset)))
+
+    def _emit_gap_tokens(self, gap: str, base_offset: int) -> None:
+        if not self.collect_tokens or not gap:
+            return
+        for match in _JS_GAP_TOKEN_RE.finditer(gap):
+            ident, number, punct, other = match.groups()
+            offset = base_offset + match.start()
+            if ident is not None:
+                self._emit_token("ident", ident, offset)
+            elif punct is not None:
+                self._emit_token("punct", punct, offset)
+            else:
+                self._emit_token("other", number if number is not None else other, offset)
 
     def run(self) -> List[Tuple[int, str]]:
         steps: Dict[str, Callable[[Match[str]], None]] = {
@@ -96,22 +133,26 @@ class _JsLexer:
         while True:
             token = _MODE_TOKEN_RE[self.mode].search(self.text, self.index)
             if token is None:
+                if self.mode == JS:
+                    self._emit_gap_tokens(self.text[self.index:], self.index)
                 return self.comments
             steps[self.mode](token)
 
     def _comment(self, token: Match[str]) -> None:
-        self.line += self.text.count("\n", self.counted, token.start())
-        self.counted = token.start()
-        self.comments.append((self.line, token.group()))
+        self.comments.append((self._line_at(token.start()), token.group()))
 
-    def _enter_js(self, back: str) -> None:
+    def _enter_js(self, back: str, offset: int) -> None:
         self.stack.append(back)
         self.mode, self.prev = JS, START
+        if back != JS:
+            self._emit_token("other", "{", offset)
 
     def _js(self, token: Match[str]) -> None:
         value, start = token.group(), token.start()
+        gap = self.text[self.index:start]
+        self._emit_gap_tokens(gap, self.index)
         if value[0] in "/(<":
-            kind, word = _tail(self.text[self.index:start])
+            kind, word = _tail(gap)
             if kind is not None:
                 self.prev, self.word = kind, word
         self.index = token.end()
@@ -123,11 +164,14 @@ class _JsLexer:
             literal = _JS_REGEX_RE.match(self.text, start) if self.prev == START else None
             if literal is not None:
                 self.index = literal.end()
+            self._emit_token("other", "/", start)
             self.prev = START if literal is None else VALUE
         elif value == "(":
+            self._emit_token("punct", "(", start)
             self.stack.append(CONTROL_PAREN if word in _CONTROL_WORDS else PAREN)
             self.prev = START
         elif value == ")":
+            self._emit_token("punct", ")", start)
             if self.stack and self.stack[-1] in (PAREN, CONTROL_PAREN):
                 self.prev = START if self.stack.pop() == CONTROL_PAREN else VALUE
             else:
@@ -136,16 +180,23 @@ class _JsLexer:
             if self.prev == START and _JSX_TAG_START_RE.match(self.text, self.index):
                 self.stack.append(JS)
                 self.mode = TAG
+            self._emit_token("other", "<", start)
             self.prev = START
         elif value == "{":
-            self._enter_js(JS)
+            self._emit_token("punct", "{", start)
+            self._enter_js(JS, start)
         elif value == "}":
-            if self.stack and self.stack[-1] not in (PAREN, CONTROL_PAREN):
-                self.mode = self.stack.pop()
+            popped = self.stack.pop() if self.stack and self.stack[-1] not in (PAREN, CONTROL_PAREN) else None
+            if popped is not None:
+                self.mode = popped
+            is_js_brace = popped is None or popped == JS
+            self._emit_token("punct" if is_js_brace else "other", "}", start)
             self.prev = START
         elif value == "`":
+            self._emit_token("other", "`", start)
             self.mode = TEMPLATE
         else:
+            self._emit_token("str", value[1:-1], start)
             self.prev = VALUE
 
     def _tag(self, token: Match[str]) -> None:
@@ -154,7 +205,7 @@ class _JsLexer:
         if value.startswith(("//", "/*")):
             self._comment(token)
         elif value == "{":
-            self._enter_js(TAG)
+            self._enter_js(TAG, token.start())
         elif value == "/>":
             self.mode, self.prev = self.stack.pop(), VALUE
         elif value == ">":
@@ -167,7 +218,7 @@ class _JsLexer:
             self.stack.append(TEXT)
             self.mode = TAG
         elif value == "{":
-            self._enter_js(TEXT)
+            self._enter_js(TEXT, token.start())
         else:
             self.mode, self.prev = self.stack.pop(), VALUE
 
@@ -175,7 +226,7 @@ class _JsLexer:
         value = token.group()
         self.index = token.end()
         if value == "${":
-            self._enter_js(TEMPLATE)
+            self._enter_js(TEMPLATE, token.start())
         elif value == "`":
             self.mode, self.prev = JS, VALUE
 
@@ -183,6 +234,13 @@ class _JsLexer:
 def js_comments(text: str) -> List[Tuple[int, str]]:
     """前端源码里的真实注释 (起始行, 原文)。"""
     return _JsLexer(text).run()
+
+
+def js_code_tokens(text: str) -> List[JsToken]:
+    """前端 JS/JSX 代码区的轻量词法记号流（剥离注释、正则、模板文本与 JSX 文本，保留字符串键与成员访问符号）。"""
+    lexer = _JsLexer(text, collect_tokens=True)
+    lexer.run()
+    return lexer.tokens
 
 
 def _comment_hits(

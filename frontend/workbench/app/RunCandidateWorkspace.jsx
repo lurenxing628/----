@@ -4,6 +4,7 @@ import N from './RunCandidateAnalysisAPI.js';
 import D from './RunDecisionAPI.js';
 import C from './RunCandidateControls.jsx';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import ResourceControls, { Button } from './ResourceControls.jsx';
@@ -26,39 +27,33 @@ import { useDetailStack } from './shared/ui/detail-stack.js';
 // One 导出 button opens the format dialog, the same walk as the plan, trial and actual-gantt exports.
 // result 只收当前读取结果：刷新期间是 null，导出按钮保留但不可点；调用方按快照 key 重建本组件，打开的对话框随之收起。
 function Export({ result, scope, query, onRefresh }) {
-  const [busy, setBusy] = React.useState(false), [error, setError] = React.useState(null), [done, setDone] = React.useState(''), [format, setFormat] = React.useState(null);
-  const active = React.useRef(null);
-  const stale = Boolean(error && error.code === 'snapshot_stale');
-  React.useEffect(() => () => { if (active.current) active.current.abort(); }, []);
+  const [format, setFormat] = React.useState(null);
+  const exported = useAsyncAction();
+  const stale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const d = result && result.data;
-  function cancel() { if (active.current) active.current.abort(); active.current = null; setBusy(false); setFormat(null); }
-  async function save() {
-    if (!d || active.current || !format || stale) return;
-    const fmt = format, controller = new AbortController(); active.current = controller; setBusy(true); setError(null); setDone('');
-    try {
-      const file = A.download(await A.export(d.candidate.candidate_ref, scope, result.meta.snapshot_ref, fmt, controller.signal), result);
-      if (controller.signal.aborted || active.current !== controller) return;
+  function cancel() { exported.cancel(); setFormat(null); }
+  function save() {
+    if (!d || exported.busy || !format || stale) return;
+    const fmt = format;
+    return exported.run(async (signal, isCurrent) => {
+      const file = A.download(await A.export(d.candidate.candidate_ref, scope, result.meta.snapshot_ref, fmt, signal), result);
+      if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(file.filename, file.blob);
-      setDone(WorkbenchTerms.download_started(file.filename) + '，共 ' + file.row_count + ' 条记录（安排 ' + d.task_count + '，未安排 ' + d.unplanned_operation_count + '）。');
       setFormat(null);
-    } catch (e) {
-      if (!controller.signal.aborted && active.current === controller && e.name !== 'AbortError') {
-        setError(e);
-      }
-    }
-    finally { if (active.current === controller) { active.current = null; setBusy(false); } }
+      return WorkbenchTerms.download_started(file.filename) + '，共 ' + file.row_count + ' 条记录（安排 ' + d.task_count + '，未安排 ' + d.unplanned_operation_count + '）。';
+    });
   }
-  return <div><div className="rc-tools"><Button transfer="export" busy={busy} disabled={!d} onClick={() => { setFormat('csv'); if (!stale) setError(null); setDone(''); }}>导出</Button></div>
-    {query.trim() && <small>搜索不改变导出范围</small>}{done && <small role="status">{done}</small>}
+  return <div><div className="rc-tools"><Button transfer="export" busy={exported.busy} disabled={!d} onClick={() => { setFormat('csv'); if (!stale) exported.clear(); }}>导出</Button></div>
+    {query.trim() && <small>搜索不改变导出范围</small>}{exported.notice && <small role="status">{exported.notice}</small>}
     {format && <ResourceControls.Modal title="导出候选方案" icon="download" onClose={cancel} footer={<>
-      <Button onClick={cancel}>{busy ? '取消导出' : '取消'}</Button>
+      <Button onClick={cancel}>{exported.busy ? '取消导出' : '取消'}</Button>
       {stale && <Button icon="refresh-cw" onClick={() => { cancel(); onRefresh(); }}>刷新后重新核对</Button>}
-      <Button transfer="export" className="btn primary" busy={busy} disabled={stale} reason={stale ? '候选数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={save}>下载 {format.toUpperCase()}</Button></>}>
+      <Button transfer="export" className="btn primary" busy={exported.busy} disabled={stale} reason={stale ? '候选数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={save}>下载 {format.toUpperCase()}</Button></>}>
       <div className="modal-b rc-export-summary"><div role="radiogroup" aria-label="候选导出格式" className="rc-export-format">{[['csv', 'CSV'], ['xlsx', 'XLSX']].map(([key, text]) =>
-        <label key={key}><input type="radio" name="rc-export-format" value={key} checked={format === key} disabled={busy || stale} onChange={() => setFormat(key)} />{text}</label>)}</div>
+        <label key={key}><input type="radio" name="rc-export-format" value={key} checked={format === key} disabled={exported.busy || stale} onChange={() => setFormat(key)} />{text}</label>)}</div>
         <p><strong>{d.candidate.label}</strong></p>
         <p>导出当前读取范围全部安排与未安排记录：安排 {d.task_count} 道，未安排 {d.unplanned_operation_count} 道。搜索不改变导出范围。</p>
-        <C.ErrorBox error={error} /></div></ResourceControls.Modal>}
+        <C.ErrorBox error={exported.error} /></div></ResourceControls.Modal>}
   </div>;
 }
 function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial, navigation, runHistoryReturn }) {
@@ -99,7 +94,6 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   const detailsToggle = React.useRef(null);
   // 甘特 + 工序详情两栏的并排预算由 .rc-main 布局容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const candidateMain = React.useRef(null), isDetailStacked = useDetailStack(candidateMain, '.wb-gantt-detail-layout');
-  const expansion = GanttPresentationUI.useExpanded();
   // 回到完整读取范围（「完整候选」、范围外定位、末端工序不在当前范围）：原先带着读取范围时才是用户改了读取范围，解开回看或钻取进入时锁住的侧栏记忆；
   // 已在完整范围时只是原地重读，保锁。
   function resetScope() { if (Object.keys(scope).length) pageLocate.unlockSidebar(); setScope({}); setRange({ start: '', end: '' }); setRangeError(null); setSelected(null); setBaselineSelected(null); setLocateRequest(null); }
@@ -368,17 +362,21 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       {view === 'delay' && <C.Delivery data={shown.delivery_risks} busy={!live} onLast={lastOperation} />}
       {(() => {
         const detailVisible = view === 'gantt' ? detailsOpen : !['delivery', 'history'].includes(tab);
-        return <div ref={candidateMain} className={'rc-main wb-gantt-detail-layout' + (expansion.expanded ? ' wb-gantt-expanded' : '')} data-details-open={detailVisible || undefined}><div className="wb-gantt-main-column">
-          <RunCandidateGantt key={shown.candidate.candidate_ref} data={shown} prepared={prepared} busy={!live} canCompare={canCompare} changedOps={changed}
-            baseline={baseline} changedOnly={displayChangedOnly} onChangedOnlyChange={onChangedOnlyChange}
-            query={query} onQuery={search} selected={chosen} selectedSegment={chosenSegment} baselineSelected={chosenBaseline}
-            locateRequest={locateRequest} onConsumeLocate={consumeLocate} onLocateCandidate={locateByUser}
-            scrollRestored={pageLocate.scrollRestored} onConsumeCrossPageLocate={pageLocate.consumeLocateBoard}
-            onSelect={select} onBaselineSelect={selectBaseline} resourceFocus={resourceFocus} subject={rangeSide.subject}
-            expanded={expansion.expanded} onToggleExpanded={expansion.toggle}
-            toolbarActions={view === 'gantt' && <span ref={detailsToggle}><Button icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'} aria-expanded={detailsOpen} aria-controls="candidate-gantt-detail" onClick={() => { if (!detailsOpen) setDetailRevealOnMount(true); setDetailsOpen(!detailsOpen); }}>{detailsOpen ? '收起详情' : '详情'}</Button></span>} />
-        </div>{detailVisible && <C.Detail task={chosen} segmentIndex={chosenSegment} baselineItem={chosenBaseline} data={shown} prepared={prepared} reveal={detailReveal} revealOnMount={detailRevealOnMount} isStacked={isDetailStacked} onRelated={taskRef => lastOperation({ row_ref: taskRef })}
-          onCollapse={view === 'gantt' ? collapseDetails : undefined} onClose={() => { setSelected(null); setBaselineSelected(null); }} />}</div>;
+        return <GanttPresentationUI.ExpandableFrame frameRef={candidateMain} className="rc-main wb-gantt-detail-layout" data-details-open={detailVisible || undefined}
+          render={({ expanded, toggle }) => <>
+            <div className="wb-gantt-main-column">
+              <RunCandidateGantt key={shown.candidate.candidate_ref} data={shown} prepared={prepared} busy={!live} canCompare={canCompare} changedOps={changed}
+                baseline={baseline} changedOnly={displayChangedOnly} onChangedOnlyChange={onChangedOnlyChange}
+                query={query} onQuery={search} selected={chosen} selectedSegment={chosenSegment} baselineSelected={chosenBaseline}
+                locateRequest={locateRequest} onConsumeLocate={consumeLocate} onLocateCandidate={locateByUser}
+                scrollRestored={pageLocate.scrollRestored} onConsumeCrossPageLocate={pageLocate.consumeLocateBoard}
+                onSelect={select} onBaselineSelect={selectBaseline} resourceFocus={resourceFocus} subject={rangeSide.subject}
+                expanded={expanded} onToggleExpanded={toggle}
+                toolbarActions={view === 'gantt' && <span ref={detailsToggle}><Button icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'} aria-expanded={detailsOpen} aria-controls="candidate-gantt-detail" onClick={() => { if (!detailsOpen) setDetailRevealOnMount(true); setDetailsOpen(!detailsOpen); }}>{detailsOpen ? '收起详情' : '详情'}</Button></span>} />
+            </div>
+            {detailVisible && <C.Detail task={chosen} segmentIndex={chosenSegment} baselineItem={chosenBaseline} data={shown} prepared={prepared} reveal={detailReveal} revealOnMount={detailRevealOnMount} isStacked={isDetailStacked} onRelated={taskRef => lastOperation({ row_ref: taskRef })}
+              onCollapse={view === 'gantt' ? collapseDetails : undefined} onClose={() => { setSelected(null); setBaselineSelected(null); }} />}
+          </>} />;
       })()}
       <section aria-label={rangeSide.subject + '明细'}><div className="rc-heading"><div role="tablist" className="rc-tabs" aria-label={rangeSide.subject + '明细类别'} onKeyDown={event => {
         if (event.altKey || event.ctrlKey || event.metaKey) return;

@@ -1033,7 +1033,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
 def test_daily_gate_runs_debt_ledger_sync_when_its_declared_scopes_change():
     # 台账同步检查与 solver_go 门禁、无 Python 改动时的扫描器同一条规则：改动落在它规格声明的范围（台账本身与它对账时
     # 读取的 Python 源码）里，或范围未知时跑，排在扫描器之后。只改台账时 pytest 按文档改动跳过、不跑 ruff；台账与其他
-    # `开发文档/` 文档一样落在 dead_path_literals 只看存在性的范围里。阶段留痕与其他文档没有门禁读取，按纯文档处理。
+    # `开发文档/` 文档一样落在 dead_path_literals 只看存在性的范围里。业务流程地图与其他文档没有门禁读取，按纯文档处理。
     specs = _daily_specs()
     staged_artifacts = ("block staged runtime artifacts", [sys.executable, "tools/git_hook_checks.py", "check-staged-artifacts"])
     dead_path = ("dead_path_literals", [sys.executable, "-m", "tools.scan_dead_path_literals", "--fail-on-new", "--quiet-when-clean"])
@@ -1048,13 +1048,13 @@ def test_daily_gate_runs_debt_ledger_sync_when_its_declared_scopes_change():
     )
     assert daily._commands(ledger_scope, specs) == [staged_artifacts, dead_path, ledger_check, focused]
 
-    stage_record = "开发文档/阶段留痕与验收记录.md"
-    stage_scope = _plan([stage_record])
-    assert stage_scope.impact_plan == scope_tools.ImpactPlan([], [], False, "documentation-only changed paths")
-    assert stage_scope.ruff_plan == scope_tools.RuffPlan(
-        [], False, "scanner scopes changed: " + stage_record, ("dead_path_literals",),
+    flow_map = "开发文档/用户视角业务流程地图.md"
+    flow_scope = _plan([flow_map])
+    assert flow_scope.impact_plan == scope_tools.ImpactPlan([], [], False, "documentation-only changed paths")
+    assert flow_scope.ruff_plan == scope_tools.RuffPlan(
+        [], False, "scanner scopes changed: " + flow_map, ("dead_path_literals",),
     )
-    assert daily._commands(stage_scope, specs) == [staged_artifacts, dead_path, focused]
+    assert daily._commands(flow_scope, specs) == [staged_artifacts, dead_path, focused]
     assert not _plan(["README.md"]).debt_ledger_sync
 
     # 规格内的 Python 源码（启动链 web/bootstrap 与工具）：七个扫描器步骤不变，台账同步检查紧随其后。
@@ -1750,9 +1750,10 @@ def test_cache_boundaries_only_degrade_sensitive_sources_and_raise_other_value_e
 
 
 def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath_true(tmp_path, monkeypatch):
+    doc_rel = "开发文档/用户视角业务流程地图.md"
     assert hooks.decode_nul_paths(
-        b"\xe5\xbc\x80\xe5\x8f\x91\xe6\x96\x87\xe6\xa1\xa3/\xe5\xbc\x80\xe5\x8f\x91\xe6\x96\x87\xe6\xa1\xa3.md\0core/errors.py\0"
-    ) == ["开发文档/开发文档.md", "core/errors.py"]
+        doc_rel.encode("utf-8") + b"\0core/errors.py\0"
+    ) == [doc_rel, "core/errors.py"]
     assert hooks.decode_nul_paths(b"core/line\rname.py\0tools/back\\slash.py\0") == [
         "core/line\rname.py",
         "tools/back\\slash.py",
@@ -1779,10 +1780,10 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     git("branch", "base", base_sha)
     git("branch", "--set-upstream-to=base")
 
-    doc_file = repo / "开发文档" / "开发文档.md"
+    doc_file = repo / "开发文档" / "用户视角业务流程地图.md"
     doc_file.parent.mkdir(parents=True, exist_ok=True)
     doc_file.write_text("# 中文说明\n", encoding="utf-8")
-    git("add", "开发文档/开发文档.md")
+    git("add", doc_rel)
 
     ctx = GateContext(str(repo))
     specs = shared.build_quality_gate_check_specs(REPO_ROOT)
@@ -1790,11 +1791,11 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     def daily_scope(*argv):
         return daily.daily_gate_scope_for_args(ctx.repo_root, daily._parse_args(list(argv)), _daily_specs())
 
-    assert hooks.staged_paths(repo) == ["开发文档/开发文档.md"]
-    assert checks._staged_paths(repo) == ["开发文档/开发文档.md"]
-    assert runner._current_impact_paths(ctx) == ["开发文档/开发文档.md"]
+    assert hooks.staged_paths(repo) == [doc_rel]
+    assert checks._staged_paths(repo) == [doc_rel]
+    assert runner._current_impact_paths(ctx) == [doc_rel]
     doc_impact = runner.explain_long_gate_impact(specs, runner._current_impact_paths(ctx), repo_root=ctx.repo_root)
-    assert doc_impact["changed_paths"] == ["开发文档/开发文档.md"]
+    assert doc_impact["changed_paths"] == [doc_rel]
     doc_entries = {row["entry_id"]: row for row in doc_impact["entries"]}
     assert doc_entries["full_test_debt"]["matched_categories"] == ["input"]
     assert doc_entries["ruff_check_full"]["affected"] is False
@@ -1806,7 +1807,7 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     ]
 
     staged_scope = daily_scope()
-    assert staged_scope.changed.paths == ["开发文档/开发文档.md"]
+    assert staged_scope.changed.paths == [doc_rel]
     assert staged_scope.impact_plan.target_paths == []
     assert staged_scope.impact_plan.reason == "documentation-only changed paths"
     assert staged_scope.ruff_plan.target_paths == []
@@ -1817,7 +1818,7 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     pre_push_doc_scope = daily_scope(
         "--pre-push-from-ref", base_sha, "--pre-push-to-ref", doc_sha, "--pre-push-remote-name", "origin"
     )
-    assert pre_push_doc_scope.changed.paths == ["开发文档/开发文档.md"]
+    assert pre_push_doc_scope.changed.paths == [doc_rel]
     assert pre_push_doc_scope.impact_plan.target_paths == []
     assert pre_push_doc_scope.impact_plan.reason == "documentation-only changed paths"
 
@@ -2123,153 +2124,9 @@ def test_long_gate_summary_write_failure_does_not_persist_new_success_cache(tmp_
         assert (refreshed.decision.cause, refreshed.decision.reason) == (DecisionCause.MISSING, "no previous success cache")
 
 
-def _load_full_selftest_module(monkeypatch):
-    monkeypatch.syspath_prepend(
-        str(Path(REPO_ROOT) / ".limcode/skills/aps-full-selftest/scripts")
-    )
-    monkeypatch.delitem(sys.modules, "run_full_selftest", raising=False)
-    import run_full_selftest  # type: ignore[import-not-found]
-
-    return run_full_selftest
-
-
-def test_full_selftest_delegates_quality_gate_binding_to_common_runner(tmp_path, monkeypatch):
-    selftest_rel = ".limcode/skills/aps-full-selftest/scripts/run_full_selftest.py"
-    assert selftest_rel in shared.QUALITY_GATE_TOOL_PATHS
+def test_pyright_tools_config_matches_quality_gate_tool_paths():
+    assert "scripts/run_start_and_rerun_route.py" in shared.QUALITY_GATE_TOOL_PATHS
     runner._assert_pyright_tools_config_matches_tool_paths(GateContext(REPO_ROOT))
-
-    selftest = _load_full_selftest_module(monkeypatch)
-    head_sha = "c" * 40
-    manifest_path = tmp_path / shared.QUALITY_GATE_MANIFEST_REL
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    binding_log = tmp_path / "evidence/FullSelfTest/logs/00_quality_gate_binding.log.txt"
-    calls = []
-
-    def fake_run_cmd(*, cmd, cwd, timeout_s):
-        calls.append((list(cmd), cwd, timeout_s))
-        return cmd_outcome["exit_code"], 0.25, cmd_outcome["output"], False
-
-    cmd_outcome = {"exit_code": 0, "output": "gate stdout\n"}
-    post_status = {"lines": []}
-    monkeypatch.setattr(selftest, "_run_cmd", fake_run_cmd)
-    monkeypatch.setattr(selftest, "_git_head_sha", lambda _root: head_sha)
-    monkeypatch.setattr(selftest, "_git_status_lines", lambda _root: list(post_status["lines"]))
-
-    dirty_step = selftest._quality_gate_binding_status(tmp_path, head_sha, [" M app.py"])
-    assert not dirty_step.effective_pass
-    assert calls == []
-    assert "工作区不干净" in dirty_step.note
-    assert " M app.py" in binding_log.read_text(encoding="utf-8")
-
-    expected_gate_cmd = [
-        selftest._project_python(tmp_path),
-        "scripts/run_quality_gate.py",
-        "--require-clean-worktree",
-        "--long-gate-cache",
-        "--no-resume",
-    ]
-    cmd_outcome = {"exit_code": 2, "output": "gate failed output"}
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "schema_version": shared.QUALITY_GATE_PROOF_SCHEMA_VERSION,
-                "status": "failed",
-                "head_sha": head_sha,
-                "failure_kind": "ruff_failed",
-                "failure_message": "ruff check exited 1",
-            }
-        ),
-        encoding="utf-8",
-    )
-    failed_step = selftest._quality_gate_binding_status(tmp_path, head_sha, [])
-    assert not failed_step.effective_pass
-    assert failed_step.exit_code == 2
-    assert calls[-1] == (expected_gate_cmd, tmp_path, None)
-    assert "failure_kind=ruff_failed" in failed_step.note
-    assert "gate failed output" in binding_log.read_text(encoding="utf-8")
-
-    valid_manifest = {
-        "schema_version": shared.QUALITY_GATE_PROOF_SCHEMA_VERSION,
-        "status": "passed",
-        "head_sha": head_sha,
-        "is_dirty_before": False,
-        "is_dirty_after": False,
-        "tracked_drift_detected": False,
-    }
-    cmd_outcome = {"exit_code": 0, "output": "质量门禁通过"}
-    for invalid_override in (
-        {"schema_version": 3},
-        {"status": "passed_but_unbound"},
-        {"head_sha": "d" * 40},
-        {"is_dirty_after": True},
-        {"tracked_drift_detected": True},
-    ):
-        manifest_path.write_text(json.dumps({**valid_manifest, **invalid_override}), encoding="utf-8")
-        rejected_step = selftest._quality_gate_binding_status(tmp_path, head_sha, [])
-        assert not rejected_step.effective_pass
-
-    manifest_path.write_text(json.dumps(valid_manifest), encoding="utf-8")
-    post_status["lines"] = ["?? leaked.tmp"]
-    drifted_step = selftest._quality_gate_binding_status(tmp_path, head_sha, [])
-    assert not drifted_step.effective_pass
-    assert "运行后工作区不干净" in drifted_step.note
-
-    post_status["lines"] = []
-    calls.clear()
-    ok, results, report_rel = selftest.run_full_selftest(repo_root=tmp_path, fail_fast=False, step_timeout_s=120)
-    assert ok is True
-    assert [row.name for row in results] == ["quality_gate_binding", "pytest_tests"]
-    assert [row[0] for row in calls] == [
-        expected_gate_cmd,
-        [selftest._project_python(tmp_path), "-m", "pytest", "tests", "-q", "--tb=short"],
-    ]
-    assert calls[0][2] is None and calls[1][2] == 120
-    assert (tmp_path / report_rel).is_file()
-    assert "- 总执行耗时：" in (tmp_path / report_rel).read_text(encoding="utf-8")
-    assert "[BINDING] BOUND" in binding_log.read_text(encoding="utf-8")
-
-
-def test_quickref_vs_routes_output_path_matches_gate_spec_and_long_gate_cache(tmp_path, monkeypatch, capsys):
-    from flask import Flask
-
-    from tests.gate_meta import check_quickref_vs_routes as quickref_check
-    from tools import long_gate_cache
-
-    spec = next(
-        item
-        for item in shared.build_quality_gate_check_specs(REPO_ROOT)
-        if item.check_id == shared.ENTRY_QUICKREF_VS_ROUTES
-    )
-    expected_rel = shared.QUALITY_GATE_QUICKREF_VS_ROUTES_REL.replace("\\", "/")
-    assert spec.output_result_files == (expected_rel,)
-
-    doc_dir = tmp_path / "开发文档"
-    doc_dir.mkdir(parents=True)
-    (doc_dir / "系统速查表.md").write_text("- `GET /api/ping`：健康检查\n", encoding="utf-8")
-
-    fake_app = Flask("quickref_contract")
-    fake_app.add_url_rule("/api/ping", "ping", lambda: "ok", methods=["GET"])
-
-    monkeypatch.setattr(quickref_check, "find_repo_root", lambda: str(tmp_path))
-    monkeypatch.setattr(quickref_check, "_load_app_for_scan", lambda _root: (fake_app, ""))
-
-    assert quickref_check.main() == 0
-    assert capsys.readouterr().out.splitlines() == [expected_rel, "OK"]
-    assert (tmp_path / expected_rel).is_file()
-
-    rows = long_gate_cache._read_output_files(str(tmp_path), spec.output_result_files)
-    assert [row["path"] for row in rows] == [expected_rel]
-    entry = next(
-        entry
-        for entry in gate_entries(shared.build_quality_gate_check_specs(REPO_ROOT))
-        if entry.spec.check_id == shared.ENTRY_QUICKREF_VS_ROUTES
-    )
-    assert entry.spec.output_result_files == (expected_rel,)
-    assert long_gate_cache.missing_declared_output(entry, rows) == ""
-    assert (
-        long_gate_cache.missing_declared_output(entry, [])
-        == f"previous output files missing required path: {expected_rel}"
-    )
 
 
 def test_provision_worktree_esbuild_vendor_skips_minimal_copies_cleanly_and_fails_offline_when_missing(

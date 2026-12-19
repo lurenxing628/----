@@ -465,7 +465,8 @@ html[data-theme="dark"] .plana {
 
 .plana .field.full { grid-column: 1 / -1; }
 
-.plana .field > label { font-size: var(--font-size-2); line-height: 18px; font-weight: 600; color: var(--ui-text); }
+.plana .field > label,
+.plana .field > .wb-field-label { font-size: var(--font-size-2); line-height: 18px; font-weight: 600; color: var(--ui-text); }
 
 .plana .field > label .req { color: var(--ui-danger); margin-left: 2px; }
 

@@ -598,10 +598,10 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     /* override: 上面合同给按钮的 display:inline-flex !important; 打印时这些元素整体不出现。 */
     display: none !important;
   }
-  /* 主内容占满页宽；壳层与矮屏“只滚表格”链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
+  /* 主内容占满页宽；壳层与矮屏填满链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
   body.aps-workbench .app-container { display: block; min-height: 0; }
-  body.aps-workbench .main-content, body.aps-workbench .main-content:has(.wb-fill-viewport) { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
-  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { display: block; padding: 0; overflow: visible; }
+  body.aps-workbench .main-content { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
+  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .page-content:has(.wb-fill-viewport) { display: block; height: auto; max-height: none; padding: 0; overflow: visible; scrollbar-gutter: auto; }
   body.aps-workbench #wb-view-panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
   body.aps-workbench .page-content :has(.wb-fill-viewport), body.aps-workbench .page-content .wb-fill-viewport { display: block; }
   body.aps-workbench .main-content .page-content .wb-page-title { position: static; width: auto; height: auto; margin: 0 0 var(--space-3); padding: 0; overflow: visible; clip: auto; white-space: normal; }

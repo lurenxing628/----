@@ -198,6 +198,8 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
         "test_only_func": 2,
         "foreign_private_attr_assign": 4,
         "js_typeof_command_reset": 2,
+        "js_raw_fetch": 0,
+        "js_raw_write_expiry": 0,
         "excuse_comment": 0,
         "suppression_or_todo_comment": 0,
         "test_vacuous_assertion": 0,
@@ -596,6 +598,8 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
         "test_only_func": "OD-TESTONLY",
         "foreign_private_attr_assign": "OD-PRIVATTR",
         "js_typeof_command_reset": "OD-JSRESET",
+        "js_raw_fetch": "OD-JSFETCH",
+        "js_raw_write_expiry": "OD-JSEXPIRY",
         "excuse_comment": "OD-C2",
         "suppression_or_todo_comment": "OD-C1",
         "test_vacuous_assertion": "OD-TV1",
@@ -603,6 +607,12 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
 
     _mini_repo(tmp_path)
     _comment_repo(tmp_path)
+    _write(tmp_path, _p("frontend/workbench/app", "BadAsync.jsx"), """
+        export function BadAsync({ data }) {
+          fetch('/api/raw');
+          return Date.parse(data.expires_at);
+        }
+    """)
     _write(tmp_path, _p("tests", "test_vacuous.py"), VACUOUS_SAMPLE)
     assert scanner.main(["--repo-root", str(tmp_path)]) == 0
     out_lines = capsys.readouterr().out.splitlines()
@@ -619,6 +629,91 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
         line.startswith("[OD-TV1] tests/test_vacuous.py:3｜事实：测试断言可能一次都不执行（<模块>：for 遍历空字面量）｜")
         for line in out_lines
     )
+
+
+def test_frontend_fetch_and_write_expiry_rules_use_lexer_and_exemptions(tmp_path):
+    clean_sample = r"""
+        // fetch('/comment') Date.parse(data.expires_at)
+        /* window.fetch('/block') Date.parse(preview.expires_at) */
+        const s1 = "fetch('/str') Date.parse(data.expires_at)";
+        const s2 = 'globalThis.fetch("/str2")';
+        const tpl = `fetch('/tpl') Date.parse(data.expires_at)`;
+        const re1 = /fetch\(/;
+        const re2 = /Date\.parse\(data\.expires_at\)/;
+        const cache = { fetch(key) { return key; }, async fetch(x) { return x; } };
+        class Store { fetch(x) { return x; } async fetch(y) { return y; } }
+        function fetch(x) { return x; }
+        export function Clean({ api, currentSource, data, job }) {
+          api.fetch('/method');
+          api.
+            fetch('/multiline-method');
+          api?.fetch('/optional-method');
+          const prefetch = x => x;
+          prefetch('/ok');
+          const jobDeadline = Date.parse(currentSource.job.expiresAt) + Date.parse(job.expiresAt);
+          const other = Date.parse(data.created_at) + Number(Boolean(data.expires_at));
+          return (
+            <div title="fetch('/attr') Date.parse(data.expires_at)">
+              fetch('/jsx-text') Date.parse(data.expires_at)
+              {jobDeadline + other}
+            </div>
+          );
+        }
+    """
+    violation_sample = r"""
+        export function Bad({ data, url }) {
+          fetch(url);
+          window.fetch(url);
+          globalThis.fetch(url);
+          window?.fetch(url);
+          globalThis?.fetch(url);
+          const a = Date.parse(data.expires_at);
+          const b = Date.parse(data['expires_at']);
+          const c = Date.parse(data["expires_at"]);
+          const d = Date.parse(data?.expires_at);
+          const e = Date.parse(
+            String(data ? data.expires_at : '')
+          );
+          const t1 = `${fetch(url)}`;
+          const t2 = `${self.fetch('/tpl-expr')}`;
+          return <button onClick={() => fetch('/jsx-expr')}>{a + b + c + d + e + t1.length + t2.length}</button>;
+        }
+    """
+    _write(tmp_path, _p("frontend/workbench/app", "Clean.jsx"), clean_sample)
+    _write(tmp_path, _p("frontend/workbench/app", "Bad.jsx"), violation_sample)
+    # 唯一豁免文件内合法使用不误报
+    _write(
+        tmp_path,
+        _p("frontend/workbench/app/shared/network", "transport.js"),
+        "export async function read(url) { return fetch(url); }\n",
+    )
+    _write(
+        tmp_path,
+        _p("frontend/workbench/app/shared/session", "write-basis.js"),
+        "export function check(data) { return Date.parse(data.expires_at); }\n",
+    )
+    # 原型目录不纳入 app 扫描范围
+    _write(
+        tmp_path,
+        _p("frontend/workbench/prototype", "Proto.jsx"),
+        "fetch('/proto'); Date.parse(data.expires_at);\n",
+    )
+
+    result = scanner.scan(str(tmp_path))
+    bad_path = _p("frontend/workbench/app", "Bad.jsx")
+    assert _hits(result, "js_raw_fetch") == [
+        (bad_path, 2), (bad_path, 3), (bad_path, 4), (bad_path, 5), (bad_path, 6),
+        (bad_path, 14), (bad_path, 15), (bad_path, 16),
+    ]
+    assert _hits(result, "js_raw_write_expiry") == [
+        (bad_path, 7), (bad_path, 8), (bad_path, 9), (bad_path, 10), (bad_path, 11),
+    ]
+    rx_by_kind = {item["kind"]: item["text"] for item in result["prescriptions"]}
+    assert PRESCRIPTION_LINE.fullmatch(rx_by_kind["js_raw_fetch"]) is not None
+    assert PRESCRIPTION_LINE.fullmatch(rx_by_kind["js_raw_write_expiry"]) is not None
+    assert "[OD-JSFETCH]" in rx_by_kind["js_raw_fetch"]
+    assert "[OD-JSEXPIRY]" in rx_by_kind["js_raw_write_expiry"]
+    assert "在 write-basis.js 之外手写写票预检过期解析" in rx_by_kind["js_raw_write_expiry"]
 
 
 def test_render_comparison_prints_prescriptions_only_under_growth():

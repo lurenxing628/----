@@ -5,6 +5,7 @@ import APSWorkbenchTransport from './shared/network/transport.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview, useIssueSheet } from './shared/session/preview-session.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { useWriteSettlement } from './shared/session/write-settlement.js';
 import { SavedResult } from './shared/ui/SavedResult.jsx';
@@ -24,8 +25,9 @@ const importNotice = receipt => receipt.result === 'unchanged'
 // 读回进行中锁住所有关闭入口，读回失败留窗给「刷新保存结果」（只重读、不重新导入），用户手动关窗时补交一次导入提示。
 function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImported, onClose }) {
   const [originalScope] = React.useState(() => scope);
-  const [file, setFile] = React.useState(null), [error, setError] = React.useState(null), [busy, setBusy] = React.useState(false);
-  const active = React.useRef(true), controller = React.useRef(null), guardId = React.useId();
+  const [file, setFile] = React.useState(null), [error, setError] = React.useState(null);
+  const guardId = React.useId();
+  const transfer = useAsyncAction();
   // 页面读票与开窗时的范围只用于下载模板与导出当前范围；导入预检只收文件，按工序永久编号核对当前正式计划，不看页面筛选。
   const ticket = useSnapshotTicket(snapshot, signal => onRefreshSnapshot(originalScope, signal));
   // 文件预检绑定所选文件（读取范围开窗即定）：换文件撤旧预检并结束上一份文件的拒绝反馈，途中换了文件的晚到结果不发布。
@@ -36,7 +38,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
       previewSession.withdraw(current => current.preview_ref === previewRef);
     }
   });
-  const preview = previewSession.value, activeBusy = busy || previewSession.loading;
+  const preview = previewSession.value, activeBusy = transfer.busy || previewSession.loading;
 
   const flow = useImportFlow({
     formats: ['xlsx'],
@@ -51,7 +53,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
     onClose,
     onCleanup: () => {
       sheet.reset();
-      if (controller.current) { controller.current.abort(); controller.current = null; }
+      transfer.cancel();
     },
   });
   const { acceptFiles, expired, checkExpired, done, guardOwner, requestClose } = flow;
@@ -65,10 +67,6 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
 
   // 结果未知时按冻结原键重放；否则只能确认当前已发布、未过期且可确认的预检。预检撤下后重放入口在 Feedback（不依赖预检）。
   const confirmable = !locked && (command.unconfirmed || (preview !== null && preview.can_confirm && !expired));
-  React.useEffect(() => {
-    active.current = true;
-    return () => { active.current = false; if (controller.current) { controller.current.abort(); controller.current = null; } };
-  }, []);
   // 确认被判过期说明现场记录已变：下载模板或导出前先续读页面快照。
   React.useEffect(() => {
     if (command.stale) ticket.markStale();
@@ -81,11 +79,12 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
   function chooseFile(files) {
     const picked = acceptFiles(files);
     if (!picked.accepted) {
-      if (picked.error) setError(picked.error);
+      if (picked.error) { transfer.clear(); setError(picked.error); }
       return;
     }
     previewSession.clear();
     sheet.reset();
+    transfer.clear();
     command.clearRejection({ includeStale: true });
     setError(null);
     setFile(picked.file);
@@ -93,23 +92,37 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
   async function previewFile() {
     if (!file || file.size > 8 * 1024 * 1024) {
       previewSession.clearError();
+      transfer.clear();
       setError(failure('请选择不超过 8 MB 的 XLSX 文件。'));
       return;
     }
     await previewSession.run(async signal => {
       setError(null);
+      transfer.clear();
       sheet.reset();
       return (await FieldAPI.previewFile(file, signal)).data;
     });
   }
+  function replayImport() {
+    if (locked || !command.unconfirmed) return;
+    setError(null);
+    transfer.clear();
+    previewSession.clearError();
+    return command.replay();
+  }
   function confirm() {
     if (!confirmable) return;
-    if (command.unconfirmed) command.replay();
-    else if (!checkExpired()) command.submit('execution', 'import_confirm', preview.preview_ref, preview.write_context, { preview_ref: preview.preview_ref });
+    if (command.unconfirmed) { replayImport(); return; }
+    if (checkExpired()) return;
+    setError(null);
+    transfer.clear();
+    previewSession.clearError();
+    command.submit('execution', 'import_confirm', preview.preview_ref, preview.write_context, { preview_ref: preview.preview_ref });
   }
   function downloadErrors() {
     if (locked || !preview || expired || checkExpired()) return;
     setError(null);
+    transfer.clear();
     previewSession.clearError();
     return sheet.download('execution/files/errors', preview.preview_ref);
   }
@@ -119,23 +132,11 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
       await previewFile();
       return;
     }
-    if (controller.current) controller.current.abort();
-    const currentController = new AbortController();
-    controller.current = currentController;
-    setError(null); previewSession.clearError(); setBusy(true);
-    const isAlive = () => active.current && controller.current === currentController && !currentController.signal.aborted;
-    try {
-      const download = await ticket.withFresh(snap => FieldAPI.download(action, originalScope, snap, currentController.signal), { isAlive, signal: currentController.signal });
-      if (download && isAlive()) APSWorkbenchTransport.saveBlob(download.filename, download.blob);
-    } catch (problem) {
-      if (isAlive() && problem.name !== 'AbortError') setError(problem);
-    }
-    finally {
-      if (controller.current === currentController) {
-        controller.current = null;
-        if (active.current) setBusy(false);
-      }
-    }
+    setError(null); previewSession.clearError();
+    await transfer.run(async (signal, isCurrent) => {
+      const download = await ticket.withFresh(snap => FieldAPI.download(action, originalScope, snap, signal), { isAlive: isCurrent, signal });
+      if (download && isCurrent()) APSWorkbenchTransport.saveBlob(download.filename, download.blob);
+    });
   }
   const recheck = Boolean(preview || previewSession.error || command.phase === 'rejected' || sheet.error);
   const previewButton = <Button icon={recheck ? 'refresh-cw' : 'search'} disabled={locked || !file} onClick={() => run('preview')}>{recheck ? '重新预检' : '开始预检'}</Button>;
@@ -178,7 +179,7 @@ function FieldFiles({ scope, snapshot, onRefreshSnapshot, command, reload, onImp
           {preview.summary.rejected > 0 && <Button transfer="export" busy={sheet.busy} disabled={locked || expired} reason={expiredReason} onClick={downloadErrors}>下载问题清单</Button>}
           {!done && previewButton}</>}
         {done && <SavedResult settlement={settlement} subject="现场记录" />}
-        <ErrorBox error={error || previewSession.error || sheet.error} /><Feedback command={command} />
+        <ErrorBox error={error || transfer.error || previewSession.error || sheet.error} /><Feedback command={command.unconfirmed ? { ...command, replay: replayImport } : command} />
       </div>
     </Modal>
   </div>;

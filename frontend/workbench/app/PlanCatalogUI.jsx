@@ -55,7 +55,7 @@ function useCatalog({ selectedRef, autoSelect, onSelect }) {
 const choiceText = plan => plan.display_name + ' · ' + WorkbenchTerms.plan_version(plan.version);
 // selectedRef 是页面正在展示的计划（列表行标 aria-current，下拉框显示它）；单选只勾在用户主动点选固定的那一版（pinned）上：
 // 跟随最新或跨页带来的版本都不勾，点列表里任何一版（包括正在展示的这一版）都交给 onSelect 固定它。
-// 页面带着 plan_ref（hasExplicitPlan：跨页带来或目录固定）时给出「回到当前正式计划」回到跟随最新。
+// 页面带着 plan_ref（hasExplicitPlan：跨页带来或目录固定）时给出「跟随最新正式计划」回到跟随最新。
 function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest, actions, navigation }) {
   const { read, index, paused, collapsed, choose, refresh } = catalog;
   const result = read.result, data = result && result.data;
@@ -65,7 +65,7 @@ function Catalog({ catalog, selectedRef, pinned, hasExplicitPlan, onFollowLatest
       if (plan) choose(plan);
     }}><option value="" disabled>请选择计划</option>{selectedRef && (!data || !data.plans.some(plan => plan.plan_ref === selectedRef)) && <option value={selectedRef}>已选计划（在其他页）</option>}
       {data && data.plans.map(plan => <option key={plan.plan_ref} value={plan.plan_ref}>{choiceText(plan)}{plan.is_current_official ? ' · ' + WorkbenchTerms.current_official : ''}</option>)}</select></label>
-      {hasExplicitPlan && <Button icon="refresh-cw" onClick={onFollowLatest}>回到当前正式计划</Button>}
+      {hasExplicitPlan && <Button icon="refresh-cw" onClick={onFollowLatest}>跟随最新正式计划</Button>}
       <div className="plan-catalog-actions">{actions}{!collapsed && <Button className="btn plan-icon" icon="refresh-cw" aria-label="刷新计划列表" busy={read.loading} onClick={() => refresh()} />}
         {read.loading && <Button icon="x" className="btn plan-icon" aria-label="取消列表读取" onClick={() => catalog.setPaused(true)} />}
         <Button icon="chevron-down" className={'btn plan-icon' + (collapsed ? '' : ' plan-up')} aria-label={collapsed ? '展开计划列表' : '收起计划列表'} aria-expanded={!collapsed} onClick={() => catalog.setCollapsed(!collapsed)} /></div>

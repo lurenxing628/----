@@ -235,7 +235,10 @@ function createSandbox(stubs = {}) {
   };
   const turns = async (n = 8) => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
   const mount = (el) => {
-    const host = doc.body.appendChild(doc.createElement('div'));
+    const shell = doc.body.appendChild(doc.createElement('main'));
+    shell.className = 'page-content';
+    shell._rect = { top: 60, left: 0, bottom: 900, right: 1200, width: 1200, height: 840 };
+    const host = shell.appendChild(doc.createElement('div'));
     const root18 = ctx.ReactDOM.createRoot(host);
     const render = node => ctx.ReactDOM.flushSync(() => root18.render(node));
     render(el);
@@ -4347,7 +4350,7 @@ def test_r6_closure_shard1_frontend_contracts():
             'ReportTable.jsx': { Table: () => null, Metrics: () => null },
             'ReportEvidence.jsx': { NoFeedback: () => null },
             'ReportDetail.jsx': () => null,
-            'ReportCatalog.jsx': { default: () => null, useExport: () => ({ busy: false, error: null, notice: '', stale: false, reset() {}, start: async () => {} }) },
+            'ReportCatalog.jsx': { default: () => null },
             'ReviewCharts.jsx': () => null,
             'ResourceControls.jsx': Object.assign(controlsStub(RR), { EmptyState: () => null }),
             'WorkbenchCaption.jsx': { useCaption() {} },
@@ -4355,7 +4358,7 @@ def test_r6_closure_shard1_frontend_contracts():
             'WorkbenchFormat.js': { dateTime: String },
             'WorkbenchTerms.js': { current_official: '当前正式', historical_official: '历史正式', plan_version: String, data_as_of: String },
           };
-          const getModR = sbR.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/paged-read.js', 'ReportWorkspace.jsx']);
+          const getModR = sbR.load(['shared/contract/kit.js', 'shared/session/query.js', 'shared/session/async-action.js', 'shared/session/paged-read.js', 'ReportWorkspace.jsx']);
           const { ReportWorkspace } = getModR('ReportWorkspace.jsx');
           const mR = sbR.mount(RR.createElement(ReportWorkspace, { initialContext: { table: { page: 5 } }, onNav() {} }));
           await sbR.turns(4);
@@ -13855,14 +13858,20 @@ def test_shard_a_route_raw_import_orthogonality_receipts_and_drawer_observer():
           sb.ctx.getComputedStyle = () => ({ getPropertyValue: name => tokens[name], ...box });
           const getMod = sb.load(['WorkbenchDetailPanel.jsx']);
           const { WorkbenchDetailPanel } = getMod('WorkbenchDetailPanel.jsx');
-          const layout = sb.document.body.appendChild(sb.document.createElement('div'));
+          const pageShell = sb.document.body.appendChild(sb.document.createElement('main'));
+          pageShell.className = 'page-content';
+          pageShell._rect = { top: 60, left: 0, bottom: 900, right: 1200, width: 1200, height: 840 };
+          const layout = pageShell.appendChild(sb.document.createElement('div'));
           layout.className = 'wb-detail-layout';
           layout._rect = { top: 0, left: 0, bottom: 500, right: 1055, width: 1055, height: 500 };
-          const proto = Object.getPrototypeOf(layout), scrollIntoView = proto.scrollIntoView, scrolled = [];
+          const proto = Object.getPrototypeOf(layout), scrollIntoView = proto.scrollIntoView, getRect = proto.getBoundingClientRect, scrolled = [];
           proto.scrollIntoView = function () { scrolled.push(this); };
+          // 标题默认几何落在 .page-content [60, 900] 内部，防止 rect.top < bounds.top 误替 isStacked() 兜底导致空跑假绿。
+          proto.getBoundingClientRect = function () { return this._rect || { top: 80, left: 0, bottom: 100, right: 600, width: 600, height: 20 }; };
           const root18 = sb.ctx.ReactDOM.createRoot(layout);
           sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(WorkbenchDetailPanel, { title: '详情', detailKey: 'k1', onClose() {} }, '内容')));
           proto.scrollIntoView = scrollIntoView;
+          proto.getBoundingClientRect = getRect;
           assert.equal(layout.getAttribute('data-detail-stacked'), 'true', '容器宽 1055px < 并排预算 1056px（720 + 320 + 16），初测为堆叠');
           assert.equal(scrolled.length, 1, '标题已在视口内，仍按同一次挂载提交里的实测堆叠把抽屉滚到顶部');
           assert.equal(sb.ctx.__resizeObservers.length, 1);
@@ -14581,6 +14590,542 @@ def test_r2_dirty_guards_skip_read_only_checks_and_settled_saves_show_one_status
           sameJson(statusLines(), [], '4: 结算落定、表单复位后不留状态行');
           m.unmount();
         }
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report["ok"] is True
+
+
+def test_d_post_p9_02_precheck_expiry_async_action_and_preview_key_contracts():
+    report = _run_node(
+        _SANDBOX_PREAMBLE
+        + r"""
+        let keySeq = 0;
+        const requestKey = prefix => prefix + '-' + (++keySeq).toString(16).padStart(48, '0');
+        const held = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+
+        function installManualClock(sb, startIso) {
+          let now = Date.parse(startIso);
+          const timers = [];
+          const RealDate = sb.ctx.Date;
+          class FakeDate extends RealDate {
+            constructor(...args) { super(...(args.length ? args : [now])); }
+            static now() { return now; }
+            static parse(s) { return RealDate.parse(s); }
+            static UTC(...args) { return RealDate.UTC(...args); }
+          }
+          sb.ctx.Date = FakeDate;
+          sb.ctx.setTimeout = (fn, ms) => {
+            const entry = { id: timers.length + 1, fn, ms, cleared: false };
+            timers.push(entry);
+            return entry.id;
+          };
+          sb.ctx.clearTimeout = id => {
+            const found = timers.find(t => t.id === id);
+            if (found) found.cleared = true;
+          };
+          return {
+            get now() { return now; },
+            advance(ms) { now += ms; },
+            iso(offsetMs = 0) { return new RealDate(now + offsetMs).toISOString(); },
+            fireAll() { for (const t of timers.slice()) if (!t.cleared) { t.cleared = true; t.fn(); } },
+          };
+        }
+
+        // 1. ProcessCollectionActions (bulk delete): clock passes expires_at before setTimeout fires ->
+        //    confirm() is intercepted by checkExpired(), UI flips to expired reason, first synchronous commit
+        //    resets filter & page via key={data.preview_ref}, and unconfirmed command still replays by original key.
+        {
+          const S1 = tok('a'), W1 = tok('1'), W2 = tok('2'), W3 = tok('3');
+          const sb = createSandbox({});
+          const clock = installManualClock(sb, '2026-12-19T10:00:00.000Z');
+          const R = sb.ctx.React;
+          const commandCalls = [];
+          const previewCommits = [];
+          let nextPreview = null, nextCommand = null;
+          const baseControls = controlsStub(R);
+          const ObservedButton = props => {
+            R.useLayoutEffect(() => {
+              if (props['aria-label'] !== '预检下一页') return;
+              const sel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '预检明细筛选');
+              const pager = sb.document.find(n => n.className === 'rm-pagination');
+              previewCommits.push({
+                totalText: sel ? sel.textContent : '',
+                filter: sel ? sb.handlers(sel).value : '',
+                pagerText: pager ? pager.textContent : '',
+              });
+            });
+            return R.createElement(baseControls.Button, props);
+          };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey },
+            'ProcessAPI.js': {
+              bulkPreview: async () => nextPreview,
+              list: async () => ({ meta: { source: 'production', snapshot_ref: S1 }, warnings: [], data: {} }),
+              command: (_res, _act, _ref, body) => {
+                commandCalls.push({ request_key: body.request_key, preview_ref: body.input.preview_ref });
+                return nextCommand();
+              },
+            },
+            'ResourceControls.jsx': { ...baseControls, Button: ObservedButton },
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'pca-exp', confirmLeave: async () => true },
+          };
+          const getMod = sb.load(['shared/session/write-basis.js', 'shared/session/command-session.js', 'ProcessActionPreview.jsx', 'ProcessCollectionActions.jsx']);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useWriteBasis } = getMod('shared/session/write-basis.js');
+          const { ProcessCollectionActions } = getMod('ProcessCollectionActions.jsx');
+          const api = sb.ctx.__wbStubs['ProcessAPI.js'];
+          const listRead = { meta: { source: 'production', snapshot_ref: S1 }, warnings: [], data: { create_context: { write_token: tok('c'), capabilities: { 'process.create': true }, blocked_reasons: [] } } };
+          const request = { mode: 'bulk', source: 'production', scope: {}, snapshot_ref: S1, page_size: 30, refs: [ref(4101)] };
+          function Host() {
+            const command = useCommand(api);
+            return R.createElement(ProcessCollectionActions, { request, command, basis: useWriteBasis(command.ledger, listRead), onClose() {}, onCommitted() {}, onOpen() {} });
+          }
+          const mkRows = count => Array.from({ length: count }, (_, i) => ({
+            row: i + 1, business_code: 'P-' + (i + 1), result: 'delete', action: 'delete', before: null, after: null, reference_count: 0, errors: [],
+          }));
+          const mkDeletePreview = (pref, token, count) => ({
+            meta: { source: 'production' }, warnings: [],
+            data: {
+              preview_ref: pref, expires_at: clock.iso(300000), can_confirm: true,
+              summary: { new: 0, update: 0, unchanged: 0, delete: count, rejected: 0 },
+              rows: mkRows(count),
+              write_context: { write_token: token, capabilities: { 'process_bulk.confirm': true }, blocked_reasons: [] },
+            },
+          });
+          const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const m = sb.mount(R.createElement(Host));
+          nextPreview = mkDeletePreview('pca-p1', W1, 51);
+          sb.click(button('检查删除范围'));
+          await sb.turns();
+          // Switch preview filter to 'rejected' so we can prove key={data.preview_ref} resets it on the VERY FIRST synchronous commit.
+          const previewSelect = () => sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '预检明细筛选');
+          sb.change(previewSelect(), 'rejected');
+          assert.equal(sb.handlers(previewSelect()).value, 'rejected');
+          sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), '', true);
+          assert.equal(button('确认删除').disabled, false, '1: 未到期时确认删除可用');
+          // Clock crosses deadline WITHOUT firing timer: button is still enabled before click, checkExpired() must block submit.
+          clock.advance(301000);
+          sb.click(button('确认删除'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 0, '1: 时钟已过预检期限但定时器未触发时，点击确认必须被 checkExpired() 拦截');
+          assert.equal(button('确认删除').attributes['data-reason'], '预检已过期，请重新预检。', '1: 拦截后即时切换到过期原因');
+
+          // Re-preflight -> assert FIRST synchronous commit (useLayoutEffect, before any useEffect) already has filter === 'all'.
+          previewCommits.length = 0;
+          nextPreview = mkDeletePreview('pca-p2', W2, 52);
+          sb.click(button('重新预检'));
+          await sb.turns();
+          const firstP2Commit = previewCommits.find(c => c.totalText.includes('全部 52 行'));
+          assert(firstP2Commit, '1: 必须捕获到 pca-p2 的首次同步提交画面');
+          assert.equal(firstP2Commit.filter, 'all', '1: 首次同步提交画面（不等 useEffect）筛选即复位为 all');
+
+          // Advance to page 2 on pca-p2, then re-preflight pca-p3 and assert FIRST synchronous commit resets page to 1.
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '预检下一页'));
+          assert(sb.document.find(n => n.className === 'rm-pagination').textContent.includes('第 2 / 2 页'));
+          previewCommits.length = 0;
+          nextPreview = mkDeletePreview('pca-p3', W3, 53);
+          sb.click(button('重新预检'));
+          await sb.turns();
+          const firstP3Commit = previewCommits.find(c => c.totalText.includes('全部 53 行'));
+          assert(firstP3Commit, '1: 必须捕获到 pca-p3 的首次同步提交画面');
+          assert(firstP3Commit.pagerText.includes('第 1 / 2 页'), '1: 首次同步提交画面（不等 useEffect）页码即复位为第 1 页');
+
+          sb.change(sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'checkbox'), '', true);
+          nextCommand = () => Promise.reject(Object.assign(new Error('连接中断'), { status: null, code: null }));
+          sb.click(button('确认删除'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 1, '1: 首次提交已发出');
+          clock.advance(301000);
+          clock.fireAll();
+          await sb.turns();
+          assert.equal(button('确认删除').disabled, false, '1: 未决命令不受预检过期锁死');
+          nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('r'), replayed: true, warnings: [], data: { rows: [], deleted_count: 1 } });
+          sb.click(button('确认删除'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 2, '1: 过期后点击确认仍放行未决命令重放');
+          assert.equal(commandCalls[1].request_key, commandCalls[0].request_key, '1: 未决命令按原 request_key 重放');
+          m.unmount();
+        }
+
+        // 2. ProcessSupplierReassignDialog: same clock-past-deadline checkExpired() interception + unconfirmed replay + first-frame key reset.
+        {
+          const S1 = tok('b'), sup1 = ref(4201), sup2 = ref(4202);
+          const sb = createSandbox({});
+          const clock = installManualClock(sb, '2026-12-19T11:00:00.000Z');
+          const R = sb.ctx.React;
+          const commandCalls = [];
+          const reassignCommits = [];
+          let nextPreview = null, nextCommand = null;
+          const baseControls = controlsStub(R);
+          const ObservedButton = props => {
+            R.useLayoutEffect(() => {
+              if (props['aria-label'] !== '改派明细下一页') return;
+              const sel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '改派明细筛选');
+              const pager = sb.document.find(n => n.className === 'rm-pagination');
+              reassignCommits.push({
+                totalText: sel ? sel.textContent : '',
+                filter: sel ? sb.handlers(sel).value : '',
+                pagerText: pager ? pager.textContent : '',
+              });
+            });
+            return R.createElement(baseControls.Button, props);
+          };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey },
+            'resource-api.js': {
+              forNamespace: () => ({
+                list: async () => ({
+                  meta: { snapshot_ref: S1 },
+                  data: {
+                    page: { pages: 1 },
+                    entities: [
+                      { ref: sup1, business_code: 'S1', label: '甲厂', status: 'active', fields: { default_days: 3 } },
+                      { ref: sup2, business_code: 'S2', label: '乙厂', status: 'active', fields: { default_days: 5 } },
+                    ],
+                  },
+                }),
+              }),
+            },
+            'ProcessAPI.js': {
+              reassignSupplierPreview: async () => nextPreview,
+              list: async () => ({ meta: { source: 'production', snapshot_ref: S1 }, warnings: [], data: {} }),
+              command: (_res, _act, _ref, body) => {
+                commandCalls.push({ request_key: body.request_key, preview_ref: body.input.preview_ref });
+                return nextCommand();
+              },
+            },
+            'ResourceControls.jsx': { ...baseControls, Button: ObservedButton },
+            'ResourceForms.jsx': { Feedback: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'psr-exp', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String },
+          };
+          const getMod = sb.load(['shared/session/query.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'ProcessSupplierReassignDialog.jsx']);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { ProcessSupplierReassignDialog } = getMod('ProcessSupplierReassignDialog.jsx');
+          const api = sb.ctx.__wbStubs['ProcessAPI.js'];
+          const request = { source: 'production', scope: {}, snapshot_ref: S1, page_size: 30, refs: [ref(4210)] };
+          function Host() {
+            const command = useCommand(api);
+            return R.createElement(ProcessSupplierReassignDialog, { request, command, onClose() {}, onCommitted() {} });
+          }
+          const button = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const m = sb.mount(R.createElement(Host));
+          await sb.turns();
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '原供应商'), sup1);
+          sb.change(sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '新供应商'), sup2);
+          const mkReassignPreview = (pref, token, unchangedCount) => ({
+            meta: { source: 'production' }, warnings: [],
+            data: {
+              preview_ref: pref, expires_at: clock.iso(300000), can_confirm: true,
+              summary: { update: 1, unchanged: unchangedCount, rejected: 0 },
+              rows: [
+                { row: 1, scope_kind: 'operation', business_code: 'P-2', label: '壳体', sequence: 10, op_type_label: '电镀', kept_days: 3, new_supplier_default_days: 5, result: 'update', reason: '' },
+                ...Array.from({ length: unchangedCount }, (_, i) => ({
+                  row: i + 2, scope_kind: 'operation', business_code: 'U-' + (i + 1), label: '支架', sequence: 20 + i, op_type_label: '电镀', kept_days: 3, new_supplier_default_days: 5, result: 'unchanged', reason: '',
+                })),
+              ],
+              write_context: { write_token: token, capabilities: { 'process_bulk.reassign_supplier': true }, blocked_reasons: [] },
+            },
+          });
+          nextPreview = mkReassignPreview('psr-p1', tok('3'), 51);
+          sb.click(button('预检改派范围'));
+          await sb.turns();
+          const filterSelect = () => sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '改派明细筛选');
+          sb.change(filterSelect(), 'unchanged');
+          assert.equal(sb.handlers(filterSelect()).value, 'unchanged');
+          sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.attributes['aria-label'] === '改派明细下一页'));
+          assert(sb.document.find(n => n.className === 'rm-pagination').textContent.includes('第 2 / 2 页'));
+          assert.equal(button('确认改派').disabled, false, '2: 未到期时确认改派可用');
+          clock.advance(301000);
+          sb.click(button('确认改派'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 0, '2: 时钟已过期且定时器未触发时，点击确认改派被 checkExpired() 拦截');
+          assert.equal(button('确认改派').attributes['data-reason'], '预检已过期，请重新预检。', '2: 拦截后即时切换到过期原因');
+
+          reassignCommits.length = 0;
+          nextPreview = mkReassignPreview('psr-p2', tok('4'), 52);
+          sb.click(button('重新预检'));
+          await sb.turns();
+          const firstReassignP2 = reassignCommits.find(c => c.totalText.includes('全部 53 项'));
+          assert(firstReassignP2, '2: 必须捕获到 psr-p2 的首次同步提交画面');
+          assert.equal(firstReassignP2.filter, 'all', '2: 首次同步提交画面（不等 useEffect）改派筛选即复位为 all');
+          assert(firstReassignP2.pagerText.includes('第 1 / 2 页'), '2: 首次同步提交画面（不等 useEffect）改派页码即复位为第 1 页');
+          nextCommand = () => Promise.reject(Object.assign(new Error('连接中断'), { status: null, code: null }));
+          sb.click(button('确认改派'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 1);
+          clock.advance(301000);
+          clock.fireAll();
+          await sb.turns();
+          assert.equal(button('确认改派').disabled, false, '2: 未决命令不受预检过期锁死');
+          nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('s'), replayed: true, warnings: [], data: { updated_part_count: 1, updated_operation_count: 1, summary: { unchanged: 0 } } });
+          sb.click(button('确认改派'));
+          await sb.turns();
+          assert.equal(commandCalls.length, 2, '2: 过期后未决命令照常重放');
+          assert.equal(commandCalls[1].request_key, commandCalls[0].request_key, '2: 原键重放');
+          m.unmount();
+        }
+
+        // 3. useAsyncAction: scope switch first-frame invalidation, cross-timing cleanup does not abort new identity,
+        //    single-slot synchronous preemption, and AbortError liveness reset.
+        {
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const getMod = sb.load(['shared/session/async-action.js']);
+          const { useAsyncAction } = getMod('shared/session/async-action.js');
+          let latest = null;
+          function Harness({ scopeKey, onLayout }) {
+            latest = useAsyncAction([scopeKey]);
+            R.useLayoutEffect(() => {
+              if (onLayout) onLayout(latest);
+            }, [scopeKey]);
+            return R.createElement('div', { 'data-busy': String(latest.busy), 'data-notice': latest.notice, 'data-error': latest.error ? latest.error.message : '' });
+          }
+          const m = sb.mount(R.createElement(Harness, { scopeKey: 's1' }));
+          const first = held(), second = held();
+          let firstSignal = null, secondSignal = null, secondSyncStarted = false;
+          sb.ctx.ReactDOM.flushSync(() => { latest.run(async signal => { firstSignal = signal; await first.promise; return 'done-1'; }); });
+          assert.equal(latest.busy, true);
+          assert.equal(firstSignal.aborted, false);
+          // Preemption: second run synchronously aborts first and invokes task synchronously.
+          sb.ctx.ReactDOM.flushSync(() => { latest.run(async signal => { secondSyncStarted = true; secondSignal = signal; await second.promise; return 'done-2'; }); });
+          assert.equal(firstSignal.aborted, true, '3: 单槽抢占同步 abort 上一 controller');
+          assert.equal(secondSyncStarted, true, '3: task 在点击当轮同步开始，不推迟一拍');
+          assert.equal(secondSignal.aborted, false);
+          // Cross-timing: new scope s2 starts its own request in useLayoutEffect BEFORE old scope s1's passive useEffect cleanup runs.
+          // Old cleanup MUST check active.current.identity === identity and leave s2's in-flight request untouched.
+          const third = held();
+          let thirdSignal = null;
+          m.render(R.createElement(Harness, {
+            scopeKey: 's2',
+            onLayout: action => {
+              assert.equal(action.busy, false, '3: scopeDeps 切换首帧即刻作废旧 busy');
+              action.run(async signal => { thirdSignal = signal; await third.promise; return 'done-s2'; });
+            },
+          }));
+          assert.equal(secondSignal.aborted, true, '3: 旧在途请求被新 scope 请求终止');
+          assert.equal(thirdSignal.aborted, false, '3: 旧 scope cleanup 晚于新 scope 发起请求时，绝不误杀新 scope 的在途请求');
+          assert.equal(latest.busy, true, '3: 新 scope 请求仍处于在途状态');
+          second.resolve();
+          await sb.turns();
+          assert.equal(latest.notice, '', '3: 旧身份晚到结果不写回新身份');
+          third.resolve();
+          await sb.turns();
+          assert.equal(latest.busy, false, '3: 新 scope 请求完成后归零 busy');
+          assert.equal(latest.notice, 'done-s2', '3: 新 scope 请求正常写回结果');
+          // Scope switch without starting a new request still aborts old identity via cleanup.
+          const fourth = held();
+          let fourthSignal = null;
+          sb.ctx.ReactDOM.flushSync(() => { latest.run(async signal => { fourthSignal = signal; await fourth.promise; return 'done-4'; }); });
+          m.render(R.createElement(Harness, { scopeKey: 's3' }));
+          assert.equal(latest.busy, false, '3: 切到 s3 首帧作废旧 busy');
+          assert.equal(fourthSignal.aborted, true, '3: 旧身份无抢占时由 cleanup 终止旧请求');
+          // Liveness: AbortError thrown while still current silences error AND resets busy to false.
+          const abortTask = held();
+          sb.ctx.ReactDOM.flushSync(() => { latest.run(async () => { await abortTask.promise; }); });
+          assert.equal(latest.busy, true);
+          abortTask.reject(new sb.ctx.DOMException('aborted', 'AbortError'));
+          await sb.turns();
+          assert.equal(latest.busy, false, '3: 真实 AbortError 静默且归零 busy');
+          assert.equal(latest.error, null, '3: 真实 AbortError 不显示错误');
+          // Local post-await validation throw lands in unified error channel.
+          sb.ctx.ReactDOM.flushSync(() => { latest.run(async () => { await Promise.resolve(); throw new Error('本地保存校验失败'); }); });
+          await sb.turns();
+          assert.equal(latest.busy, false);
+          assert.equal(latest.error.message, '本地保存校验失败', '3: 本地校验抛错留在统一错误处理内');
+          m.unmount();
+        }
+
+        // 4. BatchFiles: download timeout error is cleared on both first confirm and unconfirmed replay.
+        {
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const timeoutMessage = '模板下载超时，请稍后重试。';
+          const previewPayload = token => ({
+            data: {
+              preview_ref: 'bf-' + token.slice(0, 6),
+              expires_at: new Date(Date.now() + 600000).toISOString(),
+              can_confirm: true,
+              count: 1,
+              rows: [{ row: 2, business_code: 'B-1', plan_code: null, action: 'create', will_generate_operations: true, errors: [], input: { fields: {} }, before: null, readiness: null }],
+              deleted: [],
+              warnings: [],
+              write_context: { write_token: token, capabilities: { 'batch.import_confirm': true }, blocked_reasons: [] },
+            },
+          });
+          let nextCommand = null;
+          const batchApi = {
+            downloadTemplate: async () => { throw Object.assign(new Error(timeoutMessage), { code: 'request_timeout' }); },
+            importPreview: async () => previewPayload(tok('a')),
+            command: async () => nextCommand(),
+          };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey, saveBlob() {} },
+            'BatchAPI.js': batchApi,
+            'ResourceControls.jsx': controlsStub(R),
+            'ResourceForms.jsx': {
+              Feedback: ({ command, onReplay }) => command.unconfirmed && !command.busy
+                ? R.createElement('button', { type: 'button', onClick: onReplay || command.replay }, '重试核对上次结果')
+                : null,
+            },
+            'BatchControls.jsx': { display: String, rawDateEntry: () => null },
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'bf-err', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchTerms.js': { download_started: String, batch_priorities: {}, ready_statuses: {}, batch_statuses: {}, due_date: String, plan_memberships: {} },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null, errorText: e => e.message },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/session/preview-session.js', 'shared/session/async-action.js', 'shared/ui/file-input.js',
+            'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx', 'BatchContract.js', 'BatchFiles.jsx',
+          ]);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { useSnapshotTicket } = getMod('shared/session/query.js');
+          const { BatchFiles } = getMod('BatchFiles.jsx');
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const pickXlsx = () => {
+            const input = sb.document.find(n => n.tagName === 'INPUT' && n.attributes.type === 'file');
+            sb.ctx.ReactDOM.flushSync(() => sb.handlers(input).onChange({ target: { files: [{ name: 'batches.xlsx', size: 16 }], value: '' }, currentTarget: input }));
+          };
+          const scope = {};
+          function Host() {
+            const command = useCommand(batchApi);
+            const ticket = useSnapshotTicket(tok('s'), async () => tok('s'));
+            return R.createElement(BatchFiles, { mode: 'import', scope, selected: [], ticket, command, onClose() {}, onCommitted() {} });
+          }
+
+          // 4a. First confirm succeeds after template download timeout -> old download error cleared.
+          {
+            const m = sb.mount(R.createElement(Host));
+            pickXlsx();
+            sb.click(btn('开始预检'));
+            await sb.turns();
+            sb.click(btn('下载模板'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes(timeoutMessage), '4a: BatchFiles 模板下载超时错误已展示');
+            nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('r'), warnings: [], data: { items: [{ result: 'committed' }], deleted_count: 0 } });
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes('写入 1 个批次'), '4a: BatchFiles 首次确认成功回执展示');
+            assert(!sb.document.body.textContent.includes(timeoutMessage), '4a: BatchFiles 首次确认成功后旧模板下载超时错误必须清除');
+            m.unmount();
+          }
+
+          // 4b. Unconfirmed replay succeeds after template download timeout -> old download error cleared.
+          {
+            const m = sb.mount(R.createElement(Host));
+            pickXlsx();
+            sb.click(btn('开始预检'));
+            await sb.turns();
+            nextCommand = () => Promise.reject(Object.assign(new Error('连接中断'), { status: null, code: null }));
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            sb.click(btn('下载模板'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes(timeoutMessage), '4b: BatchFiles 未决态模板下载超时错误已展示');
+            nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('q'), replayed: true, warnings: [], data: { items: [{ result: 'committed' }], deleted_count: 0 } });
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes('写入 1 个批次'), '4b: BatchFiles 未决重放成功回执展示');
+            assert(!sb.document.body.textContent.includes(timeoutMessage), '4b: BatchFiles 未决重放成功后旧模板下载超时错误必须清除');
+            m.unmount();
+          }
+        }
+
+        // 5. FieldFiles: download timeout error is cleared on both first confirm and unconfirmed replay.
+        {
+          const sb = createSandbox({});
+          const R = sb.ctx.React;
+          const timeoutMessage = '报工模板下载超时，请稍后重试。';
+          const previewPayload = token => ({
+            data: {
+              preview_ref: 'ff-' + token.slice(0, 6),
+              expires_at: new Date(Date.now() + 600000).toISOString(),
+              can_confirm: true,
+              summary: { total: 1, changed: 1, unchanged: 0, blank: 0, rejected: 0 },
+              rows: [],
+              write_context: { write_token: token, capabilities: { 'execution.import_confirm': true }, blocked_reasons: [] },
+            },
+          });
+          let nextCommand = null;
+          const fieldApi = {
+            download: async () => { throw Object.assign(new Error(timeoutMessage), { code: 'request_timeout' }); },
+            previewFile: async () => previewPayload(tok('f')),
+            command: async () => nextCommand(),
+          };
+          sb.ctx.__wbStubs = {
+            'shared/network/transport.js': { requestKey, saveBlob() {} },
+            'FieldAPI.js': fieldApi,
+            'ResourceControls.jsx': controlsStub(R),
+            'WorkbenchGuards.js': { useDirtyGuard: () => 'ff-err', confirmLeave: async () => true },
+            'WorkbenchFormat.js': { number: String, dateTime: String },
+            'WorkbenchReferences.jsx': { WorkbenchReference: () => null },
+          };
+          const getMod = sb.load([
+            'shared/contract/kit.js', 'shared/session/write-basis.js', 'shared/session/command-session.js', 'shared/session/query.js',
+            'shared/session/preview-session.js', 'shared/session/async-action.js', 'shared/session/write-settlement.js',
+            'shared/ui/file-input.js', 'shared/ui/SavedResult.jsx', 'shared/session/useImportFlow.js', 'shared/ui/ImportDialogShell.jsx',
+            'FieldContract.js', 'FieldControls.jsx', 'FieldFiles.jsx',
+          ]);
+          const { useCommand } = getMod('shared/session/command-session.js');
+          const { FieldFiles } = getMod('FieldFiles.jsx');
+          const btn = text => sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === text);
+          const pickXlsx = () => {
+            const input = sb.document.find(n => n.tagName === 'INPUT' && n.attributes['aria-label'] === '报工 XLSX 文件');
+            sb.ctx.ReactDOM.flushSync(() => sb.handlers(input).onChange({ target: { files: [{ name: 'field.xlsx', size: 16 }], value: 'field.xlsx' } }));
+          };
+          const scope = { plan_ref: ref(4301) };
+          function Host({ reload }) {
+            const command = useCommand(fieldApi);
+            return R.createElement(FieldFiles, { scope, snapshot: tok('s'), onRefreshSnapshot: async () => tok('t'), command, reload, onImported() {}, onClose() {} });
+          }
+
+          // 5a. First confirm succeeds after template download timeout -> old download error cleared while settlement stays open.
+          {
+            const reread = held();
+            const m = sb.mount(R.createElement(Host, { reload: () => reread.promise }));
+            pickXlsx();
+            sb.click(btn('开始预检'));
+            await sb.turns();
+            sb.click(btn('下载模板'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes(timeoutMessage), '5a: FieldFiles 模板下载超时错误已展示');
+            nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('r'), data: { summary: { total: 1, changed: 1, unchanged: 0 }, machine_permissions_added: [] } });
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes('正在刷新现场记录'), '5a: FieldFiles 首次确认成功进入读回结算');
+            assert(!sb.document.body.textContent.includes(timeoutMessage), '5a: FieldFiles 首次确认成功后旧模板下载超时错误必须清除');
+            reread.resolve();
+            await sb.turns();
+            m.unmount();
+          }
+
+          // 5b. Unconfirmed replay succeeds after export download timeout -> old download error cleared.
+          {
+            const reread = held();
+            const m = sb.mount(R.createElement(Host, { reload: () => reread.promise }));
+            pickXlsx();
+            sb.click(btn('开始预检'));
+            await sb.turns();
+            nextCommand = () => Promise.reject(Object.assign(new Error('连接中断'), { status: null, code: null }));
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            sb.click(btn('导出当前范围'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes(timeoutMessage), '5b: FieldFiles 未决态导出超时错误已展示');
+            nextCommand = () => Promise.resolve({ ok: true, result: 'committed', receipt_ref: tok('q'), replayed: true, data: { summary: { total: 1, changed: 1, unchanged: 0 }, machine_permissions_added: [] } });
+            sb.click(btn('确认导入'));
+            await sb.turns();
+            assert(sb.document.body.textContent.includes('正在刷新现场记录'), '5b: FieldFiles 未决重放成功进入读回结算');
+            assert(!sb.document.body.textContent.includes(timeoutMessage), '5b: FieldFiles 未决重放成功后旧导出超时错误必须清除');
+            reread.resolve();
+            await sb.turns();
+            m.unmount();
+          }
+        }
+
         console.log(JSON.stringify({ ok: true }));
         """
     )

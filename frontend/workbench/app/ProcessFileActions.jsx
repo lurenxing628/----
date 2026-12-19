@@ -5,6 +5,7 @@ import S from './shared/session/command-session.js';
 import APSProcessAPI from './ProcessAPI.js';
 import { useSnapshotTicket } from './shared/session/query.js';
 import { usePublishedPreview, useOneStepExport, useIssueSheet } from './shared/session/preview-session.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import { useImportFlow } from './shared/session/useImportFlow.js';
 import { ImportFormatToggle, ImportTemplateRow, ImportFilePicker } from './shared/ui/ImportDialogShell.jsx';
 import M from './ResourceMaterialContract.js';
@@ -26,8 +27,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
   const [selectedFile, setSelectedFile] = React.useState(null), [selection, setSelection] = React.useState(request.target_ref || request.refs.length ? 'explicit' : 'filtered');
   const [error, setError] = React.useState(null);
   const [groups, setGroups] = React.useState([]);
-  const [download, setDownload] = React.useState({ busy: false });
-  const abort = React.useRef(null), alive = React.useRef(true);
+  const template = useAsyncAction();
   const command = S.useCommand(APSProcessAPI), importing = mode === 'import';
   const label = kind === 'route' ? '工艺路线' : '工时定额';
   const guardId = 'process-file-' + React.useId();
@@ -57,13 +57,13 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
   }, [request]);
   const ticket = useSnapshotTicket(request.snapshot_ref, refreshSnapshot);
   const result = preview.value, data = result && result.data, busy = preview.loading;
-  const locked = command.busy || download.busy || exporter.busy;
+  const locked = command.busy || template.busy || exporter.busy;
   const controlsDisabled = locked || command.phase === 'done' || busy;
   const editLocked = controlsDisabled || Boolean(command.unconfirmed);
 
   // 用户更换合规新文件或换导出范围时放弃上一份预检，连同它确认被拒的反馈（含过期类）一起结束；未决命令的原键与冻结参数 clearRejection 不动。
   function invalidate() {
-    preview.clear(); sheet.reset(); exporter.clearError(); setGroups([]); setError(null); setDownload({ busy: false });
+    preview.clear(); sheet.reset(); exporter.clearError(); setGroups([]); setError(null); template.reset();
     command.clearRejection({ includeStale: true });
   }
 
@@ -81,7 +81,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     onCleanup: () => {
       sheet.reset();
       exporter.cancel();
-      if (abort.current) { abort.current.abort(); abort.current = null; }
+      template.cancel();
     }
   });
   const { templateFormat, setTemplateFormat, expired, checkExpired, done, guardOwner } = flow;
@@ -94,7 +94,6 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     if (request.target_ref) { if (!ref48(request.target_ref)) throw failure('当前零件已无法核对，请返回列表重新选择。'); body.append('target_ref', request.target_ref); }
     return APSProcessAPI.filePreview(kind, mode, body, signal);
   }
-  React.useEffect(() => () => { alive.current = false; if (abort.current) abort.current.abort(); }, []);
 
   function close(detail) {
     return flow.requestClose(detail, { locked: locked || settlement.loading });
@@ -115,14 +114,12 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     await preview.run(
       async signal => {
         setError(null);
+        template.clear();
         sheet.reset();
         return runPreflight(nextJob, signal);
       },
       {
-        onCommit: () => {
-          setGroups([]);
-          setDownload({ busy: false });
-        }
+        onCommit: () => setGroups([])
       }
     );
   }
@@ -149,6 +146,7 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
   function replayImport() {
     if (!importing || controlsDisabled || !command.unconfirmed) return;
     setError(null);
+    template.clear();
     preview.clearError();
     return command.replay();
   }
@@ -157,25 +155,18 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
     if (command.unconfirmed) { replayImport(); return; }
     if (!data || reason || checkExpired()) return;
     setError(null);
+    template.clear();
     preview.clearError();
     command.submit('process_' + kind + '_import', 'confirm', data.preview_ref, data.write_context, confirmInput);
   }
-  async function downloadTemplate() {
+  function downloadTemplate() {
     if (controlsDisabled) return;
-    if (abort.current) abort.current.abort();
-    const controller = new AbortController(); abort.current = controller; setDownload({ busy: true }); setError(null);
-    try {
-      const response = await APSProcessAPI.fileDownload(kind, true, { format: templateFormat }, controller.signal);
-      if (!controller.signal.aborted && alive.current && abort.current === controller) {
-        const name = M.saveDownload(response, templateFormat);
-        if (alive.current && abort.current === controller) setDownload({ busy: false, name });
-      }
-    } catch (problem) {
-      if (alive.current && !controller.signal.aborted && abort.current === controller && problem.name !== 'AbortError') {
-        setDownload({ busy: false });
-        setError(problem);
-      }
-    } finally { if (abort.current === controller) abort.current = null; }
+    setError(null);
+    return template.run(async (signal, isCurrent) => {
+      const response = await APSProcessAPI.fileDownload(kind, true, { format: templateFormat }, signal);
+      if (!isCurrent()) return;
+      return WorkbenchTerms.download_started(M.saveDownload(response, templateFormat));
+    });
   }
   // 问题清单只对导入预检：有任何行不能提交（预检汇总 summary.rejected）才给下载。工艺两张表不开放剔错重检。
   const rejectedCount = importing && data && !done ? data.summary.rejected : 0;
@@ -199,14 +190,14 @@ function ProcessFileActions({ kind, mode, request, settlement, onClose, onCommit
             {request.target_ref && <p>导入范围：当前零件。</p>}</> : <fieldset disabled={controlsDisabled} style={{ border: 0, padding: 0, margin: 0 }}><legend className="seclabel">导出范围</legend>
               {(request.target_ref ? [['explicit', '当前零件']] : [['filtered', '当前筛选结果（全部页）'], ['all', '全部零件'], ['explicit', '已选零件（含其他页）']]).map(([value, title]) => <label key={value} className={'iorow' + (selection === value ? ' on' : '')}><input type="radio" name="process-export-selection" checked={selection === value} onChange={() => { invalidate(); setSelection(value); }} /><span className="iotitle">{title}</span></label>)}</fieldset>}</>}
         {busy && <p role="status">正在预检，尚未修改零件…</p>}{exporter.busy && <p role="status">正在核对导出范围并读取文件…</p>}
-        <ErrorBox error={error} /><ErrorBox error={preview.error} /><ErrorBox error={exporter.error} /><ErrorBox error={sheet.error} /><Issues issues={result && result.warnings || []} />
-        {data && !done && <><p className="iohint">{data.instructions}</p><ProcessFilePreview data={data} groups={groups} onGroups={setGroups} disabled={editLocked || expired} />
+        <ErrorBox error={error || template.error} /><ErrorBox error={preview.error} /><ErrorBox error={exporter.error} /><ErrorBox error={sheet.error} /><Issues issues={result && result.warnings || []} />
+        {data && !done && <><p className="iohint">{data.instructions}</p><ProcessFilePreview key={data.preview_ref} data={data} groups={groups} onGroups={setGroups} disabled={editLocked || expired} />
           <p>本批整体确认；任何一行不能提交，本批全部不修改。</p></>}
         {issues && <div className="tmpl-row"><span className="tmpl-ico"><Icon name="file-input" /></span>
           <div><div className="tmpl-t">有 {rejectedCount} 行没有通过检查</div><div className="tmpl-s">可以下载问题清单对照修改后重新选择文件。</div></div>
           <Button transfer="export" busy={sheet.busy} disabled={controlsDisabled} reason={expired ? '预检已过期，请重新预检。' : ''} onClick={() => sheet.download(F.issuesPath(kind), data.preview_ref)}>下载问题清单</Button></div>}
         {sheet.name && <p role="status">{WorkbenchTerms.download_started(sheet.name)}</p>}
-        {download.name && <p role="status">{WorkbenchTerms.download_started(download.name)}</p>}
+        {template.notice && <p role="status">{template.notice}</p>}
         {importing && <Feedback command={done ? { ...command, phase: 'idle' } : command} onReplay={replayImport} />}
         {done && kind === 'hours' && <ProcessFileReceipt data={saved} />}
         {done && <SavedResult settlement={settlement} subject={request.target_ref ? '工艺详情' : '工艺列表'} />}

@@ -11,7 +11,7 @@ from typing import List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
-DEFAULT_OUTPUT = ROOT / ".codestable/refactors/2026-06-01-test-gate-cleanup/test_inventory.csv"
+DEFAULT_OUTPUT = ROOT / "evidence/QualityGate/test_inventory.csv"
 
 RE_TEST = re.compile(r"^\s*def test_", re.M)
 RE_MAIN = re.compile(r"^\s*def main\s*\(", re.M)

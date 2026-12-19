@@ -54,7 +54,6 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   const detailsToggle = React.useRef(null);
   // 甘特与表格两种视图共用 .plan-main 两栏布局：并排预算由容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const planMain = React.useRef(null), isDetailStacked = useDetailStack(planMain, '.plan-main');
-  const expansion = GanttPresentationUI.useExpanded();
   const initialFocus = React.useRef(initialContext.selected_task_ref !== undefined
     ? { ref: initialContext.selected_task_ref, side: initialContext.selected_task_side === 'before' ? 'before' : 'current',
       ...(initialContext.selected_segment_index !== undefined ? { segIndex: initialContext.selected_segment_index } : {}),
@@ -177,7 +176,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
     : pendingBaselineFocus ? { ...pageState, selected_task_ref: initialFocus.current.ref, selected_task_side: initialFocus.current.side,
       ...(initialFocus.current.segIndex !== undefined ? { selected_segment_index: initialFocus.current.segIndex } : {}),
       ...(initialFocus.current.resource !== undefined ? { resource_kind: initialFocus.current.resource.kind, resource_ref: initialFocus.current.resource.ref } : {}) } : pageState;
-  // 本会话尚未落定任何成功主读时，先把已准入的入口意图（含主动换版/回到当前正式计划与当前子签、分组轴）只写进当前历史条目，
+  // 本会话尚未落定任何成功主读时，先把已准入的入口意图（含主动换版/跟随最新正式计划与当前子签、分组轴）只写进当前历史条目，
   // 避免读取在途、取消或失败时切子签/离开重入退回上一会话旧版；侧栏记忆等主读落定后才发布。已落定后再换范围或刷新在途/取消/失败时
   // 暂停写入，保留本会话上一次读通的有效范围与工序焦点。
   const settled = Boolean(data && !read.loading && !read.error && !paused);
@@ -213,7 +212,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   // 取消读取放弃这次读取，连同它要定位的相关工序。
   function cancelRead() { setPaused(true); setRelatedRef(null); }
   // 用户在本页主动改侧栏记忆键（读取范围、搜索、分析子签与分页、甘特分组）时解开侧栏锁，读取落定后的快照照常进侧栏记忆。
-  // 正在看跨页带来、还没固定的版本（钻取态）时页内改动不解开；固定这一版或回到当前正式计划由外层 WorkspacePage 解开。
+  // 正在看跨页带来、还没固定的版本（钻取态）时页内改动不解开；固定这一版或跟随最新正式计划由外层 WorkspacePage 解开。
   // 只在用户事件处理函数里调用：首读、刷新、恢复入口焦点和 effect 里都不调用。
   function userEdit() { if (!hasExplicitPlan || pinned) pageLocate.unlockSidebar(); }
   // 分析表上按结果身份做的动作（风险批次定位、负荷与班表行跳转）只在当前结果读通时开放；重读期间表格照常展示上一份结果（shown）。
@@ -352,19 +351,29 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
         {[[data.task_count, '已安排工序', 'primary'], [risks.length, '关联批次', 'primary'], [risks.filter(row => row.risk === 'overdue').length, WorkbenchTerms.overdue_label(WorkbenchTerms.has_actual_delivery(data.projections.delivery_risks.summary)), 'warn'], [risks.filter(row => row.risk === 'unknown').length, '交付待确认批次', 'warn']].map(([value, label, tone]) =>
           <div className="stat wb-metric" key={label} data-tone={tone === 'warn' && value === 0 ? 'neutral' : tone}><span className="sl wb-metric-label">{label}</span><span className="sv wb-metric-value">{value}</span></div>)}
       </div>}</section>
-    {displayResult && <div ref={planMain} className={'plan-main' + (view === 'gantt' ? ' wb-gantt-detail-layout' + (expansion.expanded ? ' wb-gantt-expanded' : '') : '')} data-details-open={(view === 'gantt' ? detailsOpen : !!chosen) || undefined}><div className={view === 'gantt' ? 'wb-gantt-main-column' : undefined}>
-        {view === 'gantt' && <PlanGantt data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} asOf={displayResult.meta.as_of} selected={chosen} onSelect={selectTask} query={query}
-          onQuery={value => { userEdit(); setQuery(value); }} onRelaxQuery={() => setQuery('')} mode={ganttMode} onModeChange={mode => { userEdit(); onGanttMode(mode); }} initialBaseline={!!initialFocus.current && initialFocus.current.side === 'before'}
-          baselineSlice={baselineSlice} graphSlice={graphSlice} scrollRestored={pageLocate.scrollRestored} boardScrollSaved={pageLocate.savedScroll('plan-board')} onConsumeCrossPageLocate={pageLocate.consumeLocateBoard} expanded={expansion.expanded} onToggleExpanded={expansion.toggle}
-          toolbarActions={<span ref={detailsToggle}><Button icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'} aria-expanded={detailsOpen} aria-controls="plan-gantt-detail" onClick={() => { if (!detailsOpen) setDetailRevealOnMount(true); setDetailsOpen(!detailsOpen); }}>{detailsOpen ? '收起详情' : '详情'}</Button></span>} />}
-        {view !== 'gantt' && <ProjectionTables prepared={effectivePrepared} data={effectiveData} tab={projectionTab} onTab={tab => { userEdit(); onProjectionTab(tab); }}
-          page={projectionPage} onPage={page => { userEdit(); setProjectionPage(page); }} onResource={live ? openResource : null}
-          onBatch={live ? batchRef => { userEdit(); selectBatch(batchRef, { updateQuery: true, locate: { locate: true, revealPage: true } }); } : null} capacitySlice={capacitySlice} />}
-        {view === 'delay' && <Conflicts prepared={effectivePrepared} data={effectiveData} />}
-      </div>{(view === 'gantt' ? detailsOpen : !!chosen) && <TaskDetail data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} selected={chosen} onSelect={selectTask} onRelated={selectRelated}
-        onCollapse={view === 'gantt' ? collapseDetails : undefined} revealOnMount={detailRevealOnMount} isStacked={isDetailStacked}
-        renderTrial={trial} onField={openField} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
-        baselineSlice={baselineSlice} graphSlice={graphSlice} />}</div>}
+    {displayResult && (view === 'gantt'
+      ? <GanttPresentationUI.ExpandableFrame frameRef={planMain} className="plan-main wb-gantt-detail-layout" data-details-open={detailsOpen || undefined}
+          render={({ expanded, toggle }) => <>
+            <div className="wb-gantt-main-column">
+              <PlanGantt data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} asOf={displayResult.meta.as_of} selected={chosen} onSelect={selectTask} query={query}
+                onQuery={value => { userEdit(); setQuery(value); }} onRelaxQuery={() => setQuery('')} mode={ganttMode} onModeChange={mode => { userEdit(); onGanttMode(mode); }} initialBaseline={!!initialFocus.current && initialFocus.current.side === 'before'}
+                baselineSlice={baselineSlice} graphSlice={graphSlice} scrollRestored={pageLocate.scrollRestored} boardScrollSaved={pageLocate.savedScroll('plan-board')} onConsumeCrossPageLocate={pageLocate.consumeLocateBoard} expanded={expanded} onToggleExpanded={toggle}
+                toolbarActions={<span ref={detailsToggle}><Button icon={detailsOpen ? 'panel-right-close' : 'panel-right-open'} aria-expanded={detailsOpen} aria-controls="plan-gantt-detail" onClick={() => { if (!detailsOpen) setDetailRevealOnMount(true); setDetailsOpen(!detailsOpen); }}>{detailsOpen ? '收起详情' : '详情'}</Button></span>} />
+            </div>
+            {detailsOpen && <TaskDetail data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} selected={chosen} onSelect={selectTask} onRelated={selectRelated}
+              onCollapse={collapseDetails} revealOnMount={detailRevealOnMount} isStacked={isDetailStacked}
+              renderTrial={trial} onField={openField} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
+              baselineSlice={baselineSlice} graphSlice={graphSlice} />}
+          </>} />
+      : <div ref={planMain} className="plan-main" data-details-open={!!chosen || undefined}><div>
+          <ProjectionTables prepared={effectivePrepared} data={effectiveData} tab={projectionTab} onTab={tab => { userEdit(); onProjectionTab(tab); }}
+            page={projectionPage} onPage={page => { userEdit(); setProjectionPage(page); }} onResource={live ? openResource : null}
+            onBatch={live ? batchRef => { userEdit(); selectBatch(batchRef, { updateQuery: true, locate: { locate: true, revealPage: true } }); } : null} capacitySlice={capacitySlice} />
+          {view === 'delay' && <Conflicts prepared={effectivePrepared} data={effectiveData} />}
+        </div>{!!chosen && <TaskDetail data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} selected={chosen} onSelect={selectTask} onRelated={selectRelated}
+          revealOnMount={detailRevealOnMount} isStacked={isDetailStacked}
+          renderTrial={trial} onField={openField} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
+          baselineSlice={baselineSlice} graphSlice={graphSlice} />}</div>)}
   </div>;
 }
 // 页面上下文里属于某一份计划的键：换计划时随原计划丢弃；其余键（返回链、分析页签与甘特分组等）原样带给新会话。
@@ -373,7 +382,7 @@ const planKeys = ['range_start', 'range_end', 'query', 'projection_page', 'selec
 // 不带 plan_ref 且显式 follow_latest: true 或未携带 return_to 时跟随目录第一页最新正式计划（不把自动解析的 plan_ref 写死进上下文或页面记忆），
 // 仅带 return_to（如值班台未评估条目）时不自动选版；跨页带来的 plan_ref（entry，不带 plan_pinned）照这一版读取，侧栏记忆不收它；
 // 用户在目录里主动点选写出 { plan_ref, plan_pinned: true } 固定这一版（pin，随侧栏记忆保留；点选的正是正在查看的跨页带来版本时只补 plan_pinned）；
-// 点「回到当前正式计划」清除 plan_ref 与 plan_pinned，统一写出 follow_latest: true 回到跟随态。刷新与换范围仍在会话内部按各自语义保留或复位（refresh、changeScope）。
+// 点「跟随最新正式计划」清除 plan_ref 与 plan_pinned，统一写出 follow_latest: true 回到跟随态。刷新与换范围仍在会话内部按各自语义保留或复位（refresh、changeScope）。
 function WorkspacePage(props) {
   const { initialContext } = props;
   const pageLocate = WorkbenchPageContext.usePageLocate();
@@ -384,7 +393,7 @@ function WorkspacePage(props) {
   const autoSelect = context.plan_ref === undefined && (context.follow_latest === true || context.return_to === undefined);
   const catalog = useCatalog({ selectedRef: context.plan_ref, autoSelect, onSelect: choose });
   const effectivePlanRef = context.plan_ref || (autoSelect && catalog.defaultPlan ? catalog.defaultPlan.plan_ref : undefined);
-  // 换计划或回到当前正式计划丢弃原计划的入口焦点，入口的跨页定位随之放弃。
+  // 换计划或跟随最新正式计划丢弃原计划的入口焦点，入口的跨页定位随之放弃。
   function selectContext(patch) {
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     const next = { ...initialContext };
@@ -395,7 +404,7 @@ function WorkspacePage(props) {
     Object.assign(next, patch);
     setContext(next);
   }
-  // 主动固定版本与回到当前正式计划都改了侧栏记忆的版本键，解开侧栏锁（钻取态也解开）。固定的正是正在查看的这一版
+  // 主动固定版本与跟随最新正式计划都改了侧栏记忆的版本键，解开侧栏锁（钻取态也解开）。固定的正是正在查看的这一版
   // （跨页带来、还没固定）时只补 plan_pinned：会话 key 不变，原地保留读取范围、搜索、分析分页与所选工序，不重挂载、不重读。
   function choose(plan) {
     pageLocate.unlockSidebar();

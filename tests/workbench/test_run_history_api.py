@@ -28,7 +28,6 @@ from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.run_history_support import BASE, dump, read
 from tests.workbench.run_history_support import history_case as _history_case  # noqa: F401
 from tests.workbench.run_jobs_support import service
-from web.routes.workbench.run_candidates import register_run_candidate_routes
 from web.routes.workbench.run_history import register_run_history_routes
 
 
@@ -80,14 +79,8 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
     monkeypatch.setattr(sqlite3, "connect", guard)
     from web.bootstrap.entrypoint import create_app
     app = create_app()
-    if not any(rule.rule == BASE and "GET" in (rule.methods or ()) for rule in app.url_map.iter_rules()):
-        bp = Blueprint("bq_full_app_history", __name__)
-        register_run_history_routes(bp)
-        app.register_blueprint(bp)
-    if not any(rule.rule == BASE + "/<run_ref>/candidates" for rule in app.url_map.iter_rules()):
-        candidates_bp = Blueprint("bq_full_app_candidates", __name__)
-        register_run_candidate_routes(candidates_bp)
-        app.register_blueprint(candidates_bp)
+    assert any(rule.rule == BASE and "GET" in (rule.methods or ()) for rule in app.url_map.iter_rules())
+    assert any(rule.rule == BASE + "/<run_ref>/candidates" for rule in app.url_map.iter_rules())
     client = app.test_client()
     from web.bootstrap import workbench_run_runtime
 
@@ -111,9 +104,6 @@ def test_full_flask_app_actual_engine_run_and_only_temporary_sqlite(history_case
     assert workspace.status_code == 200
     assert workspace.get_json()["data"]["candidate"]["run_ref"] == accepted["run_ref"]
     assert workspace.get_json()["data"]["task_count"] == 1
-    rules = [rule for rule in app.url_map.iter_rules() if rule.rule == BASE]
-    assert any("GET" in (rule.methods or ()) for rule in rules)
-    # The full app may still be awaiting the parent's explicit AV registration.
     assert not app.config.get("WORKBENCH_RUN_JOBS_ENABLED")
     assert dump(case.conn) == before and paths and str(case.path) in paths
 

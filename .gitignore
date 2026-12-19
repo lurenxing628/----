@@ -78,9 +78,9 @@ tmp_round*_check/
 
 # Local editor/agent artifacts
 .cursor/
-# CodeStable 是项目事实源：保留权威常驻目录与当前有效路线图/体检基线入口，忽略本机历史审计/任务草稿与运行产物。
-# 新增路线图或明确要求入库的归档记录，按需增补下方白名单或显式 git add -f。
+# 仅保留活跃常驻目录与体检基线入口，忽略本机历史归档压缩包与草稿产物。
 .codestable/*
+.codestable/archives/
 !.codestable/attention.md
 !.codestable/architecture/
 !.codestable/architecture/**
@@ -89,9 +89,6 @@ tmp_round*_check/
 .codestable/reference/redundancy-hook-*.json
 !.codestable/requirements/
 !.codestable/requirements/**
-!.codestable/tools/
-!.codestable/tools/**
-.codestable/tools/jev_client.py
 !.codestable/checkup/
 .codestable/checkup/*
 !.codestable/checkup/README.md
@@ -99,16 +96,6 @@ tmp_round*_check/
 !.codestable/checkup/*_baseline.json
 !.codestable/checkup/scripts/
 !.codestable/checkup/scripts/**
-!.codestable/roadmap/
-.codestable/roadmap/*
-!.codestable/roadmap/aps-architecture-consolidation/
-!.codestable/roadmap/aps-architecture-consolidation/**
-!.codestable/roadmap/over-defense-and-redundancy-cleanup/
-!.codestable/roadmap/over-defense-and-redundancy-cleanup/**
-!.codestable/roadmap/foundation-boundary-governance/
-.codestable/roadmap/foundation-boundary-governance/*
-!.codestable/roadmap/foundation-boundary-governance/*.md
-!.codestable/roadmap/foundation-boundary-governance/*.yaml
 .codestable/**/.cache/
 .codestable/**/__pycache__/
 .codestable/**/*.pyc
@@ -122,25 +109,8 @@ tmp_round*_check/
 .codestable/**/logs/
 .codestable/**/*.log
 
-# .limcode 保存现行项目技能、架构不变量规则与历史兼容资料：保留受管目录入口，忽略未列入例外的本机历史计划 / 审查 / 设计稿及运行缓存。
-.limcode/*
-!.limcode/README.md
-!.limcode/agents/
-!.limcode/agents/**
-!.limcode/hooks/
-!.limcode/hooks/**
-!.limcode/rules/
-!.limcode/rules/**
-!.limcode/skills/
-!.limcode/skills/**
-!.limcode/subagents/
-!.limcode/subagents/**
-.limcode/**/__pycache__/
-.limcode/**/*.pyc
-.limcode/**/*.pyo
-.limcode/**/.pytest_cache/
-.limcode/**/.ruff_cache/
-.limcode/**/.cache/
+# 已封存退役的旧 .limcode 本地目录不再入库
+.limcode/
 # CLAUDE.md 本地项目提示词，按用户要求不纳入版本控制（本机保留、不提交）
 /CLAUDE.md
 
@@ -216,7 +186,6 @@ evidence/QualityGate/debt_ledger_sync.json
 evidence/QualityGate/ruff_check_full.json
 evidence/QualityGate/pyright_gate_full.json
 evidence/QualityGate/pyright_tools_full.json
-evidence/QualityGate/quickref_vs_routes.md
 evidence/QualityGate/silent_fallback_inventory_acceptance/
 tmp_binding_probe/
 
@@ -276,7 +245,6 @@ reports/quality_gate_long_cache_13_rounds_speedup.html
 
 # Semantic Debt Radar (audit-only)
 .venv-semantic/
-.codestable/semantics/**/__pycache__/
 evidence/SemanticDebt/drift/drift-baseline.json
 # 漂移雷达扫描缓存（parse 树 / signals / history 等机器生成物，不作为审计证据纳入版本控制）
 .drift-cache/
@@ -328,52 +296,6 @@ htmlcov/
 
 # Obsolete bundle absent from the current asset manifest; retain current payloads.
 /static/workbench/assets/foundation-c6054c2ae97a14f0.js
-
-# Raw fixture copies and DOM dumps; retain formal summaries and reproduction inputs.
-/.codestable/features/2026-09-10-dashboard-external-migration/evidence/typed-raw-ddl.json
-/.codestable/features/2026-09-10-dashboard-external-migration/evidence/fixture-v31.db
-/.codestable/features/2026-09-10-dashboard-external-migration/evidence/backups/aps_backup_20260910_113718_before_migrate_v30_to_v31.db
-/.codestable/issues/2026-09-08-analysis-surface-continuity/evidence/before-surfaces.json
-/.codestable/issues/2026-09-08-analysis-surface-continuity/evidence/*-measurements.json
-/.codestable/issues/2026-09-08-field-gantt-surfaces/evidence/*-measurements.json
-/.codestable/issues/2026-09-08-field-gantt-surfaces/evidence/other-pages-supplemental.json
-/.codestable/issues/2026-09-08-gantt-boundary-theme/evidence/field-regression-outputs.json
-/.codestable/issues/2026-09-08-gantt-boundary-theme/evidence/gantt-boundaries.json
-/.codestable/issues/2026-09-08-gantt-boundary-theme/evidence/original-adjacency.json
-/.codestable/issues/2026-09-09-system-maintenance-navigation/evidence/before.json
-/.codestable/issues/2026-09-09-system-maintenance-navigation/evidence/navigation-measurements.json
-
-# JUnit reports and pytest aliases from completed local acceptance runs.
-/.codestable/issues/2026-09-10-fe-static-integration/pytest-source-tmp/
-/.codestable/issues/2026-09-10-fe-static-integration/pytest-tmp/
-/.codestable/features/2026-09-09-workbench-calibration-adoption/test-results.xml
-/.codestable/features/2026-09-09-workbench-dashboard/dashboard-tests.xml
-/.codestable/features/2026-09-10-dashboard-external-migration/*-tests.xml
-/.codestable/issues/2026-09-08-incomplete-batch-objective/targeted-tests.xml
-/.codestable/issues/2026-09-10-ea-zero-duration/*.xml
-/.codestable/issues/2026-09-10-ee-zero-duration/*.xml
-/.codestable/issues/2026-09-10-fe-static-integration/*.xml
-/.codestable/issues/2026-09-10-fe-static-integration/fh-fe02-evidence/regression-verified.xml
-/.codestable/issues/2026-09-10-round1-batch/*.xml
-/.codestable/issues/2026-09-10-round1-execution-contract/*.xml
-/.codestable/refactors/2026-09-08-optimizer-candidate-efficiency/*-tests.xml
-
-# Raw viewport captures; retain narrative findings, hashes and acceptance matrices.
-/.codestable/issues/2026-09-08-analysis-surface-continuity/evidence/*.png
-/.codestable/issues/2026-09-08-field-gantt-surfaces/evidence/*.png
-/.codestable/issues/2026-09-08-gantt-boundary-theme/evidence/*.png
-/.codestable/issues/2026-09-08-workbench-visual-language/evidence/*.png
-/.codestable/issues/2026-09-09-system-maintenance-navigation/evidence/*.png
-/.codestable/issues/2026-09-10-ee-zero-duration/browser/*/*.png
-
-# 工作台手册整改的原始快照(单个 100KB 至 27MB,合计约 36MB):保留 manual-*.md、
-# implementation-and-coverage.md 等叙述和小体积复现输入,不把整库/整树 dump 入库。
-# existing-worktree.diff 尤其冗余,它就是本批提交本身的工作区快照。
-/.codestable/roadmap/workbench-manual-remediation/execution-20260915/existing-worktree.diff
-/.codestable/roadmap/workbench-manual-remediation/execution-20260915/baseline.json
-/.codestable/roadmap/workbench-manual-remediation/execution-20260915/final-worktree-incremental.json
-/.codestable/roadmap/workbench-manual-remediation/execution-20260915/isolated5005-*.json
-/.codestable/roadmap/workbench-manual-remediation/execution-20260915/production-*.json
 
 # 本地样板工厂数据与黄金快照（仅本机保留，不纳入版本控制）
 /tools/wufenchang_demo/

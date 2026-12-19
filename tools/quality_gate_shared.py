@@ -44,7 +44,6 @@ from tools.test_registry import (
 from tools.test_registry import (
     required_test_nodeid_matches as _registry_required_test_nodeid_matches,
 )
-from tools.test_registry_data import CODESTABLE_TOOL_FILES
 from tools.test_registry_data import ESBUILD_SCOPES as _ESBUILD_GATE_SCOPES
 
 QUALITY_GATE_LEGACY_ROOT_REL = os.path.join("evidence", "QualityGate")
@@ -85,10 +84,6 @@ QUALITY_GATE_PYRIGHT_TOOLS_FULL_REL = os.path.join(
     QUALITY_GATE_ROOT_REL,
     "pyright_tools_full.json",
 )
-QUALITY_GATE_QUICKREF_VS_ROUTES_REL = os.path.join(
-    QUALITY_GATE_ROOT_REL,
-    "quickref_vs_routes.md",
-)
 QUALITY_GATE_COLLECT_NODEIDS_REL = os.path.join(
     QUALITY_GATE_LEGACY_ROOT_REL,
     "collect_nodeids.v2.json",
@@ -101,7 +96,6 @@ ENTRY_PYRIGHT_GATE_FULL = "pyright_gate_full"
 ENTRY_PYRIGHT_TOOLS_FULL = "pyright_tools_full"
 ENTRY_REQUIRED_REGRESSIONS = "required_regressions"
 ENTRY_DEBT_LEDGER_SYNC = "debt_ledger_sync"
-ENTRY_QUICKREF_VS_ROUTES = "quickref_vs_routes"
 ENTRY_IMPORT_CYCLES_PRODUCTION = "import_cycles_production"
 ENTRY_IMPORT_CYCLES_WITH_TESTS = "import_cycles_with_tests"
 ENTRY_SQL_BOUNDARY = "sql_boundary"
@@ -120,7 +114,6 @@ BOUNDARY_RATCHET_CHECK_IDS = (
 )
 IMPORT_CYCLE_CHECK_IDS = (ENTRY_IMPORT_CYCLES_PRODUCTION, ENTRY_IMPORT_CYCLES_WITH_TESTS)
 ENTRY_VERSION_OR_ENV_PROBE = "version_or_env_probe"
-ENTRY_ROADMAP_YAML_VALIDATION = "roadmap_yaml_validation"
 ENTRY_PY38_SYNTAX_CHECK = "py38_syntax_check"
 # The retained suite is the complete suite: no marker-based exclusions or browser lane.
 FORMAL_FULL_TEST_PYTEST_ARGS = ["tests", "-q", "--tb=short", "-ra", "-p", "no:cacheprovider"]
@@ -244,15 +237,13 @@ QUALITY_GATE_TOOL_PATHS = [
     "tools/test_registry.py",
     "tools/test_registry_data.py",
     "tests/conftest.py",
-    *CODESTABLE_TOOL_FILES,
-    ".limcode/skills/aps-full-selftest/scripts/run_full_selftest.py",
     "tests/app_runtime/test_frontend_offline_static_assets.py",
     "scripts/workbench/asset_sources.py",
     "scripts/workbench/entry_bundle.py",
     "scripts/workbench/vendor_react.py",
     "scripts/workbench/node_runtime.py",
     "scripts/workbench/build.py",
-    ".limcode/skills/aps-start-and-rerun-route/scripts/run_start_and_rerun_route.py",
+    "scripts/run_start_and_rerun_route.py",
 ]
 QUALITY_GATE_SOURCE_FILES = tuple(
     dict.fromkeys(
@@ -274,7 +265,6 @@ QUALITY_GATE_SOURCE_FILES = tuple(
             ".codestable/checkup/sql_boundary_baseline.json",
             *QUALITY_GATE_TOOL_PATHS,
             *QUALITY_GATE_REQUIRED_TESTS,
-            "tests/gate_meta/check_quickref_vs_routes.py",
         )
     )
 )
@@ -643,7 +633,6 @@ def normalize_command_output_for_policy(text: str, *, policy: str) -> str:
     output = re.sub(r"(?<![0-9])[0-9]+(?:\.[0-9]+)? seconds", "<seconds> seconds", output)
     output = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})", "<iso-timestamp>", output)
     output = re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "<log-timestamp>", output)
-    output = re.sub(r"aps_quickref_check_[A-Za-z0-9_]+", "aps_quickref_check_<tmp>", output)
     output = re.sub(
         r"\n?WARNING: there is a new pyright version available \(v[^\n]+\)\.\n"
         r"Please install the new version or set PYRIGHT_PYTHON_FORCE_VERSION to `latest`\n*",
@@ -1101,12 +1090,6 @@ def build_quality_gate_check_specs(
         "PYTHONUTF8",
         "PYTHONIOENCODING",
     )
-    tracked_roadmap_scopes = (
-        ".codestable/roadmap/aps-architecture-consolidation/*.md",
-        ".codestable/roadmap/aps-architecture-consolidation/*.yaml",
-        ".codestable/roadmap/foundation-boundary-governance/*.md",
-        ".codestable/roadmap/foundation-boundary-governance/*.yaml",
-    )
     return [
         GateCheckSpec(
             check_id="ruff_version_probe",
@@ -1147,7 +1130,6 @@ def build_quality_gate_check_specs(
             output_policy="normalized",
             input_file_scopes=(
                 "*.py",
-                ".codestable/tools/**/*.py",
                 "core/**/*.py",
                 "data/**/*.py",
                 "desktop/**/*.py",
@@ -1261,28 +1243,6 @@ def build_quality_gate_check_specs(
             runner_handler="pytest_collect_all",
         ),
         GateCheckSpec(
-            check_id=ENTRY_ROADMAP_YAML_VALIDATION,
-            entry_type=ENTRY_ROADMAP_YAML_VALIDATION,
-            display="python .codestable/tools/validate-yaml.py --file .codestable/roadmap/aps-architecture-consolidation/aps-architecture-consolidation-items.yaml --yaml-only --require roadmap --require created --require items",
-            args=(
-                "python",
-                ".codestable/tools/validate-yaml.py",
-                "--file",
-                ".codestable/roadmap/aps-architecture-consolidation/aps-architecture-consolidation-items.yaml",
-                "--yaml-only",
-                "--require",
-                "roadmap",
-                "--require",
-                "created",
-                "--require",
-                "items",
-            ),
-            capture_output=True,
-            output_policy="normalized",
-            reuse_policy="none",
-            runner_handler="default",
-        ),
-        GateCheckSpec(
             check_id=ENTRY_PY38_SYNTAX_CHECK,
             entry_type=ENTRY_PY38_SYNTAX_CHECK,
             display="python tools/scan_py38plus_syntax.py --fail-on-hit",
@@ -1290,58 +1250,6 @@ def build_quality_gate_check_specs(
             capture_output=True,
             output_policy="normalized",
             reuse_policy="none",
-            runner_handler="default",
-        ),
-        GateCheckSpec(
-            check_id=ENTRY_QUICKREF_VS_ROUTES,
-            entry_type=ENTRY_QUICKREF_VS_ROUTES,
-            display="python tests/gate_meta/check_quickref_vs_routes.py",
-            args=("python", "tests/gate_meta/check_quickref_vs_routes.py"),
-            capture_output=False,
-            output_policy="normalized",
-            input_file_scopes=(
-                "开发文档/系统速查表.md",
-                "app.py",
-                "schema.sql",
-                "core/**/*.py",
-                "data/**/*.py",
-                "web/**/*.py",
-                "templates/**/*.html",
-                "static/**/*",
-            ),
-            config_file_scopes=(
-                "pytest.ini",
-                "pyproject.toml",
-                "setup.cfg",
-                "tox.ini",
-                ".pre-commit-config.yaml",
-                ".gitignore",
-                "tools/quality_gate_shared.py",
-                "tools/long_gate_manifest.py",
-                "tools/long_gate_fingerprint.py",
-                "tools/long_gate_cache.py",
-                "tools/long_gate_records.py",
-                "tools/long_gate_schema.py",
-                "scripts/run_quality_gate.py",
-            ),
-            tool_file_scopes=("tests/gate_meta/check_quickref_vs_routes.py",),
-            dependency_file_scopes=_COMMON_DEPENDENCY_SCOPES,
-            env_keys=(
-                "python_executable_realpath",
-                "python_version",
-                "platform",
-                "APS_ENV",
-                "APS_DB_PATH",
-                "APS_LOG_DIR",
-                "APS_BACKUP_DIR",
-                "APS_EXCEL_TEMPLATE_DIR",
-                "PYTHONPATH",
-                "PYTHONDONTWRITEBYTECODE",
-                "PYTHONUTF8",
-                "PYTHONIOENCODING",
-            ),
-            output_result_files=(QUALITY_GATE_QUICKREF_VS_ROUTES_REL.replace("\\", "/"),),
-            reuse_policy="success",
             runner_handler="default",
         ),
         GateCheckSpec(
@@ -1439,14 +1347,10 @@ def build_quality_gate_check_specs(
                     ".codex/hooks.json",
                     ".codestable/architecture/**/*.md",
                     ".codestable/requirements/**/*.md",
-                    *tracked_roadmap_scopes,
                     "evidence/README.md",
                     "evidence/current/README.md",
                     ".github/workflows/*.yml",
                     ".gitignore",
-                    ".limcode/skills/**/*.md",
-                    ".limcode/skills/**/*.py",
-                    ".limcode/skills/**/*.ps1",
                     "开发文档/**/*.md",
                 )
             ),
@@ -1460,7 +1364,6 @@ def build_quality_gate_check_specs(
                 "tools/full_test_debt_shards.py",
                 "tools/full_test_debt_proof.py",
                 "tools/quality_gate_shared.py",
-                *CODESTABLE_TOOL_FILES,
                 "scripts/run_quality_gate.py",
             ),
             tool_file_scopes=_ESBUILD_GATE_SCOPES,

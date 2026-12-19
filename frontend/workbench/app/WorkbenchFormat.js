@@ -167,6 +167,18 @@ function hours(value, options) {
   return formatNumber(value, { digits, trim, exact }) + HOURS_UNIT;
 }
 
+// 浏览态工时统一展示原语：正文最多 3 位小数、去尾零并保护非零极小值（不到 0.001），title 保留完整原值；表头已带单位时传 unit: false。
+function hoursWithTitle(value, { unit = true } = {}) {
+  if (empty(value)) return { text: unknown, title: unknown };
+  if (typeof value !== 'number' || !Number.isFinite(value)) return invalid('工时');
+  const suffix = unit ? HOURS_UNIT : '';
+  const part = magnitudeParts(value, { digits: 3, trim: true });
+  return {
+    text: (value < 0 ? '-' : '') + part.text + suffix,
+    title: formatNumber(value, { exact: true }) + suffix,
+  };
+}
+
 // 时长写成“X 小时 Y 分钟”（日历可排工时、默认工作时间与时段草稿合计）：先四舍五入到整分钟，整点不写分钟。
 function hoursMinutes(value) {
   const total = Math.round(value * 60);
@@ -240,6 +252,6 @@ function resourceLabel(code, label) {
   return code + ' · ' + label;
 }
 
-const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
-export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
+const WorkbenchFormat = Object.freeze({ dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursWithTitle, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel });
+export { dateTime, compactDateTime, dateTimeWithTitle, rangeParts, compactRange, rangeWithTitle, date, instant, number, integerText, percent, efficiency, hours, hoursWithTitle, hoursMinutes, magnitude, directionalDelta, signedDelta, currentReportValue, reportRevisionValue, issueText, resourceLabel, WorkbenchFormat };
 export default WorkbenchFormat;

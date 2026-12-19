@@ -78,7 +78,7 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
             createElement(type, props, ...children) {
               const flat = children.flat(Infinity);
               if (props && props.ref && typeof props.ref === 'object' && props.ref.current === null) {
-                props.ref.current = { clientWidth: 640, focus() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ top: 100, left: 0, bottom: 120 }) };
+                props.ref.current = { clientWidth: 640, clientHeight: 600, scrollHeight: 1600, scrollTop: 0, focus() {}, scrollIntoView() {}, closest: sel => sel === '.page-content' ? { getBoundingClientRect: () => ({ top: 60, left: 0, bottom: 800 }) } : null, getBoundingClientRect: () => ({ top: 100, left: 0, bottom: 120 }) };
               }
               return { type, props: { ...(props || {}), children: flat.length <= 1 ? flat[0] : flat } };
             },
@@ -156,6 +156,8 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
             document: {
               title: '',
               activeElement: null,
+              body: {},
+              documentElement: { getAttribute: () => null },
               getElementById(id) {
                 if (id === 'root') return rootEl;
                 if (id === 'workbench-boot') return { textContent: JSON.stringify(boot) };
@@ -176,7 +178,7 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
               'WorkbenchDensity.js': { get: () => ({ density: 'comfortable', error: '' }), subscribe: () => () => {}, set() {} },
               'WorkbenchScrollShadows.js': { attach: () => () => {} },
               'BatchAPI.js': { create: () => ({}) },
-              'ResourceControls.jsx': { Icon: () => null },
+              'ResourceControls.jsx': { Icon: () => null, hasOpenModal: () => false },
               'shared/ui/icons.jsx': { Ico: () => null },
               'WorkbenchControlStyles.jsx': () => null,
               'WorkbenchControls.jsx': () => null,
@@ -529,7 +531,7 @@ def test_four_interactive_views_do_zero_redundant_work_on_unrelated_state_change
             createElement(type, props, ...children) {
               const flat = children.flat(Infinity);
               if (props && props.ref && typeof props.ref === 'object' && props.ref.current === null) {
-                props.ref.current = { clientWidth: 640, focus() {}, scrollIntoView() {}, getBoundingClientRect: () => ({ top: 100, left: 0, bottom: 120 }) };
+                props.ref.current = { clientWidth: 640, clientHeight: 600, scrollHeight: 1600, scrollTop: 0, focus() {}, scrollIntoView() {}, closest: sel => sel === '.page-content' ? { getBoundingClientRect: () => ({ top: 60, left: 0, bottom: 800 }) } : null, getBoundingClientRect: () => ({ top: 100, left: 0, bottom: 120 }) };
               }
               return { type, props: { ...(props || {}), children: flat.length <= 1 ? flat[0] : flat } };
             },
@@ -9024,7 +9026,9 @@ def test_v52_final_r2_frontend_contracts():
               const cFD = compile({ sources: ['shared/session/query.js', 'shared/session/subject-lifecycle.js', 'FieldDetail.jsx'].map(readSrc), check_combined: false });
               for (const out of cFD.outputs) vm.runInContext(out.code, sbFD.ctx, { filename: out.path });
               const { FieldDetail } = sbFD.ctx.__wbRuntime.getModule('FieldDetail.jsx');
-              const fdEl = sbFD.document.body.appendChild(sbFD.document.createElement('div'));
+              const fdShell = sbFD.document.body.appendChild(sbFD.document.createElement('main'));
+              fdShell.className = 'page-content';
+              const fdEl = fdShell.appendChild(sbFD.document.createElement('div'));
               const fdRoot = sbFD.ctx.ReactDOM.createRoot(fdEl);
               sbFD.ctx.ReactDOM.flushSync(() => fdRoot.render(Rfd.createElement(FieldDetail, {
                 taskRef, scope: { plan_ref: planRef }, returnContext: null, snapshot: null, parentError: new Error('列表读取失败'),
@@ -10212,7 +10216,9 @@ def test_r10_route_rows_mode_switch_and_report_whitespace_contracts():
           const { Table } = sb.ctx.__wbRuntime.getModule('ReportTable.jsx');
           const { ReportDetail } = sb.ctx.__wbRuntime.getModule('ReportDetail.jsx');
 
-          const host = sb.document.body.appendChild(sb.document.createElement('div'));
+          const pageShell = sb.document.body.appendChild(sb.document.createElement('main'));
+          pageShell.className = 'page-content';
+          const host = pageShell.appendChild(sb.document.createElement('div'));
           host.className = 'rw-workbench';
           const root18 = sb.ctx.ReactDOM.createRoot(host);
           sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(R.Fragment, null,
@@ -10578,7 +10584,9 @@ def test_b2_business_code_29_whitespace_op_type_newline_and_microsecond_downtime
             });
             for (const out of compiled.outputs) vm.runInContext(out.code, sb.ctx, { filename: out.path });
             const { MachineDowntimePanel } = sb.ctx.__wbRuntime.getModule('MachineDowntimePanel.jsx');
-            const host = sb.document.body.appendChild(sb.document.createElement('div'));
+            const pageShell = sb.document.body.appendChild(sb.document.createElement('main'));
+          pageShell.className = 'page-content';
+          const host = pageShell.appendChild(sb.document.createElement('div'));
             const root18 = sb.ctx.ReactDOM.createRoot(host);
             sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(MachineDowntimePanel, { entity: { ref: ref(90), business_code: 'M-90' }, onClose() {}, onCommitted() {} })));
             await sb.turns();
@@ -12488,6 +12496,288 @@ def test_strict_icon_registry_and_non_table_scroll_shadows():
           assert.equal(drawerAttrs.get('data-sticky-release'), 'both', '右侧详情抽屉里的表框恒为 both（不溢出也一样）');
           disposeDrawer();
           assert.equal(drawerAttrs.has('data-sticky-release'), false);
+        }
+
+        console.log(JSON.stringify({ ok: true }));
+        """
+    )
+    assert report == {"ok": True}
+
+
+def test_unified_shell_scroll_ownership_and_detail_viewport_visibility():
+    def _exact_media_rule(rules, selector, media, prop=None):
+        found = [rule for rule in rules if _css_key(selector) in map(_css_key, rule.selectors)
+                 and rule.media == media and (prop is None or prop in rule.decls)]
+        assert len(found) == 1, (selector, media, found)
+        return found[0]
+
+    shell, controls, shared = _style_rules("10-shell.css"), _style_rules("20-controls.css"), _style_rules("22-shared-controls.css")
+    inline = _style_rules("index-inline.css")
+    # 1. 全视口单一壳层滚动坐标系（精确匹配 @media screen，不允许收窄到 max-height 条件）：
+    #    顶栏在滚动区外、.page-content 为唯一页面滚动容器且建定位包含块、根节点 data-wb-scroll-lock 控制滚锁，矮屏填满链与打印解除保留。
+    inline_header = _style_rule(inline, ".top-header")
+    assert "position" not in inline_header.decls and inline_header.decls["flex"] == ("none", False)
+    screen_main = _exact_media_rule(shell, "body.aps-workbench .main-content", "@media screen")
+    assert (screen_main.decls["height"], screen_main.decls["min-height"], screen_main.decls["overflow"]) == (("100vh", False), ("0", False), ("hidden", False))
+    shell_header = _exact_media_rule(shell, "body.aps-workbench .top-header", None)
+    assert "position" not in shell_header.decls and "flex" not in shell_header.decls
+    assert not any(_css_key("body.aps-workbench .top-header") in map(_css_key, rule.selectors) and rule.media == "@media screen" for rule in shell)
+    screen_page = _exact_media_rule(shell, "body.aps-workbench .page-content", "@media screen")
+    for prop, expected in (("position", ("relative", False)), ("flex", ("1 1 auto", False)), ("min-height", ("0", False)),
+                           ("overflow", ("auto", False)), ("scrollbar-gutter", ("stable", False))):
+        assert screen_page.decls[prop] == expected
+    for lock_sel in ('html[data-wb-scroll-lock="true"]', 'html[data-wb-scroll-lock="true"] body',
+                     'html[data-wb-scroll-lock="true"] body.aps-workbench .page-content'):
+        assert _exact_media_rule(shell, lock_sel, "@media screen").decls["overflow"] == ("hidden", False)
+    short_page = _exact_media_rule(shell, "body.aps-workbench .page-content:has(.wb-fill-viewport)", "@media screen and (max-height: 820px)")
+    assert (short_page.decls["display"], short_page.decls["flex-direction"], short_page.decls["padding-top"], short_page.decls["padding-bottom"]) == (
+        ("flex", False), ("column", False), ("12px", False), ("12px", False)
+    )
+    assert not any("scrollbar-gutter" in rule.decls for rule in shared)
+    print_main = _exact_media_rule(controls, "body.aps-workbench .main-content", "@media print")
+    print_page = _exact_media_rule(controls, "body.aps-workbench .page-content", "@media print")
+    assert (print_main.decls["height"], print_main.decls["overflow"]) == (("auto", False), ("visible", False))
+    assert (print_page.decls["height"], print_page.decls["overflow"], print_page.decls["scrollbar-gutter"]) == (("auto", False), ("visible", False), ("auto", False))
+    # 2. 清理局部 60px 顶栏补偿，保留有效阅读留白与相对 .page-content 的 sticky 偏移与限高。
+    assert _style_rule(shared, "body.aps-workbench .wb-detail").decls["scroll-margin-top"] == ("16px", False)
+    assert _style_rule(_style_rules("34-run-resources.css"), ".rd-workspace .rres-selected-window h3").decls["scroll-margin-top"] == ("16px", False)
+    assert _style_rule(_style_rules("35-field.css"), ".field-workspace .field-editor").decls["scroll-margin-top"] == ("16px", False)
+    assert _style_rule(_style_rules("36-decision-history.css"), ".decision-history-workspace [data-history-detail-title]").decls["scroll-margin-top"] == ("16px", False)
+    for name, selector in (("33-gantt-foundation.css", ".plan-inspector"), ("39-gantt-details.css", "body.aps-workbench .wb-gantt-detail-layout .wb-gantt-detail-panel")):
+        rule = _style_rule(_style_rules(name), selector, prop="top")
+        assert rule.decls["top"] == ("16px", False)
+        assert rule.decls["max-height"] == ("calc(100vh - var(--wb-header-height) - 32px)", False)
+    # 3. WorkbenchDetailPanel / FieldDetail 可见性三态（可见 / 上越界 / 下越界）与 WorkbenchShell 冷启动无焦点键盘滚动。
+    report = _run_node(
+        r"""
+        'use strict';
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const vm = require('node:vm');
+        const { compile } = require('./scripts/workbench/compile.cjs');
+        const { createHookHost } = require('./tests/_support/hook_host.cjs');
+
+        const appDir = path.join(process.cwd(), 'frontend/workbench/app');
+        const compiled = compile({
+          sources: ['WorkbenchDetailPanel.jsx', 'FieldDetail.jsx', 'shell/main.jsx'].map(name => ({ path: name, code: fs.readFileSync(path.join(appDir, name), 'utf8') })),
+          check_combined: false,
+        });
+
+        const plain = value => JSON.parse(JSON.stringify(value));
+
+        // 3a. WorkbenchDetailPanel 相对 .page-content 覆盖可见 / 上越界 / 下越界三态，保留 preventScroll 与关闭焦点归还。
+        {
+          let headingRect = { top: 64, bottom: 96 }, scrollerRect = { top: 60, bottom: 720 };
+          let headerQueries = 0;
+          const focusCalls = [], scrollCalls = [], triggerFocus = [];
+          const scroller = { getBoundingClientRect: () => scrollerRect };
+          const panelDom = {
+            contains: () => false,
+            closest: sel => (sel === '.page-content' ? scroller : null),
+            scrollIntoView: opts => scrollCalls.push(opts),
+          };
+          const headingDom = {
+            focus: opts => focusCalls.push(opts),
+            getBoundingClientRect: () => headingRect,
+          };
+          const trigger = { isConnected: true, disabled: false, getClientRects: () => [{ width: 80, height: 32 }], focus: opts => triggerFocus.push(opts) };
+          const host = createHookHost(), scope = host.scope();
+          const React = {
+            ...host.hooks, Fragment: 'fragment',
+            createElement(type, props, ...children) {
+              if (type === 'aside' && props && props.ref) props.ref.current = panelDom;
+              if (type === 'h2' && props && props.ref) props.ref.current = headingDom;
+              return { type, props: { ...(props || {}), children } };
+            },
+          };
+          const ctx = vm.createContext({
+            React, innerHeight: 720, queueMicrotask,
+            document: {
+              activeElement: trigger, body: {},
+              querySelector: sel => { if (sel === '.top-header') headerQueries++; return null; },
+            },
+            __wbStubs: {
+              'ResourceControls.jsx': { Button: 'button' },
+              'shared/ui/detail-stack.js': { useDetailStack: () => () => false },
+            },
+          });
+          vm.runInContext(compiled.outputs[0].code, ctx);
+          const { WorkbenchDetailPanel } = ctx.__wbRuntime.getModule('WorkbenchDetailPanel.jsx');
+          scope.render('panel', () => WorkbenchDetailPanel({ title: '详情', detailKey: 'k1', onClose() {}, children: 'body' }));
+          scope.flush();
+          assert.equal(headerQueries, 0, 'WorkbenchDetailPanel 不再查询 .top-header');
+          assert.deepEqual(plain(focusCalls), [{ preventScroll: true }], '标题聚焦保留 preventScroll');
+          assert.equal(scrollCalls.length, 0, '可见态：标题在 .page-content [60, 720] 内时不滚动');
+          headingRect = { top: 48, bottom: 80 };
+          scope.render('panel', () => WorkbenchDetailPanel({ title: '详情', detailKey: 'k2', onClose() {}, children: 'body' }));
+          scope.flush();
+          assert.deepEqual(plain(scrollCalls), [{ block: 'start', inline: 'nearest' }], '上越界：标题滚出 .page-content 上缘（48 < 60）时滚入');
+          headingRect = { top: 700, bottom: 736 };
+          scope.render('panel', () => WorkbenchDetailPanel({ title: '详情', detailKey: 'k3', onClose() {}, children: 'body' }));
+          scope.flush();
+          assert.deepEqual(plain(scrollCalls), [{ block: 'start', inline: 'nearest' }, { block: 'start', inline: 'nearest' }], '下越界：标题底超出 .page-content 下缘（736 > 720）时滚入');
+          scope.unmount();
+          await Promise.resolve();
+          assert.deepEqual(plain(triggerFocus), [{ preventScroll: true }], '关闭卸载后无滚归还焦点给触发按钮');
+        }
+
+        // 3b. FieldDetail 相对 .page-content 覆盖可见 / 上越界 / 下越界三态（同任务新快照重读，符合生产 key 语义）。
+        {
+          let detailRect = { top: 64, bottom: 260 }, scrollerRect = { top: 60, bottom: 600 };
+          const scrollCalls = [];
+          const scroller = { getBoundingClientRect: () => scrollerRect };
+          const detailDom = {
+            closest: sel => (sel === '.page-content' ? scroller : null),
+            getBoundingClientRect: () => detailRect,
+            scrollIntoView: opts => scrollCalls.push(opts),
+          };
+          const host = createHookHost(), scope = host.scope();
+          const React = {
+            ...host.hooks, Fragment: 'fragment',
+            createElement(type, props, ...children) {
+              if (type === 'section' && props && props.ref) props.ref.current = detailDom;
+              return { type, props: { ...(props || {}), children } };
+            },
+          };
+          const makeTask = () => ({
+            task_ref: 't1', plan_ref: 'p', operation_ref: 'o', batch_id: 'B1', operation_label: '10', quantity: 1, batch_quantity: 1,
+            source: 'internal', planned_start: '2026-10-20T08:00:00', planned_end: '2026-10-20T09:00:00',
+            execution: { execution_state: 'started', data_gaps: [], voided_reports: [], reports: [], write_context: { capabilities: {}, blocked_reasons: [] } },
+          });
+          let currentRead = { data: { task: makeTask() } };
+          const ctx = vm.createContext({
+            React, innerHeight: 900, innerWidth: 1280,
+            __wbStubs: {
+              'FieldContract.js': { pieceLabel: () => '整批', quantity: String, quantityReasons: {}, blocked: () => '', date: String, display: String, hours: String, reportActions: {}, fields: [] },
+              'FieldAPI.js': {}, 'FieldControls.jsx': { Button: 'button', ErrorBox: 'err', Issues: 'issues', State: 'state' },
+              'WorkbenchControls.jsx': { usePrintLayout: () => false }, 'GanttPresentation.js': {}, 'PointContract.js': {}, 'PointGanttModel.js': {},
+              'GanttPresentationUI.jsx': {}, 'PointGantt.jsx': {}, 'WorkbenchReferences.jsx': { WorkbenchReference: 'ref' },
+              'WorkbenchTerms.js': { report_sources: {} }, 'ArrangementExecutor.js': { isExternal: () => false, slot: (_s, v) => v },
+              'WorkbenchFormat.js': { currentReportValue: v => v, resourceLabel: () => '' }, 'WorkbenchDatePickerModel.js': {},
+              'shared/session/query.js': { useQuery: () => ({ loading: false, result: currentRead, shown: currentRead, error: null }) },
+              'shared/session/write-basis.js': { useWriteBasis: (_l, r) => ({ current: r }) },
+              'shared/session/subject-lifecycle.js': { isEntityNotFound: () => false },
+              'shared/contract/kit.js': { failure: m => new Error(m) },
+              'ResourceControls.jsx': { EmptyState: 'empty', Field: 'field', focusFirstInvalid() {} },
+              'FieldVoidEditor.jsx': 'void', 'FieldEditor.jsx': 'editor',
+            },
+          });
+          ctx.window = ctx;
+          vm.runInContext(compiled.outputs[1].code, ctx);
+          const { FieldDetail } = ctx.__wbRuntime.getModule('FieldDetail.jsx');
+          const props = snapshot => ({
+            taskRef: 't1', scope: {}, snapshot, command: { busy: false, ledger: {} }, editor: null, retained: null,
+            taskOutOfScope: false, reportRetired: false, isCurrentOfficial: false, refreshing: false, progress: { locked: false },
+            onTaskStatus() {}, onDraft() {}, onEdit() {}, onCloseEditor() {}, onNavigate() {}, nextDraft: null, onContinueReady() {}, onRefresh() {},
+          });
+          scope.render('fd:t1', () => FieldDetail(props('s1')));
+          scope.flush();
+          assert.equal(scrollCalls.length, 0, '可见态：详情顶端在 .page-content [60, 480] 内时不滚');
+          detailRect = { top: 42, bottom: 240 };
+          currentRead = { data: { task: makeTask() } };
+          scope.render('fd:t1', () => FieldDetail(props('s2')));
+          scope.flush();
+          assert.deepEqual(plain(scrollCalls), [{ block: 'start', inline: 'nearest' }], '上越界：详情顶端滚出 .page-content 上缘（42 < 60）时滚入');
+          detailRect = { top: 490, bottom: 700 };
+          currentRead = { data: { task: makeTask() } };
+          scope.render('fd:t1', () => FieldDetail(props('s3')));
+          scope.flush();
+          assert.deepEqual(plain(scrollCalls), [{ block: 'start', inline: 'nearest' }, { block: 'start', inline: 'nearest' }], '下越界：详情顶端超出 .page-content 下缘保留区（490 > 600 - 120）时滚入');
+          scope.unmount();
+        }
+
+        // 3c. A2 + C3：冷启动及切页后无内容焦点（activeElement 与 target 均为 body/html）且无弹窗/浮层/inert/锁定时，键盘滚动键交由 .page-content，不挪动焦点且不干扰输入法/弹窗/浮层/快捷键。
+        {
+          const listeners = new Map(), scrollerNode = { clientHeight: 600, scrollHeight: 2000, scrollTop: 0 };
+          const bodyEl = { tagName: 'BODY' }, htmlEl = { tagName: 'HTML', locked: false, getAttribute(k) { return k === 'data-wb-scroll-lock' && this.locked ? 'true' : null; } };
+          const inputEl = { tagName: 'INPUT' };
+          let modalOpen = false, openPopup = null, shellInert = false;
+          const mainContentNode = { closest: sel => (sel === '[inert]' && shellInert ? {} : null) };
+          const boot = {
+            schema_version: 1, view: 'dashboard', entry_url: '/workbench', trial_url: '/workbench/trial', help_url: '/help',
+            instance_label: '本机', messages: [], titles: { dashboard: '值班台' }, view_aliases: {},
+            nav_groups: [{ title: '主导航', items: [{ id: 'dashboard', label: '值班台', icon: 'home' }] }],
+          };
+          const host = createHookHost(), scope = host.scope();
+          const React = {
+            ...host.hooks, Fragment: 'fragment',
+            createElement(type, props, ...children) {
+              if (type === 'main' && props && props.ref) props.ref.current = scrollerNode;
+              if (type === 'div' && props && props.className === 'main-content' && props.ref) props.ref.current = mainContentNode;
+              return { type, props: { ...(props || {}), children } };
+            },
+          };
+          const ctx = vm.createContext({
+            React, ReactDOM: { createRoot: () => ({ render() {} }) },
+            document: {
+              activeElement: bodyEl, body: bodyEl, documentElement: htmlEl,
+              querySelector: sel => (openPopup && sel.includes('.wb-control-popup') ? openPopup : null),
+              getElementById: id => id === 'workbench-boot' ? { textContent: JSON.stringify(boot) } : id === 'root' ? { setAttribute() {}, replaceChildren() {} } : null,
+            },
+            addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+            removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+            __wbStubs: {
+              'shared/runtime/theme.js': { set() {} }, 'shared/ui/icons.jsx': { Ico: () => null },
+              'WorkbenchNavigation.js': { PLAN_CENTER: [], href: () => '/workbench', title: () => '值班台', helpUrl: () => '/help', historyView: () => false },
+              'WorkbenchScrollShadows.js': { attach: () => () => {} },
+              'ResourceControls.jsx': { Icon: () => null, Button: 'button', hasOpenModal: () => modalOpen },
+              'WorkbenchCaption.jsx': { Caption: () => null }, 'WorkbenchDensity.js': { set() {} },
+              'WorkbenchGuards.js': {}, 'TrialContract.js': {}, 'WorkbenchControlStyles.jsx': () => null,
+              'WorkbenchControls.jsx': () => null, 'WorkbenchNumberControls.jsx': () => null,
+              'WorkbenchGuardHost.jsx': () => null, 'WorkbenchPageContext.jsx': {}, 'WorkbenchBoundary.jsx': () => null,
+              'DashboardWorkspace.jsx': () => null, 'SystemLive.jsx': () => null, 'ResourceLive.jsx': () => null,
+              'BatchWorkspace.jsx': () => null, 'SchedulingWorkspace.jsx': { PlanCenterWorkspace: () => null, RunWorkspace: () => null },
+              'ReportWorkspace.jsx': () => null, 'ReviewWorkspace.jsx': () => null, 'CalibrationWorkspace.jsx': () => null,
+              'MasterOverviewWorkspace.jsx': () => null, 'FieldWorkspace.jsx': () => null, 'ActualGanttWorkspace.jsx': () => null,
+              'OutsourcingWorkspace.jsx': () => null, 'TrialWorkspace.jsx': () => null, 'TrialAdoptionAction.jsx': () => null,
+              'WorkbenchTerms.js': { outcomes: {} }, 'WorkbenchReferences.jsx': { WorkbenchError: () => null },
+              'shared/session/query.js': { hasPendingReads: () => false }, 'shared/contract/kit.js': { failure: m => new Error(m), object: v => !!v && typeof v === 'object' },
+            },
+          });
+          ctx.window = ctx;
+          vm.runInContext(compiled.outputs[2].code, ctx);
+          const { WorkbenchShell } = ctx.__wbRuntime.getModule('shell/main.jsx');
+          scope.render('shell', () => WorkbenchShell({
+            page: { view: 'dashboard', context: {}, key: 0 }, theme: 'light', density: 'comfortable',
+            navigate() {}, switchTab() {}, openHelp() {}, messages: [], dismissMessage() {}, navigationError: null, children: null,
+          }));
+          scope.flush();
+          const press = (key, extra = {}) => {
+            const ev = { key, target: bodyEl, isComposing: false, defaultPrevented: false, ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, ...extra, preventDefault() { this.defaultPrevented = true; } };
+            for (const fn of listeners.get('keydown') || []) fn(ev);
+            return ev;
+          };
+          const evDown = press('PageDown');
+          assert.equal(evDown.defaultPrevented, true, '无焦点时 PageDown 由 .page-content 接管');
+          assert.equal(scrollerNode.scrollTop, 525, 'PageDown 向下滚动 0.875 屏');
+          assert.strictEqual(ctx.document.activeElement, bodyEl, '接管键盘滚动不挪动焦点，保留冷启动首 Tab 落到 .wb-skip-link');
+          press('ArrowDown'); assert.equal(scrollerNode.scrollTop, 565);
+          press('ArrowUp'); assert.equal(scrollerNode.scrollTop, 525);
+          press(' '); assert.equal(scrollerNode.scrollTop, 1050);
+          press(' ', { shiftKey: true }); assert.equal(scrollerNode.scrollTop, 525);
+          press('End'); assert.equal(scrollerNode.scrollTop, 1400);
+          press('Home'); assert.equal(scrollerNode.scrollTop, 0);
+          // 修饰键、输入法合成、非空闲 target、输入框焦点、活动弹窗、浮层菜单、inert 主壳、全局滚动锁、已消费事件均不误拦截。
+          assert.equal(press('PageDown', { ctrlKey: true }).defaultPrevented, false);
+          assert.equal(press('PageDown', { isComposing: true }).defaultPrevented, false);
+          assert.equal(press('PageDown', { target: inputEl }).defaultPrevented, false);
+          assert.equal(scrollerNode.scrollTop, 0);
+          ctx.document.activeElement = inputEl;
+          assert.equal(press('PageDown').defaultPrevented, false);
+          assert.equal(scrollerNode.scrollTop, 0);
+          ctx.document.activeElement = bodyEl; modalOpen = true;
+          assert.equal(press('PageDown').defaultPrevented, false);
+          modalOpen = false; openPopup = { className: 'wb-control-popup' };
+          assert.equal(press('PageDown').defaultPrevented, false);
+          openPopup = null; shellInert = true;
+          assert.equal(press('PageDown').defaultPrevented, false);
+          shellInert = false; htmlEl.locked = true;
+          assert.equal(press('PageDown').defaultPrevented, false);
+          htmlEl.locked = false;
+          assert.equal(press('PageDown', { defaultPrevented: true }).defaultPrevented, true);
+          assert.equal(scrollerNode.scrollTop, 0);
+          scope.unmount();
         }
 
         console.log(JSON.stringify({ ok: true }));

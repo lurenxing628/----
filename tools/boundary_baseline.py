@@ -1,6 +1,6 @@
 """棘轮基线：SQL 边界、仓储策略、私有导入、失效路径字面量、反过度防御、死代码孤岛扫描器共用的基线读写与比较。
 
-口径（见 .codestable/roadmap/foundation-boundary-governance §4.1）：
+口径：
 - 条目键为 (path, kind)，值为 count。
 - 当前有、基线无 → new；基线有、当前无 → stale（请从基线移除）；同键 count 变大 → increased。
 - 三者任一非空即门禁失败；count 变小允许，但提示刷新。

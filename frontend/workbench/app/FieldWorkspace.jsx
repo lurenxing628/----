@@ -112,7 +112,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   // 从甘特、值班台、报表钻取带进来的 plan_ref（以及跟随最新时为保住草稿留在原版）只留在当前历史条目，F5、后退照原样恢复，不标“固定版本”。
   const [pinned, setPinned] = React.useState(initialContext.plan_pinned === true);
   // 改变侧栏记忆键（筛选、分页、固定版本）的用户操作同步解开本条目的侧栏锁。正看未固定的外来版本（钻取带来或保草稿留在原版）时，
-  // 页内翻页、改筛选不进侧栏记忆，不解锁；主动固定版本或回到当前正式计划那一下解锁。展开任务行只改 task_ref（entry），不解锁。
+  // 页内翻页、改筛选不进侧栏记忆，不解锁；主动固定版本或跟随最新正式计划那一下解锁。展开任务行只改 task_ref（entry），不解锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const openedRef = React.useRef(opened);
   openedRef.current = opened;
@@ -274,7 +274,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
   }
   // 同一所看版本内的刷新、翻页、改筛选与写后重读期间，主表、指标与已开详情接着显示上一次读回（shown），换版本才撤下；
   // 依赖读取身份的动作（翻页、打开工序、导出、钻取）只认这次读取的 result，读取进行中一律禁用。
-  // 跟随最新正式计划态（含解除固定回到当前正式计划）下，跨版升级时在此完成草稿生命周期确认与原子重置，避免旧版 task_ref 草稿滞留导致离开守卫卡死。
+  // 跟随最新正式计划态（含解除固定回到跟随最新正式计划）下，跨版升级时在此完成草稿生命周期确认与原子重置，避免旧版 task_ref 草稿滞留导致离开守卫卡死。
   const read = useQuery(async signal => {
     const requestScope = scopeRef.current;
     const fresh = await api.list(requestScope, signal);
@@ -673,7 +673,7 @@ function FieldWorkspace({ onNavigate, initialContext }) {
       {isHistoricalPlan && <span className="field-note" data-field-plan-status="historical">{'历史版本' + (Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}</span>}
       {!isHistoricalPlan && pinned && <span className="field-note" data-field-plan-status="pinned">{'固定版本' + (plan && Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}</span>}
       <span className="field-space" />
-      {(pinned || isHistoricalPlan) && <Button icon="rotate-ccw" data-field-action="follow-latest" disabled={refreshBlocked || read.loading} onClick={returnToCurrentOfficial}>回到当前正式计划</Button>}
+      {(pinned || isHistoricalPlan) && <Button icon="rotate-ccw" data-field-action="follow-latest" disabled={refreshBlocked || read.loading} onClick={returnToCurrentOfficial}>跟随最新正式计划</Button>}
       {returnTarget && <Button icon="arrow-left" disabled={blocked} onClick={() => onNavigate(returnTarget.view, returnTarget.context)}>返回</Button>}
       <Button icon="refresh-cw" data-field-refresh="" aria-label="刷新现场记录" disabled={refreshBlocked || read.loading} onClick={refresh} />
       <Button transfer="import" disabled={blocked || !data} onClick={() => runAfterProgressDraftGuard(() => { clearWorkspaceProgressRejections(); setFiles(true); })}>报工文件</Button>

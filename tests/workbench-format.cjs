@@ -182,6 +182,22 @@ if (process.argv[2] === '--timezone') {
   assert.equal(F.hours(0.0625, { digits: 3, trim: true, magnitude: true }), '0.063 小时');
   assert.equal(F.hours(1.5, { digits: 3, trim: true, magnitude: true }), '1.5 小时');
   assert.equal(F.hours(null, { digits: 3, trim: true, magnitude: true }), '未知');
+  // 统一工时浏览展示原语 hoursWithTitle：正文最多 3 位小数去尾零并保护非零极小值，title 保留精确原值，支持 unit: false。
+  for (const empty of [null, undefined, '']) {
+    assert.deepEqual({ ...F.hoursWithTitle(empty) }, { text: '未知', title: '未知' });
+    assert.deepEqual({ ...F.hoursWithTitle(empty, { unit: false }) }, { text: '未知', title: '未知' });
+  }
+  assert.deepEqual({ ...F.hoursWithTitle(1 / 3) }, { text: '0.333 小时', title: String(1 / 3) + ' 小时' });
+  assert.deepEqual({ ...F.hoursWithTitle(1 / 3, { unit: false }) }, { text: '0.333', title: String(1 / 3) });
+  assert.deepEqual({ ...F.hoursWithTitle(5 / 60) }, { text: '0.083 小时', title: String(5 / 60) + ' 小时' });
+  assert.deepEqual({ ...F.hoursWithTitle(0) }, { text: '0 小时', title: '0 小时' });
+  assert.deepEqual({ ...F.hoursWithTitle(-0, { unit: false }) }, { text: '0', title: '0' });
+  assert.deepEqual({ ...F.hoursWithTitle(0.0004) }, { text: '不到 0.001 小时', title: '0.0004 小时' });
+  assert.deepEqual({ ...F.hoursWithTitle(0.0004, { unit: false }) }, { text: '不到 0.001', title: '0.0004' });
+  assert.deepEqual({ ...F.hoursWithTitle(-0.0004, { unit: false }) }, { text: '-不到 0.001', title: '-0.0004' });
+  assert.deepEqual({ ...F.hoursWithTitle(1.5, { unit: false }) }, { text: '1.5', title: '1.5' });
+  assert.deepEqual({ ...F.hoursWithTitle(1234.5678, { unit: false }) }, { text: '1,234.568', title: '1234.5678' });
+  for (const bad of ['1', false, NaN, Infinity, -Infinity, {}, []]) invalid(() => F.hoursWithTitle(bad));
   for (const days of [0.00001, 0.04, 0.25, 3.25, 6.75]) {
     assert.equal(F.number(days, { digits: 20, trim: true }), String(days), 'entered external days must remain visible');
   }

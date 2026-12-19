@@ -11,7 +11,7 @@ pushd "%~dp0" >nul 2>&1
 if errorlevel 1 exit /b 1
 rem package_win7.ps1 locates the build venv itself. -Command keeps the real exit code
 rem even when this PowerShell cannot run the 5.1 packaging script.
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $global:LASTEXITCODE=0; & '.\.limcode\skills\aps-package-win7\scripts\package_win7.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 0 } catch { [Console]::Error.WriteLine('[portable] ERROR: ' + $_.Exception.Message); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; try { $global:LASTEXITCODE=0; & '.\packaging\win7\package_win7.ps1'; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 0 } catch { [Console]::Error.WriteLine('[portable] ERROR: ' + $_.Exception.Message); if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; exit 1 }"
 set "RC=%ERRORLEVEL%"
 popd >nul 2>&1
 endlocal & exit /b %RC%

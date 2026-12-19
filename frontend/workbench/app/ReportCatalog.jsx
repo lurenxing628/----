@@ -1,49 +1,13 @@
 import React from './shared/runtime/react.js';
 import { Button, ErrorBox, Page } from './ReportControls.jsx';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import ReportAPI from './ReportAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Table } from './ReportTable.jsx';
 
 const options = [['overdue', '超期批次'], ['utilization', '资源负荷 / 利用率'], ['downtime', '停机影响'], ['official-review', '正式执行复盘 / Excel']];
 const optionLabels = Object.freeze(Object.fromEntries(options));
-
-const idle = identity => ({ identity, owner: null, notice: '', error: null });
-
-// 报表导出的归属，报表中心与其他报表共用：导出会话与调用方给的查询身份同生共死。dependencies 是决定导出范围的那几项查询条件，
-// 任一项换了（逐项按 Object.is 比较）就是新查询：上一次的导出中状态、旧票锁与完成、失败提示随旧会话一起作废。
-// 发起新导出也先放弃上一次；在途导出结束时只写回发起它的那次会话，会话已换就丢弃，不改写新查询的提示和导出中状态。
-function useExport(dependencies) {
-  const identity = React.useMemo(() => ({}), dependencies);
-  const [session, setSession] = React.useState(() => idle(null));
-  const active = React.useRef(null);
-  React.useEffect(() => () => {
-    if (active.current) { active.current.abort(); active.current = null; }
-  }, [identity]);
-  const current = session.identity === identity ? session : idle(identity);
-  const stale = Boolean(current.error && current.error.code === 'snapshot_stale');
-  async function run(task, describe) {
-    if (stale) return;
-    if (active.current) active.current.abort();
-    const controller = new AbortController();
-    active.current = controller;
-    const owner = {};
-    setSession({ ...idle(identity), owner });
-    let outcome;
-    try {
-      const result = await task(controller.signal);
-      if (controller.signal.aborted || active.current !== controller) return;
-      outcome = { notice: describe(result), error: null };
-    } catch (failure) {
-      if (controller.signal.aborted || active.current !== controller || failure.name === 'AbortError') return;
-      outcome = { notice: '', error: failure };
-    } finally {
-      if (active.current === controller) active.current = null;
-    }
-    setSession(old => old.owner === owner ? { ...old, ...outcome, owner: null } : old);
-  }
-  return { notice: current.notice, error: current.error, busy: current.owner !== null, stale, run };
-}
 
 // 查询身份：报表种类、已提交的筛选条件（每次提交都存成新对象，同条件再提交也是一次新查询）、本表的查看状态，
 // 以及查看状态所锚定的父报表票（anchor）。读取和导出归属都跟它走；同票翻页、排序不换导出身份。
@@ -64,7 +28,8 @@ function Catalog({ scope, snapshot, parentBusy }) {
     [table, setTable] = React.useState(() => ({ anchor: snapshot, page: 1, size: 10 })), [reloadEpoch, triggerReload] = React.useReducer(value => value + 1, 0);
   const review = kind === 'official-review';
   const view = table.anchor === snapshot ? table : { anchor: snapshot, page: 1, size: table.size, sort: table.sort, direction: table.direction };
-  const exported = useExport([kind, filter, snapshot, reloadEpoch]);
+  const exported = useAsyncAction([kind, filter, snapshot, reloadEpoch]);
+  const exportStale = Boolean(exported.error && exported.error.code === 'snapshot_stale');
   const input = review
     ? { ...scope, page: view.page, size: view.size, snapshot_ref: snapshot, topic: 'delivery' }
     : { source: 'production', plan_ref: planRef, ...filter, page: view.page, size: view.size, sort: view.sort, direction: view.direction, snapshot_ref: view.snapshot_ref };
@@ -78,8 +43,11 @@ function Catalog({ scope, snapshot, parentBusy }) {
   // 同票翻页、排序：普通报表钉住当前结果的子表票，正式执行复盘的票就是父报表的票。
   const turn = patch => setTable(review ? { ...view, ...patch } : { ...view, ...patch, snapshot_ref: response.meta.snapshot_ref });
   function download() {
-    return exported.run(signal => ReportAPI.download('/api/workbench/v1/reports/' + kind + '/export', { ...input, snapshot_ref: response.meta.snapshot_ref, format: 'xlsx' }, signal),
-      result => WorkbenchTerms.download_started(result.filename) + '（完整范围）。');
+    if (exportStale) return;
+    return exported.run(async signal => {
+      const result = await ReportAPI.download('/api/workbench/v1/reports/' + kind + '/export', { ...input, snapshot_ref: response.meta.snapshot_ref, format: 'xlsx' }, signal);
+      return WorkbenchTerms.download_started(result.filename) + '（完整范围）。';
+    });
   }
   const empty = { title: '当前范围没有结果', hint: review ? '当前正式计划里没有符合范围的工序。' : '调整统计日期或搜索条件后重新查询。' };
   return <section aria-label="其他报表列表"><div className="rw-table-heading"><div className="rw-filters rw-filters-start">
@@ -92,7 +60,7 @@ function Catalog({ scope, snapshot, parentBusy }) {
       <label>排序<select aria-label="报表排序列" value={view.sort || sort.field} disabled={actionLocked} onChange={event => turn({ page: 1, sort: event.target.value })}>{(shown ? shown.data.columns : []).map(column => <option key={column.key} value={column.key}>{column.label}</option>)}</select></label>
       <label>顺序<select aria-label="报表排序方向" value={view.direction || sort.direction} disabled={actionLocked} onChange={event => turn({ page: 1, direction: event.target.value })}><option value="asc">升序</option><option value="desc">降序</option></select></label></>}
     {!review && <Button icon="refresh-cw" aria-label="刷新其他报表" busy={request.loading} disabled={queryLocked} onClick={reload} />}
-    <Button transfer="export" busy={exported.busy} disabled={actionLocked || exported.stale} reason={exported.stale ? '当前报表数据已更新，请先刷新后再导出。' : response && !response.data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={download}>导出 XLSX</Button></div></div>
+    <Button transfer="export" busy={exported.busy} disabled={actionLocked || exportStale} reason={exportStale ? '当前报表数据已更新，请先刷新后再导出。' : response && !response.data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={download}>导出 XLSX</Button></div></div>
     <ErrorBox error={request.error || exported.error} />{!review && (request.error || exported.error) && <Button icon="refresh-cw" disabled={queryLocked} onClick={reload}>刷新报表</Button>}{exported.notice && <p role="status">{exported.notice}</p>}{request.loading && <p role="status">正在读取报表…</p>}
     {shown && <><p>{shown.data.data_gaps.join(' ')}{shown.data.scope.window_date_from ? ' 统计范围：' + shown.data.scope.window_date_from + ' 至 ' + shown.data.scope.window_date_to : ''}</p>
       <Table data={shown.data} title={'当前筛选范围的' + optionLabels[kind]} busy={actionLocked} empty={empty} /></>}
@@ -100,5 +68,4 @@ function Catalog({ scope, snapshot, parentBusy }) {
   </section>;
 }
 
-export { useExport };
 export default Catalog;

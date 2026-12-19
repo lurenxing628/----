@@ -69,7 +69,7 @@ function WorkbenchSelectMenu({ owner, id, menuRef, onCommit }) {
   };
   return <React.Fragment>
     {(filterable || typed) && <div className="wb-select-tools">
-      {filterable && <input ref={box} className="wb-popup-search" type="search" value={filter} aria-label={'筛选' + B.label(owner) + '选项'}
+      {filterable && <input id={id + '-search'} ref={box} className="wb-popup-search" type="search" value={filter} aria-label={'筛选' + B.label(owner) + '选项'}
         onChange={event => setFilter(event.target.value)} onKeyDown={event => {
           if (event.key === 'ArrowDown') { event.preventDefault(); if (enabled.length) { setActive(enabled[0].index); owner.focus({ preventScroll: true }); } }
           else if (event.key === 'Enter') { event.preventDefault(); if (current >= 0) onCommit(current); }

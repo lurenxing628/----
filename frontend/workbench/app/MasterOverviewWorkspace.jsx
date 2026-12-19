@@ -10,6 +10,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import MasterOverviewDetail from './MasterOverviewDetail.jsx';
 import { ref48, failure, nonempty } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 
 // 键集、定位与恢复浏览的互斥已由 WorkbenchNavigation.admit 按受控导航声明准入，这里核对取值。
 function readContext(context) {
@@ -94,9 +95,9 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
   const [initial] = React.useState(() => { try { return readContext(initialContext); } catch (error) { return { ...readContext({}), error }; } });
   const [request, setRequest] = React.useState(() => ({ scope: initial.scope, page: initial.page, locate: initial.locate, restore: initial.restored ? initial : null }));
   const [search, setSearch] = React.useState(initial.scope.query), [column, setColumn] = React.useState(null), [columnText, setColumnText] = React.useState('');
-  const [message, setMessage] = React.useState(''), [actionError, setActionError] = React.useState(null), [exporting, setExporting] = React.useState(false), [stale, setStale] = React.useState(false);
-  const [staleExportSnapshot, setStaleExportSnapshot] = React.useState(null);
-  const opener = React.useRef(null), listRef = React.useRef(null), exportController = React.useRef(null), alive = React.useRef(true);
+  const [actionError, setActionError] = React.useState(null), [stale, setStale] = React.useState(false);
+  const opener = React.useRef(null), listRef = React.useRef(null);
+  const exported = useAsyncAction([request]);
   const domainsId = React.useId();
   // 侧栏记住整份浏览位置（read_view：筛选、翻页、选中资料、详情页签与详情页码）：用户主动改这些时解除当前条目的侧栏锁；
   // 原地刷新不解除，「刷新资料」只在它真的挪动了记住的位置时解除。
@@ -127,12 +128,8 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     const captured = list.data.selected_detail && { data: list.data.selected_detail };
     return { list, restoredRow, restoredMissing, captured };
   }
-  function cancelExport() {
-    if (exportController.current) { exportController.current.abort(); exportController.current = null; }
-    setExporting(false);
-  }
   // 每次新读取先撤下上一次的提示和“可能已更新”标记，并停掉进行中的导出。
-  function reread(next) { setStale(false); setActionError(null); setMessage(''); cancelExport(); setRequest(next); }
+  function reread(next) { setStale(false); setActionError(null); exported.cancel(); setRequest(next); }
   // 「刷新资料」（含读取失败后的重试）回到第 1 页并收起详情：原先不在第 1 页、或详情开着时才改了记住的位置，才解除侧栏锁
   // （关详情时已把详情页签与页码复位到待维护项第 1 页）；已在第 1 页且没有打开详情时原地刷新，保锁。「刷新本页」（refreshInPlace）保留原位。
   const refresh = () => {
@@ -146,13 +143,12 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     }
     reread({ scope: currentScope.current, page: data.page.number, inPlace: true });
   };
-  React.useEffect(() => { alive.current = true; return () => { alive.current = false; if (exportController.current) { exportController.current.abort(); exportController.current = null; } }; }, []);
   React.useEffect(() => {
     const focused = () => setStale(true);
     window.addEventListener('focus', focused);
     return () => { window.removeEventListener('focus', focused); };
   }, []);
-  const shownMessage = message || (read.result && read.result.restoredMissing ? '原查看的资料已变更或不在当前筛选范围内，已自动收起详情。' : '');
+  const shownMessage = exported.notice || (read.result && read.result.restoredMissing ? '原查看的资料已变更或不在当前筛选范围内，已自动收起详情。' : '');
   WorkbenchPageContext.useSnapshot({ read_view: { scope, page: data ? data.page.number : 1,
     selected: selected ? { domain: selected.domain, entity_ref: selected.entity_ref, ...(selected.issue_ref ? { issue_ref: selected.issue_ref } : {}) } : null,
     section, detail_page: effectiveDetailPage } }, !!data && !pending && !detailPending && !currentDetailError && (!selected || !!currentDetail));
@@ -184,30 +180,18 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     }
     catch (failure) { setActionError(failure); }
   }
-  async function exportRows() {
+  const exportStale = Boolean(read.result && exported.error && exported.error.code === 'snapshot_stale');
+  function exportRows() {
     const current = read.result;
-    if (!current || exporting || staleExportSnapshot === current.list.meta.snapshot_ref) return;
-    if (exportController.current) exportController.current.abort();
-    const controller = new AbortController(); exportController.current = controller; setExporting(true); setMessage(''); setActionError(null);
-    try {
-      const file = await api.export(current.list.data.scope, current.list.meta.snapshot_ref, controller.signal);
-      if (alive.current && !controller.signal.aborted && exportController.current === controller) {
-        APSWorkbenchTransport.saveBlob(file.filename, file.blob);
-        setMessage(WorkbenchTerms.download_started(file.filename) + '（共 ' + file.count + ' 条）。');
-      }
-    } catch (failure) {
-      if (alive.current && !controller.signal.aborted && exportController.current === controller && failure.name !== 'AbortError') {
-        if (failure.code === 'snapshot_stale') setStaleExportSnapshot(current.list.meta.snapshot_ref);
-        setActionError(failure);
-      }
-    } finally {
-      if (exportController.current === controller) {
-        exportController.current = null;
-        if (alive.current) setExporting(false);
-      }
-    }
+    if (!current || exported.busy || exportStale) return;
+    setActionError(null);
+    return exported.run(async (signal, isCurrent) => {
+      const file = await api.export(current.list.data.scope, current.list.meta.snapshot_ref, signal);
+      if (!isCurrent()) return;
+      APSWorkbenchTransport.saveBlob(file.filename, file.blob);
+      return WorkbenchTerms.download_started(file.filename) + '（共 ' + file.count + ' 条）。';
+    });
   }
-  const exportStale = Boolean(read.result && staleExportSnapshot === read.result.list.meta.snapshot_ref);
   const maintainTarget = maintainContext(scope.domain, selected, data);
   const maintainReason = maintainTarget ? '' : pending ? '正在读取工种分类，请稍候。' : '工种列表读取失败，请先刷新资料后再进入维护。';
   const empty = { scope, rows: [] };
@@ -215,10 +199,10 @@ function MasterOverviewWorkspace({ onNavigate, initialContext }) {
     <header className="mo-heading"><div><h2 className="wb-page-title">资料总览</h2><p className="wb-page-context">{latest ? '基础资料 · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(latest.list.meta.as_of)) : '基础资料'}
       <span role="status">{pending ? latest ? ' · 正在更新统计' : ' · 正在读取资料' : readError ? ' · 读取失败' : ''}</span></p></div>
       <div className="mo-actions"><Button reasonDisplay="inline" className="btn mo-icon" icon="refresh-cw" aria-label="刷新资料" onClick={refresh} />
-        <Button reasonDisplay="inline" transfer="export" disabled={!read.result || exporting} reason={exportStale ? '资料数据已更新，请先点「刷新资料」后再导出。' : ''} onClick={exportRows}>导出筛选结果</Button>
+        <Button reasonDisplay="inline" transfer="export" disabled={!read.result || exported.busy} reason={exportStale ? '资料数据已更新，请先点「刷新资料」后再导出。' : ''} onClick={exportRows}>导出筛选结果</Button>
         <Button reasonDisplay="inline" className="btn primary" reason={maintainReason} onClick={async () => { try { await onNavigate('process', maintainTarget); } catch (failure) { setActionError(failure); } }}>维护基础资料</Button></div></header>
     <Statistics overview={overview} pending={pending} error={readError} scope={scope} domainsId={domainsId} onDomain={domain => filter({ domain })} />
-    <ErrorBox error={readError || actionError} />{shownMessage && <div className="mo-message" role="status">{shownMessage}</div>}
+    <ErrorBox error={readError || actionError || exported.error} />{shownMessage && <div className="mo-message" role="status">{shownMessage}</div>}
     {stale && !pending && data && <div className="mo-message mo-stale" role="status" data-master-stale><span>切回本页后资料可能已更新，当前页、选中项和详情都还保留着。</span><Button icon="refresh-cw" onClick={refreshInPlace}>刷新本页</Button></div>}
     <section className="mo-controls" aria-label="资料清单筛选"><ListTabs scope={scope} metrics={metrics} pending={pending} error={readError} onChange={view => filter({ view, status: 'all', column_filters: {} })} />
     <form className="mo-tools" onSubmit={event => { event.preventDefault(); filter({ query: search }); }}>

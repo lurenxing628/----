@@ -35,7 +35,6 @@ function errorColumn(fields, error) {
 // 路线文件只交有没有批次使用（has_batch_reference）。
 function ProcessActionPreview({ data, fields = APSProcessActions.fields, unknownPart = '原零件已不存在', usage = row => row.reference_count === null ? '—' : row.reference_count + ' 处', renderDetails }) {
   const [filter, setFilter] = React.useState('all'), [page, setPage] = React.useState(1);
-  React.useEffect(() => { setPage(1); setFilter('all'); }, [data.preview_ref]);
   const rows = data.rows.filter(row => filter === 'all' || row.result === filter), pages = Math.max(1, Math.ceil(rows.length / 50)), current = Math.min(page, pages);
   const labels = { new: '新增', update: '更新', unchanged: '不变', delete: '删除', rejected: '不能提交' };
   return <section className="rm-preview" aria-label="零件操作明细"><div className="rm-summary" role="status">{Object.keys(labels).map(key => <span key={key}>{labels[key]} <b>{data.summary[key]}</b></span>)}</div>

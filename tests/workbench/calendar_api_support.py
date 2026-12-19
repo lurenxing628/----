@@ -129,14 +129,7 @@ def seed_calendars(api):
 @pytest.fixture(name="calendar_api")
 def calendar_api_fixture(app_client):
     # db_env sets APS_* before app import; production factory supplies g.db/error handling.
-    from flask import Blueprint
-
-    from web.routes.workbench import calendars
-
-    if not any(rule.rule == BASE + "/month" for rule in app_client.application.url_map.iter_rules()):
-        bp = Blueprint("calendar_api_test", __name__)
-        calendars.register_calendar_routes(bp)
-        app_client.application.register_blueprint(bp)
+    assert any(rule.rule == BASE + "/month" for rule in app_client.application.url_map.iter_rules())
     api = CalendarApi(app_client)
     seed_calendars(api)
     return api

@@ -9,15 +9,19 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 const FIXED_WIDTHS = { selection: 44, actions: 160 };
 const cellLabel = (key, value) => key === 'ready_status' ? B.readyLabel(value) : B.label(key, value);
 function ColumnFilter({ scope, field, onApply, onClose }) {
+  const id = React.useId();
   const [selected, setSelected] = React.useState(null), [search, setSearch] = React.useState('');
   const read = useQuery(signal => APSBatchAPI.facets(scope, field, signal), [scope, field]);
   const all = read.result && read.result.data.values, chosen = selected || scope.column_filters[field] || all || [];
   const chosenSet = React.useMemo(() => new Set(chosen), [chosen]);
   return <Modal title={'筛选' + B.columnSpec[field].label} icon="filter" onClose={onClose} footer={<>
     <Button onClick={() => onApply(undefined)}>清除本列</Button><Button onClick={onClose}>取消</Button><Button icon="check" disabled={!all} onClick={() => onApply(chosen)}>完成</Button></>}>
-    <div className="modal-b"><input type="search" aria-label="搜索列值" value={search} onChange={event => setSearch(event.target.value)} /><ErrorBox error={read.error} />
+    <div className="modal-b"><input id={id + '-search'} type="search" aria-label="搜索列值" value={search} onChange={event => setSearch(event.target.value)} /><ErrorBox error={read.error} />
       {all && <><Button onClick={() => setSelected(all)}>全选列值</Button><Button onClick={() => setSelected([])}>全部不选</Button><div className="batch-value-list">
-        {all.filter(value => cellLabel(field, value).toLowerCase().includes(search.toLowerCase())).map((value, index) => <label key={index}><input type="checkbox" checked={chosenSet.has(value)} onChange={event => setSelected(event.target.checked ? chosen.concat([value]) : chosen.filter(item => item !== value))} />{cellLabel(field, value)}</label>)}
+        {all.map((value, index) => ({ value, label: cellLabel(field, value), optionId: id + '-opt-' + index }))
+          .filter(item => item.label.toLowerCase().includes(search.toLowerCase()))
+          .map(({ value, label, optionId }) =>
+            <label key={optionId} htmlFor={optionId}><input id={optionId} type="checkbox" checked={chosenSet.has(value)} onChange={event => setSelected(event.target.checked ? chosen.concat([value]) : chosen.filter(item => item !== value))} />{label}</label>)}
       </div></>}
     </div>
   </Modal>;
@@ -35,6 +39,7 @@ function OperationOverview({ row }) {
   </details>;
 }
 function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPin, onSort, onFilter, onClear, onRetry, error, loading, disabled }) {
+  const id = React.useId();
   const selectedSet = React.useMemo(() => new Set(selected), [selected]);
   const visibleSet = React.useMemo(() => new Set(rows.map(row => row.ref)), [rows]);
   const checkbox = React.useRef(null), all = rows.length > 0 && rows.every(row => selectedSet.has(row.ref));
@@ -49,7 +54,7 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
   const totalWidth = Object.values(widths).reduce((sum, width) => sum + width, selectionWidth + actionsWidth);
   return <div className="wb-table-frame batch-table-frame" data-sticky-head data-sticky-actions style={{ '--wb-table-max-height': 'calc(100vh - 320px)' }}><table className="tbl wb-table" style={{ width: totalWidth, minWidth: '100%' }} aria-label="批次列表" aria-busy={loading}>
     <caption className="wb-visually-hidden">批次列表；批次号与操作列固定，可在表内横向和纵向滚动。</caption>
-    <thead><tr><th scope="col" style={{ width: selectionWidth }}><input ref={checkbox} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !rows.length} onChange={event => setSelected(event.target.checked ? Array.from(new Set(selected.concat(rows.map(row => row.ref)))) : selected.filter(ref => !visibleSet.has(ref)))} /></th>
+    <thead><tr><th scope="col" style={{ width: selectionWidth }}><input id={id + '-select-all'} ref={checkbox} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !rows.length} onChange={event => setSelected(event.target.checked ? Array.from(new Set(selected.concat(rows.map(row => row.ref)))) : selected.filter(ref => !visibleSet.has(ref)))} /></th>
       {B.columns.map(({ key, label: name, minWidth, maxWidth }) => {
         const hasFilter = Object.prototype.hasOwnProperty.call(scope.column_filters, key);
         const colClass = key === 'business_code' ? 'wb-col-key batch-col-resizable' : 'batch-col-resizable';
@@ -62,7 +67,7 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
           onPointerMove={event => { if (drag.current && drag.current.key === key) resize(key, drag.current.width + event.clientX - drag.current.x); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} />
       </th>;
       })}<th scope="col" className="wb-col-actions" style={{ width: actionsWidth }}>操作</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.ref}><td><input type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
+    <tbody>{rows.map(row => <tr key={row.ref}><td><input id={id + '-row-' + row.ref} type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td className="wb-col-key"><Button className="linkbtn" onClick={() => onOpen(row.ref)} disabled={disabled}>{row.business_code}</Button>{row.pinned && <span className="pill warn" data-batch-pinned={row.ref}>已钉死</span>}</td><td>{cellLabel('plan_code', row.plan_code)}</td><td><strong>{row.relationships.part_no}</strong><div className="muted">{row.label}</div></td>
       <td>{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{cellLabel('due_date', row.fields.due_date)}</td><td><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>
         <OperationOverview row={row} /></td>

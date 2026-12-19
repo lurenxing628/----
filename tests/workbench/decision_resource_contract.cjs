@@ -413,6 +413,7 @@ async function presentationContracts() {
       Object.assign(item.after, after, { issues: [{ code: 'calendar_partial', message: '部分日期班表待确认。' }] });
       const factsState = hooks(), { window: factsWindow } = runtime(factsState), factsResources = getMod(factsWindow, 'RunDecisionResources.jsx');
       const daysTree = expand(h(factsResources.Days, { result, query: factsQuery, definitions: resourceDefinitions, onQuery() {}, onClose() {}, onDrill() {} }));
+      factsState.reset();
       const windowTree = factsState.render(() => expand(h(factsResources.SelectedWindow, { result, query: factsQuery, definitions: resourceDefinitions, revealToken: null, onRevealed() {}, onQuery() {}, onClose() {}, onWhole() {}, onDrill() {} })));
       for (const [surface, tree, reference] of [['逐日表', daysTree, '基准'], ['单格弹窗', windowTree, '对照']]) {
         assert(flat(tree).includes(reference + '安排未记录') && !flat(tree).includes(reference + '：0段安排记录'), label + '：' + surface + '无正式基准写安排未记录，不报 0 段');
@@ -869,6 +870,17 @@ async function paneContracts() {
   answerResources = call => { calls.push(sent(call)); signals.push(call.signal); return new Promise(() => {}); };
   nodes(tree).find(node => node.props['aria-label'] === '刷新资源影响').props.onClick(); await render();
   nodes(tree).find(node => node.type === 'button' && text(node) === '取消读取').props.onClick(); await render(); assert(signals.at(-1).aborted);
+  assert(text(tree).includes('资源影响读取已取消，点击刷新继续。'), '取消读取后进入暂停态');
+  const callsAfterCancel = calls.length;
+  answerResources = call => { const q = sent(call); calls.push(q); signals.push(call.signal); return payload(q); };
+  props.result = { ...overview, meta: { snapshot_ref: 'z'.repeat(32) } };
+  tree = state.render(() => localResources.Pane(props));
+  assert(!text(tree).includes('资源影响读取已取消，点击刷新继续。'), '取消后换父票首帧即解除暂停');
+  assert(text(tree).includes('正在读取所选时间范围的资源使用情况。'), '取消后换父票首帧即进入读取态');
+  state.flush();
+  await turns();
+  assert.equal(calls.length, callsAfterCancel + 1, '取消后换父票首帧即解除暂停并发出新请求');
+  assert.equal(signals.at(-1).aborted, false, '取消后换父票的新请求未被中止');
 
   // The real Pane consumes the combined response inside its existing read owner.
   const seeded = runtime(), seededResources = getMod(seeded.window, 'RunDecisionResources.jsx'), resourceCalls = [], normalizedQueries = [];

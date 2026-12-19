@@ -36,7 +36,7 @@ from scripts.check_win7_build import REPO_ROOT, sqlite_runtime_errors
 from scripts.prepare_win7_offline import SQLITE_PTH_LINE, load_manifest, stage_sqlite
 from tools.quality_gate_shared import resolve_powershell_executable
 
-PACKAGE_PS1 = REPO_ROOT / ".limcode" / "skills" / "aps-package-win7" / "scripts" / "package_win7.ps1"
+PACKAGE_PS1 = REPO_ROOT / "packaging" / "win7" / "package_win7.ps1"
 
 
 def _function_block(source: str, signature: str) -> str:

@@ -6,10 +6,12 @@ import json
 import re
 from contextlib import nullcontext
 from datetime import datetime
+from itertools import islice
 
 import pytest
 from openpyxl import load_workbook
 
+from core.infrastructure import wire_codec
 from core.models.duration import HOUR_US
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_run_artifact import UNIFIED_PROCESS_VERSION
@@ -410,22 +412,85 @@ def test_strategy_cards_incomparable_winner_reason_aligns_across_process_api_csv
             book.close()
 
 
-def _many_changeover_batches(case):
-    """一台设备做四个工种的 40 批单道工序，交期错开：起始排法工种来回切换，深入搜索沿主方向（最少换型次数）一步步改善，
-    这个方向保存的过程点多于一页（每页 20 条）。"""
-    for kind in ("T2", "T3", "T4"):
-        case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES (?,?)", (kind, "工种" + kind))
-        case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1',?)", (kind,))
-    case.conn.execute("UPDATE Batches SET quantity=1,due_date='2026-09-09' WHERE batch_id='B1'")
-    codes = ["B1"]
-    for index in range(2, 41):
-        code = f"B{index:02d}"
-        case.batch(code, quantity=1, due_date=f"2026-09-{9 + index * 7 % 12:02d}")
-        kind = f"T{1 + index % 4}"
-        case.operation(code, unit_us=(1 + index % 3) * HOUR_US, op_type_id=kind, op_type_name=kind)
-        codes.append(code)
-    case.config(algo_mode="improve", search_depth_tier="deep", objective="min_changeover")
-    return compute(case, case.settings(*codes, end_date="2026-10-30"))
+class _MultiPageProcessHost:
+    """在真实 Go 求解回包的线协议层将主方向过程点扩充到 ``point_count``（>20）条，走完整解码与不可变落库，
+    把多页分页与导出契约同求解器收敛步数彻底解耦。"""
+
+    def __init__(self, point_count=25):
+        self._point_count = point_count
+
+    def run(self, run_ref, request):
+        response, elapsed_us = SHARED_SOLVE_HOST.run(run_ref, request)
+        points_iter = iter(response.proc_points)
+        scores_iter = iter(response.proc_point_scores)
+        new_directions, new_points, new_scores = [], [], []
+        for row in response.proc_directions:
+            dir_points = list(islice(points_iter, row.point_count))
+            dir_scores = [list(islice(scores_iter, pt.score_count)) for pt in dir_points]
+            if row.objective == wire_codec.SOLVE_OBJ_MIN_CHANGEOVER:
+                base_pt, base_sc = dir_points[0], dir_scores[0]
+                expanded_pts, expanded_sc = [], []
+                for idx in range(self._point_count):
+                    if idx == 0:
+                        flags = wire_codec.PROC_POINT_FIRST_VALID | wire_codec.PROC_POINT_FIRST_COMPLETE
+                        stage = base_pt.stage
+                    elif idx == self._point_count - 1:
+                        flags = wire_codec.PROC_POINT_FINAL
+                        stage = wire_codec.SOLVE_STAGE_ITERATED_GREEDY
+                    else:
+                        flags = wire_codec.PROC_POINT_STRICT_IMPROVEMENT
+                        stage = wire_codec.SOLVE_STAGE_ITERATED_GREEDY
+                    expanded_pts.append(base_pt._replace(
+                        seq=idx + 1,
+                        stage=stage,
+                        origin_objective=row.objective,
+                        flags=flags,
+                    ))
+                    sc = list(base_sc)
+                    # min_changeover 计分顺序：[failed_ops, changeover_count, ...]
+                    sc[1] = sc[1]._replace(hi=0, lo=self._point_count - 1 - idx)
+                    expanded_sc.extend(sc)
+                consumed = max(row.consumed_decodes, self._point_count)
+                new_directions.append(row._replace(
+                    point_count=self._point_count,
+                    event_total_count=self._point_count,
+                    has_improvement=True,
+                    first_improvement_seq=2,
+                    last_improvement_seq=self._point_count - 1,
+                    consumed_decodes=consumed,
+                    allotted_decodes=max(row.allotted_decodes, consumed),
+                ))
+                new_points.extend(expanded_pts)
+                new_scores.extend(expanded_sc)
+            else:
+                new_directions.append(row)
+                new_points.extend(dir_points)
+                for sc in dir_scores:
+                    new_scores.extend(sc)
+        total_consumed = max(response.proc_consumed_decodes, self._point_count)
+        return response._replace(
+            proc_directions=tuple(new_directions),
+            proc_points=tuple(new_points),
+            proc_point_scores=tuple(new_scores),
+            proc_consumed_decodes=total_consumed,
+            proc_budget_decodes=max(response.proc_budget_decodes, total_consumed),
+        ), elapsed_us
+
+
+def _run_with_multi_page_process(case, *, point_count=25):
+    """经完整 Worker 解码与永久读模型落库，产生主方向恰含 ``point_count`` 条过程点的运行档案。"""
+    case.config(algo_mode="improve", search_depth_tier="standard", objective="min_changeover")
+    accepted = case.accept(key="multi-page-process-key", settings=case.settings("B1"))
+    executed = WorkbenchRunWorker(
+        case.conn, clock=datetime.now, solve_host=_MultiPageProcessHost(point_count)
+    ).execute(accepted["run_ref"], admit_claim=nullcontext(True))
+    assert executed is not None
+    run_ref = executed["run_ref"]
+    raw = json.loads(case.conn.execute(
+        "SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?",
+        (run_ref,),
+    ).fetchone()[0])
+    return run_ref, raw
 
 
 def _all_pages(client, run_ref, query):
@@ -441,14 +506,12 @@ def _all_pages(client, run_ref, query):
 
 
 def test_process_pages_through_more_than_one_page_of_saved_events_and_export_keeps_them_all(candidate_case):
-    """真实深入搜索在主方向保存多于 20 个过程点：总数大于一页、第 1 页说还有下一页、第 2 页不空；各页按排法计算序号
+    """主方向保存多于 20 个过程点时：总数大于一页、第 1 页说还有下一页、第 2 页不空；各页按排法计算序号
     （升序与稳定降序）拼起来恰是这个方向保存的全部过程点，同一读取编号的过程导出逐行对得上。"""
     case = candidate_case
-    run_ref, _refs = _many_changeover_batches(case)
-    raw = json.loads(case.conn.execute("SELECT process_json FROM WorkbenchRunDecisionReadModels WHERE run_ref=?",
-                                       (run_ref,)).fetchone()[0])
+    run_ref, raw = _run_with_multi_page_process(case, point_count=25)
     saved = raw["targets"]["min_changeover"]["points"]
-    assert raw["primary_objective"] == "min_changeover" and len(saved) > 20
+    assert raw["primary_objective"] == "min_changeover" and len(saved) == 25
     client = api(case)
     with retained(case.conn):
         for order in ("asc", "desc"):

@@ -96,7 +96,7 @@
       .ca-table .ca-number{font-variant-numeric:tabular-nums}.ca-table .ca-deviation-over{color:var(--ui-danger-text)}.ca-table .ca-deviation-within{color:var(--ui-info-muted)}
       .ca-table button{max-width:100%}
       .ca-table td small{display:block;color:var(--ui-info-muted);line-height:18px}
-      .ca-detail{border-top:1px solid var(--ui-border);padding:var(--space-4) 0;min-width:0;scroll-margin-top:72px}.ca-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);margin:var(--space-3) 0}
+      .ca-detail{border-top:1px solid var(--ui-border);padding:var(--space-4) 0;min-width:0}.ca-facts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--space-3);margin:var(--space-3) 0}
       .ca-facts div{min-width:0}.ca-facts dt{font-size:var(--font-size-1);color:var(--ui-info-muted)}.ca-facts dd{margin:var(--space-1) 0;overflow-wrap:anywhere;font-size:var(--font-size-2)}
       .ca-evidence{border-top:1px solid var(--ui-border);padding:var(--space-2) 0;min-width:0;font-size:var(--font-size-2);overflow-wrap:anywhere}
       .ca-evidence summary{white-space:normal}.ca-evidence details{margin:var(--space-2) 0 var(--space-2) var(--space-4)}.ca-evidence pre{white-space:pre-wrap;overflow-wrap:anywhere;font:var(--font-size-1)/20px var(--font-family);color:var(--ui-text)}

@@ -114,7 +114,7 @@ function ResourceTableFilter({ column, kind, baseScope, scopeKey, preparedRule, 
     <div className="wb-popup-header wb-filter-pop-head"><strong id={id}>筛选 · {column.title}</strong>
       <Button className="mini" icon="x" aria-label="关闭列筛选" onClick={() => close.current(true)} /></div>
     <div className="wb-filter-pop-search">
-      <input ref={search} type="text" aria-label={'搜索' + column.title + '列值'} value={draftQuery} placeholder="搜索列值"
+      <input id={id + '-search'} ref={search} type="text" aria-label={'搜索' + column.title + '列值'} value={draftQuery} placeholder="搜索列值"
         onChange={event => setDraftQuery(event.target.value)} onKeyDown={event => {
           const nativeEvent = event.nativeEvent || event;
           if (event.key !== 'Enter' || event.isComposing || nativeEvent.isComposing || event.keyCode === 229 || nativeEvent.keyCode === 229) return;
@@ -122,7 +122,7 @@ function ResourceTableFilter({ column, kind, baseScope, scopeKey, preparedRule, 
         }} />
       <Button className="mini" icon="search" aria-label="搜索列值" onClick={readFirst} /></div>
     <div className="wb-filter-pop-all">
-      <label><input type="checkbox" aria-label="全选" checked={group.all} disabled={blocked || !!keyError || !data || !data.page.total}
+      <label htmlFor={id + '-all'}><input id={id + '-all'} type="checkbox" aria-label="全选" checked={group.all} disabled={blocked || !!keyError || !data || !data.page.total}
         ref={node => { if (node) node.indeterminate = group.mixed; }}
         onChange={event => selectAll(event.target.checked)} />（全选）</label>
       <span className="muted">{data ? data.page.total + ' 个值' : ''}</span></div>
@@ -132,11 +132,14 @@ function ResourceTableFilter({ column, kind, baseScope, scopeKey, preparedRule, 
     <div className="wb-table-facet-options wb-filter-pop-options" role="group" aria-label={column.title + '列值'} aria-busy={loading || keyLoading}>
       {loading && <p role="status">正在读取列值…</p>}
       {data && !data.options.length && <p role="status">{queryText ? '没有匹配的列值' : '当前范围没有列值'}</p>}
-      {data && data.options.map(option => <label key={option.key} data-facet-key={option.key} className="wb-table-facet-option wb-filter-pop-option">
-        <input type="checkbox" aria-label={option.label === '' ? '（空白）' : option.label} checked={(prepared.mode === 'include') === selectedKeys.has(option.key)} disabled={blocked}
-          onChange={event => { const checked = event.target.checked; commitChange(() => M.toggle(prepared, option.key, checked)); }} />
-        <span className="wb-filter-pop-option-label">{option.label === '' ? '（空白）' : option.label}</span>
-        <span className="muted wb-filter-pop-option-count">{option.count}</span></label>)}
+      {data && data.options.map(option => {
+        const optionId = id + '-opt-' + encodeURIComponent(option.key);
+        return <label key={optionId} htmlFor={optionId} data-facet-key={option.key} className="wb-table-facet-option wb-filter-pop-option">
+          <input id={optionId} type="checkbox" aria-label={option.label === '' ? '（空白）' : option.label} checked={(prepared.mode === 'include') === selectedKeys.has(option.key)} disabled={blocked}
+            onChange={event => { const checked = event.target.checked; commitChange(() => M.toggle(prepared, option.key, checked)); }} />
+          <span className="wb-filter-pop-option-label">{option.label === '' ? '（空白）' : option.label}</span>
+          <span className="muted wb-filter-pop-option-count">{option.count}</span></label>;
+      })}
     </div>
     {[result, needed && keyResult].filter(Boolean).map((item, group) => item.warnings.length > 0 && <div key={group} role="status" className="wb-filter-pop-warnings">{item.warnings.map((warning, index) => <div key={index}>{warning.message}</div>)}</div>)}
     <div className="wb-filter-pop-pager">

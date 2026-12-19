@@ -63,7 +63,7 @@ body.aps-workbench .run-history-workspace .dh-topic-tabs button.btn[role="tab"][
 .dh-chart-missing-entry[aria-pressed="true"]{background:var(--ui-primary-soft)}
 .dh-chart-missing-entry small{display:block;color:var(--ui-info-muted);font-size:var(--font-size-2);line-height:1.5;margin-top:var(--space-1)}
 .dh-selection-prompt{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-2) 0;color:var(--ui-info-muted)}
-.decision-history-workspace [data-history-detail-title]{scroll-margin-top:calc(var(--wb-header-height) + 16px)}
+.decision-history-workspace [data-history-detail-title]{scroll-margin-top:16px}
 .dh-list-title{margin:var(--space-3) 0 var(--space-2);font-size:var(--font-size-3)}
 /* 历史数值表按内容排列宽（排产记录区表格默认 table-layout:fixed，指标一多就把各列均分成窄列）：发生时间、来源与状态、业务范围、各指标数值列和对照操作列
    各以常用列最小可读宽为下限，框比各列下限合计还窄时整表横滚；数值格不换行，长指标名表头在列宽内折行。 */

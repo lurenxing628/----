@@ -40,7 +40,7 @@ from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union
 
 from tools.boundary_baseline import EntryKey, add_ratchet_arguments, run_ratchet_cli
-from tools.over_defense_comments import frontend_comment_hits, python_comment_hits
+from tools.over_defense_comments import JsToken, frontend_comment_hits, js_code_tokens, python_comment_hits
 from tools.over_defense_findings import FUNC_TYPES, PRESCRIPTIONS, FuncNode, Hit, qualname, render_prescription
 from tools.over_defense_tests import vacuous_hits
 from tools.path_roles import PRODUCTION, TEST, TOOL, iter_files, iter_role_files, role_roots
@@ -55,6 +55,10 @@ ROOT_XLANG_SUFFIXES = (".bat", ".spec", ".toml", ".json")
 KINDS = tuple(PRESCRIPTIONS)
 REFLECT_CALLS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 JS_RESET_RE = re.compile(r"typeof\s+command\.reset\s*[!=]==?\s*['\"]function['\"]")
+JS_GLOBAL_RECEIVERS = frozenset({"window", "globalThis", "self"})
+JS_MEMBER_OPS = frozenset({".", "?."})
+JS_TRANSPORT_REL = "frontend/workbench/app/shared/network/transport.js"
+JS_WRITE_BASIS_REL = "frontend/workbench/app/shared/session/write-basis.js"
 WORD_RE = re.compile(r"\w+")
 MIN_DEF_NAME_LEN = 4
 DEF_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
@@ -293,12 +297,115 @@ def _reference_hits(
     return hits
 
 
+def _is_global_receiver(tokens: Sequence[JsToken], idx: int) -> bool:
+    if idx < 0 or tokens[idx].kind != "ident" or tokens[idx].value not in JS_GLOBAL_RECEIVERS:
+        return False
+    return idx == 0 or not (tokens[idx - 1].kind == "punct" and tokens[idx - 1].value in JS_MEMBER_OPS)
+
+
+def _call_open_paren(tokens: Sequence[JsToken], name_idx: int) -> Optional[int]:
+    nxt = name_idx + 1
+    if nxt < len(tokens) and tokens[nxt].kind == "punct" and tokens[nxt].value == "?.":
+        nxt += 1
+    if nxt < len(tokens) and tokens[nxt].kind == "punct" and tokens[nxt].value == "(":
+        return nxt
+    return None
+
+
+def _matching_close_paren(tokens: Sequence[JsToken], open_idx: int) -> Optional[int]:
+    depth = 1
+    pos = open_idx + 1
+    while pos < len(tokens):
+        tok = tokens[pos]
+        if tok.kind == "punct":
+            if tok.value == "(":
+                depth += 1
+            elif tok.value == ")":
+                depth -= 1
+                if depth == 0:
+                    return pos
+        pos += 1
+    return None
+
+
+def _is_raw_fetch_call(tokens: Sequence[JsToken], idx: int) -> bool:
+    tok = tokens[idx]
+    if tok.kind != "ident" or tok.value != "fetch":
+        return False
+    open_idx = _call_open_paren(tokens, idx)
+    if open_idx is None:
+        return False
+    if idx > 0 and tokens[idx - 1].kind == "punct" and tokens[idx - 1].value in JS_MEMBER_OPS:
+        return _is_global_receiver(tokens, idx - 2)
+    close_idx = _matching_close_paren(tokens, open_idx)
+    if close_idx is not None and close_idx + 1 < len(tokens):
+        after = tokens[close_idx + 1]
+        if after.kind == "punct" and after.value == "{":
+            return False
+    return True
+
+
+def _date_parse_open_paren(tokens: Sequence[JsToken], idx: int) -> Optional[int]:
+    tok = tokens[idx]
+    if tok.kind != "ident" or tok.value != "Date":
+        return None
+    if idx > 0 and tokens[idx - 1].kind == "punct" and tokens[idx - 1].value in JS_MEMBER_OPS:
+        if not _is_global_receiver(tokens, idx - 2):
+            return None
+    if idx + 2 >= len(tokens):
+        return None
+    if not (tokens[idx + 1].kind == "punct" and tokens[idx + 1].value in JS_MEMBER_OPS):
+        return None
+    if not (tokens[idx + 2].kind == "ident" and tokens[idx + 2].value == "parse"):
+        return None
+    return _call_open_paren(tokens, idx + 2)
+
+
+def _args_reference_expires_at(arg_tokens: Sequence[JsToken]) -> bool:
+    for pos, tok in enumerate(arg_tokens):
+        if tok.kind == "ident" and tok.value == "expires_at":
+            return True
+        if (
+            tok.kind == "str"
+            and tok.value == "expires_at"
+            and pos > 0
+            and pos + 1 < len(arg_tokens)
+            and arg_tokens[pos - 1].kind == "punct"
+            and arg_tokens[pos - 1].value == "["
+            and arg_tokens[pos + 1].kind == "punct"
+            and arg_tokens[pos + 1].value == "]"
+        ):
+            return True
+    return False
+
+
+def _frontend_code_hits(rel_path: str, text: str) -> List[Hit]:
+    norm = rel_path.replace("\\", "/")
+    check_fetch = norm != JS_TRANSPORT_REL and "fetch" in text
+    check_expiry = norm != JS_WRITE_BASIS_REL and "expires_at" in text and "parse" in text
+    if not check_fetch and not check_expiry:
+        return []
+    tokens = js_code_tokens(text)
+    hits: List[Hit] = []
+    for idx, tok in enumerate(tokens):
+        if check_fetch and _is_raw_fetch_call(tokens, idx):
+            hits.append(Hit(rel_path, "js_raw_fetch", tok.line, "fetch("))
+        if check_expiry:
+            open_idx = _date_parse_open_paren(tokens, idx)
+            if open_idx is not None:
+                close_idx = _matching_close_paren(tokens, open_idx)
+                arg_tokens = tokens[open_idx + 1 : close_idx if close_idx is not None else len(tokens)]
+                if _args_reference_expires_at(arg_tokens):
+                    hits.append(Hit(rel_path, "js_raw_write_expiry", tok.line, "Date.parse(...expires_at)"))
+    return hits
+
+
 def _frontend_hits(rel_path: str, text: str) -> List[Hit]:
     hits = [
         Hit(rel_path, "js_typeof_command_reset", text.count("\n", 0, match.start()) + 1, "command.reset")
         for match in JS_RESET_RE.finditer(text)
     ]
-    return hits + frontend_comment_hits(rel_path, text)
+    return hits + _frontend_code_hits(rel_path, text) + frontend_comment_hits(rel_path, text)
 
 
 def prescriptions_by_entry(result: Dict[str, Any]) -> Dict[EntryKey, List[str]]:

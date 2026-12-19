@@ -56,7 +56,7 @@ function SavedNotice({ notice, onClose }) {
 function MachinePermissionFacts({ entity }) {
   if (!entity) return <div className="field full"><span className="fhint">请在人员详情中设置可操作设备。</span></div>;
   const permissions = entity.relationships.machine_permissions;
-  return <div className="field full"><label>可操作设备</label>
+  return <div className="field full"><span className="wb-field-label">可操作设备</span>
     {permissions.length ? <div className="chipline">{permissions.map(item => <span className="chip" key={item.machine_ref} style={{ whiteSpace: 'normal' }}>
       {item.business_code} · {item.label}{item.is_primary === 'yes' ? '（主操）' : ''}</span>)}</div> : <span className="fhint">尚未设置可操作设备。</span>}
     <span className="fhint">在人员详情中点「编辑可操作设备」维护设备关联。</span></div>;
@@ -81,8 +81,8 @@ function CurrentFields({ kind, entity, includeRemark = true }) {
     {includeRemark && <Remark kind={kind} entity={entity} />}</>;
 }
 function StockFacts({ entity }) {
-  return <><div className="field full"><label>物料</label><span style={{ overflowWrap: 'anywhere' }}>{entity.business_code} · {entity.label}</span></div>
-    <div className="field full"><label>当前库存</label><span className="wb-resource-stock"><strong>{entity.fields.stock_qty == null ? '未知' : String(entity.fields.stock_qty)}</strong>
+  return <><div className="field full"><span className="wb-field-label">物料</span><span style={{ overflowWrap: 'anywhere' }}>{entity.business_code} · {entity.label}</span></div>
+    <div className="field full"><span className="wb-field-label">当前库存</span><span className="wb-resource-stock"><strong>{entity.fields.stock_qty == null ? '未知' : String(entity.fields.stock_qty)}</strong>
       <span>{entity.fields.unit || '单位未填写'}</span></span></div></>;
 }
 // basis：宿主给的写入依据持有者——新增用列表读取的持有者，既有记录用详情读取的持有者；readLatest(signal) 读回同一来源的最新资料。
@@ -266,8 +266,8 @@ function Detail({ kind, result, onClose, onEdit, onDelete, onAdjustStock, onMach
     <div className="modal-b scroll wb-resource-detail">{busy && <p role="status">正在读取详情…</p>}<ErrorBox error={error} />{error && <Button onClick={onRetry}>刷新</Button>}
       {entity && <><div className="wb-resource-identity"><div><div className="wb-resource-code">{entity.business_code}</div><h3>{entity.label}</h3></div>{kind !== 'op_type' && <Status kind={kind} entity={entity} />}</div>
         <CurrentFields kind={kind} entity={entity} includeRemark={false} />{(kind === 'op_type' || C.relations[kind].length > 0) && <div className="wb-resource-links fgrid">
-          {kind === 'op_type' && <div className="field"><label>排产方式</label><span>{entity.fields.category === 'internal' ? '工时（换型＋单件）' : entity.fields.category === 'external' ? '周期（天）' : '按每道工序选择自制工时或外协周期'}</span></div>}
-          {C.relations[kind].map(field => <div className="field" key={field.key}><label>{field.label}</label><Relation entity={entity} field={field.key}
+          {kind === 'op_type' && <div className="field"><span className="wb-field-label">排产方式</span><span>{entity.fields.category === 'internal' ? '工时（换型＋单件）' : entity.fields.category === 'external' ? '周期（天）' : '按每道工序选择自制工时或外协周期'}</span></div>}
+          {C.relations[kind].map(field => <div className="field" key={field.key}><span className="wb-field-label">{field.label}</span><Relation entity={entity} field={field.key}
             onOpen={!field.catalog && onRelated ? ref => onRelated(field.kind, ref, field.category) : undefined} /></div>)}
           {kind === 'operator' && <MachinePermissionFacts entity={entity} />}</div>}<Remark kind={kind} entity={entity} /><Issues issues={entity.issues} />
         {kind === 'operator' && <Button icon="machine" onClick={onMachinePermissions}>编辑可操作设备</Button>}

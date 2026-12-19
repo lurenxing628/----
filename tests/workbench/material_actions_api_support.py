@@ -3,21 +3,9 @@
 from contextlib import closing
 from io import BytesIO
 
-from flask import Blueprint
-
 from tests._support.sqlite_connection import open_test_connection
 
 BASE = "/api/workbench/v1"
-
-
-def register_actions(app):
-    from web.routes.workbench.material_actions import register_material_action_routes
-
-    if not any(rule.rule == BASE + "/imports/material/preview" for rule in app.url_map.iter_rules()):
-        bp = Blueprint("material_actions_test", __name__)
-        register_material_action_routes(bp)
-        app.register_blueprint(bp)
-    return app.test_client()
 
 
 def database(client):

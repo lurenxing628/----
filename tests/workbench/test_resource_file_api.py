@@ -5,7 +5,6 @@ import json
 from io import BytesIO, StringIO
 
 import pytest
-from flask import Blueprint
 
 from tests.workbench.material_actions_api_support import database, expire_contexts, snapshot, without_startup_logs
 from tests.workbench.resource_entity_support import WRITE_NOW, identity_for
@@ -14,19 +13,14 @@ from tests.workbench.resource_file_support import exported, file_bytes
 BASE = "/api/workbench/v1"
 
 
-def registered(app):
-    from web.routes.workbench.resource_actions import register_resource_action_routes
-    if not any(rule.rule == BASE + "/imports/<kind>/preview" for rule in app.url_map.iter_rules()):
-        bp = Blueprint("resource_actions_test", __name__)
-        register_resource_action_routes(bp)
-        app.register_blueprint(bp)
-    return app.test_client()
-
-
 @pytest.fixture
 def client(db_env):
     from app import create_app
-    return registered(create_app())
+
+    app = create_app()
+    rules = {rule.rule for rule in app.url_map.iter_rules()}
+    assert BASE + "/imports/<kind>/preview" in rules and BASE + "/imports/material/preview" in rules
+    return app.test_client()
 
 
 def upload(client, kind, rows, *, category=None, fmt="csv", headers=None, extra=None):
@@ -104,7 +98,7 @@ def test_real_registration_public_preview_and_committed_restart_replay(client, k
     replay = command(client, kind, preview)
     assert replay.get_json() == {**first.get_json(), "replayed": True}
     from app import create_app
-    restarted = registered(create_app())
+    restarted = create_app().test_client()
     before = without_startup_logs(snapshot(restarted))
     replay = command(restarted, kind, preview)
     assert replay.get_json() == {**first.get_json(), "replayed": True}
@@ -163,10 +157,9 @@ def test_export_file_is_written_after_the_read_snapshot_is_released(client, monk
 
     from core.services.workbench.material import files as material_files
     from core.services.workbench.resource import files as resource_files
-    from tests.workbench.material_actions_api_support import export_preview, register_actions, seed
+    from tests.workbench.material_actions_api_support import export_preview, seed
     from web.routes.workbench import material_actions_export, resource_file_exports
 
-    register_actions(client.application)
     assert command(client, "machine", new_preview(client, "machine")).status_code == 200
     seed(client)
     seen = []
@@ -200,9 +193,8 @@ def test_export_file_is_written_after_the_read_snapshot_is_released(client, monk
 
 def test_resource_and_material_downloads_compare_live_facts_with_the_preview_snapshot(client):
     """下载只核实时事实：预检后资料变了，凭原导出凭据下载返 409，不按新资料出文件。资源、物料两条下载路由同一做法。"""
-    from tests.workbench.material_actions_api_support import download, export_preview, register_actions, seed
+    from tests.workbench.material_actions_api_support import download, export_preview, seed
 
-    register_actions(client.application)
     assert command(client, "machine", new_preview(client, "machine")).status_code == 200
     seed(client)
     listed = client.get(BASE + "/entities/machine", query_string={"size": 200})
@@ -1001,12 +993,8 @@ def test_relation_export_ignores_table_sort_shared_maps_and_single_pass_import_r
     from core.services.workbench.facts.table_cells import text_cell
     from core.services.workbench.facts.table_index import ResourceTableIndex
     from core.services.workbench.resource.queries import WorkbenchResourceQueryService
-    from web.routes.workbench.relation_files import register_relation_file_routes
 
-    if not any(rule.rule.startswith(BASE + "/relation-files/") for rule in client.application.url_map.iter_rules()):
-        rel_bp = Blueprint("relation_files_r5_test", __name__)
-        register_relation_file_routes(rel_bp)
-        client.application.register_blueprint(rel_bp)
+    assert any(rule.rule.startswith(BASE + "/relation-files/") for rule in client.application.url_map.iter_rules())
 
     with database(client) as conn:
         conn.execute("INSERT INTO OpTypes(op_type_id, name, category) VALUES ('OT-R5-INT', '车削R5', 'internal')")

@@ -23,6 +23,7 @@ import ActualGanttRows from './ActualGanttRows.jsx';
 import GanttRouteList from './GanttRouteList.jsx';
 import { failure, ref48 } from './shared/contract/kit.js';
 import { useQuery } from './shared/session/query.js';
+import { useAsyncAction } from './shared/session/async-action.js';
 import { useDetailStack } from './shared/ui/detail-stack.js';
 
 function savedView(value) {
@@ -84,10 +85,10 @@ function Content({ onNavigate, initialContext }) {
   const [view, setView] = React.useState(seed.persisted ? seed.persisted.view : { mode: initialMode, query: seed.query, selected: seed.selected,
     report: seed.report, late: 'all', feedback: 'all', collapsed: initialCollapsed, onlySelected: false, details: false, chain: false });
   const [zoom, setZoom] = React.useState(seed.persisted ? seed.persisted.zoom : 1), [position, setPosition] = React.useState({ left: 0, top: 0, width: 1000, height: 480 });
-  const [hover, setHover] = React.useState(null), [pick, setPick] = React.useState(null), [exporting, setExporting] = React.useState(false), [exportBusy, setExportBusy] = React.useState(false);
+  const [hover, setHover] = React.useState(null), [pick, setPick] = React.useState(null), [exporting, setExporting] = React.useState(false);
   const [chainTarget, setChainTarget] = React.useState(null), [cursor, setCursor] = React.useState(null);
   const [locateNotice, setLocateNotice] = React.useState(''), [navigationNotice, setNavigationNotice] = React.useState(null);
-  const [exportError, setExportError] = React.useState(null), [exportNotice, setExportNotice] = React.useState(''), [staleSnapshot, setStaleSnapshot] = React.useState(null), [restore, setRestore] = React.useState(seed.persisted ? seed.persisted.position : null);
+  const [restore, setRestore] = React.useState(seed.persisted ? seed.persisted.position : null);
   const [chainOpen, setChainOpen] = React.useState(false);
   const [locateSeq, setLocateSeq] = React.useState(0);
   const printing = WorkbenchControls.usePrintLayout();
@@ -95,7 +96,7 @@ function Content({ onNavigate, initialContext }) {
   if (printing && !printState.current) savedPrintPos.current = position;
   if (!printing && printState.current) restorePrintPos.current = savedPrintPos.current;
   printState.current = printing;
-  const board = React.useRef(null), detailsPanel = React.useRef(null), detailBody = React.useRef(null), frame = React.useRef(null), pending = React.useRef(!seed.persisted && seed.selected ? { task: seed.selected, crossPage: pageLocate.locateBoard } : null), focusTargetRef = React.useRef(null), downloadController = React.useRef(null);
+  const board = React.useRef(null), detailsPanel = React.useRef(null), detailBody = React.useRef(null), frame = React.useRef(null), pending = React.useRef(!seed.persisted && seed.selected ? { task: seed.selected, crossPage: pageLocate.locateBoard } : null), focusTargetRef = React.useRef(null);
   const initialJump = React.useRef(!seed.persisted && Boolean(seed.selected));
   // 甘特 + 工序详情两栏的并排预算由布局容器实测（data-detail-stacked），详情自动滚入读同一份结果。
   const detailLayout = React.useRef(null), isDetailStacked = useDetailStack(detailLayout, '.wb-gantt-detail-layout');
@@ -113,7 +114,7 @@ function Content({ onNavigate, initialContext }) {
   });
   // 用户在本页主动改侧栏记忆键时解开侧栏锁：查看范围 scope，以及查看状态里的视图模式、搜索与筛选、分组折叠、详情与关键链开关。
   // 缩放、平移、定位和选中工序只动视口与 entry，不解开；单任务钻取态（scope.task_ref）里的局部操作也不解开，
-  // 清除来源范围或回到当前正式计划回到普通态的那一下解开。只在用户事件处理函数里调用：首读、刷新、窗口宽度换算视口与 effect 里都不调用。
+  // 清除来源范围或跟随最新正式计划回到普通态的那一下解开。只在用户事件处理函数里调用：首读、刷新、窗口宽度换算视口与 effect 里都不调用。
   function userEdit() { if (!scope.task_ref) pageLocate.unlockSidebar(); }
   const edit = change => { userEdit(); patch(change); };
   React.useEffect(() => {
@@ -158,7 +159,6 @@ function Content({ onNavigate, initialContext }) {
         defaultWindowApplied.current = false;
         pending.current = null;
         setRestore(null);
-        setStaleSnapshot(null);
         setLocateNotice('');
         setNavigationNotice(null);
         setView(previous => ({
@@ -174,7 +174,8 @@ function Content({ onNavigate, initialContext }) {
     return response;
   }, [scope, refresh], { keep: scope.plan_ref || 'follow_latest' });
   const result = read.result, loading = read.loading, error = rangeError || read.error;
-  React.useEffect(() => () => { if (downloadController.current) downloadController.current.abort(); cancelAnimationFrame(frame.current); }, []);
+  const exported = useAsyncAction([result && result.meta.snapshot_ref]);
+  React.useEffect(() => () => { cancelAnimationFrame(frame.current); }, []);
   const displayResult = read.shown;
   const data = displayResult && displayResult.data;
   const captionPlan = !loading && !error && data && data.plan;
@@ -509,15 +510,8 @@ function Content({ onNavigate, initialContext }) {
     patch({ selected: taskRef, report: targetReport, collapsed, ...relax });
     setLocateSeq(n => n + 1);
   }
-  function abortExport() {
-    if (downloadController.current) {
-      downloadController.current.abort();
-      downloadController.current = null;
-    }
-    setExportBusy(false);
-  }
   function closeExport() {
-    abortExport();
+    exported.cancel();
     setExporting(false);
   }
   // next 是范围表单按当前页面范围拼好的新范围：所看的计划随表单原样带着（跟随态没有），准入在这里做一次。
@@ -530,7 +524,7 @@ function Content({ onNavigate, initialContext }) {
       // 换范围放弃还没完成的入口定位，入口的跨页定位随之放弃。
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       initialJump.current = false; defaultWindowApplied.current = false; pending.current = null; setRestore(null);
-      setScope(nextScope); setRangeError(null); setExportNotice('');
+      setScope(nextScope); setRangeError(null); exported.clear();
     } catch (failure) { setRangeError(failure); }
   }
   function returnToCurrentOfficial() {
@@ -538,7 +532,7 @@ function Content({ onNavigate, initialContext }) {
     closeExport();
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     initialJump.current = false; defaultWindowApplied.current = false; pending.current = null; setRestore(null);
-    setStaleSnapshot(null); setLocateNotice(''); setNavigationNotice(null); setRangeError(null); setExportNotice('');
+    setLocateNotice(''); setNavigationNotice(null); setRangeError(null); exported.clear();
     setView(previous => ({
       ...previous,
       selected: null,
@@ -555,10 +549,10 @@ function Content({ onNavigate, initialContext }) {
   }
   // 已有读出的甘特时按当前视口位置恢复，接管待定位；首次没读出甘特时刷新重试保留入口的待定位（含跨页定位）。
   function reload({ keepExport = false } = {}) {
-    abortExport();
+    exported.reset();
     if (!keepExport) setExporting(false);
     if (snapshotPosition) { setRestore(snapshotPosition); pending.current = null; }
-    setNavigationNotice(null); setRefresh(n => n + 1); setRangeError(null); setExportNotice('');
+    setNavigationNotice(null); setRefresh(n => n + 1); setRangeError(null);
   }
   function select(item, report, { openDetails = true } = {}) {
     setLocateNotice('');
@@ -631,25 +625,18 @@ function Content({ onNavigate, initialContext }) {
   const exportOptions = () => ({ snapshot_ref: result.meta.snapshot_ref, format: 'csv', local_query: view.query.trim(), late_filter: view.late,
     feedback_filter: view.feedback,
     ...(view.onlySelected ? { selected_task_ref: view.selected } : {}) });
-  const exportStale = Boolean(result && staleSnapshot === result.meta.snapshot_ref);
-  React.useEffect(() => { setExportError(null); }, [result && result.meta.snapshot_ref]);
-  async function download() {
-    if (exportBusy || exportStale || !result) return;
-    if (downloadController.current) downloadController.current.abort();
-    const controller = new AbortController(); downloadController.current = controller; setExportBusy(true); setExportError(null);
-    try {
-      const exportScope = scope.plan_ref ? scope : { ...scope, plan_ref: result.data.plan.plan_ref };
-      const output = await ActualGanttAPI.export(exportScope, exportOptions(), controller.signal);
-      if (controller.signal.aborted || downloadController.current !== controller) return;
+  const exportStale = Boolean(result && exported.error && exported.error.code === 'snapshot_stale');
+  function download() {
+    if (exported.busy || exportStale || !result) return;
+    const exportScope = scope.plan_ref ? scope : { ...scope, plan_ref: result.data.plan.plan_ref };
+    const options = exportOptions();
+    return exported.run(async (signal, isCurrent) => {
+      const output = await ActualGanttAPI.export(exportScope, options, signal);
+      if (!isCurrent()) return;
       APSWorkbenchTransport.saveBlob(output.filename, output.blob);
-      setExporting(false); setExportNotice(WorkbenchTerms.download_started(output.filename));
-    } catch (failure) {
-      if (!controller.signal.aborted && downloadController.current === controller && failure.name !== 'AbortError') {
-        if (failure.code === 'snapshot_stale') setStaleSnapshot(result.meta.snapshot_ref);
-        setExportError(failure);
-      }
-    }
-    finally { if (downloadController.current === controller) { downloadController.current = null; setExportBusy(false); } }
+      setExporting(false);
+      return WorkbenchTerms.download_started(output.filename);
+    });
   }
   function returnTarget() {
     return { view: 'fieldgantt', context: pageContext(scope.plan_ref || (result && result.data.plan.plan_ref)) };
@@ -703,7 +690,7 @@ function Content({ onNavigate, initialContext }) {
   }
   const plan = data && data.plan;
   const isHistoricalPlan = Boolean(plan && plan.is_current_official === false);
-  // 所看的是跨页带来的指定版本（entry）：不标“固定版本”，只给“回到当前正式计划”回到跟随最新态。
+  // 所看的是跨页带来的指定版本（entry）：不标“固定版本”，只给“跟随最新正式计划”回到跟随最新态。
   const viewsEntryPlan = Boolean(scope.plan_ref);
   return <div className="plana fg-page fg-live" data-actual-gantt data-printing={printing || undefined}>
     <div className="fg-heading"><div><h2 className="wb-page-title">现场实际甘特</h2>
@@ -711,7 +698,7 @@ function Content({ onNavigate, initialContext }) {
         {isHistoricalPlan && <>{' '}<span className="fg-muted" data-actual-plan-status="historical">{'历史版本' + (Number.isSafeInteger(plan.version) ? ' v' + plan.version : '')}</span></>}
 </div>
       <small className="fg-muted">计划条按原计划安排对照报工，工序路线与关键链对应当前所选正式版本的保存排程时刻。</small></div>
-      <div className="wb-actions">{(viewsEntryPlan || isHistoricalPlan) && <Button icon="rotate-ccw" data-actual-action="follow-latest" disabled={loading} onClick={returnToCurrentOfficial}>回到当前正式计划</Button>}
+      <div className="wb-actions">{(viewsEntryPlan || isHistoricalPlan) && <Button icon="rotate-ccw" data-actual-action="follow-latest" disabled={loading} onClick={returnToCurrentOfficial}>跟随最新正式计划</Button>}
         <Button icon="refresh-cw" aria-label="刷新实际甘特" busy={loading} onClick={() => reload()} />
         <Button icon="chart-gantt" onClick={openPlan}>计划甘特</Button><Button icon="arrow-right" onClick={openField}>现场记录</Button>
         {initialContext.return_to && <Button icon="chevron-left" onClick={() => onNavigate(initialContext.return_to.view, initialContext.return_to.context)}>返回</Button>}</div></div>
@@ -725,9 +712,9 @@ function Content({ onNavigate, initialContext }) {
         <div><dt>已报工 · 未整道完工</dt><dd>{stats.reported}</dd></div>
         <div><dt>待报工</dt><dd>{stats.pending}</dd></div>
         <div title="仅统计有确认完工时间的已完工工序"><dt>平均整道完工偏差</dt><dd>{stats.average === null ? (stats.complete ? '完工时间待核对' : '尚无已完工工序') : (stats.average > 0 ? '+' : '') + WorkbenchFormat.number(Math.round(stats.average) + 0, { digits: 0 }) + ' 分钟'}</dd></div></dl>
-      {exportNotice && <p className="fg-note" role="status">{exportNotice}</p>}
+      {exported.notice && <p className="fg-note" role="status">{exported.notice}</p>}
       <div ref={detailLayout} className="wb-gantt-detail-layout" data-details-open={view.details}><div className="wb-gantt-main-column"><section className="gb-workspace fg-workspace" aria-label="现场实际甘特工作区" onKeyDown={zoomKeys}><Toolbar {...{ view, model, data, zoom, width, focusTarget, canLocateSelected }} patch={edit} onZoom={zoomTo}
-        onFit={fitView} onFocusRecent={focusRecent} onLocate={() => locate()} onExport={() => { if (!exportStale) setExportError(null); setExportNotice(''); setExporting(true); }} exportReady={!!result} busy={exportBusy} />
+        onFit={fitView} onFocusRecent={focusRecent} onLocate={() => locate()} onExport={() => { if (!exportStale) exported.clear(); setExporting(true); }} exportReady={!!result} busy={exported.busy} />
         <GanttGraphLayer.Controls graph={data.gantt_graph} enabled={view.chain} onChange={chain => edit({ chain })}
           active={active} geometry={geometry} onClear={clearTarget} />
         {locateNotice && <p className="fg-note" role="status">{locateNotice}</p>}
@@ -767,12 +754,12 @@ function Content({ onNavigate, initialContext }) {
       moveFocusTo(row, mark);
       select(row.item, mark.report);
     }} />}
-    {exporting && result && <Modal title="导出现场实际甘特" icon="download" onClose={closeExport} footer={<><Button onClick={closeExport}>{exportBusy ? '取消导出' : '取消'}</Button>
-      {exportStale && <Button icon="refresh-cw" onClick={() => { setExportError(null); reload({ keepExport: true }); }}>刷新后重新核对</Button>}
-      <Button transfer="export" busy={exportBusy} disabled={exportStale} reason={exportStale ? '现场数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={download}>下载 CSV</Button></>}>
+    {exporting && result && <Modal title="导出现场实际甘特" icon="download" onClose={closeExport} footer={<><Button onClick={closeExport}>{exported.busy ? '取消导出' : '取消'}</Button>
+      {exportStale && <Button icon="refresh-cw" onClick={() => reload({ keepExport: true })}>刷新后重新核对</Button>}
+      <Button transfer="export" busy={exported.busy} disabled={exportStale} reason={exportStale ? '现场数据已更新，请先刷新后重新核对导出条数。' : ''} onClick={download}>下载 CSV</Button></>}>
       <div className="modal-b"><p>按当前查询范围和本次读取的数据导出全部 {model.items.length} 道匹配工序及其逐次报工，不受滚动、折叠和详情开关影响。</p>
         <p>本地搜索：{view.query.trim() || '无'}；{WorkbenchTerms.overdue}：{M.lateLabels[view.late]}{view.feedback !== 'all' ? '；报工状态：' + M.feedbackLabels[view.feedback] : ''}；仅选中：{view.onlySelected ? '是' : '否'}。</p>
-        <p>计划完工日期：{scope.plan_finish_date_from || '不限'} 至 {scope.plan_finish_date_to || '不限'}；数据截至 {M.time(result.meta.as_of)}。数据变化时下载会要求刷新。</p><ErrorBox error={exportError} /></div></Modal>}
+        <p>计划完工日期：{scope.plan_finish_date_from || '不限'} 至 {scope.plan_finish_date_to || '不限'}；数据截至 {M.time(result.meta.as_of)}。数据变化时下载会要求刷新。</p><ErrorBox error={exported.error} /></div></Modal>}
   </div>;
 }
 // 侧栏直接进入时 main.jsx 传空对象作为定位上下文。

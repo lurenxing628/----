@@ -1,10 +1,6 @@
 # APS Checkup 基线说明
 
-本目录是 `cs-checkup` 的可重跑机器基线。它和 `.codestable/audits/` 的单次体检报告分工不同：
-
-- `checkup/` 保存扫描脚本、最近一次机器快照、门禁基线和历史对比样本。
-- `audits/YYYY-MM-DD-checkup/` 保存某一次体检的判断、趋势和人工结论。
-- `.limcode/skills/cs-checkup/` 保存 LimCode 执行流程，不保存项目事实。
+本目录保存项目的可重跑静态分析脚本、最近一次机器快照、门禁基线和历史对比样本。
 
 机器可读总入口：[`baseline.json`](baseline.json)。
 
@@ -98,7 +94,7 @@ A1 的 clean proof 只绑定 `c2243cd0`；当前总入口已经由上节 A2 自�
 
 当时 `.codestable/checkup/latest/callgraph/` 已由核对通过的临时候选受控覆盖，两份 import-cycle v2 基线也已通过正式 CLI 刷新。该证明是 A1 的可信起点；当前工作树事实以最上方 A2 节为准。
 
-完整命令、两次门禁暴露的测试合同缺口及根因修复见 `.codestable/issues/2026-07-11-dependency-proof-rebuild-and-closure/`。本次 clean proof 只证明当前机械证据与质量门禁；`history_baseline` 的决定考古仍是 pending，不能顺带写成已完成。
+本次 clean proof 只证明当前机械证据与质量门禁；`history_baseline` 的决定考古仍是 pending，不能顺带写成已完成。
 
 ### 历史 clean-source 机器检查（606bcda1）
 
@@ -153,7 +149,7 @@ A1 的 clean proof 只绑定 `c2243cd0`；当前总入口已经由上节 A2 自�
 
 ### 当前工作树快检
 
-下面命令扫描当前工作树。CodeStable/LimCode 的本机分析工具使用宿主 Python 3.14；APS 运行代码、测试和打包仍以项目 `.venv` 的 Python 3.8 / Win7 兼容性为准。
+下面命令扫描当前工作树。本机分析工具使用宿主 Python 3.14；APS 运行代码、测试和打包仍以项目 `.venv` 的 Python 3.8 / Win7 兼容性为准。
 
 ```bash
 # 模块/import/定义/重复/分层投影（本机分析工具）
@@ -220,4 +216,4 @@ CHECKUP_CALLGRAPH="$TMP/_baseline/callgraph" \
 - `docs/边界防线全景图.html`
 - `docs/_panorama_data/`
 
-因此它们只能作为本机预览，不能作为“新克隆可重生”的证明。`cs-checkup` 在生成器和输入没有正式入库前，必须把可视化结论标为 `blocked` 或 `local-only`，不能假装四张图已具备完整可重放链路。
+因此它们只能作为本机预览，不能作为“新克隆可重生”的证明。在生成器和输入没有正式入库前，必须把可视化结论标为 `blocked` 或 `local-only`，不能假装四张图已具备完整可重放链路。

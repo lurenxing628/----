@@ -12,6 +12,8 @@ const compiledMap = new Map(
       'WorkbenchTerms.js',
       'ArrangementExecutor.js',
       'WorkbenchReferences.jsx',
+      'resource-contract.js',
+      'ResourceControls.jsx',
       'WorkbenchDatePickerModel.js',
       'PreflightContract.js',
       'PreflightControls.jsx',
@@ -249,12 +251,62 @@ const diagnosticOnly = ErrorBox({ error: original, hideMessage: true });
 assert.equal(diagnosticOnly.type, 'details', '仅剩诊断引用时不渲染空的 .wb-error 红框');
 assert.equal(diagnosticOnly.props.className, 'wb-ref');
 assert.equal(diagnosticOnly.props.role, undefined);
+assert.equal(text(diagnosticOnly.props.children[0]).trim(), '查看标红项的校验详情', '仅剩诊断时使用明确的折叠标题');
 assert.equal(text(diagnosticOnly, true).trim(), '');
 assert(text(diagnosticOnly).includes(hash));
 const fullAlert = ErrorBox({ error: original });
 assert.equal(fullAlert.type, 'div');
 assert.equal(fullAlert.props.className, 'wb-error');
 assert.equal(fullAlert.props.role, 'alert');
+assert.equal(text(fullAlert.props.children.find(child => child && child.type === 'details').props.children[0]).trim(), '编号', '带主错误文案的错误框折叠标题仍为编号');
+// 穿透真实 ResourceControls.ErrorBox 与 resource-contract.fieldErrors：后端 422 同文 fields 全部被 excludePaths 就地标红后，
+// 自动收口为“查看标红项的校验详情”折叠诊断且无 role="alert"；未标红或仍有剩余字段错误时保持带主文案的 .wb-error 红框与“编号”。
+{
+  const rcContext = vm.createContext({ window: {}, React });
+  for (const name of ['WorkbenchReferences.jsx', 'resource-contract.js']) {
+    vm.runInContext(compiledMap.get(name), rcContext, { filename: name });
+  }
+  rcContext.__wbRuntime.setStubs({
+    'shared/session/query.js': { useQuery: () => ({ loading: false, error: null, result: null }) },
+    'resource-api.js': {},
+    'shared/ui/icons.jsx': { WorkbenchIcon: 'icon', TransferIcon: 'transfer-icon' },
+    'WorkbenchGuards.js': {},
+    'WorkbenchFormat.js': {},
+  });
+  vm.runInContext(compiledMap.get('ResourceControls.jsx'), rcContext, { filename: 'ResourceControls.jsx' });
+  const { failure: rcFailure } = rcContext.__wbRuntime.getModule('shared/contract/kit.js');
+  const { ErrorBox: RealErrorBox } = rcContext.__wbRuntime.getModule('ResourceControls.jsx');
+  const validation422 = rcFailure('请先填写批次数量。', {
+    code: 'validation_error', status: 422, requestRef: hash,
+    fields: [{ path: 'quantity', message: '请先填写批次数量。' }],
+  });
+  const excludedTree = RealErrorBox({ error: validation422, excludePaths: ['quantity'] });
+  assert.equal(excludedTree.type, 'details');
+  assert.equal(excludedTree.props.className, 'wb-ref');
+  assert.equal(excludedTree.props.role, undefined);
+  assert.equal(text(excludedTree.props.children[0]).trim(), '查看标红项的校验详情');
+  assert.equal(text(excludedTree, true).trim(), '');
+  assert(text(excludedTree).includes('validation_error') && text(excludedTree).includes('422') && text(excludedTree).includes(hash));
+  assert(!text(excludedTree).includes('原始错误信息'), '同 realm 业务 422 错误不误落入原始错误信息');
+  const unexcludedTree = RealErrorBox({ error: validation422, excludePaths: [] });
+  assert.equal(unexcludedTree.type, 'div');
+  assert.equal(unexcludedTree.props.className, 'wb-error');
+  assert.equal(unexcludedTree.props.role, 'alert');
+  assert.equal(text(unexcludedTree, true).trim(), '请先填写批次数量。', '未排除字段时只显示业务字段文案，不混入兜底提示');
+  assert(!text(unexcludedTree).includes('操作未完成，请核对后重试。') && !text(unexcludedTree).includes('原始错误信息'));
+  assert.equal(text(unexcludedTree.props.children.find(child => child && child.type === 'details').props.children[0]).trim(), '编号');
+  const partial422 = rcFailure('请先填写批次数量。', {
+    code: 'validation_error', status: 422, requestRef: hash,
+    fields: [{ path: 'quantity', message: '请先填写批次数量。' }, { path: 'due_date', message: '请选择交期。' }],
+  });
+  const partialTree = RealErrorBox({ error: partial422, excludePaths: ['quantity'] });
+  assert.equal(partialTree.type, 'div');
+  assert.equal(partialTree.props.className, 'wb-error');
+  assert.equal(partialTree.props.role, 'alert');
+  assert.equal(text(partialTree, true).trim(), '请选择交期。', '部分标红时仅展示剩余未标红字段文案，不混入兜底提示');
+  assert(!text(partialTree).includes('操作未完成，请核对后重试。') && !text(partialTree).includes('原始错误信息'));
+  assert.equal(text(partialTree.props.children.find(child => child && child.type === 'details').props.children[0]).trim(), '编号');
+}
 // 齐套规则只有 strict 和 stage；值域外的 split 按记录无效显示，关闭检查时也不能回显成正在生效。
 assert.equal(T.material_strategy('strict', false), '未启用（齐套检查已关闭）');
 assert(Object.isFrozen(T.material_descriptions));

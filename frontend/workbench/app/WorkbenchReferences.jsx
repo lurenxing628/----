@@ -46,7 +46,7 @@ function WorkbenchError({ error, fallback = GENERIC, fields = [], hideMessage = 
     if (technical(detail)) { entries['填写项说明 ' + (index + 1)] = detail; if (!messages.length) messages.push(fallback); }
     else if (!messages.includes(detail)) messages.push(detail);
   });
-  if (!messages.length) return <WorkbenchReference entries={entries} />;
+  if (!messages.length) return <WorkbenchReference entries={entries} label="查看标红项的校验详情" />;
   return <div className="wb-error" role="alert">
     {messages.map((message, index) => <div key={index}>{message}</div>)}
     <WorkbenchReference entries={entries} />

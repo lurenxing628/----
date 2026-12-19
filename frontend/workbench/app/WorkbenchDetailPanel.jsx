@@ -14,9 +14,9 @@ function WorkbenchDetailPanel({ title, subtitle, actions, onClose, children, det
     if (active && !panel.current.contains(active) && active !== document.body) trigger.current = active;
     heading.current.focus({ preventScroll: true });
     movedFocus.current = true;
-    const rect = heading.current.getBoundingClientRect(), shell = document.querySelector('.top-header');
-    const top = shell ? shell.getBoundingClientRect().bottom : 0;
-    if (isStacked() || rect.top < top || rect.bottom > innerHeight) panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
+    const rect = heading.current.getBoundingClientRect();
+    const bounds = panel.current.closest('.page-content').getBoundingClientRect();
+    if (isStacked() || rect.top < bounds.top || rect.bottom > bounds.bottom) panel.current.scrollIntoView({ block: 'start', inline: 'nearest' });
   }, [detailKey, autoFocus]);
   React.useLayoutEffect(() => () => {
     if (!movedFocus.current) return;

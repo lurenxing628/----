@@ -20,8 +20,8 @@ body.aps-workbench .sidebar-nav .nav-item {
 body.aps-workbench .nav-item:active { background: var(--ui-info-bg); }
 body.aps-workbench .main-content { min-width: 0; max-width: calc(100% - var(--sidebar-width)); }
 body.aps-workbench .top-header {
-  height: var(--wb-header-height); min-height: var(--wb-header-height); flex: none;
-  gap: var(--space-3); padding: 0 var(--wb-content-padding); z-index: var(--wb-z-sticky);
+  height: var(--wb-header-height); min-height: var(--wb-header-height);
+  gap: var(--space-3); padding: 0 var(--wb-content-padding);
 }
 body.aps-workbench .top-title { font-size: var(--font-size-4); line-height: 24px; }
 body.aps-workbench .top-header .header-controls { display: flex; gap: var(--space-2); align-items: center; flex: none; }
@@ -73,15 +73,17 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
   body.aps-workbench .operations-shell .top-title { font-size: var(--font-size-3); }
 }
 
-/* 矮屏应用式布局（issue 2026-09-14-wbui-double-scroll-1366 方案 B）：带 .wb-fill-viewport 的工作区把主内容区撑成一列，
-   页面不再随窗口滚动，只有表格滚；表格之外的内容超过视口时 .page-content 仍可滚动兜底。阈值与 --wb-short-screen-max 同步。
-   填满链：.page-content 到 .wb-fill-viewport 之间的每一层祖先（包括未命名的包装 div）都变成弹性列，链外兄弟不伸缩；
-   链上各层只伸不缩（flex: 1 0 auto），最低就是自身内容高度，链尾 .wb-fill-viewport > .wb-table-frame 以 180px 为底吃掉剩余高度
-   （见 21-table-frame.css）。视口够高时表格框内滚、.page-content 不出滚动条；产能链等表格上方内容太高时整条链按内容撑开，
-   由 .page-content 外滚到表格底部。 */
+@media screen {
+  body.aps-workbench .main-content { height: 100vh; min-height: 0; overflow: hidden; }
+  body.aps-workbench .page-content { position: relative; flex: 1 1 auto; min-height: 0; overflow: auto; scrollbar-gutter: stable; }
+  body.aps-workbench .page-content:focus:not(:focus-visible) { outline: none; }
+  html[data-wb-scroll-lock="true"],
+  html[data-wb-scroll-lock="true"] body,
+  html[data-wb-scroll-lock="true"] body.aps-workbench .page-content { overflow: hidden; }
+}
+/* 矮屏填满链（阈值与 --wb-short-screen-max 同步）：收紧上下内距并把 .page-content 到 .wb-fill-viewport 的祖先链设为弹性列，让表格框以 180px 为底吃满剩余高度（见 21-table-frame.css）。 */
 @media screen and (max-height: 820px) {
-  body.aps-workbench .main-content:has(.wb-fill-viewport) { height: 100vh; max-height: 100vh; overflow: hidden; }
-  body.aps-workbench .main-content:has(.wb-fill-viewport) > .page-content { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: auto; padding-top: 12px; padding-bottom: 12px; }
+  body.aps-workbench .page-content:has(.wb-fill-viewport) { display: flex; flex-direction: column; padding-top: 12px; padding-bottom: 12px; }
   body.aps-workbench .page-content :has(.wb-fill-viewport),
   body.aps-workbench .page-content .wb-fill-viewport { flex: 1 0 auto; display: flex; flex-direction: column; }
   body.aps-workbench .page-content :has(.wb-fill-viewport) > :not(:has(.wb-fill-viewport), .wb-fill-viewport),

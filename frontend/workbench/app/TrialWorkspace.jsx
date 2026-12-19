@@ -128,7 +128,6 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
   const stored = React.useRef(null), [selected, setSelected] = React.useState(null), [selectedSide, setSelectedSide] = React.useState('current');
   const [detailsOpen, setDetailsOpen] = React.useState(false), [detailRevealOnMount, setDetailRevealOnMount] = React.useState(true), [adoptions, noteAdoption] = React.useReducer(n => n + 1, 0);
   const [ganttFocus, setGanttFocus] = React.useState(null), focusSeqRef = React.useRef(0);
-  const expansion = GanttPresentationUI.useExpanded();
   const inspectFocus = React.useRef(null);
   // 甘特 + 工序详情两栏的并排预算由布局容器实测（data-detail-stacked），窄到放不下详情时详情排到甘特下方。
   const trialMain = React.useRef(null);
@@ -455,10 +454,14 @@ function Session({ initialTarget, onNavigate, onReturn, renderAdoption, onTarget
     {!data && <div className="tt-empty" role="status">{read.loading ? '正在读取试调…' : '尚未打开试调草稿或试调方案'}</div>}
     {data && <>
       {data.derivation && <TrialCatalog.DerivationSummary derivation={data.derivation} />}
-      <TrialResults.Summary data={data} /><div ref={trialMain} className={'tt-main wb-gantt-detail-layout' + (expansion.expanded ? ' wb-gantt-expanded' : '')} data-details-open={detailsOpen || undefined}><div className="wb-gantt-main-column">
-        <TrialGantt key={targetKey} targetKey={targetKey} data={data} selected={selected} selectedSide={selectedSide} onInspect={inspectTask} focusRequest={ganttFocus} onConsumeFocus={consumeGanttFocus} detailsOpen={detailsOpen} onToggleDetails={toggleDetails} expanded={expansion.expanded} onToggleExpanded={expansion.toggle} /></div>
-        {detailsOpen && <TrialDetails data={data} selected={selected} selectedSide={selectedSide} commands={actions} editSession={editSession} onSelect={inspectAndLocate} onRecheck={reload} inspectFocus={inspectFocus} revealOnMount={detailRevealOnMount} onCollapse={toggleDetails} />}</div>
-      <TrialResults.Results key={targetKey} data={data} adoptions={adoptions} onSelect={inspectAndLocate} onFocusGantt={focusGantt} onNavigate={onNavigate} />
+      <TrialResults.Summary data={data} /><GanttPresentationUI.ExpandableFrame key={'gantt:' + targetKey} frameRef={trialMain} className="tt-main wb-gantt-detail-layout" data-details-open={detailsOpen || undefined}
+        render={({ expanded, toggle }) => <>
+          <div className="wb-gantt-main-column">
+            <TrialGantt targetKey={targetKey} data={data} selected={selected} selectedSide={selectedSide} onInspect={inspectTask} focusRequest={ganttFocus} onConsumeFocus={consumeGanttFocus} detailsOpen={detailsOpen} onToggleDetails={toggleDetails} expanded={expanded} onToggleExpanded={toggle} />
+          </div>
+          {detailsOpen && <TrialDetails data={data} selected={selected} selectedSide={selectedSide} commands={actions} editSession={editSession} onSelect={inspectAndLocate} onRecheck={reload} inspectFocus={inspectFocus} revealOnMount={detailRevealOnMount} onCollapse={toggleDetails} />}
+        </>} />
+      <TrialResults.Results key={'results:' + targetKey} data={data} adoptions={adoptions} onSelect={inspectAndLocate} onFocusGantt={focusGantt} onNavigate={onNavigate} />
       <footer className="tt-footer">{(data.validation.constraints_status !== 'valid' || baselineStale) && <div className="tt-footer-status">
         {data.validation.constraints_status !== 'valid' && <strong>约束检查：{WorkbenchTerms.trial_constraint_status(data.validation.constraints_status)}</strong>}
         {baselineStale && <span className="tt-muted" role="status">{baselineFreshnessLabel}</span>}

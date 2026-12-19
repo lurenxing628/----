@@ -485,7 +485,7 @@ class LongGateContentTests(unittest.TestCase):
                     "scripts/workbench/esbuild-manifest.json",
                     "vendor/node_modules/esbuild/package.json",
                     "tools/generate_schema_sql.py",
-                    ".limcode/skills/aps-package-win7/scripts/package_win7.ps1",
+                    "packaging/win7/package_win7.ps1",
                     "tools/wufenchang_demo/blueprint.py",
                     "tools/wufenchang_demo/data/scenario.json",
                     "packaging/win7/offline-manifest.json",

@@ -2719,93 +2719,271 @@ async function overlapPickAndWindowClip(h, assert) {
   assert(fdIntText.includes('未填写未填写') && fdIntText.includes('原设备 / 人员未填写 / 未填写'), fdIntText);
   fdInt.unmount();
 
-  // B4 Bug 2：useExpanded 与 Modal 的 Escape / 滚动锁引用计数协同 + 共享 [甘特 + 抽屉] 全屏容器边界
+  // B4 Bug 2 + C1/C2/C4/C6：ExpandableFrame 与 Modal 的生命周期绑定、焦点边界、打印隐藏保锁、反序双锁释放与 Escape 优先级协同
   {
     const ResourceControls = h.module('ResourceControls.jsx');
     const GanttPresentationUI = h.module('GanttPresentationUI.jsx');
     const RunCandidateWorkspaceMod = h.module('RunCandidateWorkspace.jsx').default;
     const TrialWorkspaceMod = h.module('TrialWorkspace.jsx').TrialWorkspaceSession;
     const w = h.runtime, doc = w.document;
-    const makeStyle = initial => {
-      const entries = new Map(Object.entries(initial).map(([k, v]) => [k, { value: v, priority: '' }]));
-      return {
-        [Symbol.iterator]: () => entries.keys(),
-        getPropertyValue: name => (entries.has(name) ? entries.get(name).value : ''),
-        getPropertyPriority: name => (entries.has(name) ? entries.get(name).priority : ''),
-        setProperty: (name, value, priority = '') => entries.set(name, { value: String(value), priority }),
-        removeProperty: name => entries.delete(name),
-      };
-    };
-    const prevHtmlStyle = doc.documentElement.style, prevBodyStyle = doc.body.style;
+    const prevSetAttr = doc.documentElement.setAttribute, prevRemoveAttr = doc.documentElement.removeAttribute, prevGetAttr = doc.documentElement.getAttribute;
     const prevAdd = doc.addEventListener, prevRemove = doc.removeEventListener, prevGetCS = w.getComputedStyle;
-    const listeners = new Map();
-    doc.documentElement.style = makeStyle({ overflow: 'auto' });
-    doc.body.style = makeStyle({ overflow: 'visible' });
+    const prevActive = doc.activeElement;
+    const htmlAttrs = new Map(), listeners = new Map();
+    doc.documentElement.setAttribute = (name, value) => htmlAttrs.set(name, String(value));
+    doc.documentElement.removeAttribute = name => htmlAttrs.delete(name);
+    doc.documentElement.getAttribute = name => (htmlAttrs.has(name) ? htmlAttrs.get(name) : null);
     doc.addEventListener = (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); };
     doc.removeEventListener = (type, fn) => { if (listeners.has(type)) listeners.get(type).delete(fn); };
     w.getComputedStyle = () => ({ visibility: 'visible', getPropertyValue: () => '' });
-    const dispatchDocKey = key => {
+    const dispatchDocKey = (key, extra = {}) => {
       let prevented = false;
-      const event = { key, target: { closest: () => null }, get defaultPrevented() { return prevented; }, preventDefault() { prevented = true; }, stopPropagation() {} };
+      const event = {
+        key, shiftKey: false, target: { closest: () => null }, ...extra,
+        get defaultPrevented() { return prevented; },
+        preventDefault() { prevented = true; },
+        stopPropagation() {},
+      };
       for (const fn of Array.from(listeners.get('keydown') || [])) fn(event);
+      return event;
     };
-    let modalOpenState = false, setModalOpenRef = null, expandTriggerFocus = 0;
-    const fakeTrigger = { isConnected: true, focus() { expandTriggerFocus++; } };
+    const dispatchDocFocusIn = target => {
+      for (const fn of Array.from(listeners.get('focusin') || [])) fn({ target });
+    };
+    const isScrollLocked = () => doc.documentElement.getAttribute('data-wb-scroll-lock') === 'true';
+    const makeFocusable = label => {
+      const node = {
+        label, isConnected: true, tabIndex: 0,
+        matches: () => false, closest: () => null,
+        getClientRects: () => [{ width: 80, height: 30 }],
+        focus() { doc.activeElement = this; },
+      };
+      return node;
+    };
+    const firstBtn = { ...makeFocusable('first'), tagName: 'BUTTON' }, outsideBtn = { ...makeFocusable('outside'), tagName: 'BUTTON' };
+    const closedDetails = { tagName: 'DETAILS', open: false, children: [], parentElement: null };
+    const disclosureSummary = { ...makeFocusable('summary'), tagName: 'SUMMARY', parentElement: closedDetails };
+    const hiddenDetailsBtn = { ...makeFocusable('hidden-inside-details'), tagName: 'BUTTON', parentElement: closedDetails };
+    const innerClosedDetails = { tagName: 'DETAILS', open: false, children: [], parentElement: closedDetails };
+    const nestedSummary = { ...makeFocusable('nested-summary'), tagName: 'SUMMARY', parentElement: innerClosedDetails };
+    innerClosedDetails.children = [nestedSummary];
+    closedDetails.children = [disclosureSummary, hiddenDetailsBtn, innerClosedDetails];
+    const popupBtn = { ...makeFocusable('popup-option'), tagName: 'BUTTON', closest: sel => (sel.includes('.wb-control-popup') ? {} : null) };
+    let modalOpenState = false, setModalOpenRef = null, showBoardState = true, setShowBoardRef = null, forceTickRef = null;
+    let expandTriggerFocus = 0, toggleExpandRef = null, modalVisibleBox = true, dialogNode = null;
+    const fakeTrigger = {
+      ...makeFocusable('expand-trigger'), tagName: 'BUTTON',
+      focus() { expandTriggerFocus++; doc.activeElement = fakeTrigger; },
+    };
+    const frameCandidates = [firstBtn, disclosureSummary, hiddenDetailsBtn, nestedSummary];
+    const matchesSelector = (node, selector) => selector.split(',').map(part => part.trim()).some(part => {
+      if (part === '[tabindex]') return node.hasTabIndexAttr === true;
+      if (part === 'a[href]') return node.tagName === 'A' && Boolean(node.href);
+      return node.tagName && node.tagName.toLowerCase() === part;
+    });
+    const frameNode = {
+      isConnected: true, tabIndex: -1,
+      contains: other => other === frameNode || frameCandidates.includes(other),
+      querySelectorAll: selector => frameCandidates.filter(node => matchesSelector(node, selector)),
+      focus() { doc.activeElement = frameNode; },
+    };
+    closedDetails.parentElement = frameNode;
+    // 布局前为 dialog 与 ExpandableFrame 注入真实连接与几何桩，确保 Modal 首挂即持锁且 ExpandableFrame 可测焦点循环与打印隐藏。
+    const origCreateElement = w.React.createElement;
+    w.React.createElement = function (type, props, ...children) {
+      if (type === 'div' && props && props.role === 'dialog' && props.ref && typeof props.ref === 'object' && !props.ref.current) {
+        const node = {
+          isConnected: true, getClientRects: () => (modalVisibleBox ? [{ width: 400, height: 300 }] : []),
+          closest: () => null, matches: () => false, contains: other => other === node, querySelectorAll: () => [],
+          focus() { doc.activeElement = this; },
+        };
+        dialogNode = node;
+        props.ref.current = node;
+      }
+      if (type === 'div' && props && typeof props.className === 'string' && props.className.includes('test-expandable-frame') && props.ref && typeof props.ref === 'object') {
+        props.ref.current = frameNode;
+      }
+      return origCreateElement.call(this, type, props, ...children);
+    };
     function FullscreenModalHost() {
-      const expansion = GanttPresentationUI.useExpanded();
+      const frameRef = w.React.useRef(null);
+      const [showBoard, setShowBoard] = w.React.useState(true);
       const [modalOpen, setModalOpen] = w.React.useState(false);
+      const [, setTick] = w.React.useState(0);
+      showBoardState = showBoard;
+      setShowBoardRef = setShowBoard;
       setModalOpenRef = setModalOpen;
+      forceTickRef = () => setTick(n => n + 1);
       modalOpenState = modalOpen;
-      return w.React.createElement('div', { 'data-expanded': expansion.expanded ? 'true' : 'false' },
-        w.React.createElement('button', { type: 'button', 'data-expand-btn': 'true', onClick: expansion.toggle }, expansion.expanded ? '收起' : '展开'),
+      return w.React.createElement('div', { 'data-show-board': showBoard ? 'true' : 'false' },
+        showBoard && w.React.createElement(GanttPresentationUI.ExpandableFrame, {
+          frameRef,
+          className: 'test-expandable-frame wb-gantt-detail-layout',
+          render: ({ expanded, toggle }) => {
+            toggleExpandRef = toggle;
+            return w.React.createElement('div', { 'data-expanded': expanded ? 'true' : 'false' },
+              w.React.createElement('button', { type: 'button', 'data-expand-btn': 'true', onClick: toggle }, expanded ? '收起' : '展开'));
+          },
+        }),
         modalOpen && w.React.createElement(ResourceControls.Modal, { title: '全屏内弹窗', icon: 'check', onClose: () => setModalOpen(false), footer: null },
           w.React.createElement('p', null, '弹窗内容')));
     }
     const fm = h.mount(FullscreenModalHost, {});
+    const frameDiv = () => h.walk(fm.tree).find(n => n.props && typeof n.props.className === 'string' && n.props.className.includes('test-expandable-frame'));
+    const expandedAttr = () => {
+      const box = h.walk(fm.tree).find(n => n.props && n.props['data-expanded'] !== undefined);
+      return box ? box.props['data-expanded'] : null;
+    };
+    let hostFailed = false;
     try {
       await fm.settle();
-      const expandBtn = h.walk(fm.tree).find(n => n.props && n.props['data-expand-btn'] === 'true');
-      expandBtn.props.onClick({ currentTarget: fakeTrigger });
+      doc.activeElement = outsideBtn;
+      assert.equal(isScrollLocked(), false, '初始未持有滚动锁');
+      const expandBtn = () => h.walk(fm.tree).find(n => n.props && n.props['data-expand-btn'] === 'true');
+      expandBtn().props.onClick({ currentTarget: fakeTrigger });
       await fm.settle();
-      assert.equal(fm.tree.props['data-expanded'], 'true', '点击展开进入全屏态');
-      assert.equal(doc.body.style.getPropertyValue('overflow'), 'hidden', '进入全屏锁定 body 滚动');
-      assert.equal(ResourceControls.hasOpenModal(), false);
+      assert.equal(expandedAttr(), 'true', '点击展开进入全屏态');
+      assert(frameDiv().props.className.includes('wb-gantt-expanded'), '展开后挂上 wb-gantt-expanded');
+      assert.equal(isScrollLocked(), true, '进入全屏在根节点挂上 data-wb-scroll-lock="true"');
+      assert.strictEqual(doc.activeElement, firstBtn, '展开时外部焦点迁入容器首个可聚焦元素');
 
-      // 在全屏态下打开 Modal（为最小 DOM 替身补齐 modalVisible 所需的连接与几何信号）
+      // 场景 1（A7+C2 全屏焦点边界）：<summary> 按真实选择器参与循环，单层/双层嵌套闭合 <details> 内部控件与内层 <summary> 均被排除；展开外层 <details> 后内层按钮与内层 <summary> 恢复可聚焦；独立弹层让位、背景 focusin 拉回。
+      assert.equal(dispatchDocKey('Tab', { shiftKey: true }).defaultPrevented, true, '首个控件 Shift+Tab 被拦并回绕');
+      assert.strictEqual(doc.activeElement, disclosureSummary, '外层 <details> 闭合时内部按钮与嵌套内层 <summary> 均不可聚焦，Shift+Tab 回绕到外层首个直接子 <summary>');
+      assert.equal(dispatchDocKey('Tab', { shiftKey: false }).defaultPrevented, true, '末尾 <summary> Tab 被拦并回绕');
+      assert.strictEqual(doc.activeElement, firstBtn, '外层 <details> 闭合时 Tab 从外层 <summary> 回绕到首个控件');
+      closedDetails.open = true;
+      assert.equal(dispatchDocKey('Tab', { shiftKey: true }).defaultPrevented, true);
+      assert.strictEqual(doc.activeElement, nestedSummary, '展开外层 <details> 后内层闭合 <details> 的首个直接子 <summary> 进入焦点循环末尾');
+      assert.equal(dispatchDocKey('Tab', { shiftKey: false }).defaultPrevented, true);
+      assert.strictEqual(doc.activeElement, firstBtn);
+      closedDetails.open = false;
+      doc.activeElement = popupBtn;
+      dispatchDocFocusIn(popupBtn);
+      assert.strictEqual(doc.activeElement, popupBtn, '独立弹层 (.wb-control-popup) focusin 时 ExpandableFrame 让位不抢焦');
+      doc.activeElement = outsideBtn;
+      dispatchDocFocusIn(outsideBtn);
+      assert.strictEqual(doc.activeElement, firstBtn, '背景元素 focusin 时焦点被拉回展开容器');
+
+      // 场景 2（Escape 优先级与双锁协同）：全屏态下打开 Modal -> ExpandableFrame 让位 Tab/focusin/Escape -> 依次先关 Modal 再关全屏并清空监听。
       setModalOpenRef(true);
       await fm.settle();
-      const dialogNode = h.walk(fm.tree).find(n => n.props && n.props.role === 'dialog');
-      assert(dialogNode && dialogNode.dom, '全屏内 Modal 正常渲染');
-      Object.assign(dialogNode.dom, { isConnected: true, getClientRects: () => [{ width: 400, height: 300 }], matches: () => false, contains: () => false });
-      await fm.settle();
-      assert.equal(ResourceControls.hasOpenModal(), true, '存在活动 Modal 时 hasOpenModal() 为 true');
+      await Promise.resolve();
+      assert.equal(ResourceControls.hasOpenModal(), true, 'Modal 挂载即进入活动弹窗栈');
+      assert.equal(isScrollLocked(), true, '全屏 + Modal 两层持锁期间保持 data-wb-scroll-lock="true"');
+      assert.strictEqual(doc.activeElement, dialogNode, '上层 Modal 挂载后真实接管焦点');
+      dispatchDocFocusIn(dialogNode);
+      assert.strictEqual(doc.activeElement, dialogNode, '上层 Modal 打开时 ExpandableFrame 不因 focusin 抢焦');
+      doc.activeElement = firstBtn;
+      dispatchDocKey('Tab', { shiftKey: true });
+      assert.strictEqual(doc.activeElement, dialogNode, '上层 Modal 打开时 Tab 由 Modal 接管而不由 ExpandableFrame 劫持');
 
-      // 按一次 Escape：只关闭 Modal，绝不关闭全屏，且保持滚动锁
       dispatchDocKey('Escape');
       await fm.settle();
+      await Promise.resolve();
       assert.equal(modalOpenState, false, '第一次 Escape 只关闭顶层 Modal');
-      assert.equal(fm.tree.props['data-expanded'], 'true', '存在 Modal 时 useExpanded 不抢消费 Escape，全屏保持激活');
+      assert.equal(expandedAttr(), 'true', '存在 Modal 时 ExpandableFrame 不抢消费 Escape，全屏保持激活');
       assert.equal(ResourceControls.hasOpenModal(), false);
-      assert.equal(doc.body.style.getPropertyValue('overflow'), 'hidden', '关闭 Modal 后全屏仍激活，保持 overflow:hidden');
+      assert.equal(isScrollLocked(), true, '关闭 Modal 后全屏仍持锁，保持 data-wb-scroll-lock="true"');
 
-      // 再按一次 Escape：此时无活动 Modal，关闭全屏、恢复进入前 overflow 并归还焦点
       dispatchDocKey('Escape');
       await fm.settle();
-      assert.equal(fm.tree.props['data-expanded'], 'false', '无活动 Modal 时 Escape 关闭全屏');
-      assert.equal(doc.body.style.getPropertyValue('overflow'), 'visible', '退出全屏恢复原 body overflow');
-      assert.equal(doc.documentElement.style.getPropertyValue('overflow'), 'auto', '退出全屏恢复原 html overflow');
-      assert.equal(expandTriggerFocus, 1, '退出全屏归还焦点给展开按钮');
+      assert.equal(expandedAttr(), 'false', '无活动 Modal 时 Escape 关闭全屏');
+      assert.equal(isScrollLocked(), false, '退出全屏释放最后一把锁，移除 data-wb-scroll-lock');
+      assert.equal(expandTriggerFocus, 1, '退出全屏归还焦点给仍在 DOM 的展开按钮');
+      assert.equal((listeners.get('keydown') || new Set()).size, 0, '退出全屏后 keydown 监听完全移除');
+      assert.equal((listeners.get('focusin') || new Set()).size, 0, '退出全屏后 focusin 监听完全移除');
+
+      // 场景 3（C4 打印隐藏重渲染保锁）：Modal 打开期间打印 CSS 隐藏（getClientRects = []）触发重渲染，焦点不再落入隐藏弹窗，但滚动锁按生命周期保留。
+      setModalOpenRef(true);
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(ResourceControls.hasOpenModal(), true);
+      assert.equal(isScrollLocked(), true);
+      modalVisibleBox = false;
+      forceTickRef();
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(ResourceControls.hasOpenModal(), false, '打印隐藏时弹窗退出可见焦点栈');
+      assert.equal(isScrollLocked(), true, '打印隐藏重渲染期间 Modal 仍按生命周期保有滚动锁，打印退出后不脱锁');
+      modalVisibleBox = true;
+      forceTickRef();
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(ResourceControls.hasOpenModal(), true, '恢复屏幕态后弹窗重新回到活动焦点栈');
+      dispatchDocKey('Escape');
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(modalOpenState, false);
+      assert.equal(isScrollLocked(), false, '关闭 Modal 后对称移除滚动锁');
+
+      // 场景 4（反序双锁释放）：全屏与 Modal 同时持锁 -> 全屏先退出 -> Modal 仍独立持有第二把锁 -> Escape 关 Modal 后锁归零。
+      expandBtn().props.onClick({ currentTarget: fakeTrigger });
+      await fm.settle();
+      setModalOpenRef(true);
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(ResourceControls.hasOpenModal(), true);
+      assert.equal(isScrollLocked(), true);
+      toggleExpandRef({ currentTarget: fakeTrigger });
+      await fm.settle();
+      assert.equal(expandedAttr(), 'false', '全屏先退出');
+      assert.equal(isScrollLocked(), true, '全屏先退后 Modal 仍持有第二把滚动锁');
+      dispatchDocKey('Escape');
+      await fm.settle();
+      await Promise.resolve();
+      assert.equal(modalOpenState, false, 'Escape 关闭剩余 Modal');
+      assert.equal(isScrollLocked(), false, 'Modal 关闭后计数归零，对称移除 data-wb-scroll-lock');
+
+      // 场景 5（C1 画板卸载随死不残留）：展开态下画板分支卸载（如切对象/读失败）且触发按钮已离线，锁立即清空且不向离线按钮归焦；画板重挂载后从收起态起步。
+      expandBtn().props.onClick({ currentTarget: fakeTrigger });
+      await fm.settle();
+      assert.equal(isScrollLocked(), true);
+      const focusBeforeUnmount = expandTriggerFocus;
+      fakeTrigger.isConnected = false;
+      setShowBoardRef(false);
+      await fm.settle();
+      assert.equal(showBoardState, false);
+      assert.equal(isScrollLocked(), false, '画板分支卸载后立刻释放滚动锁，无失联残留');
+      assert.equal(expandTriggerFocus, focusBeforeUnmount, '触发按钮已离屏/脱树时不误调用 focus()');
+      fakeTrigger.isConnected = true;
+      setShowBoardRef(true);
+      await fm.settle();
+      assert.equal(expandedAttr(), 'false', '画板重新挂载后以干净收起态起步，不复活旧全屏态');
+      assert.equal(isScrollLocked(), false, '画板重挂载后不残存滚动锁');
+    } catch (error) {
+      hostFailed = true;
+      throw error;
     } finally {
       fm.unmount();
+      await Promise.resolve();
+      w.React.createElement = origCreateElement;
+      if (!hostFailed) assert.equal(isScrollLocked(), false, '宿主卸载后对称移除 data-wb-scroll-lock');
+      doc.documentElement.setAttribute = prevSetAttr;
+      doc.documentElement.removeAttribute = prevRemoveAttr;
+      doc.documentElement.getAttribute = prevGetAttr;
+      doc.addEventListener = prevAdd;
+      doc.removeEventListener = prevRemove;
+      w.getComputedStyle = prevGetCS;
+      doc.activeElement = prevActive;
     }
 
-    // 验证 TrialWorkspace 共享全屏容器仅包裹 [TrialGantt + TrialDetails]，TrialResults.Results 留在容器外部
+    // 验证 TrialWorkspace 共享全屏容器仅包裹 [TrialGantt + TrialDetails]，TrialResults.Results 留在容器外部且同级 key 互异（A6）
     const prevTrialGantt = h.setStub('TrialGantt.jsx', props => w.React.createElement('div', { 'data-mock-trial-gantt': 'true', onClick: props.onToggleExpanded }));
-    const prevTrialResults = h.setStub('TrialResults.jsx', {
+    const TrialResultsStub = {
       Summary: () => w.React.createElement('div', { 'data-mock-trial-summary': 'true' }),
       Results: () => w.React.createElement('div', { 'data-mock-trial-results': 'true' }),
-    });
+    };
+    const prevTrialResults = h.setStub('TrialResults.jsx', TrialResultsStub);
     const prevTrialDetails = h.setStub('TrialDetails.jsx', () => w.React.createElement('aside', { 'data-mock-trial-details': 'true' }));
+    const twSiblingKeys = { gantt: null, results: null };
+    const origTwCreate = w.React.createElement;
+    w.React.createElement = function (type, props, ...children) {
+      if (type === GanttPresentationUI.ExpandableFrame && props && props.key !== undefined) twSiblingKeys.gantt = props.key;
+      if (type === TrialResultsStub.Results && props && props.key !== undefined) twSiblingKeys.results = props.key;
+      return origTwCreate.call(this, type, props, ...children);
+    };
+    let twMount = null;
     try {
       const twDraft = {
         draft_ref: h.reference(801), status: 'editing', base: { plan_ref: h.reference(802) },
@@ -2819,8 +2997,11 @@ async function overlapPickAndWindowClip(h, assert) {
         write_context: { write_token: 'w'.repeat(32), expires_at: new Date(Date.now() + 600000).toISOString(), capabilities: { 'trial.save': true, 'trial.discard': true }, blocked_reasons: [] },
       };
       h.serve({ 'GET /api/workbench/v1/trial/drafts/*': () => h.route.envelope(twDraft, { snapshot_ref: 't'.repeat(32), as_of: '2026-05-11T08:00:00' }) });
-      const twMount = h.mount(TrialWorkspaceMod, { initialTarget: { draft_ref: twDraft.draft_ref }, onNavigate() {}, onTargetChange() {}, renderAdoption: () => null });
+      twMount = h.mount(TrialWorkspaceMod, { initialTarget: { draft_ref: twDraft.draft_ref }, onNavigate() {}, onTargetChange() {}, renderAdoption: () => null });
       await twMount.settle();
+      assert.equal(twSiblingKeys.gantt, 'gantt:draft:' + twDraft.draft_ref, 'TrialWorkspace ExpandableFrame 使用独立 gantt: 前缀 key');
+      assert.equal(twSiblingKeys.results, 'results:draft:' + twDraft.draft_ref, 'TrialWorkspace TrialResults.Results 使用独立 results: 前缀 key');
+      assert.notEqual(twSiblingKeys.gantt, twSiblingKeys.results, '同级 ExpandableFrame 与 TrialResults.Results 严禁共享重复 React key');
       const layoutNode = () => h.walk(twMount.tree).find(n => n.props && typeof n.props.className === 'string' && n.props.className.includes('wb-gantt-detail-layout'));
       assert(layoutNode(), 'TrialWorkspace 渲染共享 wb-gantt-detail-layout 容器');
       assert(!h.walk(layoutNode()).some(n => n.props && n.props['data-mock-trial-results'] === 'true'), 'TrialResults.Results 必须位于全屏容器外部');
@@ -2828,8 +3009,9 @@ async function overlapPickAndWindowClip(h, assert) {
       h.walk(layoutNode()).find(n => n.props && n.props['data-mock-trial-gantt'] === 'true').props.onClick({ currentTarget: fakeTrigger });
       await twMount.settle();
       assert(layoutNode().props.className.includes('wb-gantt-expanded'), '展开后共享布局层挂上 wb-gantt-expanded');
-      twMount.unmount();
     } finally {
+      if (twMount) twMount.unmount();
+      w.React.createElement = origTwCreate;
       h.setStub('TrialGantt.jsx', undefined);
       h.setStub('TrialResults.jsx', undefined);
       h.setStub('TrialDetails.jsx', undefined);
@@ -2921,11 +3103,6 @@ async function overlapPickAndWindowClip(h, assert) {
     } finally {
       h.setStub('RunCandidateGantt.jsx', undefined);
       h.setStub('RunCandidateAnalysis.jsx', undefined);
-      doc.documentElement.style = prevHtmlStyle;
-      doc.body.style = prevBodyStyle;
-      doc.addEventListener = prevAdd;
-      doc.removeEventListener = prevRemove;
-      w.getComputedStyle = prevGetCS;
     }
   }
   // Pillar 5: 共享泳道合并排序（外协/零工时不按 row_ref 裂变）、屏幕折叠 vs 打印完整展开、共享绝对中心时间视口与现场甘特智能首访/报工快筛。

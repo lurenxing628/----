@@ -15,7 +15,6 @@ function HoursFacts({ value, fields, changes }) {
 // 工时行每行都有图号与工序号两键，认不出的那一格为 null。
 function HoursRows({ data, receipt = false }) {
   const [filter, setFilter] = React.useState('all'), [page, setPage] = React.useState(1), [search, setSearch] = React.useState('');
-  React.useEffect(() => { setPage(1); setFilter('all'); setSearch(''); }, [data]);
   const counts = APSProcessFiles.hoursCounts(data);
   const status = row => ['update', 'new', 'committed'].includes(row.result) ? 'changed' : row.result;
   const labels = { changed: receipt ? '已导入' : '待导入', unchanged: '原值相同 · 无需导入', rejected: '不能提交' };

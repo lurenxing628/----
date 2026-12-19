@@ -282,7 +282,7 @@ def _is_docs_only_path(path: str) -> bool:
     lowered = path.lower()
     if _is_readme_path(path):
         return True
-    if path.startswith(".codestable/") and not path.startswith(".codestable/tools/"):
+    if path.startswith(".codestable/"):
         return lowered.endswith(_CODESTABLE_CONTENT_EXTENSIONS)
     if path.startswith(_DOC_ONLY_PREFIXES):
         return lowered.endswith(_DOC_ONLY_EXTENSIONS)

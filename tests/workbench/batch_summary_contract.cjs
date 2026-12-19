@@ -617,6 +617,88 @@ async function main() {
   assert(hoursBox, 'BatchDetail renders exact hours tooltip on internal operation');
   assert.equal(text(hoursBox), '换型 不到 0.001 小时 / 单件 0.083 小时');
   assert.equal(hoursBox.props.title, '精确原值：换型 0.0004 小时 / 单件 ' + String(5 / 60) + ' 小时');
+  // 工艺详情有效活动工序的换型/单件工时共用 WorkbenchFormat.hoursWithTitle({ unit: false })，表头已带单位不重复“小时”，
+  // title 保留完整原值；null 保持“未填写”、外协保持“不适用”、已停用历史工序保持原值。
+  {
+    const processBuilt = compile({
+      sources: ['shared/contract/kit.js', 'WorkbenchFormat.js', 'resource-contract.js', 'ProcessContract.js', 'ProcessStageEditor.jsx', 'ProcessDetail.jsx']
+        .map(name => ({ path: name, code: fs.readFileSync(path.join(app, name), 'utf8') })),
+    });
+    const ph = hooks();
+    const stamped = { state: 'confirmed', confirmed_at: '2026-10-12T08:00:00Z' };
+    const unconfirmed = { state: 'unconfirmed', confirmed_at: null };
+    const partEntity = {
+      ref: partRef, business_code: 'P001', label: '主轴',
+      fields: { route_raw: '10车削20磨削30热处理', route_parsed: 'yes', remark: null },
+      relationships: { batch_count: 1, operation_count: 3 },
+      external_groups: [], issues: [],
+      workflow: { stage: 'hours', ready: false, route: stamped, source: stamped, hours: unconfirmed },
+      operations: [
+        { ref: '1'.repeat(48), sequence: 10, label: '车削', status: 'active', source: 'internal', op_type_label: '车削', supplier_label: null, external_group_ref: null, external_days_source: null, setup_hours: 1 / 3, unit_hours: 0.0004, external_days: null, confirmation: { source: stamped, hours: stamped }, issues: [], pending: null },
+        { ref: '2'.repeat(48), sequence: 20, label: '磨削', status: 'active', source: 'internal', op_type_label: '磨削', supplier_label: null, external_group_ref: null, external_days_source: null, setup_hours: 0, unit_hours: null, external_days: null, confirmation: { source: stamped, hours: unconfirmed }, issues: [{ code: 'value_missing', message: '单件工时未填写。' }], pending: null },
+        { ref: '3'.repeat(48), sequence: 30, label: '热处理', status: 'active', source: 'external', op_type_label: '热处理', supplier_label: '热处理厂', external_group_ref: null, external_days_source: 'operation', setup_hours: null, unit_hours: null, external_days: 3, confirmation: { source: stamped, hours: stamped }, issues: [], pending: null },
+        { ref: '4'.repeat(48), sequence: 40, label: '历史车削', status: 'deleted', source: 'internal', op_type_label: '车削', supplier_label: null, external_group_ref: null, external_days_source: null, setup_hours: 1 / 3, unit_hours: 0.0004, external_days: null, confirmation: { source: unconfirmed, hours: unconfirmed }, issues: [], pending: null },
+      ],
+    };
+    const pCtx = vm.createContext({
+      window: {
+        __wbStubs: {
+          'ProcessAPI.js': { detail: async () => envelope(partEntity) },
+          'shared/session/query.js': { useQuery: () => ({ result: envelope(partEntity), loading: false, error: null, reload() {} }) },
+          'shared/session/command-session.js': { useCommand: () => commandStub({ phase: 'idle', locked: false }) },
+          'shared/session/write-basis.js': { useWriteBasis: (_l, r) => ({ current: r, publish() {}, fail() {} }) },
+          'shared/session/write-settlement.js': { useWriteSettlement: () => idleSettlement },
+          'shared/session/subject-lifecycle.js': { isEntityNotFound: () => false, useSubjectLifecycle: () => ({ retired: false, retire() {}, guardDirty: v => v }) },
+          'shared/ui/SavedResult.jsx': { SavedResult: 'saved-result' },
+          'ResourceControls.jsx': { Button: 'button', Modal: 'modal', ErrorBox: 'error-box', Issues: 'issues', FieldCell: 'field-cell', Search: 'search' },
+          'ResourceTables.jsx': { Pager: 'pager' },
+          'ResourceForms.jsx': { Feedback: 'feedback', SavedNotice: 'saved-notice' },
+          'WorkbenchReferences.jsx': { WorkbenchReference: 'reference' },
+          'WorkbenchTerms.js': { merge_modes: { separate: '分别设置', merged: '合并设置' } },
+          'WorkbenchGuards.js': { useDirtyGuard: () => 'g' },
+          'ProcessControls.jsx': 'file-buttons',
+          'ProcessSourceEditor.jsx': 'source-editor',
+          'ProcessHoursEditor.jsx': 'hours-editor',
+          'ProcessRouteEntry.jsx': 'route-entry',
+          'ProcessFileActions.jsx': 'file-actions',
+        },
+      },
+      React: ph.React, AbortController, DOMException, TypeError, requestAnimationFrame: () => 0, cancelAnimationFrame() {},
+    });
+    processBuilt.outputs.forEach(file => vm.runInContext(file.code, pCtx, { filename: file.path }));
+    const { ProcessDetailView } = pCtx.__wbRuntime.getModule('ProcessDetail.jsx');
+    const expand = node => {
+      if (!node || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(expand);
+      if (typeof node.type === 'function') return expand(node.type(node.props));
+      return { ...node, props: { ...node.props, children: (node.props.children || []).flat(Infinity).map(expand) } };
+    };
+    const procTree = expand(ph.render(() => ProcessDetailView({ partRef, onClose() {}, initialStage: 'hours' })));
+    ph.unmount();
+    const rowOf = ref => find(procTree, 'tr', props => props['data-process-location'] === ref);
+    const tdsOf = ref => nodes(rowOf(ref)).filter(node => node.type === 'td');
+    const activeRounded = tdsOf('1'.repeat(48));
+    assert.equal(text(activeRounded[4]), '0.333');
+    assert.equal(activeRounded[4].props.title, String(1 / 3));
+    assert.equal(text(activeRounded[5]), '不到 0.001');
+    assert.equal(activeRounded[5].props.title, '0.0004');
+    const activeZeroNull = tdsOf('2'.repeat(48));
+    assert.equal(text(activeZeroNull[4]), '0');
+    assert.equal(activeZeroNull[4].props.title, '0');
+    assert.equal(text(activeZeroNull[5]), '未填写');
+    assert.equal(activeZeroNull[5].props.title, undefined);
+    const activeExternal = tdsOf('3'.repeat(48));
+    assert.equal(text(activeExternal[4]), '不适用');
+    assert.equal(activeExternal[4].props.title, undefined);
+    assert.equal(text(activeExternal[5]), '不适用');
+    assert.equal(activeExternal[5].props.title, undefined);
+    const inactiveHistory = tdsOf('4'.repeat(48));
+    assert.equal(text(inactiveHistory[4]), String(1 / 3));
+    assert.equal(inactiveHistory[4].props.title, undefined);
+    assert.equal(text(inactiveHistory[5]), '0.0004');
+    assert.equal(inactiveHistory[5].props.title, undefined);
+    assert.equal(text(inactiveHistory[7]), '已停用工序');
+  }
   // 「更新条件」与「预检工序更新」的禁用原因都直接显示后端发布的 sync_confirm 阻断原因：结构门与工艺缺项按后端的先后
   // 只给一条，页面不自己重判；没有阻断才说可以预检。
   const syncCondition = tree => text(find(find(tree, 'div', props => props.className === 'batch-fact-full'
