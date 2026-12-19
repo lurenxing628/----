@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"slices"
 
 	"aps/solver_go/internal/decode"
@@ -15,14 +16,13 @@ const (
 	improveProfiles       = improveStage(wire.SolveStageProfiles)
 	improveGraphReady     = improveStage(wire.SolveStageGraphReady)
 	improveRepair         = improveStage(wire.SolveStageRepair)
-	improveVns            = improveStage(wire.SolveStageVns)
 	improveIteratedGreedy = improveStage(wire.SolveStageIteratedGreedy)
 )
 
 // solveStage 是阶段的过程表码：随机流与账本按它记。
 func (st improveStage) solveStage() wire.SolveStage { return wire.SolveStage(st) }
 
-// ops 是一张卡上改进搜索算子的只读派生量（newOps 一次建好）与各确定性候选源的游标。执行器只经 stages、propose、accept 调用它；
+// ops 是一张卡上改进搜索算子的只读派生量（newOps 一次建好）与各确定性候选源的游标。执行器只经 stages、propose、anneal 调用它；
 // 算子不碰并发、不碰记账。游标只在协调 goroutine 里随 propose 推进，推进量只由已提交的当前解与去重表决定，与 GOMAXPROCS 无关。
 type ops struct {
 	card model.CardEnv
@@ -30,8 +30,6 @@ type ops struct {
 	// 点与 GraphReady）仍按用户配置的规则起步。
 	base decode.Decision
 	rule ruleSpec
-	// modes 是多起点的派工模式：配置模式在前；活动分件图只有 SGS（见 configured）。
-	modes []wire.SolveDispatchMode
 	// starts 是多起点规格（ops_profiles.go）；graph 是 GraphReady v2 档案（本卡没有工艺图就绪派工图时为空）。
 	starts []decode.Decision
 	graph  graphReady
@@ -43,12 +41,11 @@ type ops struct {
 	pos     []int32
 	// pairs 是可改资源的待排自制工序（请求按自动派工、候选配对不止一对）的全部候选配对，按 (授权秩, 设备, 人员) 升序；其余为空。
 	pairs [][]decode.Pin
-	// 确定性候选源的游标：多起点规格与方向无关，全卡共用一个；GraphReady、精英修补与 VNS 按方向（SolveObjective 原值作下标）
+	// 确定性候选源的游标：多起点规格与方向无关，全卡共用一个；GraphReady 与精英修补按方向（SolveObjective 原值作下标）
 	// 各一个，分别绑定当前解的批次次序与当前解的序号。
 	profileNext int
 	graphs      [objectiveSlots]graphCursor
 	repairs     [objectiveSlots]repairCursor
-	vnss        [objectiveSlots]vnsCursor
 }
 
 // objectiveSlots 是按 SolveObjective 原值（1..4）作下标的表长。
@@ -60,10 +57,6 @@ func newOps(card *model.CardEnv, base decode.Decision) ops {
 	o := ops{card: *card, base: base}
 	req := card.Request()
 	o.rule = configuredRule(req.DispatchRule)
-	o.modes = []wire.SolveDispatchMode{base.Mode}
-	if !card.PieceGraph() {
-		o.modes = append(o.modes, otherMode(base.Mode))
-	}
 	o.pending = card.Pending()
 	o.pairs = make([][]decode.Pin, card.OpCount())
 	if req.AutoAssign {
@@ -83,17 +76,17 @@ func newOps(card *model.CardEnv, base decode.Decision) ops {
 	return o
 }
 
-// stages 是构造之后的改进阶段顺序：多起点、GraphReady（有图搜索时）、精英修补、VNS、迭代贪心。
+// stages 是构造之后的改进阶段顺序：多起点、GraphReady（有图搜索时）、精英修补、迭代贪心。
 func (o *ops) stages() []improveStage {
 	out := []improveStage{improveProfiles}
 	if len(o.graph.ranks) > 0 {
 		out = append(out, improveGraphReady)
 	}
-	return append(out, improveRepair, improveVns, improveIteratedGreedy)
+	return append(out, improveRepair, improveIteratedGreedy)
 }
 
-// propose 是阶段 stage、方向 dir 在当前解 cur 上的一代候选，经 g 收集（已规范化、已去重）。多起点、GraphReady、精英修补与 VNS 的
-// 确定性邻域沿各自的游标逐条推进到收满或见底；VNS 见底后余下的槽与迭代贪心取本代随机流 r 的有限次扰动，允许欠填。
+// propose 是阶段 stage、方向 dir 在当前解 cur 上的一代候选，经 g 收集（已规范化、已去重）。多起点、GraphReady 与精英修补的
+// 确定性邻域沿各自的游标逐条推进到收满或见底；迭代贪心取本代随机流 r 的有限次扰动，允许欠填。
 func (o *ops) propose(stage improveStage, dir wire.SolveObjective, cur *attempt, r *rng, g *gather) {
 	switch stage {
 	case improveProfiles:
@@ -102,20 +95,9 @@ func (o *ops) propose(stage improveStage, dir wire.SolveObjective, cur *attempt,
 		o.graphReady(dir, cur, g)
 	case improveRepair:
 		o.repair(dir, cur, g)
-	case improveVns:
-		o.vns(dir, cur, r, g)
 	case improveIteratedGreedy:
 		o.ruins(cur, r, g)
 	}
-}
-
-// accept 判定评分为 cand 的候选能否取代评分为 cur 的当前解（都是方向 dir 上的评分，取自提交时算好的 entry.scores）：迭代贪心按
-// 对数域模拟退火（temperature 是本方向剩余配额占比的 Q32），其余阶段要求本方向评分严格更优。
-func (o *ops) accept(stage improveStage, dir wire.SolveObjective, cand, cur score, r *rng, temperature uint64) bool {
-	if stage == improveIteratedGreedy {
-		return o.anneal(dir, cand, cur, r, temperature)
-	}
-	return cand.less(cur)
 }
 
 // graphCursor 是一个方向的 GraphReady 游标：档案池按当前解的批次次序 order（BatchSequence，只读共享）逐档推进，next 是池里下一档
@@ -138,7 +120,7 @@ func (o *ops) graphReady(dir wire.SolveObjective, cur *attempt, g *gather) {
 	}
 }
 
-// batchFact 是父解里一个批次的完工事实（VNS、精英修补与迭代贪心共用）：排他交期、最晚完工（本卡固定安排与本趟排出合并；
+// batchFact 是父解里一个批次的完工事实（精英修补与迭代贪心共用）：排他交期、最晚完工（本卡固定安排与本趟排出合并；
 // hasFinish 时有意义）与本趟有没有失败工序。
 type batchFact struct {
 	hasDue, hasFinish, failed bool
@@ -180,6 +162,32 @@ func (o *ops) batchFacts(cur *attempt) []batchFact {
 		facts[req.SolveOps[f.OpIdx].BatchIdx].failed = true
 	}
 	return facts
+}
+
+// actualBatchOrder 是父解 cur 的有效批次次序（精英修补与迭代贪心共用）：批次序父解沿用 decode.BatchSequence；SGS 父解把可移动
+// 批次按首道已排工序开工升序（未排排在最后，同开工按批次下标升序）投影。
+func (o *ops) actualBatchOrder(cur *attempt) []uint32 {
+	movable := o.card.MovableBatches()
+	if len(movable) < 2 {
+		return movable
+	}
+	if cur.dec.Mode == wire.SolveDispatchBatchOrder {
+		return decode.BatchSequence(&o.card, &cur.dec)
+	}
+	req := o.card.Request()
+	firstStart := make([]int64, len(req.SolveBatches))
+	for i := range firstStart {
+		firstStart[i] = unscheduledUs
+	}
+	for _, r := range cur.out.Results {
+		b := req.SolveOps[r.OpIdx].BatchIdx
+		firstStart[b] = min(firstStart[b], r.StartUs)
+	}
+	order := slices.Clone(movable)
+	slices.SortFunc(order, func(a, b uint32) int {
+		return cmp.Or(cmp.Compare(firstStart[a], firstStart[b]), cmp.Compare(a, b))
+	})
+	return order
 }
 
 // otherMode 是另一种派工模式。

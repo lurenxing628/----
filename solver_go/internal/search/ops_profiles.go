@@ -13,7 +13,7 @@ type ruleSpec struct {
 	kNum, kDen uint32
 }
 
-// rulePool 是多起点与 VNS 的 SGS 规则池：注册表规则 slack、cr、atc（默认 k = 2），再按离默认 k 的远近（同距取小）追加 ATC k 梯子
+// rulePool 是多起点的 SGS 规则池：注册表规则 slack、cr、atc（默认 k = 2），再按离默认 k 的远近（同距取小）追加 ATC k 梯子
 // 1、4、1/2、8、16（梯子 0.5、1、2、4、8、16 去掉默认 2）。
 var rulePool = [...]ruleSpec{
 	{rule: wire.SolveRuleSlack},
@@ -86,8 +86,12 @@ func (o *ops) multiStarts() []decode.Decision {
 			orders = append(orders, order)
 		}
 	}
+	modes := []wire.SolveDispatchMode{o.base.Mode}
+	if !o.card.PieceGraph() {
+		modes = append(modes, otherMode(o.base.Mode))
+	}
 	var out []decode.Decision
-	for _, m := range o.modes {
+	for _, m := range modes {
 		rules := []ruleSpec{{rule: wire.SolveRuleSlack}}
 		if m == wire.SolveDispatchSgs {
 			rules = rulesFrom(o.rule)

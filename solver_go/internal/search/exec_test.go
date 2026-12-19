@@ -142,9 +142,8 @@ func TestMixedCardKeyIgnoresIdleBatches(t *testing.T) {
 	}
 }
 
-// TestGatherCountsReuse：收集按卡上的有效决策认同一决策。VNS 在构造解上换规则的候选带显式批次次序，与多起点里同规则、按策略排序的
-// 规格同键，多起点解码过就全部计同决策复用、不占槽，余下的槽由扰动补；本代重复的只收第一个；收下的决策登记进去重表，下一代再来算
-// 复用。
+// TestGatherCountsReuse：收集按卡上的有效决策认同一决策。多起点首条与构造同键计复用；修补候选命中历史或本代重复只收首条；
+// 收下的决策登记进去重表，下一代再来算复用。
 func TestGatherCountsReuse(t *testing.T) {
 	req := fxFlowShop()
 	card := fxCard(t, &req)
@@ -157,11 +156,9 @@ func TestGatherCountsReuse(t *testing.T) {
 	if reused != 1 || !slices.EqualFunc(proposalDecisions(starts), o.starts[1:], sameDecision) {
 		t.Fatalf("多起点首条就是构造决策：得 %d 个新决策、复用 %d 次", len(starts), reused)
 	}
-	swaps := len(rulePool) - 1
-	shakes := fxPropose(&o, seen, &reused, improveVns, wire.SolveObjMinOverdue, &cur, 1, swaps)
-	if reused < uint32(1+swaps) || len(shakes)+int(reused) != 1+2*swaps ||
-		slices.ContainsFunc(shakes, func(p proposal) bool { return p.dec.Rule != base.Rule }) {
-		t.Fatalf("构造解上的换规则候选应全部命中多起点历史、余下的槽由扰动补：%d 个新决策、复用 %d 次", len(shakes), reused)
+	rep1 := fxPropose(&o, seen, &reused, improveRepair, wire.SolveObjMinOverdue, &cur, 1, 4)
+	if len(rep1) == 0 {
+		t.Fatalf("修补应产出新鲜候选")
 	}
 	moved := withRule(base, ruleSpec{rule: wire.SolveRuleSlack})
 	moved.Mode, moved.BatchOrder = wire.SolveDispatchBatchOrder, slices.Clone(decode.BatchSequence(&card, &base))
@@ -189,41 +186,57 @@ func proposalDecisions(ps []proposal) []decode.Decision {
 	return out
 }
 
-// TestDirectionTallyAndSettle：一代的槽数是并发槽数与剩余配额取小；严格改进清零两个无改进计数；一代提交后配额用完先于无改进
-// 早停，连续 patience 次无改进停于无改进，本阶段连续 patience/2 次无改进让位。
-func TestDirectionTallyAndSettle(t *testing.T) {
+// TestDirectionTallyReserveAndAdvance：验证计数 tally、首访预留 firstVisitReserve、阶段推进 advanceStage 与暂停判定 paused。
+func TestDirectionTallyReserveAndAdvance(t *testing.T) {
 	ds := dirSearch{quota: 10, used: 3, idle: 5, idleStage: 1}
 	ds.tally(false)
-	if ds.used != 4 || ds.visit != 1 || ds.idle != 6 || ds.idleStage != 2 || ds.gained {
+	if ds.used != 4 || ds.idle != 6 || ds.idleStage != 2 || ds.gained {
 		t.Fatalf("无改进计数不对: %+v", ds)
 	}
 	ds.tally(true)
-	if ds.used != 5 || ds.visit != 2 || ds.idle != 0 || ds.idleStage != 0 || !ds.gained {
+	if ds.used != 5 || ds.idle != 0 || ds.idleStage != 0 || !ds.gained {
 		t.Fatalf("严格改进计数不对: %+v", ds)
 	}
-	for _, c := range []struct {
-		quota, used uint32
-		want        int
-	}{{100, 3, genSlots}, {19, 3, genSlots}, {18, 3, 15}, {10, 9, 1}} {
-		if got := (&dirSearch{quota: c.quota, used: c.used}).slots(); got != c.want {
-			t.Fatalf("配额 %d 已用 %d：一代 %d 个槽，期望 %d", c.quota, c.used, got, c.want)
-		}
-	}
-	cases := []struct {
-		name                   string
-		used, idle, idleStage  uint32
-		yield, done, stagnated bool
+	resvCases := []struct {
+		stage     improveStage
+		hasGraph  bool
+		igVisited bool
+		want      uint32
 	}{
-		{"配额用完", 10, 8, 4, false, true, false},
-		{"连续无改进到早停", 9, 8, 0, false, true, true},
-		{"差一次早停、本阶段到让位", 9, 7, 4, true, false, false},
-		{"本阶段差一次让位", 9, 7, 3, false, false, false},
+		{improveProfiles, true, false, 16},
+		{improveProfiles, false, false, 12},
+		{improveGraphReady, true, false, 12},
+		{improveRepair, true, false, 8},
+		{improveRepair, false, false, 8},
+		{improveIteratedGreedy, true, false, 0},
+		{improveRepair, true, true, 0},
+		{improveRepair, false, true, 0},
+		{improveIteratedGreedy, true, true, 0},
+		{improveIteratedGreedy, false, true, 0},
 	}
-	for _, c := range cases {
-		ds := dirSearch{quota: 10, used: c.used, idle: c.idle, idleStage: c.idleStage}
-		if yield := ds.settle(8); yield != c.yield || ds.done != c.done || ds.stagnated != c.stagnated {
-			t.Fatalf("%s：让位 %t 结束 %t 停滞 %t", c.name, yield, ds.done, ds.stagnated)
+	for _, c := range resvCases {
+		if got := firstVisitReserve(c.stage, c.hasGraph, c.igVisited); got != c.want {
+			t.Fatalf("firstVisitReserve(%d, hasGraph=%t, igVisited=%t) = %d，应为 %d", c.stage, c.hasGraph, c.igVisited, got, c.want)
 		}
+	}
+	// 四阶段推进：Profiles -> GraphReady -> Repair <-> IteratedGreedy，每次推进清零 idleStage。
+	ds = dirSearch{stage: 0, idleStage: 5}
+	ds.advanceStage(improveProfiles, 2, 3)
+	if ds.stage != 1 || ds.idleStage != 0 {
+		t.Fatalf("Profiles 推进后 %+v，应为 stage=1 idleStage=0", ds)
+	}
+	ds.idleStage = 4
+	ds.advanceStage(improveGraphReady, 2, 3)
+	if ds.stage != 2 || ds.idleStage != 0 {
+		t.Fatalf("GraphReady 推进后 %+v，应为 stage=2 idleStage=0", ds)
+	}
+	ds.advanceStage(improveRepair, 2, 3)
+	if ds.stage != 3 {
+		t.Fatalf("Repair 推进后 stage=%d，应为 3", ds.stage)
+	}
+	ds.advanceStage(improveIteratedGreedy, 2, 3)
+	if ds.stage != 2 {
+		t.Fatalf("IG 推进后 stage=%d，应为 2", ds.stage)
 	}
 	paused := []struct {
 		d                 int
@@ -231,41 +244,382 @@ func TestDirectionTallyAndSettle(t *testing.T) {
 		want              bool
 	}{{0, true, false, false}, {1, true, false, true}, {2, true, true, false}, {2, false, false, false}}
 	for _, c := range paused {
-		ds := dirSearch{stagnated: c.stagnated, gained: c.gained}
-		if ds.paused(c.d) != c.want {
+		d2 := dirSearch{stagnated: c.stagnated, gained: c.gained}
+		if d2.paused(c.d) != c.want {
 			t.Fatalf("方向 %d 停滞 %t 改进过 %t：暂停应为 %t", c.d, c.stagnated, c.gained, c.want)
 		}
 	}
 }
 
-// TestYieldCyclesStagesFromIncumbent：让位按阶段顺序循环，进入阶段时当前解取档案里本方向的选中条目、本阶段计数清零；连续一整轮
-// 阶段都没发出解码时方向结束；档案为空时保留原当前解。解码是 completableShop 的两个完整解。
-func TestYieldCyclesStagesFromIncumbent(t *testing.T) {
-	s, r := chassisSolver(t, completableShop())
-	x := explorer{stages: []improveStage{improveVns, improveIteratedGreedy, improveRepair}}
-	construct := decodeOrder(&s, &r, 2, 1, 0, 4, 3).found
-	x.dirs[0] = dirSearch{cur: construct, stage: 2, visit: 3, idleStage: 5}
-	x.enter(0)
-	if x.dirs[0].cur.a.seq != construct.a.seq || x.dirs[0].visit != 0 || x.dirs[0].idleStage != 0 {
-		t.Fatalf("档案为空时进入阶段应保留当前解并清零计数: %+v", x.dirs[0])
+// TestNeverEmitsVnsStage：新求解的 4 处阶段输出（OriginStage、ProcStages、ProcPoints、SolveProgress.Stage）永不出现历史阶段码
+// SolveStageVns = 8。
+func TestNeverEmitsVnsStage(t *testing.T) {
+	shops := []struct {
+		name string
+		mk   func() wire.SolveRequest
+	}{
+		{"流水车间", fxFlowShop},
+		{"分件车间", fxPieceShop},
+		{"剩余产能车间", fxCapShop},
+		{"混合流水车间", fxMixedFlowShop},
+		{"混合剩余产能车间", fxMixedCapShop},
+		{"可完整车间", completableShop},
 	}
-	best := decodeOrder(&s, &r, 2, 0, 3, 1, 4).found
-	x.ar.add(&best)
-	x.dirs[0].visit, x.dirs[0].dry = 4, 2
-	x.yield(0)
-	ds := &x.dirs[0]
-	if ds.stage != 0 || ds.cur.a.seq != best.a.seq || ds.dry != 0 || ds.visit != 0 || ds.done {
-		t.Fatalf("让位后应回到第一阶段并从在任最优出发: %+v", *ds)
-	}
-	for k := 1; k <= 2; k++ {
-		x.yield(0)
-		if ds.dry != k || ds.stage != k || ds.done {
-			t.Fatalf("第 %d 次空让位: %+v", k, *ds)
+	totalCards, totalStages, totalPoints, totalProgress := 0, 0, 0, 0
+	for _, sh := range shops {
+		for _, tier := range []wire.SolveDepthTier{wire.SolveDepthFast, wire.SolveDepthStandard} {
+			req := sh.mk()
+			req.AlgoMode = wire.SolveAlgoImprove
+			req.SearchDepthTier = tier
+			resp, frames := solveRun(t, req)
+			totalCards += len(resp.SolveCards)
+			totalStages += len(resp.ProcStages)
+			totalPoints += len(resp.ProcPoints)
+			totalProgress += len(frames)
+			for i, c := range resp.SolveCards {
+				if c.OriginStage == wire.SolveStageVns {
+					t.Fatalf("%s 档 %d 卡 %d OriginStage 出现已退役的 SolveStageVns", sh.name, tier, i)
+				}
+			}
+			for i, st := range resp.ProcStages {
+				if st.Stage == wire.SolveStageVns {
+					t.Fatalf("%s 档 %d ProcStages[%d] 出现已退役的 SolveStageVns", sh.name, tier, i)
+				}
+			}
+			for i, pt := range resp.ProcPoints {
+				if pt.Stage == wire.SolveStageVns {
+					t.Fatalf("%s 档 %d ProcPoints[%d] 出现已退役的 SolveStageVns", sh.name, tier, i)
+				}
+			}
+			for i, fr := range frames {
+				if fr.Stage == wire.SolveStageVns {
+					t.Fatalf("%s 档 %d SolveProgress[%d] 出现已退役的 SolveStageVns", sh.name, tier, i)
+				}
+			}
 		}
 	}
-	x.yield(0)
-	if !ds.done || ds.stage != 2 {
-		t.Fatalf("连续一整轮空让位应结束方向: %+v", *ds)
+	if totalCards == 0 || totalStages == 0 || totalPoints == 0 || totalProgress == 0 {
+		t.Fatalf("四处输出均应非空以防空跑假绿：cards=%d stages=%d points=%d progress=%d", totalCards, totalStages, totalPoints, totalProgress)
+	}
+}
+
+// TestFirstVisitReserveReachesRepairAndIGOnFastAux：fast 档辅方向仅 20 槽时，首访预留保证有图/无图车间的辅方向均能首访
+// Repair 与 IteratedGreedy，且 rem == resv 时直接推进不污染 dry。
+func TestFirstVisitReserveReachesRepairAndIGOnFastAux(t *testing.T) {
+	graphFlow := fxFlowShop()
+	graphFlow.GraphSearchEnabled = true
+	for _, c := range []struct {
+		name string
+		req  wire.SolveRequest
+	}{{"无图流水车间", fxFlowShop()}, {"有图流水车间", graphFlow}} {
+		c.req.AlgoMode = wire.SolveAlgoImprove
+		c.req.SearchDepthTier = wire.SolveDepthFast
+		resp, _ := solveRun(t, c.req)
+		stages := resp.ProcStages
+		for d, row := range resp.ProcDirections {
+			dirStages := stages[:row.StageCount]
+			stages = stages[row.StageCount:]
+			if d == 0 {
+				continue
+			}
+			hasRepair, hasIG := false, false
+			for _, st := range dirStages {
+				if st.Stage == wire.SolveStageRepair && st.Decodes > 0 {
+					hasRepair = true
+				}
+				if st.Stage == wire.SolveStageIteratedGreedy && st.Decodes > 0 {
+					hasIG = true
+				}
+			}
+			if !hasRepair || !hasIG {
+				t.Fatalf("%s fast 档辅方向 %d（配额 %d、消耗 %d）未同时首访 Repair 与 IG：%+v", c.name, d, row.AllottedDecodes, row.ConsumedDecodes, dirStages)
+			}
+		}
+	}
+
+	// 直接验证生产可达的 rem == resv 边界（无图 Profiles 配额 20 已用 8，rem=12 == resv=12）：直接推进到 Repair，不污染 dry。
+	req := fxFlowShop()
+	card := fxCard(t, &req)
+	base := fxConfigured(&card)
+	frame, _, _ := model.AdmitFrame(&req)
+	s := newSolver(frame, func(wire.SolveProgress) {})
+	x := explorer{seen: map[string]bool{decisionKey(&card, &base): true}, pool: workspaces(&card), o: newOps(&card, base), patience: 32}
+	x.stages = x.o.stages()
+	x.base = x.construct(&s, &card, &x.pool[0], base)
+	repIdx := slices.Index(x.stages, improveRepair)
+	x.dirs[1] = dirSearch{quota: 20, used: 8, stage: 0}
+	s.generation(&card, &x, 1)
+	if x.dirs[1].stage != repIdx || x.dirs[1].dry != 0 || x.dirs[1].used != 8 {
+		t.Fatalf("Profiles 命中 rem==resv(12) 应直接推进到 Repair 且不污染 dry：%+v", x.dirs[1])
+	}
+}
+
+// TestFirstIGEmptyBatchStagnates：3 批 3 工序午夜截止窗口场景（fast + BatchOrder + GraphSearchEnabled，日班 8h + 午夜边界 day0+1 00:00）：
+// 单日 8h 班表使 3×3h 工序无法完整排完（仅主方向搜索），主方向在进入首次 IG 前累计无改进已达 patience=32，且全部 3!=6 种批次序已在
+// Profiles 解码进 seen 导致首次 IG 为空批；统一终止判定必须按停滞结束（SolveStopStagnated），不得被 dry>=2 吞成 SolveStopSearchExhausted。
+func TestFirstIGEmptyBatchStagnates(t *testing.T) {
+	req := scenarioRequest(3, 3)
+	req.AlgoMode = wire.SolveAlgoImprove
+	req.SearchDepthTier = wire.SolveDepthFast
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	req.GraphSearchEnabled = true
+	req.CalPeriods = []wire.CalPeriodRow{{LowMin: 480, HighMin: 960}}
+	req.WindowEndExclUs = dayBase + dayUs
+	prios := [3]wire.SolvePriority{wire.SolvePriority(1), wire.SolvePriority(2), wire.SolvePriority(0)}
+	dues := [3]int32{1, 0, 2}
+	for b := range 3 {
+		req.SolveBatches[b].Priority = prios[b]
+		req.SolveBatches[b].DueDay = day0 + dues[b]
+	}
+	for i := range req.SolveOps {
+		req.SolveOps[i].WorkUs = 3 * hourUs
+	}
+	resp, _ := solveRun(t, req)
+	if resp.ProcStopReason != wire.SolveStopStagnated {
+		t.Fatalf("首次 IG 空批且累计无改进已达阈值时应停于 SolveStopStagnated(%d)，实际 %d\n dirs=%+v\n stages=%+v",
+			wire.SolveStopStagnated, resp.ProcStopReason, resp.ProcDirections, resp.ProcStages)
+	}
+	for _, st := range resp.ProcStages {
+		if st.Stage == wire.SolveStageIteratedGreedy {
+			t.Fatalf("夹具期望首次 IG 为空批（0 解码），实际 %+v", st)
+		}
+	}
+	if resp.ProcDirections[0].ConsumedDecodes < depthOf(wire.SolveDepthFast).patience {
+		t.Fatalf("主方向应已消耗至少 patience 次解码：%+v", resp.ProcDirections[0])
+	}
+}
+
+// TestCrossDirectionGainDoesNotPollutePausedNoGain：经真实多代 s.generation() 驱动验证：
+// 1) 同锚点下 IG 跨代沿持久退火轨迹 parent=ds.igCur 推进（若改回 parent=e 则下代实际解码的批次序对不上）；
+// 2) standard 档（patience=64）自然推进至 igIdleSince >= 32（patience/2）后，下次进 IG 必重锚回档案最优解（清零 igIdleSince 并从 e 派生）；
+// 3) 生产 igRngs 的 igAcceptSalt 真实改变退火接受判定结果（取消 igAcceptSalt 必导致零差异失败）；
+// 4) 他方向改善辅方向档案时只刷新 x.ar、不改辅方向 idle/gained，辅方向下次进 IG 按 ar.seq != igAnchorSeq 自然重锚，且无自身改善至停滞触发 PausedNoGain。
+func TestCrossDirectionGainDoesNotPollutePausedNoGain(t *testing.T) {
+	// 1. 生产 igRngs 的 igAcceptSalt 在真实退火接受判定上产生可观测差异（取消盐值则 prop==acc 零差异必红）。
+	flowReq := fxFlowShop()
+	flowCard := fxCard(t, &flowReq)
+	flowOps := newOps(&flowCard, fxConfigured(&flowCard))
+	curSc := annealScore(0, 1, 0)
+	worseSc := annealScore(0, 2, 0)
+	midTemp := temperature(84, 20)
+	verdictDiffs := 0
+	for gen := range uint32(64) {
+		prop, acc := igRngs(wire.SolveObjMinOverdue, gen)
+		if flowOps.anneal(wire.SolveObjMinOverdue, worseSc, curSc, &prop, midTemp) !=
+			flowOps.anneal(wire.SolveObjMinOverdue, worseSc, curSc, &acc, midTemp) {
+			verdictDiffs++
+		}
+	}
+	if verdictDiffs == 0 {
+		t.Fatal("生产 igRngs 的提案流与接受流在真实退火判定上必须存在差异（igAcceptSalt 生效）")
+	}
+
+	// 2. 8 批单工种无超期车间（standard 档 patience=64、辅方向配额 84），真实 s.generation() 驱动。
+	normal := wire.SolvePriorityNormal
+	req := chassisRequest([]chassisBatch{
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+	})
+	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
+	req.WindowEndExclUs = dayBase + 5*dayUs
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	req.AlgoMode, req.SearchDepthTier = wire.SolveAlgoImprove, wire.SolveDepthStandard
+	card := fxCard(t, &req)
+	base := fxConfigured(&card)
+	frame, _, _ := model.AdmitFrame(&req)
+	s := newSolver(frame, func(wire.SolveProgress) {})
+	dp := depthOf(wire.SolveDepthStandard)
+	q := quotas(dp.budget)
+	x := explorer{seen: map[string]bool{decisionKey(&card, &base): true}, pool: workspaces(&card), o: newOps(&card, base), patience: dp.patience}
+	x.stages = x.o.stages()
+	igIdx := slices.Index(x.stages, improveIteratedGreedy)
+	x.base = x.construct(&s, &card, &x.pool[0], base)
+	x.dirs[1] = dirSearch{quota: q[1], stage: igIdx}
+	dir1 := s.targets[1]
+	// 先把 Repair 游标置在当前档案解已耗尽，使 IG 连续运行两代，真实观察 parent = ds.igCur 与半阈值重锚。
+	x.o.repairs[dir1] = repairCursor{seq: x.base.a.seq}
+
+	// 第 1 代 IG：首次锚定到 x.base，igGen 变 1，退火平移推进 igCur 到与档案最优不同批次序的新解。
+	s.generation(&card, &x, 1)
+	if x.dirs[1].igGen != 1 || x.dirs[1].igAnchorSeq != x.base.a.seq || x.dirs[1].igCur.a.seq == x.base.a.seq {
+		t.Fatalf("第 1 代 IG 应完成首次锚定并推进 igCur：anchor=%d igCur=%d igGen=%d",
+			x.dirs[1].igAnchorSeq, x.dirs[1].igCur.a.seq, x.dirs[1].igGen)
+	}
+	baseOrder := x.o.actualBatchOrder(&x.base.a)
+	if slices.Equal(x.dirs[1].igCur.a.dec.BatchOrder, baseOrder) {
+		t.Fatalf("第 1 代 IG 后 igCur 应离开档案初始次序 %v", baseOrder)
+	}
+
+	// 第 2 代 IG（此时 igIdleSince < patience/2=32 且锚未变）：预演从 igCur 与从档案最优 e 各自派生的下一代候选，
+	// 断言执行器实际解码的 igCur 精确来自上代 igCur 而非档案最优 e（把 parent=ds.igCur 改回 parent=e 必红）。
+	previewLastOrder := func(parent *attempt, gen uint32) []uint32 {
+		rP, _ := igRngs(dir1, gen)
+		seenCopy := make(map[string]bool, len(x.seen))
+		for k, v := range x.seen {
+			seenCopy[k] = v
+		}
+		g := gather{seen: seenCopy, n: int(min(genSlots, x.dirs[1].quota-x.dirs[1].used))}
+		x.o.ruins(parent, &rP, &g)
+		if len(g.props) == 0 {
+			return nil
+		}
+		return g.props[len(g.props)-1].dec.BatchOrder
+	}
+	wantFromIGCur := previewLastOrder(&x.dirs[1].igCur.a, x.dirs[1].igGen)
+	wantFromArchive := previewLastOrder(&x.base.a, x.dirs[1].igGen)
+	if slices.Equal(wantFromIGCur, wantFromArchive) {
+		t.Fatal("夹具期望从 igCur 与从档案解派生的第 2 代候选不同")
+	}
+	s.generation(&card, &x, 1)
+	if !slices.Equal(x.dirs[1].igCur.a.dec.BatchOrder, wantFromIGCur) {
+		t.Fatalf("第 2 代 IG 未沿上代 igCur 推进：got=%v wantFromIGCur=%v (fromArchive=%v)",
+			x.dirs[1].igCur.a.dec.BatchOrder, wantFromIGCur, wantFromArchive)
+	}
+
+	// 3. 自然推进到 igIdleSince >= patience/2 (32) 且再次进入 IG（不手工篡改 igIdleSince）：
+	// 断言该代 IG 在锚序号不变时因 igIdleSince >= 32 重锚回档案最优解（igIdleSince 回落且候选精确来自 x.base 而非旧 igCur）。
+	for x.dirs[1].igIdleSince < x.patience/2 || x.stages[x.dirs[1].stage] != improveIteratedGreedy {
+		if x.dirs[1].done {
+			t.Fatalf("尚未触发半阈值重锚方向就结束了：%+v", x.dirs[1])
+		}
+		s.generation(&card, &x, 1)
+	}
+	beforeIdle := x.dirs[1].igIdleSince
+	if x.dirs[1].igAnchorSeq != x.base.a.seq || beforeIdle < x.patience/2 {
+		t.Fatalf("重锚前期望同锚且 igIdleSince>=%d：anchor=%d idle=%d", x.patience/2, x.dirs[1].igAnchorSeq, beforeIdle)
+	}
+	wantReanchor := previewLastOrder(&x.base.a, x.dirs[1].igGen)
+	wantNoReanchor := previewLastOrder(&x.dirs[1].igCur.a, x.dirs[1].igGen)
+	if slices.Equal(wantReanchor, wantNoReanchor) {
+		t.Fatal("夹具期望重锚回档案解与不重锚继续从 igCur 派生的候选不同")
+	}
+	s.generation(&card, &x, 1)
+	if x.dirs[1].igIdleSince >= beforeIdle || !slices.Equal(x.dirs[1].igCur.a.dec.BatchOrder, wantReanchor) {
+		t.Fatalf("达到 patience/2(%d) 后进 IG 应重锚回档案最优：beforeIdle=%d afterIdle=%d got=%v wantReanchor=%v",
+			x.patience/2, beforeIdle, x.dirs[1].igIdleSince, x.dirs[1].igCur.a.dec.BatchOrder, wantReanchor)
+	}
+
+	// 4. 继续用真实 s.generation() 跑到自然停滞，断言 done/stagnated 与 PausedNoGain 均由执行器自然触发。
+	for !x.dirs[1].done {
+		s.generation(&card, &x, 1)
+	}
+	if !x.dirs[1].stagnated || x.dirs[1].gained || !x.dirs[1].paused(1) {
+		t.Fatalf("辅方向经真实多代运行无自身改善至停滞，应自然触发 PausedNoGain：%+v", x.dirs[1])
+	}
+	// 精确核对 ds.idle == x.patience 边界（1 次真实无改进解码使 idle 恰等于 patience 时立即停滞，区分 >= 与 >）。
+	xEq := explorer{seen: map[string]bool{decisionKey(&card, &base): true}, pool: workspaces(&card), o: newOps(&card, base), patience: dp.patience}
+	xEq.stages = xEq.o.stages()
+	xEq.base = x.base
+	xEq.ar.add(&xEq.base)
+	// 用 Repair 阶段（每代最多推进 1 次）但先预置 63 次累计无改进与 igGen=1，且仅留 1 条新鲜邻域（把其余标记已见），
+	// 使本代恰解码 1 次、idle 从 63 推进到精确等于 patience=64。
+	repIdxEq := slices.Index(xEq.stages, improveRepair)
+	repMoves := xEq.o.repairMoves(dir1, &xEq.base.a)
+	for _, m := range repMoves[1:] {
+		xEq.seen[decisionKey(&card, &m.dec)] = true
+	}
+	xEq.dirs[1] = dirSearch{quota: q[1], used: dp.patience - 1, idle: dp.patience - 1, stage: repIdxEq, igGen: 1}
+	s.generation(&card, &xEq, 1)
+	if xEq.dirs[1].idle != dp.patience || !xEq.dirs[1].done || !xEq.dirs[1].stagnated {
+		t.Fatalf("idle 精确等于 patience(%d) 时应立即停滞：%+v", dp.patience, xEq.dirs[1])
+	}
+
+	// 5. 跨方向改善不污染辅方向 idle/gained，且辅方向下次进 IG 按 ar.seq != igAnchorSeq 自然重锚。
+	// 在 completableShop 上以 [2 0 4 1 3]（0 超期、33h）起步，将全部使批 3 先于批 4（从而达成 32h）的次序先标已见，
+	// 使辅方向 1 首代 IG 在余下真实空间中运行且无自身改善（gained=false），再由主方向（d=0）提交 32h 解 [2 0 3 1 4] 刷新档案：
+	// 辅方向 1 的 idle 与 gained=false 均不受污染，且下代 IG 自动重锚到新序号。
+	sc, rc := chassisSolver(t, completableShop())
+	cardC := &rc.cards[0]
+	seenC := map[string]bool{}
+	for _, perm := range permutations([]int{0, 1, 2, 3, 4}) {
+		if slices.Index(perm, 3) < slices.Index(perm, 4) {
+			ord := make([]uint32, len(perm))
+			for i, v := range perm {
+				ord[i] = uint32(v)
+			}
+			d := orderDecision(ord...)
+			seenC[decisionKey(cardC, &d)] = true
+		}
+	}
+	xc := explorer{
+		seen:     seenC,
+		pool:     workspaces(cardC),
+		o:        newOps(cardC, sc.configured(wire.SolveSortPriority)),
+		patience: 32,
+	}
+	xc.stages = xc.o.stages()
+	igIdxC := slices.Index(xc.stages, improveIteratedGreedy)
+	anchor := decodeOrder(&sc, &rc, 2, 0, 4, 1, 3).found
+	xc.base = anchor
+	xc.ar.add(&anchor)
+	xc.dirs[1] = dirSearch{quota: 84, stage: igIdxC}
+	sc.generation(cardC, &xc, 1)
+	if xc.dirs[1].igGen != 1 || xc.dirs[1].gained || xc.dirs[1].idle == 0 || xc.dirs[1].igAnchorSeq != anchor.a.seq {
+		t.Fatalf("辅方向 1 首代 IG 应无自身改善且锚定在 %d：%+v", anchor.a.seq, xc.dirs[1])
+	}
+	better := decodeOrder(&sc, &rc, 2, 0, 3, 1, 4).found
+	if !better.scores[1].less(anchor.scores[1]) {
+		t.Fatal("夹具期望 better(32h) 在方向 1 上严格优于 anchor(33h)")
+	}
+	idleBeforeCross := xc.dirs[1].idle
+	xc.record(&sc, better.a, 0)
+	if xc.dirs[1].idle != idleBeforeCross || xc.dirs[1].gained {
+		t.Fatalf("跨方向改善不应污染辅方向 idle/gained：before=%d after=%+v", idleBeforeCross, xc.dirs[1])
+	}
+	wantAnchor := xc.ar.best[1].a.seq
+	if wantAnchor == xc.dirs[1].igAnchorSeq {
+		t.Fatal("档案应已切换到新序号")
+	}
+	xc.dirs[1].stage = igIdxC
+	sc.generation(cardC, &xc, 1)
+	if xc.dirs[1].igAnchorSeq != wantAnchor {
+		t.Fatalf("跨方向刷新档案后，辅方向 IG 应自然重锚到 %d，实际 %d", wantAnchor, xc.dirs[1].igAnchorSeq)
+	}
+}
+
+// TestNonEmptyBatchResetsDryAndLoopExhaustsOnTwoDry：非空候选批立即清零 ds.dry；循环阶段（Repair/IG）连续 2 次空批即结束方向。
+func TestNonEmptyBatchResetsDryAndLoopExhaustsOnTwoDry(t *testing.T) {
+	// 2 个单工序批次、无可选资源：空间只有 2 种决策，易控制空批与非空批。
+	shop := fxShop{machines: 1, operators: 1, types: [][2]uint32{{0, 1}}, auths: [][3]int32{{0, 0, 0}}}
+	req := shop.request()
+	req.SolveBatches = []wire.SolveBatchRow{fxBatch(wire.SolvePriorityNormal, fxMonday+1), fxBatch(wire.SolvePriorityUrgent, fxMonday+2)}
+	req.SolveOps = []wire.SolveOpRow{fxInternal(0, 10, 1, 1, 2*fxHour), fxInternal(1, 20, 1, 1, 3*fxHour)}
+	fxFinalize(&req, nil)
+	card := fxCard(t, &req)
+	base := fxConfigured(&card)
+	frame, _, _ := model.AdmitFrame(&req)
+	s := newSolver(frame, func(wire.SolveProgress) {})
+	x := explorer{seen: map[string]bool{decisionKey(&card, &base): true}, pool: workspaces(&card), o: newOps(&card, base), patience: 32}
+	x.stages = x.o.stages()
+	// igGen=1 表示已首访 IG，模拟第二轮进入 Repair 且上轮 IG 曾空批（dry=1）。
+	x.dirs[0] = dirSearch{quota: 61, used: 1, stage: slices.Index(x.stages, improveRepair), dry: 1, igGen: 1}
+	x.base = x.construct(&s, &card, &x.pool[0], base)
+
+	// 1. Repair 仍有新鲜候选 -> 非空解码立即将 dry 从 1 清零到 0。
+	s.generation(&card, &x, 0)
+	if x.dirs[0].dry != 0 || x.dirs[0].done {
+		t.Fatalf("非空解码应立即清零 dry 且不结束方向：dry=%d done=%t", x.dirs[0].dry, x.dirs[0].done)
+	}
+	// 2. 此时把剩余可能决策补进 seen，确保 IG 与 Repair 均为空批：IG 空批 dry=1，再转 Repair 空批 dry=2 立即 done=true。
+	for _, p := range x.o.starts {
+		x.seen[decisionKey(&card, &p)] = true
+	}
+	for _, m := range []wire.SolveDispatchMode{wire.SolveDispatchBatchOrder, wire.SolveDispatchSgs} {
+		for _, ord := range [][]uint32{{0, 1}, {1, 0}} {
+			d := withRule(base, ruleSpec{rule: wire.SolveRuleSlack})
+			d.Mode, d.BatchOrder = m, ord
+			x.seen[decisionKey(&card, &d)] = true
+		}
+	}
+	s.generation(&card, &x, 0) // IG 空批 -> dry = 1, 切回 Repair
+	if x.dirs[0].dry != 1 || x.dirs[0].done || x.stages[x.dirs[0].stage] != improveRepair {
+		t.Fatalf("首次循环空批应 dry=1 并转 Repair：%+v", x.dirs[0])
+	}
+	s.generation(&card, &x, 0) // Repair 空批 -> dry = 2, done = true
+	if x.dirs[0].dry != 2 || !x.dirs[0].done {
+		t.Fatalf("第二次循环空批应 dry=2 且立即 done=true：%+v", x.dirs[0])
 	}
 }
 
@@ -419,8 +773,8 @@ func TestImproveIdenticalAcrossProcs(t *testing.T) {
 	}
 }
 
-// TestFastProfilesReachEveryStart：多起点规格全卡只走一遍、页里撞去重表的不占槽。13 个单工序批次的快速档上，27 条规格除构造决策外都
-// 解码一次（先到的两个辅方向把它们分完），其中批次序 + 交期策略（makespan 28h）优于构造解（29h），成为推荐卡。
+// TestFastProfilesReachEveryStart：多起点规格全卡只走一遍、页里撞去重表的不占槽。13 个单工序批次的快速档上，27 条规格除构造决策外
+// 在各方向首访预留配合下全部解码一次，其中批次序 + 交期策略（makespan 28h）优于构造解（29h），成为推荐卡。
 func TestFastProfilesReachEveryStart(t *testing.T) {
 	req := scenarioRequest(13, 1)
 	req.AlgoMode = wire.SolveAlgoImprove

@@ -30,7 +30,7 @@ func TestAnnealOrderRules(t *testing.T) {
 		{"主指标相等、次指标更劣", annealScore(0, 6, 3), annealScore(0, 6, 2), false},
 	}
 	for _, c := range cases {
-		r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, 1)
+		r := igRng(wire.SolveObjMinOverdue, 1)
 		before := r
 		if got := o.anneal(wire.SolveObjMinOverdue, c.cand, c.cur, &r, 1<<31); got != c.want {
 			t.Errorf("%s：anneal = %v，应为 %v", c.name, got, c.want)
@@ -77,7 +77,7 @@ func TestAnnealMatchesExponential(t *testing.T) {
 				expect := math.Exp(-float64(delta) / (s * math.Pow(100, -p)))
 				hits := 0
 				for gen := range uint32(trials) {
-					r := newRng(wire.SolveStageIteratedGreedy, dir, gen)
+					r := igRng(dir, gen)
 					if o.anneal(dir, annealScore(0, 1000+delta, 0), annealScore(0, 1000, 0), &r, temp) {
 						hits++
 					}
@@ -103,7 +103,7 @@ func TestAnnealStrictAtBoundary(t *testing.T) {
 	logOf := func(d uint64) int64 { return num.U128{Lo: d}.Log2Q32() }
 	checked := 0
 	for gen := uint32(0); checked < 20; gen++ {
-		r := newRng(wire.SolveStageIteratedGreedy, dir, gen)
+		r := igRng(dir, gen)
 		probe := r
 		q := uint64(-num.Log2Q32(probe.unit(), 1<<32))
 		target := num.Log2Q32(scale, 1) + num.Log2Q32(q, 1<<32) - num.Log2Q32(num.Log2EQ32, 1<<32)

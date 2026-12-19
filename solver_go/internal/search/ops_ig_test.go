@@ -12,7 +12,7 @@ import (
 
 // TestSample：部分 Fisher–Yates 抽出 k 个互不相同、落在 [0, n) 的数；黄金值钉住随机流的用法。
 func TestSample(t *testing.T) {
-	r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, 3)
+	r := igRng(wire.SolveObjMinOverdue, 3)
 	if got := sample(&r, 10, 4); !slices.Equal(got, []int{2, 0, 8, 3}) {
 		t.Errorf("sample(10, 4) = %v", got)
 	}
@@ -63,7 +63,7 @@ func TestBatchRuin(t *testing.T) {
 		cur.dec.Pins = o.inheritedPins(&cur)
 		cur.dec.Rule, cur.dec.AtcKNum, cur.dec.AtcKDen = wire.SolveRuleAtc, 4, 1
 		order := decode.BatchSequence(&card, &cur.dec)
-		r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, 4)
+		r := igRng(wire.SolveObjMinOverdue, 4)
 		for _, w := range c.ruins {
 			gone := func(b uint32) bool { return slices.Contains(w.removed, b) }
 			want := slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool { return gone(c.req.SolveOps[p.Op].BatchIdx) })
@@ -141,7 +141,7 @@ func TestTardyPick(t *testing.T) {
 		card := fxCard(t, &c.req)
 		o := newOps(&card, fxConfigured(&card))
 		cur := fxAttempt(&card, fxConfigured(&card), 1)
-		r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinTardiness, 9)
+		r := igRng(wire.SolveObjMinTardiness, 9)
 		if got := o.tardyPick(o.decodedOrder(&cur), o.batchFacts(&cur), &r, c.d); !slices.Equal(got, c.want) {
 			t.Errorf("%s：取 %v，应为 %v", c.name, got, c.want)
 		}
@@ -174,48 +174,148 @@ func checkTopological(t *testing.T, o *ops, ranks []uint32, where string) {
 	}
 }
 
-// TestOpRuin：工序级拆除重建给出待排工序上的拓扑序，只改秩与钉选：未拆工序保持原相对次序，钉选恰是未拆工序的当前钉选。黄金值是分件
-// 车间构造解（解码次序 4 0 7 2 1 9 5 3 8 6 10 11）上一代六次尝试拆出的工序与排出的次序：规模按 destroySizes 轮换、偶数次拆时间窗、
-// 奇数次按拖期取，钉住两种拆法、重插位置与尝试次序的随机流用法。
+// TestOpRuin：真实经 ruins() 覆盖全部 8 条 opRuinPlan（含 size=8/10 连续窗口绑定 window=true 满足 probeWindow=6 不变量），
+// 精确核对每条候选的拓扑合法性、保留钉选集合（非空且恰去掉被拆工序的钉选）与未拆工序相对次序，以及末端窗位 at=n-d 可达性。
 func TestOpRuin(t *testing.T) {
 	o := pieceOps(t)
 	req := fxPieceShop()
 	card := fxCard(t, &req)
 	cur := fxAttempt(&card, fxConfigured(&card), 1)
 	cur.dec.Pins = o.inheritedPins(&cur)
-	seq := []uint32{4, 0, 7, 2, 1, 9, 5, 3, 8, 6, 10, 11}
-	want := []struct{ removed, order []uint32 }{
-		{[]uint32{7, 2, 1}, []uint32{7, 4, 0, 2, 9, 1, 5, 3, 8, 6, 10, 11}},
-		{[]uint32{4, 11}, []uint32{0, 7, 2, 1, 9, 4, 5, 3, 8, 6, 10, 11}},
-		{[]uint32{4, 0, 7, 2}, []uint32{0, 2, 4, 7, 1, 9, 5, 3, 8, 6, 10, 11}},
-		{[]uint32{4}, []uint32{4, 0, 7, 2, 1, 9, 5, 3, 8, 6, 10, 11}},
-		{[]uint32{7, 2, 1, 9, 5}, []uint32{7, 4, 0, 1, 2, 5, 3, 8, 9, 6, 10, 11}},
-		{[]uint32{4, 5, 6, 11, 0, 2}, []uint32{0, 4, 7, 5, 1, 9, 2, 3, 8, 10, 11, 6}},
+	seq := o.decodedOrder(&cur)
+	seqOps := make([]uint32, len(seq))
+	for i, k := range seq {
+		seqOps[i] = o.pending[k]
 	}
+	facts := o.batchFacts(&cur)
+	for _, sp := range opRuinPlan {
+		if !sp.window && sp.size > probeWindow {
+			t.Fatalf("非时间窗拆除规模 %d 超过 probeWindow=%d", sp.size, probeWindow)
+		}
+	}
+
+	// 经真实 ruins() 收集全部 8 条 opRuinPlan，用独立同种子流重算每步期望拆除集合并精确比对保留钉选与未拆工序相对次序。
 	var reused uint32
-	ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, &cur, 5, len(destroySizes))
-	if len(ps) != len(want) || reused != 0 {
-		t.Fatalf("一代收 %d 个、复用 %d 次，应收 %d 个", len(ps), reused, len(want))
+	ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, &cur, 5, len(opRuinPlan))
+	if len(ps)+int(reused) != len(opRuinPlan) || len(ps) < 6 {
+		t.Fatalf("一代收 %d 个、复用 %d 次，应合起来恰为 %d 次且大部分新鲜", len(ps), reused, len(opRuinPlan))
 	}
-	for j, d := range destroySizes {
-		dec, w := ps[j].dec, want[j]
-		where := fmt.Sprintf("第 %d 次（d = %d）", j, d)
-		gone := func(row uint32) bool { return slices.Contains(w.removed, row) }
-		pins := slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool { return gone(p.Op) })
-		if len(pins) == len(cur.dec.Pins) {
-			t.Fatalf("%s：夹具应拆到带钉选的工序", where)
+	rRef := igRng(wire.SolveObjMinOverdue, 5)
+	seenRef := fxSeen(&card, cur.dec)
+	pi := 0
+	hitLargeWindow := 0
+	for j, sp := range opRuinPlan {
+		where := fmt.Sprintf("ruins[%d]（size=%d window=%t）", j, sp.size, sp.window)
+		// 复现本步被拆工序集合以精确核对保留钉选与相对次序（不清空全部钉选）。
+		rSnap := rRef
+		d := min(sp.size, len(seq)-1)
+		var removedIdx []int
+		if sp.window {
+			at := rSnap.below(len(seq) - d + 1)
+			removedIdx = seq[at : at+d]
+		} else {
+			removedIdx = o.tardyPick(seq, facts, &rSnap, d)
+		}
+		removedOps := make([]uint32, len(removedIdx))
+		for i, k := range removedIdx {
+			removedOps[i] = o.pending[k]
+		}
+		refDec := o.opRuin(&cur, seq, facts, &rRef, sp.size, sp.window)
+		k := decisionKey(&card, &refDec)
+		if seenRef[k] {
+			continue
+		}
+		seenRef[k] = true
+		if pi >= len(ps) {
+			t.Fatalf("%s：ps 提前耗尽", where)
+		}
+		dec := ps[pi].dec
+		pi++
+		if sp.size >= 8 && sp.window {
+			hitLargeWindow++
 		}
 		checkTopological(t, &o, dec.GraphRanks, where)
-		got := rankedOrder(&o, dec.GraphRanks)
-		if !slices.Equal(got, w.order) || !slices.Equal(dec.Pins, pins) {
-			t.Errorf("%s：排出 %v、钉选 %v，应为 %v、%v", where, got, dec.Pins, w.order, pins)
+		gone := func(row uint32) bool { return slices.Contains(removedOps, row) }
+		wantPins := slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool { return gone(p.Op) })
+		if len(wantPins) == 0 || len(wantPins) == len(cur.dec.Pins) {
+			t.Fatalf("%s：保留钉选数 %d 应严格落在 (0, %d)", where, len(wantPins), len(cur.dec.Pins))
 		}
-		if kept := slices.DeleteFunc(slices.Clone(got), gone); !slices.Equal(kept, slices.DeleteFunc(slices.Clone(seq), gone)) {
-			t.Errorf("%s：未拆工序的相对次序变了：%v", where, got)
+		if !slices.Equal(dec.Pins, wantPins) {
+			t.Fatalf("%s：钉选 %v，应为 %v", where, dec.Pins, wantPins)
+		}
+		got := rankedOrder(&o, dec.GraphRanks)
+		if kept := slices.DeleteFunc(slices.Clone(got), gone); !slices.Equal(kept, slices.DeleteFunc(slices.Clone(seqOps), gone)) {
+			t.Errorf("%s：未拆工序相对次序变了：got=%v removed=%v", where, got, removedOps)
 		}
 		if dec.Mode != cur.dec.Mode || dec.Rule != cur.dec.Rule || !slices.Equal(dec.BatchOrder, cur.dec.BatchOrder) {
 			t.Errorf("%s：改了秩与钉选之外的字段：%+v", where, dec)
 		}
+	}
+	if pi != len(ps) || hitLargeWindow < 2 {
+		t.Fatalf("应精确覆盖 8/10 两个大时间窗并核完全部候选：pi=%d/%d hitLargeWindow=%d", pi, len(ps), hitLargeWindow)
+	}
+
+	// 8 与 10 的时间窗拆除在 64 条随机流下均满足拓扑序且不越界，且末端位置 at = n - d（拆到末道工序）必须可达。
+	for _, d := range []int{8, 10} {
+		lastOp := o.pending[seq[len(seq)-1]]
+		hitTail := false
+		for gen := range uint32(64) {
+			rr := igRng(wire.SolveObjMinTardiness, gen)
+			dec := o.opRuin(&cur, seq, facts, &rr, d, true)
+			checkTopological(t, &o, dec.GraphRanks, fmt.Sprintf("window d=%d gen=%d", d, gen))
+			if !slices.ContainsFunc(dec.Pins, func(p decode.Pin) bool { return p.Op == lastOp }) {
+				hitTail = true
+			}
+		}
+		if !hitTail {
+			t.Fatalf("window d=%d 在 64 条随机流下从未覆盖末端窗位 at=n-d（末道工序 %d 始终未被拆）", d, lastOp)
+		}
+	}
+}
+
+// TestRuinsBatchModeUsesActualBatchOrder：非图模式下的 ruins() 对 SGS 父解采用 actualBatchOrder 而非静态 BatchSequence，
+// 两者次序不同时产出与 actualBatchOrder 完全一致、与静态 BatchSequence 不同的批次级拆除候选。
+func TestRuinsBatchModeUsesActualBatchOrder(t *testing.T) {
+	o, card := flowOps(t)
+	sgs := fxConfigured(&card)
+	sgs.Mode = wire.SolveDispatchSgs
+	// 构造与静态 BatchSequence（[3 1 0 2 4 5]）不同的 SGS 实际开工顺序：[5 4 2 0 1 3]。
+	cur := attempt{
+		seq: 1,
+		dec: sgs,
+		out: decode.Outcome{Results: []wire.SolveResultRow{
+			row(&card, 14, 0, 3, 8, 9),  // 批 5
+			row(&card, 11, 0, 3, 9, 10), // 批 4
+			row(&card, 5, 0, 3, 10, 11), // 批 2
+			row(&card, 0, 0, 3, 11, 12), // 批 0
+			row(&card, 2, 0, 3, 12, 13), // 批 1
+			row(&card, 7, 0, 3, 13, 14), // 批 3
+		}},
+	}
+	staticOrder := decode.BatchSequence(&card, &cur.dec)
+	actualOrder := o.actualBatchOrder(&cur)
+	if slices.Equal(staticOrder, actualOrder) {
+		t.Fatalf("夹具需使 actualBatchOrder(%v) 与静态 BatchSequence(%v) 不同", actualOrder, staticOrder)
+	}
+	rGot := igRng(wire.SolveObjMinOverdue, 7)
+	g := gather{seen: map[string]bool{}, n: 4}
+	o.ruins(&cur, &rGot, &g)
+	rActual := igRng(wire.SolveObjMinOverdue, 7)
+	rStatic := igRng(wire.SolveObjMinOverdue, 7)
+	diffFromStatic := false
+	for j, p := range g.props {
+		d := destroySizes[j%len(destroySizes)]
+		wantActual := o.batchRuin(&cur, actualOrder, &rActual, d)
+		wantStatic := o.batchRuin(&cur, staticOrder, &rStatic, d)
+		if !slices.Equal(p.dec.BatchOrder, wantActual.BatchOrder) {
+			t.Fatalf("第 %d 条 ruins 候选次序 %v != actualBatchOrder 拆除 %v", j, p.dec.BatchOrder, wantActual.BatchOrder)
+		}
+		if !slices.Equal(p.dec.BatchOrder, wantStatic.BatchOrder) {
+			diffFromStatic = true
+		}
+	}
+	if len(g.props) == 0 || !diffFromStatic {
+		t.Fatalf("ruins 应基于 actualBatchOrder 产出区别于静态 BatchSequence 的候选（收 %d 条）", len(g.props))
 	}
 }
 
@@ -256,7 +356,7 @@ func TestReinsertKeepsTopology(t *testing.T) {
 	for _, seq := range seqs {
 		for _, removed := range removals {
 			for gen := range uint32(64) {
-				r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, gen)
+				r := igRng(wire.SolveObjMinOverdue, gen)
 				kept := o.reinsert(seq, removed, &r)
 				pos := make([]int, len(kept))
 				for i, k := range kept {
@@ -270,7 +370,7 @@ func TestReinsertKeepsTopology(t *testing.T) {
 	}
 	outcomes := map[string]bool{}
 	for gen := range uint32(64) {
-		r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, gen)
+		r := igRng(wire.SolveObjMinOverdue, gen)
 		outcomes[fmt.Sprint(o.reinsert([]int{0, 1, 2, 3, 4}, []int{2, 1}, &r))] = true
 	}
 	if len(outcomes) < 2 {

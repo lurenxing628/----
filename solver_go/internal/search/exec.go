@@ -2,6 +2,7 @@ package search
 
 import (
 	"runtime"
+	"slices"
 	"sync"
 
 	"aps/solver_go/internal/decode"
@@ -16,30 +17,32 @@ type proposal struct {
 	profile    uint16
 }
 
-// explorer 是一张卡上 improve 搜索的状态：卡内档案、已解码决策的去重表、各并发槽的解码缓冲、改进算子与阶段顺序、各方向状态、
-// 代号（随机流的一维）、无改进早停阈值与最后一次被拒的解码。贪心只用档案与 last。
+// explorer 是一张卡上 improve 搜索的状态：卡内档案、初始构造解（档案为空时的父解）、已解码决策去重表、各并发槽解码缓冲、
+// 改进算子与阶段顺序、各方向状态、无改进早停阈值与最后一次被拒解码。贪心只用档案与 last。
 type explorer struct {
 	ar       archive
+	base     entry
 	seen     map[string]bool
 	pool     []decode.Workspace
 	o        ops
 	stages   []improveStage
 	dirs     [dirCount]dirSearch
-	gen      uint32
 	patience uint32
 	last     attempt
 }
 
-// dirSearch 是一个方向的搜索状态：配额与已用、当前解（阶段内经 accept 移动）、所在阶段与本次进入以来发出的解码数、连续无改进计数
-// （本阶段内与跨阶段）、连续空跑的阶段次数，以及开始、结束、停于无改进、曾经改进四个标志。
+// dirSearch 是一个方向的搜索状态：配额与已用、所在阶段、连续无改进计数（本阶段内与跨阶段）、连续空跑次数、迭代贪心独立代号
+// （igGen > 0 即已访迭代贪心）与持久退火轨迹（igCur / igAnchorSeq / igIdleSince），以及结束、停于无改进、曾经改进三个标志。
 type dirSearch struct {
-	quota, used                      uint32
-	cur                              entry
-	stage                            int
-	visit                            uint32
-	idle, idleStage                  uint32
-	dry                              int
-	started, done, stagnated, gained bool
+	quota, used              uint32
+	stage                    int
+	idle, idleStage          uint32
+	dry                      int
+	igGen                    uint32
+	igCur                    entry
+	igAnchorSeq              uint32
+	igIdleSince              uint32
+	done, stagnated, gained  bool
 }
 
 // workspaces 给卡 card 建并发解码槽：槽数取 GOMAXPROCS（不超过一代的槽数）。槽只是可复用缓冲，解码结果只由 (卡, 决策) 决定。
@@ -101,7 +104,7 @@ func appendList(b []byte, xs []uint32) []byte {
 	return b
 }
 
-// gather 是一代候选的收集（只在协调 goroutine 里推进）：算子的确定性源逐条交出候选、随机源逐次尝试，每条经 ops.admit 按去重键在
+// gather 是一代候选的收集（只在协调 goroutine 里推进）：算子的确定性源逐条交出候选、随机源逐次尝试，每条经 ops.offer 按去重键在
 // 全卡去重表 seen 里认同一决策——已有的计一次同决策复用（reused，不耗预算），首次出现的登记进 seen 并收进 props，至多 n 条。源的
 // 游标不论候选是否新鲜都推进，所以一页撞满 seen 不会让后面未见的候选被跳过。
 type gather struct {
@@ -114,22 +117,15 @@ type gather struct {
 // full 是本代已收满 n 条新鲜候选。
 func (g *gather) full() bool { return len(g.props) == g.n }
 
-// admit 认决策 d 在本卡上是否首次出现：已在 seen 里就计一次复用、返回假；否则登记并返回真，调用方随即把它物化收进 props。
-func (o *ops) admit(g *gather, d *decode.Decision) bool {
-	k := decisionKey(&o.card, d)
+// offer 收一条已物化的候选：已在全卡去重表 seen 里就计一次复用，首次出现才登记并收进本代。
+func (o *ops) offer(g *gather, p proposal) {
+	k := decisionKey(&o.card, &p.dec)
 	if g.seen[k] {
 		g.reused++
-		return false
+		return
 	}
 	g.seen[k] = true
-	return true
-}
-
-// offer 收一条已物化的候选（首次出现才进本代）。
-func (o *ops) offer(g *gather, p proposal) {
-	if o.admit(g, &p.dec) {
-		g.props = append(g.props, p)
-	}
+	g.props = append(g.props, p)
 }
 
 // record 提交一次解码：编号记账；通过发布复核的进卡内档案，返回它是否让方向 d 严格改进；被拒的记为最后一次被拒。
@@ -150,9 +146,49 @@ func (x *explorer) construct(s *solver, card *model.CardEnv, ws *decode.Workspac
 	return e
 }
 
-// improve 是一张卡上的 improve 搜索：先做配置构造，再一代一代地选方向、调算子收集候选、并发解码、按槽序提交，直到没有可走的方向。
-// 三个方向按 quotas 分预算；辅方向在卡内档案有完整解之后才参与。本卡没有待排工序时任何决策都解码出同一份固定安排，只做构造就以搜
-// 索穷尽结束。
+// firstVisitReserve 是一方向在首次访问迭代贪心前，为下游未访阶段预留的解码槽数：
+// Profiles 有图留 16（4 GraphReady + 4 Repair + 8 IG）、无图留 12（4 Repair + 8 IG）；
+// GraphReady 留 12；Repair 留 8；IteratedGreedy 留 0。
+func firstVisitReserve(stage improveStage, hasGraph, igVisited bool) uint32 {
+	if igVisited {
+		return 0
+	}
+	var resv uint32
+	switch stage {
+	case improveProfiles:
+		if hasGraph {
+			resv = 16
+		} else {
+			resv = 12
+		}
+	case improveGraphReady:
+		resv = 12
+	case improveRepair:
+		resv = 8
+	case improveIteratedGreedy:
+		resv = 0
+	}
+	return resv
+}
+
+// advanceStage 推进方向 ds 到下一阶段并清零本阶段连续无改进计数：
+// Profiles → 下标 +1（有图进 GraphReady，无图进 Repair）；GraphReady → Repair；Repair ↔ IteratedGreedy。
+func (ds *dirSearch) advanceStage(stage improveStage, repIdx, igIdx int) {
+	ds.idleStage = 0
+	switch stage {
+	case improveProfiles:
+		ds.stage++
+	case improveGraphReady:
+		ds.stage = repIdx
+	case improveRepair:
+		ds.stage = igIdx
+	case improveIteratedGreedy:
+		ds.stage = repIdx
+	}
+}
+
+// improve 是一张卡上的四阶段 improve 搜索（Profiles → [GraphReady] → Repair ↔ IteratedGreedy）：先做配置构造，再一代一代地选方向、
+// 按首访预留算本代槽数、收集候选、并发解码、按槽序提交，直到没有可走的方向。本卡没有待排工序时只做构造就以搜索穷尽结束。
 func (s *solver) improve(card *model.CardEnv, base decode.Decision) explorer {
 	dp := depthOf(s.frame.Request().SearchDepthTier)
 	q := quotas(dp.budget)
@@ -171,7 +207,7 @@ func (s *solver) improve(card *model.CardEnv, base decode.Decision) explorer {
 	for d := range dirCount {
 		x.dirs[d].quota = q[d]
 	}
-	x.dirs[0].cur = x.construct(s, card, &x.pool[0], base)
+	x.base = x.construct(s, card, &x.pool[0], base)
 	x.dirs[0].used = 1
 	for {
 		d, ok := x.pick()
@@ -179,7 +215,6 @@ func (s *solver) improve(card *model.CardEnv, base decode.Decision) explorer {
 			break
 		}
 		s.generation(card, &x, d)
-		s.progress()
 	}
 	for d := range dirCount {
 		s.led.dirs[d].paused = x.dirs[d].paused(d)
@@ -188,35 +223,111 @@ func (s *solver) improve(card *model.CardEnv, base decode.Decision) explorer {
 	return x
 }
 
-// generation 是方向 d 的一代：进入方向时取它的在任最优作当前解；算子按本代随机流收集至多 min(槽数, 剩余配额) 个新鲜候选，一个都
-// 没有（本阶段在当前解上的确定性源已尽、随机尝试也全撞去重表）就让位给下一阶段；否则并发解码、按槽序提交，并对通过复核的候选
-// 按槽序调 accept 决定当前解。
+// generation 是方向 d 的一代：若剩余配额不超过首访预留线则直接推进到下一阶段；否则收集至多 min(genSlots, rem-resv) 个新鲜候选，
+// 进迭代贪心前即递增 igGen（igGen > 0 唯一表示已访迭代贪心），空批仅更新 dry，非空批清零 dry 并提交解码与本方向改进统计（跨方向
+// 改善只刷新档案，不污染本方向 idle/gained/PausedNoGain）；两条路径汇合后统一判定配额耗尽、停滞（igGen > 0 && idle >= patience）
+// 与循环双空批（dry >= 2），未结束再推进阶段。
 func (s *solver) generation(card *model.CardEnv, x *explorer, d int) {
 	ds := &x.dirs[d]
-	if !ds.started {
-		ds.started = true
-		x.enter(d)
-	}
+	hasGraph := len(x.o.graph.ranks) > 0
+	repIdx := slices.Index(x.stages, improveRepair)
+	igIdx := slices.Index(x.stages, improveIteratedGreedy)
 	stage, dir := x.stages[ds.stage], s.targets[d]
-	r := newRng(stage.solveStage(), dir, x.gen)
-	x.gen++
-	t := temperature(ds.quota, ds.used)
-	g := gather{seen: x.seen, n: ds.slots()}
-	x.o.propose(stage, dir, &ds.cur.a, &r, &g)
-	s.led.reused += g.reused
-	if len(g.props) == 0 {
-		x.yield(d)
+
+	rem := ds.quota - ds.used
+	resv := firstVisitReserve(stage, hasGraph, ds.igGen > 0)
+	if rem <= resv {
+		ds.advanceStage(stage, repIdx, igIdx)
 		return
 	}
-	for _, a := range decodeAll(card, x.pool, g.props, stage.solveStage(), dir) {
-		e, gain := x.record(s, a, d)
-		ds.tally(gain)
-		if !e.a.rejected && x.o.accept(stage, dir, e.scores[d], ds.cur.scores[d], &r, t) {
-			ds.cur = e
+	slots := int(min(genSlots, rem-resv))
+
+	parent := x.base
+	if e, ok := x.ar.selected(d); ok {
+		if stage == improveIteratedGreedy {
+			// igAnchorSeq 初值为 0，与任意已提交解的 seq >= 1 不等，首次进入自然锚定。
+			if e.a.seq != ds.igAnchorSeq || ds.igIdleSince >= x.patience/2 {
+				ds.igCur = e
+				ds.igAnchorSeq = e.a.seq
+				ds.igIdleSince = 0
+			}
+			parent = ds.igCur
+		} else {
+			parent = e
 		}
 	}
-	if ds.settle(x.patience) {
-		x.yield(d)
+
+	stCode := stage.solveStage()
+	var rProp, rAcc rng
+	if stage == improveIteratedGreedy {
+		rProp, rAcc = igRngs(dir, ds.igGen)
+		ds.igGen++
+	}
+
+	t := temperature(ds.quota, ds.used)
+	g := gather{seen: x.seen, n: slots}
+	x.o.propose(stage, dir, &parent.a, &rProp, &g)
+	s.led.reused += g.reused
+
+	empty := len(g.props) == 0
+	if empty {
+		if stage == improveRepair || stage == improveIteratedGreedy {
+			ds.dry++
+		}
+	} else {
+		ds.dry = 0
+		curIG := parent
+		for _, a := range decodeAll(card, x.pool, g.props, stCode, dir) {
+			e, gain := x.record(s, a, d)
+			ds.tally(gain)
+			if stage == improveIteratedGreedy {
+				if gain {
+					curIG = e
+					ds.igAnchorSeq = e.a.seq
+					ds.igIdleSince = 0
+				} else {
+					ds.igIdleSince++
+					if !e.a.rejected && x.o.anneal(dir, e.scores[d], curIG.scores[d], &rAcc, t) {
+						curIG = e
+					}
+				}
+			}
+		}
+		if stage == improveIteratedGreedy {
+			ds.igCur = curIG
+		}
+		s.progress()
+	}
+
+	if ds.used == ds.quota {
+		ds.done = true
+		return
+	}
+	if ds.igGen > 0 && ds.idle >= x.patience {
+		ds.done, ds.stagnated = true, true
+		return
+	}
+	if ds.dry >= 2 {
+		ds.done = true
+		return
+	}
+	if empty {
+		ds.advanceStage(stage, repIdx, igIdx)
+		return
+	}
+
+	switch stage {
+	case improveProfiles, improveGraphReady:
+		if ds.idleStage >= x.patience/2 {
+			ds.advanceStage(stage, repIdx, igIdx)
+		}
+	case improveRepair:
+		ds.advanceStage(stage, repIdx, igIdx)
+	case improveIteratedGreedy:
+		arBest, hasAr := x.ar.selected(d)
+		if hasAr && x.o.repairHasPending(dir, arBest.a.seq) || ds.idleStage >= x.patience/2 {
+			ds.advanceStage(stage, repIdx, igIdx)
+		}
 	}
 }
 
@@ -226,7 +337,6 @@ func temperature(quota, used uint32) uint64 { return uint64(quota-used) << 32 / 
 // tally 记方向的一次解码：严格改进清零两个无改进计数，否则各加一。
 func (ds *dirSearch) tally(gain bool) {
 	ds.used++
-	ds.visit++
 	ds.idle++
 	ds.idleStage++
 	if gain {
@@ -234,50 +344,8 @@ func (ds *dirSearch) tally(gain bool) {
 	}
 }
 
-// slots 是本方向下一代至多发出的解码数：一代的并发槽数与剩余配额取小。
-func (ds *dirSearch) slots() int { return int(min(genSlots, ds.quota-ds.used)) }
-
-// settle 在一代提交后判方向的去留：配额用完或连续 patience 次无改进就结束（后者记停于无改进）；本阶段连续 patience/2 次无改进
-// 时返回真，让位给下一阶段。
-func (ds *dirSearch) settle(patience uint32) bool {
-	switch {
-	case ds.used == ds.quota:
-		ds.done = true
-	case ds.idle >= patience:
-		ds.done, ds.stagnated = true, true
-	case ds.idleStage >= patience/2:
-		return true
-	}
-	return false
-}
-
 // paused 是方向 d 结束时是否算停于无改进（PausedNoGain）：只对辅方向，停于连续无改进且从未改进过。
 func (ds *dirSearch) paused(d int) bool { return d != 0 && ds.stagnated && !ds.gained }
-
-// yield 让方向 d 进入下一阶段（循环）；连续一整轮阶段都没发出解码时方向结束。每次空让位之间当前解与各游标都不变，于是去重表把
-// 有限的候选空间全部覆盖后，方向至多再空转一整轮阶段就结束。
-func (x *explorer) yield(d int) {
-	ds := &x.dirs[d]
-	ds.dry++
-	if ds.visit != 0 {
-		ds.dry = 0
-	}
-	if ds.dry == len(x.stages) {
-		ds.done = true
-		return
-	}
-	ds.stage = (ds.stage + 1) % len(x.stages)
-	x.enter(d)
-}
-
-// enter 是方向 d 进入一个阶段：计数清零，当前解取卡内档案里本方向的选中条目（档案为空时保留构造解）。
-func (x *explorer) enter(d int) {
-	ds := &x.dirs[d]
-	ds.visit, ds.idleStage = 0, 0
-	if e, ok := x.ar.selected(d); ok {
-		ds.cur = e
-	}
-}
 
 // pick 选下一代的方向：未结束、且（主方向，或卡内档案已有完整解）的方向里，已用/配额最小者，平局取目标序在前者。
 func (x *explorer) pick() (int, bool) {

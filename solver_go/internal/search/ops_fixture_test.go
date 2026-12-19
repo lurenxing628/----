@@ -341,7 +341,7 @@ func fxSeen(c *model.CardEnv, ds ...decode.Decision) map[string]bool {
 
 // fxPropose 跑算子 o 的一代收集：阶段 stage、方向 dir、当前解 cur、代 gen（随机流的一维）、槽数 n；去重表与复用计数由调用方持有。
 func fxPropose(o *ops, seen map[string]bool, reused *uint32, stage improveStage, dir wire.SolveObjective, cur *attempt, gen uint32, n int) []proposal {
-	r := newRng(stage.solveStage(), dir, gen)
+	r := igRng(dir, gen)
 	g := gather{seen: seen, n: n}
 	o.propose(stage, dir, cur, &r, &g)
 	*reused += g.reused

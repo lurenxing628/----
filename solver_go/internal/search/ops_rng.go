@@ -12,15 +12,21 @@ const rngRoot uint64 = 0x7F4A_7C15_9E37_79B9
 // splitMixGamma 是 SplitMix64 的状态增量（2^64 / 黄金比，取奇数）。
 const splitMixGamma uint64 = 0x9E37_79B9_7F4A_7C15
 
+// igAcceptSalt 分离同方向同代迭代贪心的提案随机流与退火接受随机流。
+const igAcceptSalt uint32 = 0x9E37_79B9
+
 // rng 是一条 SplitMix64 随机流（Steele、Lea、Flood 2014）：状态每步加 splitMixGamma，输出经 splitMix 混合。按值复制即得到
 // 一条从同一点继续的独立副本。
 type rng struct{ state uint64 }
 
-// newRng 是一代搜索的随机流：只由 (阶段, 方向, 代) 决定，状态 = splitMix(rngRoot ^ 打包键)。打包键按位拼接（阶段 8 位、方向 8 位、
-// 代 32 位），代在一次搜索内全局递增、每代唯一，于是各代的流两两不同。执行器在协调 goroutine 里先由 propose、再按槽序由各候选的
-// accept 消费同一条流。
-func newRng(stage wire.SolveStage, dir wire.SolveObjective, gen uint32) rng {
-	key := uint64(stage)<<56 | uint64(dir)<<48 | uint64(gen)
+// igRngs 是迭代贪心方向 dir 第 gen 代的一对独立随机流：prop 供拆除重建提案，acc 经 igAcceptSalt 扰动供对数域模拟退火接受。
+func igRngs(dir wire.SolveObjective, gen uint32) (prop, acc rng) {
+	return igRng(dir, gen), igRng(dir, gen^igAcceptSalt)
+}
+
+// igRng 按 (SolveStageIteratedGreedy, 方向, 代) 打包键派生单条迭代贪心随机流：状态 = splitMix(rngRoot ^ 打包键)。
+func igRng(dir wire.SolveObjective, gen uint32) rng {
+	key := uint64(wire.SolveStageIteratedGreedy)<<56 | uint64(dir)<<48 | uint64(gen)
 	return rng{state: splitMix(rngRoot ^ key)}
 }
 

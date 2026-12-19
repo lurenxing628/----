@@ -8,11 +8,10 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// TestStagesFollowGraphMode：没有工艺图就绪派工图的卡没有 GraphReady 阶段；分件卡与启用图搜索的卡有。阶段码与过程表一致。
+// TestStagesFollowGraphMode：没有工艺图就绪派工图的卡没有 GraphReady 阶段；分件卡与启用图搜索的卡有。阶段码与过程表一致，绝不含已退役的 VNS。
 func TestStagesFollowGraphMode(t *testing.T) {
-	plain := []wire.SolveStage{wire.SolveStageProfiles, wire.SolveStageRepair, wire.SolveStageVns, wire.SolveStageIteratedGreedy}
-	graph := []wire.SolveStage{wire.SolveStageProfiles, wire.SolveStageGraphReady, wire.SolveStageRepair, wire.SolveStageVns,
-		wire.SolveStageIteratedGreedy}
+	plain := []wire.SolveStage{wire.SolveStageProfiles, wire.SolveStageRepair, wire.SolveStageIteratedGreedy}
+	graph := []wire.SolveStage{wire.SolveStageProfiles, wire.SolveStageGraphReady, wire.SolveStageRepair, wire.SolveStageIteratedGreedy}
 	for _, c := range []struct {
 		name string
 		req  wire.SolveRequest
@@ -27,29 +26,6 @@ func TestStagesFollowGraphMode(t *testing.T) {
 		if !slices.Equal(got, c.want) {
 			t.Errorf("%s的阶段 %v，应为 %v", c.name, got, c.want)
 		}
-	}
-}
-
-// TestAcceptIsStrictOutsideIteratedGreedy：迭代贪心之外的阶段只接受本方向严格更优；评分相同时迭代贪心接受平移，其余拒绝。
-func TestAcceptIsStrictOutsideIteratedGreedy(t *testing.T) {
-	var o ops
-	cur := annealScore(0, 6, 2)
-	same, worse := cur, annealScore(1, 6, 2)
-	for _, st := range []improveStage{improveProfiles, improveGraphReady, improveRepair, improveVns} {
-		r := newRng(st.solveStage(), wire.SolveObjMinOverdue, 0)
-		if o.accept(st, wire.SolveObjMinOverdue, same, cur, &r, 1<<31) {
-			t.Errorf("阶段 %d 接受了评分相同的候选", st)
-		}
-		if !o.accept(st, wire.SolveObjMinOverdue, cur, worse, &r, 1<<31) {
-			t.Errorf("阶段 %d 拒绝了严格更优的候选", st)
-		}
-	}
-	r := newRng(wire.SolveStageIteratedGreedy, wire.SolveObjMinOverdue, 0)
-	if !o.accept(improveIteratedGreedy, wire.SolveObjMinOverdue, same, cur, &r, 1<<31) {
-		t.Error("迭代贪心应接受评分相同的平移")
-	}
-	if o.accept(improveIteratedGreedy, wire.SolveObjMinOverdue, worse, cur, &r, 1<<31) {
-		t.Error("迭代贪心接受了多一道未安排工序的候选")
 	}
 }
 
@@ -169,6 +145,62 @@ func TestGraphReadyCursorIgnoresEmptySlots(t *testing.T) {
 	}
 	if got+int(reused) != len(poolOf(ov)) {
 		t.Fatalf("收 %d 档、复用 %d 次，应恰把池里 %d 档各看一次（交期当前解接着推进）", got, reused, len(poolOf(ov)))
+	}
+}
+
+// TestActualBatchOrder：批次序父解沿用 decode.BatchSequence；SGS 父解把可移动批次按首道已排工序开工升序（未排排在最后，同开工按
+// 批次下标升序）投影；可移动批次不足两个时原样返回。
+func TestActualBatchOrder(t *testing.T) {
+	o, card := flowOps(t)
+	bo := fxConfigured(&card)
+	bo.Mode = wire.SolveDispatchBatchOrder
+	bo.BatchOrder = []uint32{5, 4, 3, 2, 1, 0}
+	boCur := fxAttempt(&card, bo, 1)
+	if got := o.actualBatchOrder(&boCur); !slices.Equal(got, bo.BatchOrder) {
+		t.Fatalf("批次序父解 actualBatchOrder = %v，应为 %v", got, bo.BatchOrder)
+	}
+	sgs := fxConfigured(&card)
+	sgs.Mode = wire.SolveDispatchSgs
+	// 手工构造各批首道开工：批 4 最早 (8h)、批 2 与批 5 并列 (10h，下标小的批 2 在前)、批 0 (12h)、批 1 与批 3 未排（按下标 1, 3 在末）。
+	sgsCur := attempt{
+		seq: 2,
+		dec: sgs,
+		out: decode.Outcome{Results: []wire.SolveResultRow{
+			row(&card, 11, 0, 3, 8, 9),
+			row(&card, 12, 1, 4, 15, 16), // 批 4 晚一道，不应覆盖批 4 首道 8h
+			row(&card, 5, 0, 3, 10, 11),
+			row(&card, 14, 1, 4, 10, 11),
+			row(&card, 0, 0, 3, 12, 13),
+		}},
+	}
+	want := []uint32{4, 2, 5, 0, 1, 3}
+	if got := o.actualBatchOrder(&sgsCur); !slices.Equal(got, want) {
+		t.Fatalf("SGS 父解 actualBatchOrder = %v，应为 %v", got, want)
+	}
+	// 恰两个可移动批次时（边界 len(movable) == 2）仍按首开排序而不是直接返 movable。
+	twoReq := fxTrioShop(1)
+	twoCard := fxCard(t, &twoReq)
+	twoOps := newOps(&twoCard, fxConfigured(&twoCard))
+	twoSgs := fxConfigured(&twoCard)
+	twoSgs.Mode = wire.SolveDispatchSgs
+	twoCur := attempt{
+		seq: 3,
+		dec: twoSgs,
+		out: decode.Outcome{Results: []wire.SolveResultRow{
+			row(&twoCard, 0, 0, 2, 12, 13),
+			row(&twoCard, 2, 1, 3, 8, 9),
+		}},
+	}
+	if got := twoOps.actualBatchOrder(&twoCur); !slices.Equal(got, []uint32{2, 0}) {
+		t.Fatalf("两批 SGS 父解 actualBatchOrder = %v，应为 [2 0]", got)
+	}
+	// 仅一个可移动批次时原样返回。
+	oneReq := fxTrioShop(0, 2)
+	oneCard := fxCard(t, &oneReq)
+	oneOps := newOps(&oneCard, fxConfigured(&oneCard))
+	oneCur := fxAttempt(&oneCard, fxConfigured(&oneCard), 4)
+	if got := oneOps.actualBatchOrder(&oneCur); !slices.Equal(got, []uint32{1}) {
+		t.Fatalf("单批父解 actualBatchOrder = %v，应为 [1]", got)
 	}
 }
 

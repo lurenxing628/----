@@ -100,7 +100,7 @@ func TestProgressFramesThrottle(t *testing.T) {
 	for k := range 10 {
 		stage := wire.SolveStageProfiles
 		if k == 8 {
-			stage = wire.SolveStageVns
+			stage = wire.SolveStageIteratedGreedy
 		}
 		if e := commitOn(&s, &r, stage, wire.SolveObjMinOverdue, orderDecision(3, 2, 5, 4, 1, 0)); !e.a.rejected {
 			t.Fatalf("rejectingShop 的次序 [3 2 5 4 1 0] 应被拒")
@@ -110,7 +110,7 @@ func TestProgressFramesThrottle(t *testing.T) {
 	want := []wire.SolveProgress{
 		{CompletedDecodes: 3, TotalBudgetDecodes: 300, Stage: wire.SolveStageProfiles},
 		{CompletedDecodes: 6, TotalBudgetDecodes: 300, Stage: wire.SolveStageProfiles},
-		{CompletedDecodes: 9, TotalBudgetDecodes: 300, Stage: wire.SolveStageVns},
+		{CompletedDecodes: 9, TotalBudgetDecodes: 300, Stage: wire.SolveStageIteratedGreedy},
 	}
 	if !slices.Equal(frames, want) {
 		t.Fatalf("进度帧 %+v，期望 %+v", frames, want)
@@ -180,7 +180,7 @@ func allotFast(s *solver) {
 //	4 多起点 主   [3 5 0 1 2 4]：同一范围拖期更少（超期、拖期两方向严格改进，换型更差）
 //	5 修补   主   [2 5 0 1 3 4]：同为 7 道 5 批的另一范围，后到不收
 //	6 修补   主   [0 1 5 2 3 4]：首个完整解
-//	7 VNS    换型 [0 1 3 2 4 5]：已有完整解，不完整解不收
+//	7 IG     换型 [0 1 3 2 4 5]：已有完整解，不完整解不收
 //	8 修补   主   [0 2 3 1 4 5]：完整、不超期（超期、拖期两方向严格改进，换型更差）
 //	9 修补   主   [0 2 3 1 5 4]：同分不替换
 //
@@ -204,7 +204,7 @@ func TestProcessGolden(t *testing.T) {
 		{wire.SolveStageProfiles, main, orderDecision(3, 5, 0, 1, 2, 4)},
 		{wire.SolveStageRepair, main, orderDecision(2, 5, 0, 1, 3, 4)},
 		{wire.SolveStageRepair, main, orderDecision(0, 1, 5, 2, 3, 4)},
-		{wire.SolveStageVns, chg, orderDecision(0, 1, 3, 2, 4, 5)},
+		{wire.SolveStageIteratedGreedy, chg, orderDecision(0, 1, 3, 2, 4, 5)},
 		{wire.SolveStageRepair, main, orderDecision(0, 2, 3, 1, 4, 5)},
 		{wire.SolveStageRepair, main, orderDecision(0, 2, 3, 1, 5, 4)},
 	}
@@ -237,7 +237,7 @@ dir obj=2 status=3 allot=20 used=0 imp=true:4..8 win=true:0:0 events=6
   point 8 stage=7 from=1 flags=4 scope=2 [0 0 0 0 33h 2]
   point 9 stage=7 from=1 flags=8 scope=2 [0 0 0 0 33h 2]
 dir obj=4 status=1 allot=20 used=1 imp=false:0..0 win=true:1:0 events=4
-  stage 8 seq=7..7 n=1 imp=0
+  stage 9 seq=7..7 n=1 imp=0
   point 2 stage=5 from=1 flags=1 scope=0 [2 1 1 14h 14h 30h]
   point 3 stage=5 from=1 flags=0 scope=1 [1 0 1 12h 12h 28h]
   point 6 stage=7 from=1 flags=2 scope=2 [0 1 1 10h 10h 33h]
@@ -261,7 +261,7 @@ scope 2 kind=1 known=true complete=true ops=[0 1 2 3 4 5 6 7] batches=[0 1 2 3 4
 //	1 多起点 主   [0 1 2 3 4]：工序 0-3 6 / 批 0 1 4（5 道、3 批），未安排 2
 //	2 多起点 主   [0 2 1 3 4]：同为 5 道 3 批的另一范围，后到不收（首个阶段行再次计数）
 //	3 修补   主   [3 1 0 2 4]：工序 1-6 / 批 1-4（6 道、4 批），未安排 1
-//	4 VNS    主   [3 1 0 4 2]：同一范围，分量未知不比较
+//	4 IG     主   [3 1 0 4 2]：同一范围，分量未知不比较
 func TestProcessUnknownComponentsWithoutWinner(t *testing.T) {
 	req := unknownShop()
 	req.Objective = wire.SolveObjMinTardiness
@@ -271,14 +271,14 @@ func TestProcessUnknownComponentsWithoutWinner(t *testing.T) {
 	commitOn(&s, &r, wire.SolveStageProfiles, main, orderDecision(0, 1, 2, 3, 4))
 	commitOn(&s, &r, wire.SolveStageProfiles, main, orderDecision(0, 2, 1, 3, 4))
 	wider := commitOn(&s, &r, wire.SolveStageRepair, main, orderDecision(3, 1, 0, 2, 4))
-	commitOn(&s, &r, wire.SolveStageVns, main, orderDecision(3, 1, 0, 4, 2))
+	commitOn(&s, &r, wire.SolveStageIteratedGreedy, main, orderDecision(3, 1, 0, 4, 2))
 	cards := []cardOut{{status: wire.SolvePubValid, found: wider}}
 	var resp wire.SolveResponse
 	s.process(&resp, cards, directionWinners(cards))
 	want := `dir obj=2 status=1 allot=61 used=4 imp=false:0..0 win=false:0:1 events=2
   stage 5 seq=1..2 n=2 imp=0
   stage 7 seq=3..3 n=1 imp=0
-  stage 8 seq=4..4 n=1 imp=0
+  stage 9 seq=4..4 n=1 imp=0
   point 1 stage=5 from=2 flags=0 scope=0 [2]
   point 3 stage=7 from=2 flags=0 scope=1 [1]
 dir obj=1 status=3 allot=20 used=0 imp=false:0..0 win=false:0:1 events=2
@@ -295,11 +295,19 @@ scope 1 kind=3 known=false complete=false ops=[1 2 3 4 5 6] batches=[1 2 3 4]
 	}
 }
 
-// TestProcessPausedAuxDirection：辅方向停于无改进的真实场景。completableShop 标准档 improve（主目标最少超期，方向序 超期/拖期/换型）：
-// 辅方向配额 84 不少于早停阈值 64，卡内档案有完整解后换型方向参与，连续 64 次解码都没让本方向改进、配额未用完，停于无改进且从未
-// 改进，方向行是 PausedNoGain；主方向与拖期方向是 Searched，停止原因是停滞。
+// TestProcessPausedAuxDirection：辅方向停于无改进的真实场景。8 批单工种无超期车间（7! 以上排列空间，首解即 0 超期 0 拖期 0 换型，
+// 后续解码无法再改优）：标准档 improve 辅方向配额 84 不少于早停阈值 64，主方向连续 64 次无改进但 d==0 仍为 Searched，两个辅方向在
+// 首访 IG 后连续 64 次无改进且从未改进、配额未用完，均为 PausedNoGain，停止原因是停滞。
 func TestProcessPausedAuxDirection(t *testing.T) {
-	req := completableShop()
+	normal := wire.SolvePriorityNormal
+	req := chassisRequest([]chassisBatch{
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+		{normal, 5, false, []chassisOp{{0, 2}}}, {normal, 5, false, []chassisOp{{0, 2}}},
+	})
+	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
+	req.WindowEndExclUs = dayBase + 5*dayUs
 	req.AlgoMode, req.SearchDepthTier = wire.SolveAlgoImprove, wire.SolveDepthStandard
 	resp, _ := solveRun(t, req)
 	dp := depthOf(wire.SolveDepthStandard)
@@ -307,15 +315,17 @@ func TestProcessPausedAuxDirection(t *testing.T) {
 	if q[2] < dp.patience || resp.ProcStopReason != wire.SolveStopStagnated || len(resp.ProcDirections) != dirCount {
 		t.Fatalf("辅方向配额 %d、早停阈值 %d，停止原因 %d，方向行 %d 行", q[2], dp.patience, resp.ProcStopReason, len(resp.ProcDirections))
 	}
-	want := [dirCount]wire.SolveDirStatus{wire.SolveDirSearched, wire.SolveDirSearched, wire.SolveDirPausedNoGain}
+	want := [dirCount]wire.SolveDirStatus{wire.SolveDirSearched, wire.SolveDirPausedNoGain, wire.SolveDirPausedNoGain}
 	for d, row := range resp.ProcDirections {
 		if row.Status != want[d] || row.AllottedDecodes != q[d] {
 			t.Fatalf("方向 %d：%+v，期望状态 %d、配额 %d", d, row, want[d], q[d])
 		}
 	}
-	if paused := resp.ProcDirections[2]; paused.ConsumedDecodes < dp.patience || paused.ConsumedDecodes >= paused.AllottedDecodes {
-		t.Fatalf("停于无改进的换型方向用了 %d 次，应不少于早停阈值 %d 且少于配额 %d", paused.ConsumedDecodes, dp.patience,
-			paused.AllottedDecodes)
+	for _, d := range []int{1, 2} {
+		if paused := resp.ProcDirections[d]; paused.ConsumedDecodes < dp.patience || paused.ConsumedDecodes >= paused.AllottedDecodes {
+			t.Fatalf("停于无改进的辅方向 %d 用了 %d 次，应不少于早停阈值 %d 且少于配额 %d", d, paused.ConsumedDecodes, dp.patience,
+				paused.AllottedDecodes)
+		}
 	}
 }
 

@@ -17,46 +17,46 @@ func TestRngSplitMixReference(t *testing.T) {
 	}
 }
 
-// TestRngStreamKeyedByStageDirGen：一代的流只由 (阶段, 方向, 代) 决定——同键逐位相同、按值复制后各自从同一点继续；黄金值钉住
-// 根常量与打包键；改进阶段 × 方向 × 前 256 代的首个输出两两不同。
-func TestRngStreamKeyedByStageDirGen(t *testing.T) {
+// TestIGRngsDualStream：迭代贪心双流 igRngs(dir, gen) 返回互异的提案流 prop 与接受流 acc（按 igAcceptSalt 分离）；
+// 同键逐位相同、按值复制后各自从同一点继续；黄金值钉住根常量与打包键；四个方向 × 前 256 代的提案流与接受流首输出两两不同。
+func TestIGRngsDualStream(t *testing.T) {
 	golden := []struct {
-		stage wire.SolveStage
-		dir   wire.SolveObjective
-		gen   uint32
-		want  [2]uint64
+		dir      wire.SolveObjective
+		gen      uint32
+		wantProp [2]uint64
 	}{
-		{wire.SolveStageProfiles, wire.SolveObjMinOverdue, 0, [2]uint64{0x8C94E32D2CDC72D8, 0x7323178EE47E4668}},
-		{wire.SolveStageIteratedGreedy, wire.SolveObjMinChangeover, 41, [2]uint64{0x8473777ACA370D17, 0xEFD0A0998BAED0FF}},
-		{wire.SolveStageVns, wire.SolveObjMinWeightedTardiness, 1<<32 - 1, [2]uint64{0xAC616D260DD7EA16, 0x1F999D62457EC170}},
+		{wire.SolveObjMinChangeover, 41, [2]uint64{0x8473777ACA370D17, 0xEFD0A0998BAED0FF}},
 	}
 	for _, g := range golden {
-		r := newRng(g.stage, g.dir, g.gen)
-		if got := [2]uint64{r.next(), r.next()}; got != g.want {
-			t.Fatalf("newRng(%d, %d, %d) 的前两个输出 = %#x，应为 %#x（按同一公式独立核算）", g.stage, g.dir, g.gen, got, g.want)
+		prop, acc := igRngs(g.dir, g.gen)
+		if got := [2]uint64{prop.next(), prop.next()}; got != g.wantProp {
+			t.Fatalf("igRngs(%d, %d) 提案流前两个输出 = %#x，应为 %#x", g.dir, g.gen, got, g.wantProp)
+		}
+		wantAcc := igRng(g.dir, g.gen^igAcceptSalt)
+		if acc != wantAcc {
+			t.Fatalf("igRngs(%d, %d) 接受流未按 igAcceptSalt 派生", g.dir, g.gen)
 		}
 	}
-	a, b := newRng(wire.SolveStageRepair, wire.SolveObjMinTardiness, 9), newRng(wire.SolveStageRepair, wire.SolveObjMinTardiness, 9)
+	a1, a2 := igRngs(wire.SolveObjMinTardiness, 9)
+	b1, b2 := igRngs(wire.SolveObjMinTardiness, 9)
 	for range 100 {
-		if a.next() != b.next() {
-			t.Fatal("同键的两条流不同")
+		if a1.next() != b1.next() || a2.next() != b2.next() {
+			t.Fatal("同键的两对 IG 双流不同")
 		}
 	}
-	c := a
-	if a.next() != c.next() || a.next() != c.next() {
+	c := a1
+	if a1.next() != c.next() || a1.next() != c.next() {
 		t.Fatal("按值复制的流没有从同一点继续")
 	}
 	seen := map[uint64]bool{}
-	for stage := wire.SolveStageProfiles; stage <= wire.SolveStageIteratedGreedy; stage++ {
-		for dir := wire.SolveObjMinOverdue; dir <= wire.SolveObjMinChangeover; dir++ {
-			for gen := range uint32(256) {
-				r := newRng(stage, dir, gen)
-				x := r.next()
-				if seen[x] {
-					t.Fatalf("(%d, %d, %d) 的首个输出与先前的流相同", stage, dir, gen)
-				}
-				seen[x] = true
+	for dir := wire.SolveObjMinOverdue; dir <= wire.SolveObjMinChangeover; dir++ {
+		for gen := range uint32(256) {
+			prop, acc := igRngs(dir, gen)
+			px, ax := prop.next(), acc.next()
+			if seen[px] || seen[ax] || px == ax {
+				t.Fatalf("(%d, %d) 的提案/接受首输出冲突：%#x / %#x", dir, gen, px, ax)
 			}
+			seen[px], seen[ax] = true, true
 		}
 	}
 }
@@ -64,7 +64,7 @@ func TestRngStreamKeyedByStageDirGen(t *testing.T) {
 // TestRngBelowAndUnit：below(n) 是 next·n 的高 64 位（math/big 逐个核对）并落在 [0, n)；unit 是输出高 32 位置最低位，落在
 // [1, 2^32) 的奇数上。
 func TestRngBelowAndUnit(t *testing.T) {
-	r := newRng(wire.SolveStageVns, wire.SolveObjMinOverdue, 3)
+	r, _ := igRngs(wire.SolveObjMinOverdue, 3)
 	for i := range 2000 {
 		n := 1 + i%37
 		if i%5 == 0 {

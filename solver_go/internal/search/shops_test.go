@@ -158,7 +158,7 @@ func orderDecision(order ...uint32) decode.Decision {
 
 // decodeOrder 在硬底卡上按批次次序 order 单趟解码一次（计入过程账）。
 func decodeOrder(s *solver, r *chassisRun, order ...uint32) decodedCard {
-	return s.decodeOn(r, 0, orderDecision(order...), wire.SolveStageVns)
+	return s.decodeOn(r, 0, orderDecision(order...), wire.SolveStageRepair)
 }
 
 // mustScope 核解码 dc 的评分范围是 ops/batches 与给定的发布结论，样例车间的注释表与真实解码对得上才往下用。

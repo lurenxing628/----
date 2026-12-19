@@ -57,8 +57,7 @@ func checkProposal(t *testing.T, card *model.CardEnv, p proposal, where string) 
 }
 
 // TestProposalsAreValid：三个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与方向、
-// 线性与带秩（及批次序）当前解上，连续三代收集的每个候选都合法、能解码，且一代不超过槽数；VNS 候选一律不带秩与档案、带批次次序。
-// 每个阶段都至少收到过候选。
+// 线性与带秩（及批次序）当前解上，连续三代收集的每个候选都合法、能解码，且一代不超过槽数。每个阶段都至少收到过候选。
 func TestProposalsAreValid(t *testing.T) {
 	for _, mk := range []func() wire.SolveRequest{fxFlowShop, fxPieceShop, fxCapShop, fxMixedFlowShop, fxMixedCapShop} {
 		req := mk()
@@ -97,9 +96,6 @@ func TestProposalsAreValid(t *testing.T) {
 						got[stage] += len(ps)
 						for _, p := range ps {
 							checkProposal(t, &card, p, fmt.Sprintf("阶段 %d 方向 %d 当前解 %d", stage, dir, ci))
-							if stage == improveVns && (p.dec.GraphRanks != nil || p.hasProfile || p.dec.BatchOrder == nil) {
-								t.Fatalf("VNS 候选应不带秩与档案、带已解码批次次序：%+v", p)
-							}
 							d := p.dec
 							decode.Decode(&card, &d, &ws)
 						}

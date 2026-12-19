@@ -145,7 +145,7 @@ PROCESS_FLAG_LABELS = {
 }
 #: 共同优化的停止原因。RunDecisionProcess.jsx 的 stopLabels（契约钉住）：greedy_single_construction——快速计算
 #: （algo_mode 不是 improve）完成构造后不再迭代改进；budget_exhausted——本档搜索深度的排法计算次数已用完；
-#: stagnated——连续计算没有进一步改善；search_exhausted——可探索的排法已全部算过。
+#: stagnated——连续计算没有进一步改善；search_exhausted——当前搜索在有限轮转下已无新的候选排法可继续探索（或无待排工序）。
 PROCESS_STOP_REASON_LABELS = {
     "greedy_single_construction": "快速计算完成，未继续迭代改进", "budget_exhausted": "已用完本档搜索深度的排法计算次数",
     "stagnated": "连续计算暂无进一步改善", "search_exhausted": "当前搜索已结束",

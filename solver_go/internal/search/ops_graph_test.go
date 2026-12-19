@@ -38,7 +38,7 @@ func randomDag(r *rng, n int) (succ [][]int, dur []int64, bucket []int) {
 
 // TestDagTopoIsLayered：拓扑序按层展开（层 = 离源点的最长边数），层内节点升序。
 func TestDagTopoIsLayered(t *testing.T) {
-	r := newRng(wire.SolveStageGraphReady, wire.SolveObjMinOverdue, 0)
+	r := igRng(wire.SolveObjMinOverdue, 0)
 	for trial := range 300 {
 		succ, _, _ := randomDag(&r, 1+trial%9)
 		g := newDag(succ)
@@ -85,7 +85,7 @@ func cmpPair(a1, a2, b1, b2 int) int {
 
 // TestDagDescendantSums：后代权重和与逐点深搜的后代集合（汇合处只计一次、不含自身）一致。
 func TestDagDescendantSums(t *testing.T) {
-	r := newRng(wire.SolveStageGraphReady, wire.SolveObjMinOverdue, 1)
+	r := igRng(wire.SolveObjMinOverdue, 1)
 	for trial := range 300 {
 		n := 1 + trial%70
 		succ, _, _ := randomDag(&r, n)
@@ -129,7 +129,7 @@ func pathLength(path []int, dur []int64, bucket []int) int64 {
 // TestDagLongestAgainstPathEnumeration：关键路径与下游工时和穷举全部路径的结果一致——关键路径是从源点出发的最长路径里终点拓扑序最
 // 前、自终点倒读字典序最小的一条（逐步取下标小的前道），工时全为 0 时为空；下游工时是从节点出发的最长路径长。
 func TestDagLongestAgainstPathEnumeration(t *testing.T) {
-	r := newRng(wire.SolveStageGraphReady, wire.SolveObjMinOverdue, 2)
+	r := igRng(wire.SolveObjMinOverdue, 2)
 	for trial := range 400 {
 		succ, dur, bucket := randomDag(&r, 1+trial%8)
 		n := len(succ)

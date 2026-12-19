@@ -8,21 +8,38 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// destroySizes 是迭代贪心逐次尝试的拆除规模轮换。
+// destroySizes 是批次级迭代贪心逐次尝试的拆除规模轮换。
 var destroySizes = [...]int{3, 2, 4, 1, 5, 6}
 
-// probeWindow 是按图重插时离原位置的最大偏移。一次至多拆 6 道，被拆工序在轮到它重插之前至多被先前的重插挪动 5 位，所以它的当前位
-// 置恒在窗口里。
+// opRuinSpec 显式绑定按图工序级拆除的规模与拆除方式。
+// 不变量：window=false（tardyPick 乱序拆）仅用于 size ≤ probeWindow，window=true（按原位置升序拆连续时间窗）允许 size > probeWindow
+// 且重插区间 [a, b] 恒非空，见 [TestOpRuin] 与 [TestReinsertKeepsTopology]。
+type opRuinSpec struct {
+	size   int
+	window bool
+}
+
+var opRuinPlan = [...]opRuinSpec{
+	{size: 3, window: true},
+	{size: 2, window: false},
+	{size: 5, window: true},
+	{size: 1, window: false},
+	{size: 8, window: true},
+	{size: 4, window: false},
+	{size: 10, window: true},
+	{size: 6, window: false},
+}
+
+// probeWindow 是按图重插时离原位置的最大偏移。
 const probeWindow = 6
 
 // unscheduledUs 是没有排出的工序在“解码次序”里的开工与完工键：排在全部排出工序之后。
 const unscheduledUs = 1<<63 - 1
 
-// ruins 是迭代贪心的一代：在当前解 cur 上做至多 n 次拆除重建尝试，逐次取本代随机流 r，拆除规模按 destroySizes 轮换，撞去重表的
-// 照常计复用、不补抽：
-//   - 按图解码（活动分件图，或 cur 带图优先秩）的解拆工序：偶数次拆解码次序里连续的一段（时间窗），奇数次一半取拖期批次的工序（拖
-//     期降序）、其余随机；被拆的工序逐个按原位置附近重插到派工图允许的区间里，新次序即图优先秩。
-//   - 其余的解拆批次：批次序 + SLACK 构造，随机拆出若干批次再逐个随机插回。
+// ruins 是迭代贪心的一代：在当前解 cur 上做至多 n 次拆除重建尝试，逐次取本代随机流 r，撞去重表的照常计复用、不补抽：
+//   - 按图解码（活动分件图，或 cur 带图优先秩）的解按 opRuinPlan 轮换拆工序：window=true 拆解码次序连续一段（时间窗），
+//     window=false 一半取拖期批次的工序（拖期降序）、其余随机；被拆工序逐个在原位置附近重插到派工图允许的区间里，新次序即图优先秩。
+//   - 其余的解按 actualBatchOrder 与 destroySizes 拆批次：批次序 + SLACK 构造，随机拆出若干批次再逐个随机插回。
 //
 // 被拆工序（批次）的资源钉选去掉，其余照 cur。待排工序或可移动批次不足两个时没有候选。
 func (o *ops) ruins(cur *attempt, r *rng, g *gather) {
@@ -32,11 +49,12 @@ func (o *ops) ruins(cur *attempt, r *rng, g *gather) {
 		}
 		seq, facts := o.decodedOrder(cur), o.batchFacts(cur)
 		for j := range g.n {
-			o.offer(g, proposal{dec: o.opRuin(cur, seq, facts, r, destroySizes[j%len(destroySizes)], j%2 == 0)})
+			sp := opRuinPlan[j%len(opRuinPlan)]
+			o.offer(g, proposal{dec: o.opRuin(cur, seq, facts, r, sp.size, sp.window)})
 		}
 		return
 	}
-	order := decode.BatchSequence(&o.card, &cur.dec)
+	order := o.actualBatchOrder(cur)
 	if len(order) < 2 {
 		return
 	}
