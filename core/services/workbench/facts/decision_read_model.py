@@ -192,19 +192,50 @@ def _intern_resource(kind, resource, resources, positions):
     return positions[key]
 
 
+_RESOURCE_COLUMNS = {
+    "machine_resource_index": 0,
+    "operator_resource_index": 1,
+    "supplier_resource_index": 2,
+}
+_OPTIONAL_ARRANGEMENT_COLUMNS = frozenset(("event_kind", "occupies_resources"))
+
+
+def _arrangement_row_plan(columns):
+    """Precompute positional column slots from ``ARRANGEMENT_COLUMNS`` so row packing avoids per-row dicts and branches."""
+    direct = []
+    resource = []
+    optional = []
+    for index, field in enumerate(columns):
+        slot = _RESOURCE_COLUMNS.get(field)
+        if slot is not None:
+            resource.append((index, slot))
+        elif field in _OPTIONAL_ARRANGEMENT_COLUMNS:
+            optional.append((index, field))
+        else:
+            direct.append((index, field))
+    return len(columns), tuple(direct), tuple(resource), tuple(optional)
+
+
+_ARRANGEMENT_ROW_PLAN = _arrangement_row_plan(ARRANGEMENT_COLUMNS)
+
+
 def _arrangements(tasks, actual_occupancies):
+    width, direct_cols, resource_cols, optional_cols = _ARRANGEMENT_ROW_PLAN
     rows, resources, positions = [], [], {}
     for task in tasks:
-        res_idx = {
-            f"{kind}_resource_index": _intern_resource(kind, task[kind], resources, positions)
-            for kind in ("machine", "operator", "supplier")
-        }
-        rows.append([
-            res_idx[field] if field in res_idx
-            else task.get(field) if field in ("event_kind", "occupies_resources")
-            else task[field]
-            for field in ARRANGEMENT_COLUMNS
-        ])
+        res_indices = (
+            _intern_resource("machine", task["machine"], resources, positions),
+            _intern_resource("operator", task["operator"], resources, positions),
+            _intern_resource("supplier", task["supplier"], resources, positions),
+        )
+        row = [None] * width
+        for index, field in direct_cols:
+            row[index] = task[field]
+        for index, slot in resource_cols:
+            row[index] = res_indices[slot]
+        for index, field in optional_cols:
+            row[index] = task.get(field)
+        rows.append(row)
     encoded_actual = {
         row_ref: [
             [

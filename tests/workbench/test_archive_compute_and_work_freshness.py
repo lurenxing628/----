@@ -10,6 +10,7 @@ import pytest
 
 from core.services.workbench.facts.production_capture import ProductionFactsCapture, resolve_active_scope
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
 from data.repositories.workbench_run_repo import DECISION_BASELINE_FIELDS
@@ -673,5 +674,5 @@ def test_preflight_for_selected_batch_does_not_load_deferred_rows(candidate_case
     result = PreflightService(case.conn).evaluate_input(
         case.settings("B1"), material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
     )
-    assert result.data["counts"]["blocked_tasks"] == 0
+    assert project_preflight_public_data(result)["counts"]["blocked_tasks"] == 0
     assert "ScheduleDeferredOperations" not in captured_tables

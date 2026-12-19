@@ -26,6 +26,7 @@ from core.services.workbench.facts.production_capture import ProductionFactsCapt
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.system_config_repo import SystemConfigRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -51,11 +52,11 @@ def _adopt(case, key, ref):
 
 
 def _preflight(case, *batches, **settings):
-    return PreflightService(case.conn).evaluate_input(
+    return project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings(*batches, **settings),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
 
 
 def _chassis(case, version):

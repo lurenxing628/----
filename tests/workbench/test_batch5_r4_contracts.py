@@ -64,7 +64,7 @@ def _set_shift(conn, start: str, end: str) -> None:
 
 def _run_public(case, settings, *, now: datetime, run_key: str):
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = run_service(case.conn, clock=lambda: now)
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)

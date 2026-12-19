@@ -1,7 +1,7 @@
 """一次排产的运行需求项（``OperationEffort``）与工时账本的公开换算：运行需求项、归档工序标准（``archived_standard_effort``）
 与可空工时在存储和读模型里都是整数微秒（``*_us``）；公开 DTO 与导出文件仍是既有的小时、天键，只在这里换一次。"""
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from core.models.duration import us_to_days, us_to_hours
@@ -39,9 +39,28 @@ class OperationEffort:
     slot_quantity: Optional[int] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        result = asdict(self)
-        result["data_gaps"] = list(result["data_gaps"])
-        return result
+        return {
+            "op_id": self.op_id,
+            "batch_id": self.batch_id,
+            "piece_id": self.piece_id,
+            "source": self.source,
+            "target_quantity": self.target_quantity,
+            "remaining_quantity": self.remaining_quantity,
+            "execution_target_quantity": self.execution_target_quantity,
+            "execution_quantity_basis": self.execution_quantity_basis,
+            "setup_standard_us": self.setup_standard_us,
+            "processing_standard_us": self.processing_standard_us,
+            "required_standard_us": self.required_standard_us,
+            "setup_state": self.setup_state,
+            "requirement_role": self.requirement_role,
+            "quantity_basis": self.quantity_basis,
+            "external_cycle_us": self.external_cycle_us,
+            "external_group_id": self.external_group_id,
+            "external_merge_mode": self.external_merge_mode,
+            "effort_basis": self.effort_basis,
+            "data_gaps": [dict(gap) for gap in self.data_gaps],
+            "slot_quantity": self.slot_quantity,
+        }
 
 
 #: 运行需求项与归档工序标准各自的工时键：存储是 ``<名>_us``，公开是 ``<名>_hours``。

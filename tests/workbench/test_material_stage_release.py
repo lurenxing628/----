@@ -16,6 +16,7 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from tests.workbench.preflight_support import in_memory_checks
 from tests.workbench.run_compute_support import compute_run, prepare_run_input, unchanged
 from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
@@ -83,11 +84,11 @@ def test_missing_later_material_only_allows_earlier_stage_and_quantity_change_re
     case = run_case
     second = case.operation(seq=2)
     add_requirement(case, second, [])
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings(material_strategy="stage"),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
     assert [row["status"] for row in data["tasks"]] == ["eligible", "skipped"]
     prepared = prepare_run_input(case.conn, case.settings(material_strategy="stage"), case.projections())
     assert sorted(prepared.presets) == [case.op_id]

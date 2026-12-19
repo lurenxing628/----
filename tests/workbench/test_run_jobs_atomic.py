@@ -469,11 +469,15 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
     assert len(finished_entries) == 1 and finished_entries[0] is prepared_terminal.entry
     assert json.loads(prepared_terminal.result["result_json"]) == packet.result_body.document()
     storage_json = [prepared_terminal.result["result_json"], prepared_terminal.result["error_json"]]
+    assert packet.candidates and len(packet.candidates) == len(artifacts[0][0])
+    assert [c["candidate_ref"] for c in packet.candidates] == [c["candidate_ref"] for c in artifacts[0][0]]
     for encoded, raw in zip(packet.candidates, artifacts[0][0]):
         assert set(encoded) == {"candidate_ref", "key", "sequence", "strategy_role", "task_count", "artifact_json", "tasks"}
         assert json.loads(encoded["artifact_json"]) == raw["artifact"]
         assert json.loads(encoded["artifact_json"])["target_objectives"] == artifacts[0][1].selection["target_objectives"]
         storage_json.append(encoded["artifact_json"])
+        assert encoded["tasks"] and len(encoded["tasks"]) == len(raw["tasks"])
+        assert [t["op_id"] for t in encoded["tasks"]] == [t["op_id"] for t in raw["tasks"]]
         for task, raw_task in zip(encoded["tasks"], raw["tasks"]):
             assert set(task) == {
                 "row_ref", "operation_ref", "ordinal", "op_id", "source", "machine_id", "operator_id",
@@ -483,6 +487,10 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
                 assert task[field] == raw_task[field]
             start, end = raw_task["start_time"], raw_task["end_time"]
             assert (task["start_us"], task["end_us"]) == (datetime_to_us(start), datetime_to_us(end))
+    assert len(packet.read_models["candidate_models"]) == len(models[0]["candidate_models"]) > 0
+    assert [c["candidate_ref"] for c in packet.read_models["candidate_models"]] == [
+        c["candidate_ref"] for c in models[0]["candidate_models"]
+    ]
     for encoded, raw in [(packet.read_models["run_model"], models[0]["run_model"])] + list(zip(
             packet.read_models["candidate_models"], models[0]["candidate_models"])):
         for key, value in encoded.items():
@@ -492,14 +500,43 @@ def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto
                     storage_json.append(value)
         assert not any(key in encoded for key in ("header", "context", "memberships", "calendar", "official", "process",
                                                    "summary", "preparation", "completion", "arrangements"))
-    for row in packet.read_models["side_batches"]:
+    assert len(packet.read_models["side_batches"]) == len(models[0]["side_batches"]) > 0
+    assert [(r["side_key"], r["batch_ref"]) for r in packet.read_models["side_batches"]] == [
+        (r["side_key"], r["batch_ref"]) for r in models[0]["side_batches"]
+    ]
+    for row, raw_row in zip(packet.read_models["side_batches"], models[0]["side_batches"]):
+        for field in ("side_key", "batch_ref", "batch_label", "status", "deferred_count", "unplanned_count"):
+            assert row[field] == raw_row[field]
+        assert json.loads(row["detail_json"]) == raw_row["detail"]
         storage_json.append(row["detail_json"])
-    for row in packet.read_models["operation_catalog"]:
+    assert len(packet.read_models["operation_catalog"]) == len(models[0]["operation_catalog"]) > 0
+    assert [r["operation_ref"] for r in packet.read_models["operation_catalog"]] == [
+        r["operation_ref"] for r in models[0]["operation_catalog"]
+    ]
+    for row, raw_row in zip(packet.read_models["operation_catalog"], models[0]["operation_catalog"]):
+        for field in ("operation_ref", "batch_ref", "batch_label", "sequence", "saved_machine_ref"):
+            assert row[field] == raw_row[field]
+        assert json.loads(row["label_json"]) == raw_row["label"]
         storage_json.append(row["label_json"])
-    for row in packet.read_models["side_operations"]:
+    assert len(packet.read_models["side_operations"]) == len(models[0]["side_operations"]) > 0
+    assert [(r["side_key"], r["operation_ref"]) for r in packet.read_models["side_operations"]] == [
+        (r["side_key"], r["operation_ref"]) for r in models[0]["side_operations"]
+    ]
+    for row, raw_row in zip(packet.read_models["side_operations"], models[0]["side_operations"]):
+        for field in (
+            "side_key", "operation_ref", "arranged", "deferred", "allocation_state", "is_remaining",
+            "start_us", "end_us", "machine_identity", "operator_identity", "supplier_identity",
+            "source", "setup_us", "required_us",
+        ):
+            assert row[field] == raw_row[field]
+        assert json.loads(row["resource_refs_json"]) == raw_row["resource_refs"]
         storage_json.append(row["resource_refs_json"])
         if row["arrangement_json"] is not None:
+            assert json.loads(row["arrangement_json"]) == raw_row["arrangement"]
             storage_json.append(row["arrangement_json"])
+        else:
+            assert raw_row["arrangement"] is None
+        assert json.loads(row["preparation_json"]) == raw_row["preparation"]
         storage_json.append(row["preparation_json"])
     assert Counter(encoded for during, encoded in encodings if during == "prepare") == Counter(storage_json)
     assert not any(during == "persist" for during, encoded in encodings)
@@ -790,10 +827,10 @@ def test_run_preview_admission_issues_do_not_mutate_preflight_blockers_and_block
         run_svc.accept(ref_ok, real_token, "run-request-admission-stale-config-01")
     assert stale_after_config.value.code == "snapshot_stale"
 
-    # 非法配置下重新预检：不签发写票，且 admission.issues 不原地污染 preflight.data["blockers"]。
+    # 非法配置下重新预检：不签发写票，且 admission.issues 不原地污染 preflight.blockers。
     ref_bad = case.preflight()
     preview = run_svc.preview(admit_preflight_input_token(ref_bad), now=RUN_NOW)
-    assert observed[-1].data["blockers"] == []
+    assert not observed[-1].blockers
     assert preview["write_context"]["capabilities"]["scheduling.run"] is False
     assert preview["write_context"]["write_token"] is None
     assert preview["write_context"]["blocked_reasons"]

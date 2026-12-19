@@ -1,10 +1,14 @@
 """Counts and public result assembly; no inferred scheduling feasibility."""
 
 from collections import defaultdict
+from typing import TYPE_CHECKING, Any, Dict, Tuple
 
 from core.models.workbench_preflight import issue, preflight_window, window_text
 from core.services.workbench.facts.official_scope_coverage import deferral_wording, deferred_official_reasons
 from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons, unadoptable_skipped_batches
+
+if TYPE_CHECKING:
+    from .preflight import PreparedPreflight
 
 _RESOURCE_GAP_CODES = frozenset({
     "machine_missing",
@@ -131,6 +135,13 @@ def _is_active_protected_row(row, active_official_op_ids) -> bool:
     )
 
 
+def _is_participating_row(row, active_official_op_ids) -> bool:
+    return (
+        row["status"] in ("eligible", "auto_assign_required")
+        or _is_active_protected_row(row, active_official_op_ids)
+    )
+
+
 def result_blockers(rows, no_route):
     """资料缺项的工序与没生成工艺的批次的阻断；已报工受保护工序的报工阻断（含报工数据无效）只由
     ``preflight_reasons.active_seed_reasons`` 报。"""
@@ -204,14 +215,43 @@ def _public_task_row(row, *, blocked: bool, extra_blockers):
     return public
 
 
-def summarize(settings, batches, rows, no_route, unready, dependency_reasons, notes, hold, *, dates,
-              active_official_op_ids, selected_batch_refs, chassis_batch_refs, capacity_overview):
-    """hold 是本次不重排时段 ((开始, 结束) 或 None, 来源 explicit/default)，原样写进 effective_config；
-    dates 是 settings 准入时定型的排产日期范围（``AdmittedRunInput.dates``）；active_official_op_ids 是这次排产检查
-    判定的上一版正式计划活跃范围（``OfficialScopeResult.active_official_op_ids``）；selected_batch_refs 是扣除在用底盘后的
-    纯手选增补批次永久编号（升序），chassis_batch_refs 是自动带入的最新正式版存活底盘批次永久编号（升序）；
-    capacity_overview 是名义产能概览，不算时为 None、结果里不带。"""
-    blockers = result_blockers(rows, no_route) + dependency_reasons
+def preflight_verdict(
+    settings,
+    rows,
+    no_route,
+    dependency_reasons,
+    notes,
+    *,
+    active_official_op_ids,
+) -> Tuple[Tuple[Dict[str, Any], ...], Tuple[Dict[str, Any], ...], str]:
+    """续用检查与首检共用的预检结论：(blockers, warnings, calendar_check)。
+
+    全保护工序（无 eligible/auto_assign_required 但存在活跃受保护工序）不触发 ``no_eligible_tasks``；
+    不构造页面明细（tasks、counts、included_batches、excluded_batches、run_blocked_reasons）。
+    """
+    raw_blockers = result_blockers(rows, no_route) + dependency_reasons
+    if not raw_blockers and not any(_is_participating_row(row, active_official_op_ids) for row in rows):
+        raw_blockers.append(
+            issue("no_eligible_tasks", "当前选择范围里没有能排产的工序。请重新勾选批次，或先补齐缺的资料。")
+        )
+    blockers = tuple(present_reason(item) for item in raw_blockers)
+    warnings = tuple(
+        present_reason(item)
+        for item in result_warnings(settings) + adoption_warnings(settings, rows, active_official_op_ids) + notes
+    )
+    return blockers, warnings, "not_evaluated"
+
+
+def project_preflight_public_data(prepared: "PreparedPreflight") -> Dict[str, Any]:
+    """首检公开页面 DTO 投影（唯一出口）：从已定型的 ``PreparedPreflight`` 构造完整页面载荷。"""
+    settings = prepared.run_input.settings
+    batches = prepared.selection.raw_batches
+    rows = prepared.evaluation_rows
+    no_route = prepared.no_route_batches
+    unready = [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in prepared.unready_batches]
+    active_official_op_ids = prepared.official_scope.active_official_op_ids
+    blockers = list(prepared.blockers)
+    warnings = list(prepared.warnings)
     blockers_by_op_ref = defaultdict(list)
     for item in blockers:
         op_ref = item.get("operation_ref")
@@ -219,23 +259,11 @@ def summarize(settings, batches, rows, no_route, unready, dependency_reasons, no
             blockers_by_op_ref[op_ref].append(item)
     blocked_op_refs = {row["operation_ref"] for row in rows if row["status"] == "blocked"} | set(blockers_by_op_ref)
     counts = result_counts(batches, rows, no_route, unready, blocked_op_refs=blocked_op_refs)
-    if (
-        not counts["eligible_tasks"]
-        and not blockers
-        and not any(_is_active_protected_row(row, active_official_op_ids) for row in rows)
-    ):
-        blockers.append(issue("no_eligible_tasks", "当前选择范围里没有能排产的工序。请重新勾选批次，或先补齐缺的资料。"))
-    blockers = [present_reason(item) for item in blockers]
-    warnings = [
-        present_reason(item)
-        for item in result_warnings(settings) + adoption_warnings(settings, rows, active_official_op_ids) + notes
-    ]
     run_blocked_reasons = [present_reason(issue("schedule_not_computed", "尚未生成排产结果。"))] + blockers
     included_refs = {
         row["batch_ref"]
         for row in rows
-        if row["status"] in ("eligible", "auto_assign_required")
-        or _is_active_protected_row(row, active_official_op_ids)
+        if _is_participating_row(row, active_official_op_ids)
     }
     public_tasks = [
         _public_task_row(
@@ -246,22 +274,44 @@ def summarize(settings, batches, rows, no_route, unready, dependency_reasons, no
         for row in rows
     ]
     included = [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in batches if row["ref"] in included_refs]
-    excluded = [{"batch_ref": row["ref"], "batch_id": row["batch_id"], "reason": "这批没有可排的工序。具体原因见工序明细，或者这批还没生成工艺。"}
-                for row in batches if row["ref"] not in included_refs]
-    window_start, window_end = preflight_window(dates)
-    result = {"normalized_input": settings, "scope": {"source": "production", "batch_refs": settings["batch_refs"]},
-              "selected_batch_refs": list(selected_batch_refs),
-              "chassis_batch_refs": list(chassis_batch_refs),
-              "effective_batch_refs": list(settings["batch_refs"]),
-              "included_batches": included, "excluded_batches": excluded, "tasks": public_tasks, "counts": counts,
-              "eligible_tasks": counts["eligible_tasks"], "auto_assign_required": counts["auto_assign_required"],
-              "skipped_tasks": counts["skipped_tasks"], "blockers": blockers, "warnings": warnings,
-              "ready_to_schedule": not blockers,
-              "no_route_batches": [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in no_route],
-              "unready_batches": unready, "effective_config": effective_config(settings, hold), "config_scope": "single_run",
-              "effective_start": window_start, "effective_end_exclusive": window_end, "effective_start_basis": "window_lower_bound_not_calendar_slot",
-              "calendar_check": "not_evaluated",
-              "run_blocked": True, "run_blocked_reasons": run_blocked_reasons}
-    if capacity_overview is not None:
-        result["capacity_overview"] = capacity_overview
+    excluded = [
+        {
+            "batch_ref": row["ref"],
+            "batch_id": row["batch_id"],
+            "reason": "这批没有可排的工序。具体原因见工序明细，或者这批还没生成工艺。",
+        }
+        for row in batches
+        if row["ref"] not in included_refs
+    ]
+    window_start, window_end = preflight_window(prepared.run_input.dates)
+    result: Dict[str, Any] = {
+        "normalized_input": settings,
+        "scope": {"source": "production", "batch_refs": settings["batch_refs"]},
+        "selected_batch_refs": list(prepared.selected_batch_refs),
+        "chassis_batch_refs": list(prepared.chassis_batch_refs),
+        "effective_batch_refs": list(settings["batch_refs"]),
+        "included_batches": included,
+        "excluded_batches": excluded,
+        "tasks": public_tasks,
+        "counts": counts,
+        "eligible_tasks": counts["eligible_tasks"],
+        "auto_assign_required": counts["auto_assign_required"],
+        "skipped_tasks": counts["skipped_tasks"],
+        "blockers": blockers,
+        "warnings": warnings,
+        "ready_to_schedule": not blockers,
+        "no_route_batches": [{"batch_ref": row["ref"], "batch_id": row["batch_id"]} for row in no_route],
+        "unready_batches": unready,
+        "effective_config": effective_config(settings, prepared.hold_window_spec),
+        "config_scope": "single_run",
+        "effective_start": window_start,
+        "effective_end_exclusive": window_end,
+        "effective_start_basis": "window_lower_bound_not_calendar_slot",
+        "calendar_check": prepared.calendar_check,
+        "run_blocked": True,
+        "run_blocked_reasons": run_blocked_reasons,
+    }
+    if prepared.capacity_overview is not None:
+        result["capacity_overview"] = prepared.capacity_overview
+    result["run_options"] = prepared.run_options
     return result

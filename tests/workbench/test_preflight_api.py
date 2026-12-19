@@ -12,6 +12,7 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_preflight import SCHEDULING_PREFERENCES_KEY
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.run.preflight_facts import LivePreflightFacts, PreflightFactsView
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.preflight_support import BASE, checked, payload, ref_for
 from tests.workbench.preflight_support import pf as pf_fixture  # noqa: F401
@@ -223,12 +224,13 @@ def test_input_ref_uses_the_run_worker_facts_scope(pf, change, stale):
             evaluate_preflight_input(loaded, admitted_input, material_day=material_day, evaluated_at=RUN_NOW)
             for _ in range(2)
         )
-    assert first.data["normalized_input"] == second.data["normalized_input"] == data["normalized_input"]
-    assert first.data["normalized_input"]["batch_refs"] == sorted([ref_for(pf.conn, "B1"), ref_for(pf.conn)])
+    assert first.run_input.settings == second.run_input.settings == data["normalized_input"]
+    assert first.run_input.settings["batch_refs"] == sorted([ref_for(pf.conn, "B1"), ref_for(pf.conn)])
     assert first.preflight_facts is second.preflight_facts is facts
     assert first.capture is second.capture is facts.capture
     assert first.evaluation_rows and all("op_id" in row for row in first.evaluation_rows)
-    assert first.data["tasks"] and all("op_id" not in row for row in first.data["tasks"])
+    first_tasks = project_preflight_public_data(first)["tasks"]
+    assert first_tasks and all("op_id" not in row for row in first_tasks)
 
 
 @pytest.mark.parametrize("piece_id", [None, "piece-A"])
@@ -245,9 +247,9 @@ def test_excluded_operation_is_shared_by_preflight_input_and_partial_candidate(c
     case.operation(seq=3, piece_id=piece_id)
     case.conn.commit()
     settings = case.settings(missing_resource_policy="exclude")
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-    ).data
+    ))
     assert data["counts"]["ready_tasks"] == 1
     assert data["counts"]["skipped_tasks"] == 2
     assert data["blockers"] == []
@@ -284,9 +286,9 @@ def test_newly_blocked_head_does_not_repeat_the_exclusion_behind_an_already_bloc
     case.operation(seq=2, unit_us=None)
     case.operation(seq=3)
     case.conn.commit()
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings(missing_resource_policy="auto_assign"), material_day=date.today().isoformat(), evaluated_at=RUN_NOW,
-    ).data
+    ))
     tasks = {row["sequence"]: row for row in data["tasks"]}
     assert (tasks[1]["status"], [item["code"] for item in tasks[1]["issues"]]) == (
         "blocked", ["machine_missing", "auto_assign_missing_machine_pool"])
@@ -641,9 +643,9 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
         "B2", "B5", start_date="2026-09-09", end_date="2026-09-15",
         hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-11T00:00:00"},
     )
-    b5_pf = PreflightService(case.conn).evaluate_input(
+    b5_pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         b5_settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-    ).data
+    ))
     by_op = {row["sequence"]: row for row in b5_pf["tasks"] if row["batch_id"] == "B5"}
     assert by_op[1]["status"] == "blocked"
     assert "execution_resource_interval_unknown" in {item["code"] for item in by_op[1]["issues"]}
@@ -693,9 +695,9 @@ def test_backdated_outside_unproven_preset_reduction_cache_and_dependency_propag
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M1')")
     case.conn.commit()
     b4_settings = case.settings("B4", start_date="2026-09-09")
-    b4_pf = PreflightService(case.conn).evaluate_input(
+    b4_pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         b4_settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-    ).data
+    ))
     b4_task = next(row for row in b4_pf["tasks"] if row["batch_id"] == "B4")
     assert b4_task["status"] == "blocked"
     assert "execution_resource_interval_unknown" in {item["code"] for item in b4_task["issues"]}
@@ -736,9 +738,9 @@ def test_backdated_unproven_soft_baseline_fill_marks_card_a_infeasible_and_runs_
     case.conn.commit()
 
     settings = case.settings("B2", start_date="2026-09-09", end_date="2026-09-15")
-    pf = PreflightService(case.conn).evaluate_input(
+    pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-    ).data
+    ))
     assert pf["blockers"] == [], pf["blockers"]
     b2_task = next(row for row in pf["tasks"] if row["batch_id"] == "B2")
     assert b2_task["status"] == "auto_assign_required"
@@ -815,9 +817,9 @@ def test_backdated_unproven_blocks_point_work_across_preflight_admission_solver_
 
     # 1. 预检 + 2. 受理预览：指派给 unproven M1/O1 的真零工时点事件一致阻断。
     bad_settings = case.settings("B2", "B_PT_BAD", start_date="2026-09-09")
-    bad_pf = PreflightService(case.conn).evaluate_input(
+    bad_pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         bad_settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
-    ).data
+    ))
     bad_task = next(row for row in bad_pf["tasks"] if row["batch_id"] == "B_PT_BAD")
     assert bad_task["status"] == "blocked"
     assert "execution_resource_interval_unknown" in {item["code"] for item in bad_task["issues"]}
@@ -934,7 +936,7 @@ def test_admission_reuses_the_preflight_selection_and_piece_scope(candidate_case
     prepared = PreflightService(case.conn).evaluate_input(
         run_input.settings, material_day=date.today().isoformat(), evaluated_at=RUN_NOW
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     expected = select_scope(prepared.preflight_facts, run_input.settings["batch_refs"])
     with monkeypatch.context() as patch:
         selected = PreflightFactsView.selected
@@ -986,11 +988,11 @@ def test_reachable_operation_field_gaps_block_by_canonical_classification(candid
     )
     case.conn.commit()
 
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B1", "B2", start_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=RUN_NOW,
-    ).data
+    ))
     b2_op = next(item for item in data["tasks"] if item["batch_id"] == "B2")
     assert b2_op["status"] == "blocked"
     assert "supplier_missing" in {item["code"] for item in b2_op["issues"]}
@@ -1082,11 +1084,11 @@ def test_preflight_and_admission_block_held_arrangement_overlapping_actual_occup
     )
     pf_selected = PreflightService(case.conn).evaluate_input(
         hold_settings, material_day="2026-09-09", evaluated_at=RUN_NOW
-    ).data
+    )
     overlap_blockers = [
-        item for item in pf_selected["blockers"] if item["code"] == "locked_execution_resource_overlap"
+        item for item in pf_selected.blockers if item["code"] == "locked_execution_resource_overlap"
     ]
-    assert len(overlap_blockers) == 1, pf_selected["blockers"]
+    assert len(overlap_blockers) == 1, pf_selected.blockers
     assert overlap_blockers[0]["batch_id"] == "B2"
     assert "disposition_target" not in overlap_blockers[0], overlap_blockers[0]
 
@@ -1134,11 +1136,11 @@ def test_preflight_and_admission_block_held_arrangement_overlapping_actual_occup
     )
     pf_outside = PreflightService(case.conn).evaluate_input(
         hold_outside, material_day="2026-09-09", evaluated_at=RUN_NOW
-    ).data
+    )
     outside_overlaps = [
-        item for item in pf_outside["blockers"] if item["code"] == "locked_execution_resource_overlap"
+        item for item in pf_outside.blockers if item["code"] == "locked_execution_resource_overlap"
     ]
-    assert len(outside_overlaps) == 1, pf_outside["blockers"]
+    assert len(outside_overlaps) == 1, pf_outside.blockers
     assert outside_overlaps[0]["batch_id"] == "B2"
     assert "disposition_target" not in outside_overlaps[0], outside_overlaps[0]
 
@@ -1146,8 +1148,8 @@ def test_preflight_and_admission_block_held_arrangement_overlapping_actual_occup
     no_hold = case.settings("B1", "B2", "B3", start_date="2026-09-09", end_date="2026-09-15", hold_window=None)
     pf_clear = PreflightService(case.conn).evaluate_input(
         no_hold, material_day="2026-09-09", evaluated_at=RUN_NOW
-    ).data
-    assert pf_clear["blockers"] == [], pf_clear["blockers"]
+    )
+    assert not pf_clear.blockers, pf_clear.blockers
     assert b3 > 0
 
 
@@ -1253,9 +1255,9 @@ def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_pr
 
     # 1. ready_check=True，混入正常批 B2：预检整次阻断，B1 进入 unready，B1-10 保持 protected，B1-20 置 blocked。
     checked_settings = case.settings("B1", "B2", ready_check=True, material_strategy="stage")
-    pf_data = PreflightService(case.conn).evaluate_input(
+    pf_data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         checked_settings, material_day="2026-09-09", evaluated_at=RUN_NOW
-    ).data
+    ))
     stage_blockers = [item for item in pf_data["blockers"] if item["code"] == "material_stage_invalid"]
     assert len(stage_blockers) == 1, pf_data["blockers"]
     assert stage_blockers[0]["batch_id"] == "B1"
@@ -1282,9 +1284,9 @@ def test_invalid_material_stage_binding_blocks_preflight_and_input_preserving_pr
 
     # 3. ready_check=False 时不阻断（不报 material_stage_invalid）。
     unchecked_settings = case.settings("B1", "B2", ready_check=False, material_strategy="strict")
-    pf_unchecked = PreflightService(case.conn).evaluate_input(
+    pf_unchecked = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         unchecked_settings, material_day="2026-09-09", evaluated_at=RUN_NOW
-    ).data
+    ))
     assert not any(item["code"] == "material_stage_invalid" for item in pf_unchecked["blockers"])
     assert any(item["batch_id"] == "B1" for item in pf_unchecked["unready_batches"])
 
@@ -1353,8 +1355,8 @@ def test_same_request_admission_reuses_ready_date_verdict_and_rejects_invalid_pr
     prepared = preflight_mod.PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=RUN_NOW
     )
-    assert prepared.data["blockers"] == []
-    statuses = {row["batch_id"]: row["status"] for row in prepared.data["tasks"]}
+    assert not prepared.blockers
+    statuses = {row["batch_id"]: row["status"] for row in project_preflight_public_data(prepared)["tasks"]}
     assert statuses == {"B1": "protected", "B2": "eligible"}
     assert prepared.ready_date_invalid_by_batch == {"B1": False, "B2": False}
     admission = prepare_candidate_admission(prepared=prepared)
@@ -1370,8 +1372,8 @@ def test_same_request_admission_reuses_ready_date_verdict_and_rejects_invalid_pr
     prepared_bad = preflight_mod.PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=RUN_NOW
     )
-    assert prepared_bad.data["blockers"] == []
-    statuses_bad = {row["batch_id"]: row["status"] for row in prepared_bad.data["tasks"]}
+    assert not prepared_bad.blockers
+    statuses_bad = {row["batch_id"]: row["status"] for row in project_preflight_public_data(prepared_bad)["tasks"]}
     assert statuses_bad == {"B1": "protected", "B2": "eligible"}
     assert prepared_bad.ready_date_invalid_by_batch == {"B1": True, "B2": False}
     admission_bad = prepare_candidate_admission(prepared=prepared_bad)
@@ -1802,10 +1804,10 @@ def test_preflight_pending_predecessor_window_blocks_mandatory_successor_and_war
         case.settings("B0", "B1", start_date="2026-09-10", end_date="2026-09-12"),
         material_day="2026-09-10", evaluated_at=eval_day2,
     )
-    assert pf_paused.data["blockers"] == [], pf_paused.data["blockers"]
-    assert pf_paused.data["counts"]["blocked_tasks"] == 0
-    paused_warnings = [w for w in pf_paused.data["warnings"] if w["code"] == "predecessor_window_paused_successor_warning"]
-    assert len(paused_warnings) == 1, pf_paused.data["warnings"]
+    assert not pf_paused.blockers, pf_paused.blockers
+    assert project_preflight_public_data(pf_paused)["counts"]["blocked_tasks"] == 0
+    paused_warnings = [w for w in pf_paused.warnings if w["code"] == "predecessor_window_paused_successor_warning"]
+    assert len(paused_warnings) == 1, pf_paused.warnings
     assert paused_warnings[0]["batch_id"] == "B1" and paused_warnings[0]["successor_sequence"] == 2
     token_p = issue_preflight_input_token(pf_paused)[0]
     svc = run_service(case.conn, clock=lambda: eval_day2)
@@ -1826,8 +1828,8 @@ def test_preflight_pending_predecessor_window_blocks_mandatory_successor_and_war
         case.settings("B0", "B1", start_date="2026-09-10", end_date="2026-09-12"),
         material_day="2026-09-10", evaluated_at=eval_day2,
     )
-    mand_blockers = [b for b in pf_mand.data["blockers"] if b["code"] == "predecessor_window_blocked_by_fixed_successor"]
-    assert len(mand_blockers) == 1, pf_mand.data["blockers"]
+    mand_blockers = [b for b in pf_mand.blockers if b["code"] == "predecessor_window_blocked_by_fixed_successor"]
+    assert len(mand_blockers) == 1, pf_mand.blockers
     b1_op1_ref = case.conn.execute(
         "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
     ).fetchone()[0]
@@ -1835,10 +1837,11 @@ def test_preflight_pending_predecessor_window_blocks_mandatory_successor_and_war
     assert mand_blockers[0]["batch_id"] == "B1"
     assert mand_blockers[0]["successor_sequence"] == 2
     assert mand_blockers[0]["successor_start"] == "2026-09-09 08:30:00"
-    assert pf_mand.data["counts"]["blocked_tasks"] == 1
-    assert pf_mand.data["counts"]["ready_tasks"] == 1
-    assert pf_mand.data["counts"]["eligible_tasks"] == 1
-    task_map = {row["operation_ref"]: row for row in pf_mand.data["tasks"]}
+    pf_mand_data = project_preflight_public_data(pf_mand)
+    assert pf_mand_data["counts"]["blocked_tasks"] == 1
+    assert pf_mand_data["counts"]["ready_tasks"] == 1
+    assert pf_mand_data["counts"]["eligible_tasks"] == 1
+    task_map = {row["operation_ref"]: row for row in pf_mand_data["tasks"]}
     assert task_map[b1_op1_ref]["blocked"] is True
     assert any(item["code"] == "predecessor_window_blocked_by_fixed_successor" for item in task_map[b1_op1_ref]["issues"])
     assert task_map[op2_ref]["blocked"] is False
@@ -1902,10 +1905,10 @@ def test_preflight_mandatory_seed_promotes_paused_ancestor_and_blocks_skipped_pr
     )["result"] == "committed"
 
     eval_day2 = datetime(2026, 9, 10, 9, 0)
-    pf_promoted = PreflightService(case.conn).evaluate_input(
+    pf_promoted = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B0", "B1", start_date="2026-09-10", end_date="2026-09-12"),
         material_day="2026-09-10", evaluated_at=eval_day2,
-    ).data
+    ))
     op1_ref = case.conn.execute(
         "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
     ).fetchone()[0]
@@ -1933,10 +1936,10 @@ def test_preflight_mandatory_seed_promotes_paused_ancestor_and_blocks_skipped_pr
     #    预检必须产 mandatory_seed_predecessor_skipped 硬阻断，不允许放行到求解才误报漏选前道。
     case.conn.execute("UPDATE BatchOperations SET machine_id=NULL, operator_id=NULL WHERE id=?", (case.op_id,))
     case.conn.commit()
-    pf_skipped = PreflightService(case.conn).evaluate_input(
+    pf_skipped = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B0", "B1", start_date="2026-09-10", end_date="2026-09-12", missing_resource_policy="exclude"),
         material_day="2026-09-10", evaluated_at=eval_day2,
-    ).data
+    ))
     skipped_blockers = [b for b in pf_skipped["blockers"] if b["code"] == "mandatory_seed_predecessor_skipped"]
     assert len(skipped_blockers) == 1, pf_skipped["blockers"]
     assert skipped_blockers[0]["operation_ref"] == op1_ref
@@ -1986,9 +1989,9 @@ def test_preflight_continuation_token_detects_same_blocker_code_moving_between_o
     prepared1 = PreflightService(case.conn).evaluate_input(
         case.settings("B1", hold_window=hold), material_day="2026-09-09", evaluated_at=RUN_NOW,
     )
-    assert [item["code"] for item in prepared1.data["blockers"]] == ["locked_downtime_conflict"]
-    assert "disposition_target" not in prepared1.data["blockers"][0], prepared1.data["blockers"][0]
-    assert prepared1.data["counts"]["blocked_tasks"] == 1
+    assert [item["code"] for item in prepared1.blockers] == ["locked_downtime_conflict"]
+    assert "disposition_target" not in prepared1.blockers[0], prepared1.blockers[0]
+    assert project_preflight_public_data(prepared1)["counts"]["blocked_tasks"] == 1
     token = issue_preflight_input_token(prepared1)[0]
 
     # 把同一条停机从 M1 挪到 M2：错误码仍是 locked_downtime_conflict，但受阻工序从第 1 道移到第 2 道。
@@ -2068,7 +2071,7 @@ def test_preflight_piece_common_predecessor_blocked_by_paused_sibling_when_other
         case.settings("B1", start_date="2026-09-10", end_date="2026-09-12"),
         material_day="2026-09-10", evaluated_at=eval_day2,
     )
-    data = prepared.data
+    data = project_preflight_public_data(prepared)
     assert data["run_blocked"] is True
     blockers = [b for b in data["blockers"] if b["code"] == "predecessor_window_blocked_by_fixed_successor"]
     assert len(blockers) == 1, data["blockers"]
@@ -2099,7 +2102,7 @@ def test_p4_preflight_and_preview_deliver_authoritative_summary_title_and_subjec
     prepared = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=RUN_NOW,
     )
-    data = prepared.data
+    data = project_preflight_public_data(prepared)
 
     assert data["run_blocked_reasons"][0]["code"] == "schedule_not_computed"
     assert data["run_blocked_reasons"][0]["subject_kind"] == "global"
@@ -2155,11 +2158,11 @@ def test_preflight_skipped_predecessor_of_a_merged_group_names_the_group_cycle(c
         1, actual_start="2026-09-08T08:00:00", actual_end="2026-09-10T08:00:00"))
     assert reported["result"] == "committed", reported
 
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("EXT", start_date="2026-09-12", end_date="2026-09-20", hold_window=None,
                       missing_resource_policy="exclude"),
         material_day="2026-09-12", evaluated_at=datetime(2026, 9, 12, 8, 0),
-    ).data
+    ))
     tasks = {row["sequence"]: row for row in data["tasks"]}
     assert (tasks[5]["status"], tasks[10]["status"], tasks[20]["status"]) == ("skipped", "protected", "protected")
     blockers = [item for item in data["blockers"] if item["code"] == "mandatory_seed_predecessor_skipped"]
@@ -2202,10 +2205,10 @@ def test_pinned_successors_of_a_merged_group_name_the_group_report_not_an_actual
     )
     assert pinned["result"] == "committed", pinned
 
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("EXT", start_date="2026-09-10", end_date="2026-09-20", hold_window=None),
         material_day="2026-09-10", evaluated_at=datetime(2026, 9, 10, 12, 0),
-    ).data
+    ))
     tasks = {row["sequence"]: row for row in data["tasks"]}
     assert [tasks[seq]["held"]["basis"] for seq in (30, 40)] == ["batch_pinned", "batch_pinned"]
     conflicts = [item for item in data["blockers"] if item["code"] == "locked_predecessor_finish_conflict"]
@@ -2262,7 +2265,7 @@ def test_held_predecessor_after_a_merged_group_reported_start_names_each_success
         20: ("这道工序已在 2026-09-08 08:00:00 开工，" + held_until
              + "晚于后道实际开工时间。请到现场记录核对前后道报工，或到排产检查把不重排时段改短或不设。"),
     }
-    for data in (prepared.data, rechecked.data):
+    for data in (project_preflight_public_data(prepared), project_preflight_public_data(rechecked)):
         tasks = {row["sequence"]: row for row in data["tasks"]}
         assert tasks[5]["held"] == {"basis": "hold_window", "start": "2026-09-08T08:00:00", "end": "2026-09-08T09:00:00"}
         assert (tasks[10]["status"], tasks[10]["held"], tasks[20]["status"]) == ("protected", None, "protected")
@@ -2283,7 +2286,7 @@ def _checked_and_previewed(case, settings, *, material_day, evaluated_at):
     preview = run_service(case.conn, clock=lambda: evaluated_at).preview(
         admit_preflight_input_token(issue_preflight_input_token(prepared)[0]), now=evaluated_at,
     )
-    return prepared.data, preview["write_context"]["blocked_reasons"]
+    return project_preflight_public_data(prepared), preview["write_context"]["blocked_reasons"]
 
 
 def _titled_operation_reasons(reasons, code, title):
@@ -2510,9 +2513,9 @@ def test_preflight_projects_operator_qualifications_at_most_once(candidate_case,
 
     def projections(*batch_ids):
         loads.clear()
-        data = PreflightService(case.conn).evaluate_input(
+        data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
             case.settings(*batch_ids, start_date="2026-09-09"), material_day="2026-09-09", evaluated_at=RUN_NOW,
-        ).data
+        ))
         assert {row["batch_id"] for row in data["tasks"]} == set(batch_ids)
         return list(loads)
 

@@ -49,7 +49,7 @@ from web.routes.workbench.write_context import admit_write_context, issue_write_
 
 def _run_candidate(case, settings, *, now: datetime, key: str) -> str:
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     rsvc = run_svc_factory(case.conn, clock=lambda: now)
     prev = rsvc.preview(admit_preflight_input_token(input_ref), now=now)

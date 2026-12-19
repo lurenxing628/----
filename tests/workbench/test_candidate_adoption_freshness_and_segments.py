@@ -27,6 +27,7 @@ from core.services.workbench.resource.operator_machine_permissions import Workbe
 from core.services.workbench.run.decision_changeovers import DecisionChangeovers
 from core.services.workbench.run.decision_source import DecisionSource
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -84,7 +85,7 @@ def _accept_and_compute(case, settings, *, now: datetime, key: str):
     prepared = PreflightService(case.conn).evaluate_input(
         settings, material_day=now.date().isoformat(), evaluated_at=now
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = run_service(case.conn, clock=lambda: now)
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
@@ -502,9 +503,9 @@ def test_outside_actual_before_run_start_blocks_preflight_and_matches_fast_and_s
         run_settings, material_day="2026-09-09", evaluated_at=now
     )
     overlap_blockers = [
-        item for item in prepared.data["blockers"] if item["code"] == "locked_execution_resource_overlap"
+        item for item in prepared.blockers if item["code"] == "locked_execution_resource_overlap"
     ]
-    assert len(overlap_blockers) == 1, prepared.data["blockers"]
+    assert len(overlap_blockers) == 1, prepared.blockers
     assert overlap_blockers[0]["operation_ref"] == b2_ref
     assert b1_ref in prepared.execution_projections.by_ref
 
@@ -610,7 +611,7 @@ def test_preflight_token_remark_edit_admitted_and_semantic_or_pin_change_stale(c
     _adopt_run(case, settings, now=datetime(2026, 9, 9, 8, 0), key="pf-token-base-v1")
 
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-10", evaluated_at=now)
-    assert prepared.data["tasks"][0]["held"] is None
+    assert project_preflight_public_data(prepared)["tasks"][0]["held"] is None
     input_ref = issue_preflight_input_token(prepared)[0]
     case.conn.execute("UPDATE Batches SET remark='检查后只改备注' WHERE batch_id='B1'")
     case.conn.execute("UPDATE Machines SET name='检查后改名设备' WHERE machine_id='M1'")
@@ -635,7 +636,7 @@ def test_preflight_token_remark_edit_admitted_and_semantic_or_pin_change_stale(c
 
     # 钉死后拿票，随后解钉 B1 → 旧票返回 409 snapshot_stale。
     prepared_pinned = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-10", evaluated_at=now)
-    assert prepared_pinned.data["tasks"][0]["held"]["basis"] == "batch_pinned"
+    assert project_preflight_public_data(prepared_pinned)["tasks"][0]["held"]["basis"] == "batch_pinned"
     pinned_ref = issue_preflight_input_token(prepared_pinned)[0]
     case.conn.execute("UPDATE Batches SET pinned=0 WHERE batch_id='B1'")
     case.conn.commit()

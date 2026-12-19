@@ -258,7 +258,7 @@ def test_preferences_save_does_not_expire_existing_preflight_or_worker_facts(pf)
         prepared = evaluate_preflight_input(
             loaded, admitted_input, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
         )
-        assert prepared.data["normalized_input"] == checked.get_json()["data"]["normalized_input"]
+        assert prepared.run_input.settings == checked.get_json()["data"]["normalized_input"]
 
     # SystemConfig 的普通维护配置改动只影响整库转储，不污染排产与运行事实的来源修订。
     SystemConfigRepository(pf.conn).set("auto_backup_enabled", "yes")

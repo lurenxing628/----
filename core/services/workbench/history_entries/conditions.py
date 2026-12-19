@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter, defaultdict, deque
 from decimal import Decimal
-from typing import Any, Dict, MutableMapping, NamedTuple, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, MutableMapping, NamedTuple, Optional, Tuple, Union
 
 from core.models.duration import bp_to_ratio, us_to_days, us_to_hours
 from core.models.enums import SKILL_LEVEL_RANKS, RetentionReason
@@ -51,8 +51,10 @@ _PUBLIC_FIELDS = {"setup_us": ("setup_hours", us_to_hours), "unit_us": ("unit_ho
                   "default_ext_us": ("default_days", us_to_days), "efficiency_bp": ("efficiency", bp_to_ratio)}
 def _reason(code="not_recorded", message="原保存资料缺少这一项，条件未知。"):
     return {"code": code, "message": message}
+def _is_known(value, *, nullable: bool, present: bool) -> bool:
+    return bool(value is not _MISSING and (value is not None or nullable or not present))
 def _row(value, label, path, family, *, origin, nullable, reason=None, present=True, dot_field=False):
-    known = bool(value is not _MISSING and (value is not None or nullable or not present))
+    known = _is_known(value, nullable=nullable, present=present)
     return (known, value if known else None, bool(present), family, label, path, origin, reason, bool(dot_field))
 class _Fact(NamedTuple):
     """One saved report fact, which has no identity of its own across snapshots: its physical value (``token``, the
@@ -109,6 +111,36 @@ class _Projection:
             known, path, origin, reason = family
             source = self.source.source(path, origin)
         return {"present": False, "state": "known" if known else "unknown", "value": None, "source": source, "reason": None if known else reason or _reason()}
+
+
+class _DigestProjection:
+    """Slim projection for condition digests: retains only known-ness, clean values and fact tokens."""
+    def __init__(self, source: ConditionSource):
+        self.source = source
+        self.rows: Dict[Tuple[str, str, str], Tuple[bool, Any, bool]] = {}
+        self.facts: Dict[Tuple[str, str], List[Tuple[bool, Tuple[Any, ...]]]] = defaultdict(list)
+        self.families: Dict[str, bool] = {}
+        self.category_bases: Dict[str, Any] = {}
+    def declare(self, category, family, path, known, *, origin="environment", reason=None):
+        is_known = bool(known)
+        self.families[family] = is_known
+        if not is_known:
+            self.rows[category, family, "availability"] = (False, None, True)
+    def add(self, category, entity, label, field, value, path, family, *, origin="environment", nullable=False, reason=None, present=True, dot_field=False):
+        known = _is_known(value, nullable=nullable, present=present)
+        self.rows[category, entity, field] = (known, value if known else None, bool(present))
+    def fact(self, category, group, label, values, paths, report_ref, *, nullable):
+        all_known = all(_is_known(value, nullable=field in nullable, present=True) for field, value in values.items())
+        token = tuple(_condition_token(value) for value in values.values())
+        self.facts[category, group].append((all_known, token))
+    def fields(self, category, entity, label, row, fields, path, family, *, origin="environment", nullable=()):
+        for field in fields:
+            value = row[field]
+            known = _is_known(value, nullable=field in nullable, present=True)
+            self.rows[category, entity, field] = (known, value if known else None, True)
+
+
+_ConditionProjection = Union[_Projection, _DigestProjection]
 def _state(counts):
     return "different" if counts["different"] else "unknown" if counts["unknown"] else "equal"
 def _materialize_cell(projection: _Projection, row_tuple, field, fallback_family, public_value):
@@ -264,10 +296,10 @@ def _reference(source, kind, key, *, original=False):
     return refs.get((kind, str(key)), _MISSING)
 def _ref_key(value, fallback):
     return value if type(value) is str else "unknown:" + str(fallback)
-def _ref_field(projection: _Projection, category, entity, label, row, field, kind, path, family, *, original=False):
+def _ref_field(projection: _ConditionProjection, category, entity, label, row, field, kind, path, family, *, original=False):
     value = _reference(projection.source, kind, row[field], original=original)
     projection.add(category, entity, label, field, value, path, family, origin="original" if original else "environment", nullable=True, dot_field=True)
-def _scope(projection: _Projection):
+def _scope(projection: _ConditionProjection):
     source = projection.source
     inputs = source.input.settings
     # 这个来源负责的工作（ConditionSource.scope_*）：运行是受理的批次与它们的工序，试调是建稿时没退出的成员；
@@ -296,7 +328,7 @@ def _scope(projection: _Projection):
         )
     projection.declare("scope", "planning", "", True, origin="input")
     return batches, operations
-def _work(projection: _Projection, batches, operations):
+def _work(projection: _ConditionProjection, batches, operations):
     projection.declare("batch", "batch_facts", "tables.Batches", True, origin="original")
     projection.declare("batch", "batch_pins", "tables.Batches", True)
     projection.declare("requirements", "operation_facts", "tables.BatchOperations", True, origin="original")
@@ -317,12 +349,12 @@ def _work(projection: _Projection, batches, operations):
             _ref_field(projection, "requirements", ref, label, row, field, kind, path, "operation_facts", original=True)
         if external:
             projection.add("requirements", ref, label, "ext_us", row["ext_us"], path, "operation_facts", origin="original", nullable=True, dot_field=True)
-def _materials(projection: _Projection, batches, operations):
+def _materials(projection: _ConditionProjection, batches, operations):
     """The selected batches' material requirements and arrivals, and the selected outsourcing's saved contexts and
     suppliers."""
     _material_requirements(projection, batches, operations)
     _outsourcing(projection, operations)
-def _material_requirements(projection: _Projection, batches, operations):
+def _material_requirements(projection: _ConditionProjection, batches, operations):
     source, category = projection.source, "materials_outsource"
     requirements = source.table("BatchMaterials")
     projection.declare(category, "materials", "tables.BatchMaterials", True)
@@ -361,7 +393,7 @@ def _material_requirements(projection: _Projection, batches, operations):
             amounts[arrival["arrival_date"]] += Decimal(str(arrival["quantity"]))
         for day, amount in sorted(amounts.items()):
             projection.add(category, entity + ":arrival:" + day, label + " " + day, "quantity", float(amount), "tables.BatchMaterialArrivals", "material_arrivals")
-def _outsourcing(projection: _Projection, operations):
+def _outsourcing(projection: _ConditionProjection, operations):
     source, category = projection.source, "materials_outsource"
     contexts = source.original_table("BatchExternalContexts")
     external = {row["id"]: ref for ref, row in operations.items() if row["source"] == "external"}
@@ -390,7 +422,7 @@ def _outsourcing(projection: _Projection, operations):
         if row["supplier_id"] in selected_suppliers:
             ref = _reference(source, "supplier", row["supplier_id"])
             projection.fields(category, _ref_key(ref, row["supplier_id"]), row["name"], row, ("status", "default_ext_us"), "tables.Suppliers[" + str(index) + "]", "suppliers")
-def _resources(projection: _Projection, operations):
+def _resources(projection: _ConditionProjection, operations):
     source, category = projection.source, "resource_qualifications"
     machines, operators, types = source.table("Machines"), source.table("Operators"), source.table("OpTypes")
     capabilities = source.table("MachineOpTypes")
@@ -457,7 +489,7 @@ def _resources(projection: _Projection, operations):
         for field, value in (("is_primary", row["is_primary"]), ("skill_rank", SKILL_LEVEL_RANKS[row["skill_level"]])):
             projection.add(category, entity, row["operator_id"], field, value, path + "." + ("skill_level" if field == "skill_rank" else field), "authorizations")
     return result, known
-def _calendar(projection: _Projection, resources, known, window: Optional[LocalWindow]):
+def _calendar(projection: _ConditionProjection, resources, known, window: Optional[LocalWindow]):
     source, category = projection.source, "calendar_downtime"
     projection.category_bases[category] = ("tables.WorkCalendar", "environment")
     missing_window = window is None
@@ -495,7 +527,7 @@ def _calendar(projection: _Projection, resources, known, window: Optional[LocalW
                 key = entity + ":downtime:" + wired_row["start"] + ":" + wired_row["end"]
                 for field in ("start", "end"):
                     projection.add(category, key, label, field, wired_row[field], "tables.MachineDowntimes", "windows:" + entity)
-def _add_open_pause(projection: _Projection, category, ref, label, row, path):
+def _add_open_pause(projection: _ConditionProjection, category, ref, label, row, path):
     open_pause = row["open_pause"]
     if open_pause is None:
         pause_ref, paused_at, ref_path, at_path = None, None, path + ".open_pause", path + ".open_pause"
@@ -507,12 +539,12 @@ def _add_open_pause(projection: _Projection, category, ref, label, row, path):
 _OUTSIDE_NULLABLE = ("actual_end", "actual_machine_ref", "actual_operator_ref")
 def _resource_refs(resources):
     return {resource["ref"] for resource in resources}
-def _outside_facts(projection: _Projection, refs, consulted_actual_keys):
+def _outside_facts(projection: _ConditionProjection, refs, consulted_actual_keys):
     """The side's outside actuals (``outside_execution_facts``), each report one fact of its operation's group."""
     for report in outside_execution_facts(projection.source, refs, consulted_actual_keys=consulted_actual_keys):
         projection.fact("execution_baseline", report.operation_ref + ":outside_actual", report.operation_ref,
                         report.values, report.paths, report.report_ref, nullable=_OUTSIDE_NULLABLE)
-def _execution(projection: _Projection, operations, resources):
+def _execution(projection: _ConditionProjection, operations, resources):
     source, category = projection.source, "execution_baseline"
     execution = source.execution
     projection.declare(category, "execution", "", True, origin="execution")
@@ -535,7 +567,7 @@ def _execution(projection: _Projection, operations, resources):
     # Schedule rows (``version_archive``), at most one per operation.
     if source.baseline["version"] is not None:
         _formal_arrangements(projection, selected, outside, operations)
-def _outside_work(projection: _Projection, outside, refs):
+def _outside_work(projection: _ConditionProjection, outside, refs):
     """Outside work in progress on a selected resource: its state, open pause and the selected resources it holds."""
     category, paths = "execution_baseline", projection.source.execution_paths
     for ref, row in outside.items():
@@ -545,7 +577,7 @@ def _outside_work(projection: _Projection, outside, refs):
         for kind in ("machine", "operator"):
             for resource_ref in sorted({report["actual_" + kind + "_ref"] for report in row["reports"] if report["actual_" + kind + "_ref"] in refs}):
                 projection.add(category, ref + ":actual:" + resource_ref, ref, "actual_" + kind + "_ref", resource_ref, path, "execution", origin="execution")
-def _selected_execution(projection: _Projection, selected, operations):
+def _selected_execution(projection: _ConditionProjection, selected, operations):
     """The selected operations' execution and every report's physical content; report identity and journal times are
     bookkeeping."""
     category, paths = "execution_baseline", projection.source.execution_paths
@@ -557,7 +589,7 @@ def _selected_execution(projection: _Projection, selected, operations):
         for index, report in enumerate(row["reports"]):
             report_path = path + ".reports[" + str(index) + "]."
             projection.fact(category, ref + ":reports", label, {field: report[field] for field in fields}, {field: report_path + field for field in fields}, report["report_ref"], nullable=("actual_end", "actual_machine_ref", "actual_operator_ref", "effective_processing_hours"))
-def _formal_arrangements(projection: _Projection, selected, outside, operations):
+def _formal_arrangements(projection: _ConditionProjection, selected, outside, operations):
     """The baseline version's arrangements of the selected operations, and the wall hours it reserved for outside
     work in progress."""
     category = "execution_baseline"
@@ -576,7 +608,7 @@ def _formal_arrangements(projection: _Projection, selected, outside, operations)
             projection.add(category, entity, label, field, value.isoformat(), path, "formal_arrangements", dot_field=True)
         for field, kind in (("machine_id", "machine"), ("operator_id", "operator")):
             _ref_field(projection, category, entity, label, row, field, kind, path, "formal_arrangements")
-def _freeze(projection: _Projection, operations):
+def _freeze(projection: _ConditionProjection, operations):
     source, category = projection.source, "freeze"
     if source.kind == "trial":
         # 保存方案记下保存时实际生效的不重排时段（archive_freeze_policy）与它保留的成员（没有时段就没有成员），都已知。
@@ -610,12 +642,12 @@ def _freeze(projection: _Projection, operations):
     projection.declare(category, "frozen_members", member_path, known, origin=member_origin)
     for ref in members:
         projection.add(category, ref, operations[ref]["op_code"] if ref in operations else ref, "frozen_member", True, member_path, "frozen_members", origin=member_origin)
-def production_conditions(source):
-    projection = _Projection(source)
+def _project_production_conditions(projection: _ConditionProjection):
+    source = projection.source
     if not source.available:
         for category, _ in _CATEGORIES:
             projection.declare(category, category, "", False, reason=source.issue)
-        return projection, [], False
+        return [], False
     projection.category_bases.update(
         {
             "scope": ("", "input"),
@@ -632,6 +664,10 @@ def production_conditions(source):
     resources, known = _resources(projection, operations)
     _execution(projection, operations, resources)
     _freeze(projection, operations)
+    return resources, known
+def production_conditions(source):
+    projection = _Projection(source)
+    resources, known = _project_production_conditions(projection)
     return projection, resources, known
 def _objective_not_recorded(location):
     return {"present": False, "state": "unknown", "value": None, "source": location, "reason": _reason("objective_basis_not_recorded", "原记录缺少适用于该候选的目标名称或实际评分字段顺序。")}
@@ -723,15 +759,24 @@ def _ensure_production(prepared):
     return prepared["production"]
 
 
-def _window_conditions(prepared, window: Optional[LocalWindow], consulted_actual_keys):
-    """One saved source's window-dependent conditions: its calendar in ``window`` and its outside actuals, the
-    protecting ones and the ones the comparison's changeover scans of ``window`` consulted (``consulted_actual_keys``)."""
-    source = prepared["source"]
-    _, resources, known = _ensure_production(prepared)
-    projection = _Projection(source)
-    if source.available:
+def _project_window_conditions(
+    projection: _ConditionProjection,
+    resources,
+    known: bool,
+    window: Optional[LocalWindow],
+    consulted_actual_keys,
+) -> None:
+    if projection.source.available:
         _calendar(projection, resources, known, window)
         _outside_facts(projection, _resource_refs(resources), consulted_actual_keys)
+
+
+def _window_conditions(prepared, window: Optional[LocalWindow], consulted_actual_keys) -> _Projection:
+    """One saved source's window-dependent conditions: its calendar in ``window`` and its outside actuals, the
+    protecting ones and the ones the comparison's changeover scans of ``window`` consulted (``consulted_actual_keys``)."""
+    _, resources, known = _ensure_production(prepared)
+    projection = _Projection(prepared["source"])
+    _project_window_conditions(projection, resources, known, window, consulted_actual_keys)
     return projection
 
 
@@ -776,33 +821,69 @@ def _condition_token(value):
     if isinstance(value, dict):
         return ("dict", tuple((str(key), _condition_token(item)) for key, item in sorted(value.items())))
     return ("other", f"{value_type.__qualname__}:{value!r}")
-def projection_condition_digest(projection: _Projection):
-    if any(not fam[0] for fam in projection.families.values()):
-        return None
-    items = []
+_DIGEST_CHUNK_SIZE = 512
+
+
+def _iter_digest_json_chunks(projection: _DigestProjection) -> Iterator[bytes]:
+    """Yield UTF-8 bytes identical to ``canonical_json(items).encode('utf-8')`` in fixed-size chunks."""
+    if not projection.rows and not projection.facts:
+        yield b"[]"
+        return
+    yield b"["
+    chunk: List[Any] = []
+    emitted = False
+
+    def flush() -> Iterator[bytes]:
+        nonlocal emitted
+        if emitted:
+            yield b","
+        yield canonical_json(chunk)[1:-1].encode("utf-8")
+        chunk.clear()
+        emitted = True
+
     for (category, entity, field), row in sorted(projection.rows.items()):
-        known, clean_value, present = row[0], row[1], row[2]
-        if not known:
-            return None
-        items.append([category, entity, field, present, _condition_token(clean_value)])
+        chunk.append([category, entity, field, row[2], _condition_token(row[1])])
+        if len(chunk) >= _DIGEST_CHUNK_SIZE:
+            yield from flush()
     # 报工事实没有单侧身份：按每组物理值连同重数生成，与对比先按物理值一一抵消同一口径。
     for (category, group), facts in sorted(projection.facts.items()):
-        if not all(row[0] for fact in facts for row in fact.rows.values()):
-            return None
-        items.append([category, group, sorted(fact.token for fact in facts)])
-    return hashlib.blake2b(canonical_json(items).encode("utf-8"), digest_size=16).hexdigest()
+        chunk.append([category, group, sorted(token for _, token in facts)])
+        if len(chunk) >= _DIGEST_CHUNK_SIZE:
+            yield from flush()
+    if chunk:
+        yield from flush()
+    yield b"]"
+
+
+def projection_condition_digest(projection: _DigestProjection):
+    if not all(projection.families.values()):
+        return None
+    if any(not row[0] for row in projection.rows.values()):
+        return None
+    if not all(all_known for facts in projection.facts.values() for all_known, _ in facts):
+        return None
+    hasher = hashlib.blake2b(digest_size=16)
+    for piece in _iter_digest_json_chunks(projection):
+        hasher.update(piece)
+    return hasher.hexdigest()
+
+
 def extract_entry_condition_digests(packet: Union[RunPacket, TrialPacket], window: LocalWindow):
     """A history entry's objective and two condition digests: its window-independent conditions, and its own default
     window's conditions (``_window_conditions``, what ``prepare_history_condition_side`` adds for that window). The
     writer holds no changeover scan, and a comparison reads every outside positive segment either side's scan consults:
     while one protects nothing, that window's digest is unknown, its conditions are not projected (no calendar frame)
     and its comparison projects in full."""
-    prepared = prepare_history_condition_source(packet)
-    baseline, resources, _ = _ensure_production(prepared)
+    source = ConditionSource(packet)
+    baseline = _DigestProjection(source)
+    resources, known = _project_production_conditions(baseline)
     static = projection_condition_digest(baseline)
-    if window_dependent_outside(prepared["source"], _resource_refs(resources)):
+    del baseline
+    if window_dependent_outside(source, _resource_refs(resources)):
         return saved_objective(packet), static, None
-    return saved_objective(packet), static, projection_condition_digest(_window_conditions(prepared, window, frozenset()))
+    window_projection = _DigestProjection(source)
+    _project_window_conditions(window_projection, resources, known, window, frozenset())
+    return saved_objective(packet), static, projection_condition_digest(window_projection)
 def compare_history_configurations(before, after):
     before_configurations, previous = ensure_history_configurations(before)
     after_configurations, current = ensure_history_configurations(after)

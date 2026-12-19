@@ -151,9 +151,9 @@ def official_deferral_warnings(case, settings):
     """排产检查按批次预告的“上一版正式计划已排的工序本次待料”：(批次号, 批次编号, 提示)。"""
     data = PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert data["blockers"] == []
-    return [(item["batch_id"], item["batch_ref"], item["message"]) for item in data["warnings"]
+    )
+    assert not data.blockers
+    return [(item["batch_id"], item["batch_ref"], item["message"]) for item in data.warnings
             if item["code"] == "official_deferred_not_adoptable"]
 
 

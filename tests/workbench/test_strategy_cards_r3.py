@@ -35,7 +35,7 @@ def _intent(case, evaluated_at, *batches, **settings):
     prepared = PreflightService(case.conn).evaluate_input(
         raw, material_day=date.today().isoformat(), evaluated_at=evaluated_at
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     preview = run_service(case.conn, clock=lambda: evaluated_at).preview(admit_preflight_input_token(input_ref),
                                                                           now=evaluated_at)

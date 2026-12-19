@@ -1331,7 +1331,7 @@ def test_execution_report_timeline_open_segment_pause_truncation_and_fact_fields
 def _a14_run_and_adopt(case, batches, *, now: datetime, start_date: str, end_date: str, key_prefix: str):
     settings = case.settings(*batches, start_date=start_date, end_date=end_date)
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     rsvc = run_svc_factory(case.conn, clock=lambda: now)
     prev = rsvc.preview(admit_preflight_input_token(input_ref), now=now)

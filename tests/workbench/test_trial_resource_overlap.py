@@ -77,7 +77,7 @@ def test_a3_outside_paused_remainder_claimed_by_frozen_pause_ref_across_backfill
     # v2 在 09:10 排产并采用：B1 暂停余段排在 M1/O1 的 09:00-11:00，并在 v2 甘特图冻结 p1 的 pause_ref。
     t_v2 = datetime(2026, 9, 9, 9, 10)
     pf = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=t_v2)
-    assert pf.data["blockers"] == [], pf.data["blockers"]
+    assert not pf.blockers, pf.blockers
     input_ref = issue_preflight_input_token(pf)[0]
     rsvc = run_service(case.conn, clock=lambda: t_v2)
     rp = rsvc.preview(admit_preflight_input_token(input_ref), now=t_v2)

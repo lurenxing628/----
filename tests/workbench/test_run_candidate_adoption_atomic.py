@@ -405,7 +405,7 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
 
     t_accept = datetime(2026, 9, 9, 10, 0)
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=t_accept)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     rsvc = run_service(case.conn, clock=lambda: t_accept)
     run_prev = rsvc.preview(admit_preflight_input_token(input_ref), now=t_accept)

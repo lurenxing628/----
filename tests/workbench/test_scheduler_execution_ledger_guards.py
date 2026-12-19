@@ -31,7 +31,7 @@ def test_incomplete_report_can_be_supplemented_and_used_by_real_replan(candidate
     case.conn.commit()
     blockers = PreflightService(case.conn).evaluate_input(
         case.settings("B1", "B2"), material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data["blockers"]
+    ).blockers
     assert [row["code"] for row in blockers] == ["execution_review_required"]
     original = formal_rows(case.conn)["Schedule"]
     record = api.task()["execution"]["reports"][0]

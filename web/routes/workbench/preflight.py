@@ -22,6 +22,7 @@ from core.services.workbench.facts.work_freshness import disposition_semantics, 
 from core.services.workbench.run.preferences import SchedulingPreferencesService
 from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService, evaluate_preflight
 from core.services.workbench.run.preflight_facts import SelectedBatchMissing
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.shared.refs import new_ref
 from web.api_responses import failure, json_response, query_success
 from web.public_token_registry import issue_public_token_with_expiry, resolve_public_token_with_expiry
@@ -64,7 +65,7 @@ def _preflight_semantics(prepared: "PreparedPreflight"):
     }
     blocker_signatures = frozenset(
         (item["code"], item.get("operation_ref"), item.get("batch_ref"))
-        for item in prepared.data["blockers"]
+        for item in prepared.blockers
     )
     config_error_code = None if prepared.config_error is None else prepared.config_error.code.value
     return semantics, blocker_signatures, config_error_code
@@ -101,7 +102,7 @@ def issue_preflight_input_token(prepared: "PreparedPreflight", *, ttl_seconds=90
         "blocker_codes": blocker_signatures,
         "config_error_code": config_error_code,
         "baseline_version": prepared.baseline_version,
-        "chassis_batch_refs": tuple(prepared.data["chassis_batch_refs"]),
+        "chassis_batch_refs": prepared.chassis_batch_refs,
         "work_scope": work_scope,
         "check_ref": new_ref(),
     }
@@ -179,7 +180,7 @@ def scheduling_preflight():
         prepared = PreflightService(g.db).evaluate_input(
             body, material_day=as_of.date().isoformat(), evaluated_at=as_of
         )
-        data = prepared.data
+        data = project_preflight_public_data(prepared)
         token, expires = issue_preflight_input_token(prepared)
         data.update(input_ref=token, input_expires_at=datetime.fromtimestamp(expires).strftime("%Y-%m-%dT%H:%M:%S"),
                     write_context={"write_token": None, "expires_at": None,

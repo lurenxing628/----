@@ -18,6 +18,7 @@ from .decision_read_models import (
     task_bounds,
 )
 from .resource_calendar import ResourceCalendar
+from .resource_intervals import occupying_tasks
 from .resource_projection import OccupancyBudget, ResourceTaskIndex
 from .resource_streaming import measure_streamed
 from .resource_summary import resource_summary
@@ -152,35 +153,73 @@ def build_side_operation_rows(side_key: str, refs, arrangements, intervals, prep
     return rows
 
 
-def _side_cohorts(archived_cal, tasks_by_view, intervals, actual_refs, available: bool, modes, start: datetime,
-                  end: datetime, off_res, cand_res, norm_cals, budget: OccupancyBudget):
-    """One side's default-window cohorts (``{mode}:{view}``): kind summaries and resource metrics over each cohort's
-    whole-window rows at the default attention line. Each view's windows are measured and folded in streamed batches
-    within the precomputation's one ``budget`` (``measure_streamed``)."""
+def _view_signature(tasks, start: datetime, end: datetime, intervals):
+    """Ordered occupying-task identity sequence inside ``[start, end)`` for same-side view index reuse."""
+    return tuple(
+        (
+            task["row_ref"],
+            task["segment_index"],
+            task["operation_ref"],
+            None if task["machine"] is None else task["machine"]["ref"],
+            None if task["operator"] is None else task["operator"]["ref"],
+        )
+        for task, _interval in occupying_tasks(tasks, start, end, task_intervals=intervals)
+    )
+
+
+def _side_indexes(archived_cal, tasks_by_view, intervals, actual_refs, available: bool, start: datetime,
+                  end: datetime, budget: OccupancyBudget) -> Dict[str, ResourceTaskIndex]:
+    """Deduplicated ``ResourceTaskIndex`` per view on one side: views with identical in-window occupying rows share one
+    index and one measured window fold."""
+    by_sig: Dict[Any, ResourceTaskIndex] = {}
+    view_index: Dict[str, ResourceTaskIndex] = {}
+    for view in RUN_RESOURCE_VIEW_VALUES:
+        tasks = tasks_by_view[view]
+        sig = _view_signature(tasks, start, end, intervals)
+        idx = by_sig.get(sig)
+        if idx is None:
+            idx = ResourceTaskIndex(
+                tasks, start, end, calendar=archived_cal, cross_window=True,
+                work_available=available, task_intervals=intervals, actual_occupancy_refs=actual_refs,
+                budget=budget,
+            )
+            by_sig[sig] = idx
+        view_index[view] = idx
+    return view_index
+
+
+def _assemble_side_cohorts(view_index: Dict[str, ResourceTaskIndex], available: bool, modes, off_res, cand_res,
+                           rows_by_pair):
+    """One side's default-window cohorts (``{mode}:{view}``) assembled from the shared cohort window rows."""
     cohorts = {}
     for view in RUN_RESOURCE_VIEW_VALUES:
-        idx = ResourceTaskIndex(tasks_by_view[view], start, end, calendar=archived_cal, cross_window=True,
-                                work_available=available, task_intervals=intervals, actual_occupancy_refs=actual_refs,
-                                budget=budget)
-        windows = measure_streamed([(idx, res, idx.window_needs(norm_cals[res["ref"]]), norm_cals[res["ref"]])
-                                    for res in off_res[view]], ResourceTaskIndex.window)
-        w_rows = {res["ref"]: window for res, window in zip(off_res[view], windows)}
+        idx = view_index[view]
+        idx_id = id(idx)
+        w_rows = {res["ref"]: rows_by_pair[idx_id, res["kind"], res["ref"]] for res in off_res[view]}
         for mode in modes:
             cohort_res = off_res[view] if mode == "admission_official" else cand_res[view]
-            summaries = {kind: resource_summary([w_rows[r["ref"]] for r in cohort_res if r["kind"] == kind], kind=kind,
-                         identity_issues=idx.identity_issues, work_available=available)
-                         for kind in ("machine", "operator")}
-            cohorts[f"{mode}:{view}"] = {"summaries": summaries,
+            summaries = {
+                kind: resource_summary(
+                    [w_rows[r["ref"]] for r in cohort_res if r["kind"] == kind],
+                    kind=kind,
+                    identity_issues=idx.identity_issues,
+                    work_available=available,
+                )
+                for kind in ("machine", "operator")
+            }
+            cohorts[f"{mode}:{view}"] = {
+                "summaries": summaries,
                 "metrics": build_resource_metrics_from_summaries(
                     summaries, w_rows, cohort_res, available, keys=ALL_RESOURCE_METRIC_KEYS
-                )}
+                ),
+            }
     return cohorts
 
 
 def precompute_default_resource_cohorts(archived_cal: ArchivedCalendar, context_resources, start: datetime,
                                         end: datetime, official_pack, candidate_packs):
-    """The official side's and each candidate's default-window cohorts (``_side_cohorts``) on the admitted calendar
-    ``archived_cal``; every other resource read measures its windows from the saved occupancy on demand."""
+    """The official side's and each candidate's default-window cohorts on the admitted calendar ``archived_cal``;
+    deduplicated across same-side identical views and streamed through one shared ``measure_streamed`` pass."""
     cand_res, off_res = {}, {}
     for view in RUN_RESOURCE_VIEW_VALUES:
         # 与读取侧 DecisionSource.resource_catalog 同一份目录：同次候选比较只含各候选，正式计划比较再加正式侧。
@@ -192,13 +231,43 @@ def precompute_default_resource_cohorts(archived_cal: ArchivedCalendar, context_
     norm_cals = {resource["ref"]: ResourceCalendar(calendar["days"])
                  for resource, calendar in archived_cal.project(list(all_res.values()), start, end,
                                                                 need_pieces=False).resources}
-    out_official = _side_cohorts(archived_cal, official_pack["tasks_by_view"], official_pack["intervals"],
-                                 official_pack["actual_refs"], official_pack["available"], ("admission_official",),
-                                 start, end, off_res, cand_res, norm_cals, budget)
-    out_candidates = {
-        pack["candidate_ref"]: _side_cohorts(archived_cal, pack["tasks_by_view"], pack["intervals"],
-                                             pack["actual_refs"], True, ("admission_official", "candidates"), start,
-                                             end, off_res, cand_res, norm_cals, budget)
+    official_indexes = _side_indexes(
+        archived_cal, official_pack["tasks_by_view"], official_pack["intervals"],
+        official_pack["actual_refs"], official_pack["available"], start, end, budget,
+    )
+    candidate_indexes = [
+        (
+            pack["candidate_ref"],
+            _side_indexes(
+                archived_cal, pack["tasks_by_view"], pack["intervals"],
+                pack["actual_refs"], True, start, end, budget,
+            ),
+        )
         for pack in candidate_packs
+    ]
+    requests = []
+    request_keys = []
+    seen_pairs = set()
+    for view_index in [official_indexes, *(indexes for _ref, indexes in candidate_indexes)]:
+        for view in RUN_RESOURCE_VIEW_VALUES:
+            idx = view_index[view]
+            idx_id = id(idx)
+            for res in off_res[view]:
+                pair = (idx_id, res["kind"], res["ref"])
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    cal = norm_cals[res["ref"]]
+                    requests.append((idx, res, idx.window_needs(cal), cal))
+                    request_keys.append(pair)
+    windows = measure_streamed(requests, ResourceTaskIndex.cohort_window)
+    rows_by_pair = dict(zip(request_keys, windows))
+    out_official = _assemble_side_cohorts(
+        official_indexes, official_pack["available"], ("admission_official",), off_res, cand_res, rows_by_pair
+    )
+    out_candidates = {
+        cand_ref: _assemble_side_cohorts(
+            indexes, True, ("admission_official", "candidates"), off_res, cand_res, rows_by_pair
+        )
+        for cand_ref, indexes in candidate_indexes
     }
     return out_official, out_candidates

@@ -95,6 +95,20 @@ def arrangement_segments(
             )
             for idx, seg in enumerate(ordered)
         )
+    if not history:
+        if start < end:
+            return (
+                ArrangementSegment(
+                    role="planned",
+                    index=0,
+                    start=start,
+                    end=end,
+                    machine=machine,
+                    operator=operator,
+                    report_ref=None,
+                ),
+            )
+        return ()
     entries: List[Tuple[datetime, datetime, int, str, Any, Any, Optional[str]]] = [
         (seg.start, seg.end, 0, "actual", seg.machine, seg.operator, seg.report_ref)
         for seg in history

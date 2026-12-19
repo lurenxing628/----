@@ -55,7 +55,7 @@ def _preflight(case, batches, settings, evaluated_at: datetime):
     """排产检查放行的这次排产输入：有效范围（手选 ∪ 在用底盘批次）已写回 ``batch_refs``。"""
     prepared = PreflightService(case.conn).evaluate_input(
         case.settings(*batches, **settings), material_day=date.today().isoformat(), evaluated_at=evaluated_at)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     return prepared
 
 

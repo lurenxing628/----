@@ -12,6 +12,7 @@ from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.services.workbench.facts.official_scope_coverage import OfficialScopeGaps, official_scope_gaps
 from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons
 from core.services.workbench.run import piece_adoption
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.piece_adoption_support import START, checked_read_only, lower_input, slot_payload, split
@@ -193,9 +194,9 @@ def test_prepare_run_input_links_piece_zero_duration_and_predecessor_edges(trial
     assert by_op[second_single]["sequence"] == 20
     assert by_op[second_single]["predecessor_refs"] == [by_op[first_single]["operation_ref"]]
 
-    preflight_data = PreflightService(case.conn).evaluate_input(
+    preflight_data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B1", "B2"), material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    ))
     assert preflight_data["counts"]["blocked_tasks"] == 0
     assert preflight_data["counts"]["ready_tasks"] == 5
     tasks_by_ref = {row["operation_ref"]: row for row in preflight_data["tasks"]}
@@ -218,11 +219,11 @@ def test_prepare_run_input_links_piece_zero_duration_and_predecessor_edges(trial
     case.operation(batch="B3", seq=20, machine_id=None)
     case.operation(batch="B3", seq=30)
     case.conn.commit()
-    skipped_preflight = PreflightService(case.conn).evaluate_input(
+    skipped_preflight = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B3", missing_resource_policy="exclude"),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
     assert [row["sequence"] for row in skipped_preflight["tasks"]] == [20, 30]
     pred_issues = [item for item in skipped_preflight["tasks"][1]["issues"] if item["code"] == "predecessor_excluded"]
     assert len(pred_issues) == 1 and pred_issues[0]["predecessor_sequence"] == 20

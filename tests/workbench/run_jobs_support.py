@@ -43,7 +43,7 @@ def run_public(case, settings, *, now: datetime, run_key: str, allow_partial: bo
     """``settings`` through the public chain at ``now``: preflight, input token, run preview and acceptance, then the
     real worker; returns the run and its first candidate."""
     prepared = PreflightService(case.conn).evaluate_input(settings, material_day=now.date().isoformat(), evaluated_at=now)
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = service(case.conn, clock=lambda: now)
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)

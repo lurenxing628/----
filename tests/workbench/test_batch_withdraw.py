@@ -141,8 +141,8 @@ def test_withdrawing_the_last_batch_expires_tickets_and_candidates_then_reselect
         dict(settings, batch_refs=[]),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
-    assert [item["code"] for item in empty["blockers"]] == ["no_eligible_tasks"]
+    )
+    assert [item["code"] for item in empty.blockers] == ["no_eligible_tasks"]
 
     v2 = _adopt(case, "reselect", _candidate(case, "reselect", "B1", start_date="2026-09-11"))
     assert v2["version"] == v1["version"] + 1

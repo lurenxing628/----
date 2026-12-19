@@ -19,6 +19,7 @@ from core.services.workbench.facts.retention import RetentionSource, retention_r
 from core.services.workbench.run.candidate_adoption_constraints import validate_adoption_constraints
 from core.services.workbench.run.input_effort import prepare_result_efforts, slot_standard_us
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import us_to_iso
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -79,7 +80,7 @@ def _accept_and_compute(case, settings, *, now: datetime, key: str):
     prepared = PreflightService(case.conn).evaluate_input(
         settings, material_day=now.date().isoformat(), evaluated_at=now
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = run_service(case.conn, clock=lambda: now)
     prev = svc.preview(admit_preflight_input_token(input_ref), now=now)
@@ -144,7 +145,7 @@ def test_wip_continuation_seeds_history_and_tail_frees_lunch_gap_and_advances_su
 
     now = datetime(2026, 9, 9, 13, 30)
     settings = case.settings("B1", "B2", start_date="2026-09-09", end_date="2026-09-20")
-    pf = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now).data
+    pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now))
     assert pf["blockers"] == [], pf["blockers"]
     by_op = {row["operation_ref"]: row for row in pf["tasks"]}
     assert by_op[op1_ref]["status"] == "protected"
@@ -336,7 +337,7 @@ def test_paused_operation_uses_22h_remaining_effort_in_slot_graph_and_validation
 
     now = datetime(2026, 9, 9, 14, 10)
     settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-25")
-    pf = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now).data
+    pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now))
     assert pf["blockers"] == [], pf["blockers"]
     op_row = next(row for row in pf["tasks"] if row["operation_ref"] == op1_ref)
     assert op_row["status"] == "eligible"
@@ -468,12 +469,12 @@ def test_wip_blockers_expired_eta_and_unknown_paused_remaining_quantity(candidat
     settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20")
     pf_expired = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-12", evaluated_at=late_now
-    ).data
+    )
     expired_blockers = [
-        item for item in pf_expired["blockers"]
+        item for item in pf_expired.blockers
         if item["code"] == "wip_eta_expired" and "预计完工已过，请到现场填预计完工或登记暂停" in item["message"]
     ]
-    assert len(expired_blockers) == 1, pf_expired["blockers"]
+    assert len(expired_blockers) == 1, pf_expired.blockers
     assert expired_blockers[0]["disposition_target"] == {
         "operation_ref": op1_ref,
         "operation_code": expired_blockers[0]["operation_code"],
@@ -485,20 +486,20 @@ def test_wip_blockers_expired_eta_and_unknown_paused_remaining_quantity(candidat
     _set_finish_estimate(case.conn, op1_ref, "2026-09-12T16:00:00", at=late_now, key="eta-fix-key-000001")
     pf_ok = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-12", evaluated_at=late_now
-    ).data
-    assert pf_ok["blockers"] == [], pf_ok["blockers"]
+    )
+    assert not pf_ok.blockers, pf_ok.blockers
 
     # 2. Pause while open segment still has unknown completed_quantity -> paused_remaining_quantity_unknown!
     _register_pause(case.conn, op1_ref, at=datetime(2026, 9, 12, 11, 0), key="pause-unknown-qty-001")
     pf_unknown = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-12", evaluated_at=datetime(2026, 9, 12, 11, 5)
-    ).data
+    )
     unknown_blockers = [
-        item for item in pf_unknown["blockers"]
+        item for item in pf_unknown.blockers
         if item["code"] == "paused_remaining_quantity_unknown"
         and "暂停的工序剩余数量未知，请先补齐报工数量" in item["message"]
     ]
-    assert len(unknown_blockers) == 1, pf_unknown["blockers"]
+    assert len(unknown_blockers) == 1, pf_unknown.blockers
     assert unknown_blockers[0]["disposition_target"] == {
         "operation_ref": op1_ref,
         "operation_code": unknown_blockers[0]["operation_code"],
@@ -604,8 +605,8 @@ def test_invalid_open_segments_and_external_in_progress_block_replan(candidate_c
         case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
         material_day="2026-09-09",
         evaluated_at=now,
-    ).data
-    assert any(item["code"] == "execution_review_required" for item in pf_two_open["blockers"]), pf_two_open["blockers"]
+    )
+    assert any(item["code"] == "execution_review_required" for item in pf_two_open.blockers), pf_two_open.blockers
 
     # 2. Close the SECOND report so the FIRST open segment (08:00) is earlier than the closed segment (13:00-14:00)
     # -> still blocked (open segment must be last)!
@@ -624,10 +625,10 @@ def test_invalid_open_segments_and_external_in_progress_block_replan(candidate_c
         case.settings("B1", start_date="2026-09-09", end_date="2026-09-20"),
         material_day="2026-09-09",
         evaluated_at=now,
-    ).data
+    )
     assert any(
-        item["code"] == "execution_review_required" for item in pf_open_before_closed["blockers"]
-    ), pf_open_before_closed["blockers"]
+        item["code"] == "execution_review_required" for item in pf_open_before_closed.blockers
+    ), pf_open_before_closed.blockers
 
     # 3. External in-progress -> blocked (external_execution_incomplete -> execution_review_required)
     case.command(
@@ -643,11 +644,11 @@ def test_invalid_open_segments_and_external_in_progress_block_replan(candidate_c
         case.settings("B2", start_date="2026-09-09", end_date="2026-09-20"),
         material_day="2026-09-09",
         evaluated_at=now,
-    ).data
+    )
     assert any(
         item["code"] == "execution_review_required" and "外协工序已有报工但还未报齐完工" in item["message"]
-        for item in pf_ext["blockers"]
-    ), pf_ext["blockers"]
+        for item in pf_ext.blockers
+    ), pf_ext.blockers
 
 
 def test_calibration_excludes_effective_pause_and_keeps_cancelled_pause_in_both_entries(lineage_case):
@@ -768,7 +769,7 @@ def test_preflight_blocks_continuation_tail_downtime_dual_continuation_and_pinne
     #    归责工序保持 B2（标红 B2 行），现场可处置目标精确指向正在连续占机的 B1。
     case.conn.execute("UPDATE Batches SET pinned=1 WHERE batch_id='B2'")
     case.conn.commit()
-    pf_pinned = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now).data
+    pf_pinned = project_preflight_public_data(PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now))
     pinned_overlaps = [
         item for item in pf_pinned["blockers"]
         if item["code"] == "locked_execution_resource_overlap" and item["operation_ref"] == op2_ref
@@ -799,12 +800,12 @@ def test_preflight_blocks_continuation_tail_downtime_dual_continuation_and_pinne
         (datetime_to_us(datetime(2026, 9, 9, 14, 0)), datetime_to_us(datetime(2026, 9, 9, 15, 0))),
     )
     case.conn.commit()
-    pf_dt = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now).data
+    pf_dt = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now)
     dt_blockers = [
-        item for item in pf_dt["blockers"]
+        item for item in pf_dt.blockers
         if item["code"] == "locked_downtime_conflict" and item["operation_ref"] == op1_ref
     ]
-    assert len(dt_blockers) == 1, pf_dt["blockers"]
+    assert len(dt_blockers) == 1, pf_dt.blockers
     assert dt_blockers[0]["disposition_target"]["operation_ref"] == op1_ref
     assert dt_blockers[0]["disposition_target"]["batch_id"] == "B1"
     case.conn.execute("DELETE FROM MachineDowntimes")
@@ -823,11 +824,11 @@ def test_preflight_blocks_continuation_tail_downtime_dual_continuation_and_pinne
     _set_finish_estimate(
         case.conn, op2_ref, "2026-09-09T15:00:00", at=datetime(2026, 9, 9, 9, 10), key="wip-pf-eta-b2-0001"
     )
-    pf_dual = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now).data
+    pf_dual = PreflightService(case.conn).evaluate_input(settings, material_day="2026-09-09", evaluated_at=now)
     dual_overlaps = [
-        item for item in pf_dual["blockers"] if item["code"] == "locked_execution_resource_overlap"
+        item for item in pf_dual.blockers if item["code"] == "locked_execution_resource_overlap"
     ]
-    assert len(dual_overlaps) == 1, pf_dual["blockers"]
+    assert len(dual_overlaps) == 1, pf_dual.blockers
     assert dual_overlaps[0]["disposition_target"]["operation_ref"] == dual_overlaps[0]["operation_ref"]
     assert dual_overlaps[0]["disposition_target"]["operation_ref"] in {op1_ref, op2_ref}
 
@@ -876,7 +877,7 @@ def test_a2_unproven_outside_resource_blocks_protected_continuation_at_preflight
     t_v2 = datetime(2026, 9, 10, 8, 0)
     v2_settings = case.settings("B1", "B2", "B4", start_date="2026-09-10", end_date="2026-09-20", hold_window=None)
     pf_v2 = PreflightService(case.conn).evaluate_input(v2_settings, material_day="2026-09-10", evaluated_at=t_v2)
-    assert pf_v2.data["blockers"] == [], pf_v2.data["blockers"]
+    assert not pf_v2.blockers, pf_v2.blockers
     v2_in = issue_preflight_input_token(pf_v2)[0]
     rsvc_v2 = run_service(case.conn, clock=lambda: t_v2)
     v2_prev = rsvc_v2.preview(admit_preflight_input_token(v2_in), now=t_v2)
@@ -910,12 +911,12 @@ def test_a2_unproven_outside_resource_blocks_protected_continuation_at_preflight
         case.settings("B1", "B2", "B4", start_date="2026-09-09", end_date="2026-09-20", hold_window=None),
         material_day="2026-09-10",
         evaluated_at=now,
-    ).data
+    )
     assert any(
         item["code"] == "execution_resource_interval_unknown" and item["operation_ref"] == b1_ref
-        for item in pf_blocked["blockers"]
-    ), pf_blocked["blockers"]
-    assert not any(item.get("operation_ref") in (b2_ref, b4_1_ref) for item in pf_blocked["blockers"]), pf_blocked["blockers"]
+        for item in pf_blocked.blockers
+    ), pf_blocked.blockers
+    assert not any(item.get("operation_ref") in (b2_ref, b4_1_ref) for item in pf_blocked.blockers), pf_blocked.blockers
 
     # 2) 基于 v2 开试调并把 B2 拖到 2026-09-09T08:00，使约束核验窗回溯覆盖范围外 B3 的零时长报工：
     #    续占行 B1 命中 execution_resource_interval_unknown，已完工历史 B4-1 与 M2/O2 的 B2 均豁免。
@@ -981,9 +982,9 @@ def test_a2_preflight_and_runtime_block_fixed_predecessor_continuation_vs_starte
     settings = case.settings("B1", start_date="2026-09-09", end_date="2026-09-20", hold_window=None)
     pf = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12, 0)
-    ).data
-    topo_blockers = [item for item in pf["blockers"] if item["code"] == "execution_continuation_downstream_before_eta"]
-    assert len(topo_blockers) == 1, pf["blockers"]
+    )
+    topo_blockers = [item for item in pf.blockers if item["code"] == "execution_continuation_downstream_before_eta"]
+    assert len(topo_blockers) == 1, pf.blockers
     assert topo_blockers[0]["operation_ref"] == op2_ref
     assert "预计" in topo_blockers[0]["message"] and "已实际完工" not in topo_blockers[0]["message"]
     # 文案按首实开 10:00（而非续占尾段起点 11:30）与前道 ETA 15:00 对照。
@@ -993,8 +994,8 @@ def test_a2_preflight_and_runtime_block_fixed_predecessor_continuation_vs_starte
     _register_pause(case.conn, op2_ref, at=datetime(2026, 9, 9, 12, 5), key="a2-topo-pause-op2-0001")
     pf_paused = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12, 10)
-    ).data
-    paused_blockers = [item for item in pf_paused["blockers"] if item["code"] == "execution_continuation_downstream_before_eta"]
-    assert len(paused_blockers) == 1, pf_paused["blockers"]
+    )
+    paused_blockers = [item for item in pf_paused.blockers if item["code"] == "execution_continuation_downstream_before_eta"]
+    assert len(paused_blockers) == 1, pf_paused.blockers
     assert paused_blockers[0]["operation_ref"] == op2_ref
     assert "2026-09-09 10:00:00" in paused_blockers[0]["message"] and "2026-09-09 15:00:00" in paused_blockers[0]["message"]

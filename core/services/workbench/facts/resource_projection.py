@@ -18,6 +18,7 @@ indexes of one read scope share an ``OccupancyBudget``: together they keep at mo
 import weakref
 from collections import defaultdict
 from datetime import datetime, timedelta
+from fractions import Fraction
 from typing import (
     AbstractSet,
     Any,
@@ -32,7 +33,7 @@ from typing import (
 )
 
 from core.infrastructure.wire_codec import OCC_PERIOD_REST, OCC_PERIOD_UNKNOWN, OCC_PERIOD_WORK
-from core.models.duration import us_to_hours
+from core.models.duration import DAY_US, us_to_hours
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES, MAX_OCCUPANCY_FRAME_CELLS
 from core.shared.local_datetime import datetime_to_us, us_to_datetime
@@ -64,17 +65,21 @@ from .resource_pressure import DEFAULT_PRESSURE_THRESHOLD, pressure_signal, pres
 from .resource_summary import put_hours, us_key
 from .resource_values import (
     CellValues,
+    DayCell,
     DaySpan,
-    DayValues,
     PeriodBound,
+    cell_measures,
+    cell_signals,
     cell_values,
     period_identity,
     ratio_float,
     unique_issues,
+    window_cohort_statistics,
     window_statistics,
 )
 
 RESOURCE_METRIC_VERSION = "decision-resource-v5"
+_HORIZON_DAYS = MAX_CALENDAR_DATES + 1
 
 _INSIDE_FIELDS = ("occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours")
 _SPAN_FIELDS = ("span_occupied_hours", "span_summed_hours", "span_overlap_hours", "overlap_span_hours")
@@ -157,7 +162,19 @@ class ResourceTaskIndex:
                     self.rows[kind, value["ref"]].append(entry)
             if not entry[2]:
                 planned.append(entry[1])
+        low_us, high_us = self.bounds
+        base_horizon = (low_us // DAY_US - 1, max(high_us - 1, low_us) // DAY_US)
         self.extension: Optional[Tuple[int, int]] = horizon_extension(self.bounds, planned) if cross_window else None
+        self._horizon: Tuple[int, int] = base_horizon if self.extension is None else self.extension
+        self._horizon_truncated: bool = (
+            self.extension is not None
+            and not isinstance(calendar, UnreadCalendar)
+            and any(
+                (start_us < low_us and start_us // DAY_US - 1 < self.extension[0])
+                or (end_us > high_us and (end_us - 1) // DAY_US > self.extension[1])
+                for start_us, end_us in planned
+            )
+        )
         self.measured: Dict[Tuple[str, str], Measured] = defaultdict(Measured)
         self.budget = OccupancyBudget() if budget is None else budget
         self.budget.register(self)
@@ -244,62 +261,101 @@ class ResourceTaskIndex:
         return cell, cell_values(cell, days, self.work_available,
                                  potential_work=cell.task_count > 0 or not self.work_available)
 
+    def _base_cell_facts(self, resource, cell, days: DaySpan):
+        """Shared core cell facts consumed by both default cohorts and full public cell projections."""
+        measures = cell_measures(cell)
+        complete = days.known == days.count
+        known = bool(days.known) or cell.has_known_coverage
+        work = self.work_available
+        full_work = complete and work
+        known_work = known and work
+        signal_unknown, off_shift, zero_capacity, conflict = cell_signals(
+            cell, complete, work, potential_work=cell.task_count > 0 or not work
+        )
+        result: Dict[str, Any] = {
+            "resource_kind": resource["kind"],
+            "state": "complete" if full_work else "partial" if known or work else "unavailable",
+            "work_available": work,
+            "unknown_days": days.count - days.known,
+            "task_count": cell.task_count if work else None,
+            "operation_count": cell.operation_count if work else None,
+            "known_task_count": cell.task_count if work else None,
+            "known_operation_count": cell.operation_count if work else None,
+            "off_shift_actual_work": off_shift,
+            "zero_capacity_reservation": zero_capacity,
+            "conflict": conflict,
+            "issues": unique_issues(days.issues + self.work_issues),
+        }
+        put_hours(result, "available_hours", cell.cap_us if complete else None)
+        result["known_available_us"] = cell.cap_us if known else None
+        for field in _INSIDE_FIELDS:
+            put_hours(result, field, measures[field] if full_work else None)
+            result[us_key("known_" + field)] = measures[field] if known_work else None
+        for field in _SPAN_FIELDS:
+            val = measures[field] if work else None
+            result[us_key(field)] = result[us_key("known_" + field)] = val
+        return result, measures, complete, known, signal_unknown, off_shift, zero_capacity, conflict
+
     def _cell_facts(self, resource, low, high, days: DaySpan, *, whole=False):
         """One measured cell's public facts, with its values."""
-        cell, values = self._cell_values(resource, low, high, days, whole=whole)
-        measures, complete, known = values.measures, values.calendar_complete, values.known_coverage
+        cell = self._cell(resource, low, high, whole)
+        result, measures, complete, known, signal_unknown, off_shift, zero_capacity, conflict = self._base_cell_facts(
+            resource, cell, days
+        )
         work = self.work_available
-        result: Dict[str, Any] = {}
+        cap_us = cell.cap_us
+        known_ratio, known_demand = (
+            (Fraction(cell.occupied_us, cap_us), Fraction(cell.load_us, cap_us))
+            if known and work and cap_us > 0 else (None, None)
+        )
+        ratio, demand = (known_ratio, known_demand) if complete else (None, None)
+        demand_overload = (
+            True if complete and work and cap_us > 0 and cell.load_us > cap_us else None if signal_unknown else False
+        )
+        actual_work_state = "recorded" if work and cell.actual_us > 0 else "not_recorded"
+        values = CellValues(
+            measures, complete, known, ratio, demand, known_ratio, known_demand, signal_unknown,
+            off_shift, zero_capacity, conflict, demand_overload, actual_work_state,
+        )
+        result["known_available_hours"] = None if not known else us_to_hours(cap_us)
         for field in _INSIDE_FIELDS:
-            put_hours(result, field, measures[field] if complete and work else None)
-            put_hours(result, "known_" + field, measures[field] if known and work else None)
+            result["known_" + field] = None if not (known and work) else us_to_hours(measures[field])
         for field in _SPAN_FIELDS:
-            put_hours(result, field, measures[field] if work else None)
-            put_hours(result, "known_" + field, measures[field] if work else None)
-        put_hours(result, "available_hours", values.capacity_us)
-        put_hours(result, "known_available_hours", values.known_capacity_us)
+            hours = None if not work else us_to_hours(measures[field])
+            result[field] = result["known_" + field] = hours
         put_hours(result, "numerator_hours", measures["occupied_hours"] if complete and work else None)
         put_hours(result, "denominator_hours", values.capacity_us)
-        ratio, known_ratio = ratio_float(values.ratio), ratio_float(values.known_ratio)
-        state = "complete" if complete and work else "partial" if known or work else "unavailable"
-        result.update({"resource_ref": resource["ref"], "resource_kind": resource["kind"],
-                       "state": state, "utilization_ratio": ratio, "demand_ratio": ratio_float(values.demand),
-                       "known_utilization_ratio": known_ratio, "known_demand_ratio": ratio_float(values.known_demand),
-                       "peak_utilization": ratio, "known_peak_utilization": known_ratio,
-                       "demand_overload": values.demand_overload,
-                       "off_shift_actual_work": values.off_shift_actual_work,
-                       "zero_capacity_reservation": values.zero_capacity_reservation,
-                       "conflict": values.conflict,
-                       "calendar_state": "complete" if complete else "partial" if known else "unavailable",
-                       "outside_calendar_basis": "reservation_span_outside_work_calendar",
-                       "conflict_basis": "work_calendar_reservation_overlap",
-                       "actual_work_state": values.actual_work_state,
-                       "unknown_days": days.count - days.known,
-                       "zero_capacity_days": 0 if whole else int(complete and values.capacity_us == 0),
-                       "task_count": cell.task_count if work else None,
-                       "operation_count": cell.operation_count if work else None,
-                       "known_task_count": cell.task_count if work else None,
-                       "known_operation_count": cell.operation_count if work else None,
-                       "work_available": work, "work_state": self.work_state,
-                       "issues": unique_issues(days.issues + self.work_issues),
-                       "metric_version": RESOURCE_METRIC_VERSION, "source": self.source})
+        ratio_val, known_ratio_val = ratio_float(ratio), ratio_float(known_ratio)
+        result.update({
+            "resource_ref": resource["ref"],
+            "utilization_ratio": ratio_val,
+            "demand_ratio": ratio_float(demand),
+            "known_utilization_ratio": known_ratio_val,
+            "known_demand_ratio": ratio_float(known_demand),
+            "peak_utilization": ratio_val,
+            "known_peak_utilization": known_ratio_val,
+            "demand_overload": demand_overload,
+            "calendar_state": "complete" if complete else "partial" if known else "unavailable",
+            "outside_calendar_basis": "reservation_span_outside_work_calendar",
+            "conflict_basis": "work_calendar_reservation_overlap",
+            "actual_work_state": actual_work_state,
+            "zero_capacity_days": 0 if whole else int(complete and values.capacity_us == 0),
+            "work_state": self.work_state,
+            "metric_version": RESOURCE_METRIC_VERSION,
+            "source": self.source,
+        })
         return result, values
 
-    def _day_values(self, resource, day: CalendarDay) -> CellValues:
-        cell = self._cell(resource, day.low, day.high)
-        return cell_values(cell, DaySpan(1, int(day.available), day.issues), self.work_available,
-                           potential_work=cell.span_occupied_us > 0 or not self.work_available)
-
-    def _daily(self, resource, calendar: DayCalendar, low, high) -> List[DayValues]:
-        """Each calendar day of [low, high] with its values and how many days it stands for: an unread calendar's
-        days are unknown alike, so its one cell over [low, high] stands for every one of them."""
+    def _daily_cells(self, resource, calendar: DayCalendar, low, high) -> List[DayCell]:
+        """Each calendar day of [low, high] with its measured kernel cell and how many days it stands for: an unread
+        calendar's days are unknown alike, so its one cell over [low, high] stands for every one of them."""
         if isinstance(calendar, UnreadCalendar):
             cell = self._cell(resource, low, high, self._whole(low, high))
             days = self._span(calendar, low, high)
-            values = cell_values(cell, days, self.work_available,
-                                 potential_work=cell.span_occupied_us > 0 or not self.work_available)
-            return [(CalendarDay(low.date().isoformat(), low, high, False, days.issues), values, days.count)]
-        return [(day, self._day_values(resource, day), 1) for day in calendar.days_in(low, high)]
+            return [(CalendarDay(low.date().isoformat(), low, high, False, days.issues), cell, days.count)]
+        cells = self.measured[resource["kind"], resource["ref"]].cells
+        return [(day, cells[datetime_to_us(day.low), datetime_to_us(day.high), False], 1)
+                for day in calendar.days_in(low, high)]
 
     def window_facts(self, resource, calendar: DayCalendar, *, threshold=DEFAULT_PRESSURE_THRESHOLD,
                      start: Optional[datetime] = None, end: Optional[datetime] = None):
@@ -309,7 +365,7 @@ class ResourceTaskIndex:
         low, high = self.low if start is None else start, self.high if end is None else end
         self._ensure(resource, self.window_needs(calendar, low, high))
         result, _ = self._cell_facts(resource, low, high, self._span(calendar, low, high), whole=self._whole(low, high))
-        statistics, summary = window_statistics(self._daily(resource, calendar, low, high), self.work_available,
+        statistics, summary = window_statistics(self._daily_cells(resource, calendar, low, high), self.work_available,
                                                 threshold)
         result.update(statistics)
         return result, summary if self._full_natural_window(low, high) else None
@@ -318,6 +374,21 @@ class ResourceTaskIndex:
                start: Optional[datetime] = None, end: Optional[datetime] = None):
         """The whole window's fold, or the fold of the sub-window ``start``..``end`` inside it."""
         return self.window_facts(resource, calendar, threshold=threshold, start=start, end=end)[0]
+
+    def cohort_window(self, resource, calendar: DayCalendar, *, threshold=DEFAULT_PRESSURE_THRESHOLD) -> Dict[str, Any]:
+        """Reduced whole-window fold for default-cohort summaries and metrics: keeps every field read by
+        ``resource_summary`` and ``build_resource_metrics_from_summaries`` while skipping per-day period dicts and
+        unused whole-window ratios."""
+        low, high = self.low, self.high
+        self._ensure(resource, self.window_needs(calendar, low, high))
+        result = self._base_cell_facts(resource, self._cell(resource, low, high, True), self._span(calendar, low, high))[0]
+        high_pressure, known_peak, peak = window_cohort_statistics(
+            self._daily_cells(resource, calendar, low, high), self.work_available, threshold
+        )
+        result["high_pressure"] = high_pressure
+        result["known_peak_utilization"] = known_peak
+        result["peak_utilization"] = peak
+        return result
 
     def segments_needs(self) -> List[Need]:
         """What ``segments`` reads."""
@@ -370,7 +441,7 @@ class ResourceTaskIndex:
         put_hours(result, "occupied_hours", values.measures["occupied_hours"] if complete else None)
         put_hours(result, "summed_load_hours", values.measures["summed_load_hours"] if complete else None)
         if grain in ("week", "shift"):
-            statistics = window_statistics(self._daily(resource, calendar, first, last), self.work_available, threshold)[0]
+            statistics = window_statistics(self._daily_cells(resource, calendar, first, last), self.work_available, threshold)[0]
             if grain == "week":
                 result.update(statistics)
                 return result
@@ -496,20 +567,36 @@ def prepare_batch_measures(wanted: Mapping[Tuple[int, str, str], MeasureRequest]
     frames; a frame holds at most ``MAX_OCCUPANCY_FRAME_CELLS`` cells and day cells."""
     for budget, reads in rooms.values():
         budget.make_room(reads)
-    groups: Dict[int, List[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]]] = defaultdict(list)
-    calendars: Dict[int, FrameCalendar] = {}
+    groups: Dict[Tuple[int, bool, int, int], List[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]]] = defaultdict(list)
+    calendars: Dict[Tuple[int, bool, int, int], FrameCalendar] = {}
     for index, resource, needs in wanted.values():
+        group_key = (
+            (id(index.calendar), True, index._horizon[0], index._horizon[1])
+            if index._horizon_truncated
+            else (id(index.calendar), False, 0, 0)
+        )
         for need in index.missing(resource, needs):
-            groups[id(index.calendar)].append((index, resource, need))
-            calendars[id(index.calendar)] = index.calendar
+            groups[group_key].append((index, resource, need))
+            calendars[group_key] = index.calendar
     for key, items in groups.items():
+        calendar = calendars[key]
+        check_horizon = not isinstance(calendar, UnreadCalendar)
         batch: List[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]] = []
         used = 0
+        batch_first = batch_last = 0
         for item in items:
             cost = frame_cost(item[0].bounds, item[2])
-            if batch and used + cost > MAX_OCCUPANCY_FRAME_CELLS:
-                measure_frame(calendars[key], batch)
+            item_first, item_last = item[0]._horizon
+            next_first = item_first if not batch else min(batch_first, item_first)
+            next_last = item_last if not batch else max(batch_last, item_last)
+            if batch and (
+                used + cost > MAX_OCCUPANCY_FRAME_CELLS
+                or (check_horizon and next_last - next_first >= _HORIZON_DAYS)
+            ):
+                measure_frame(calendar, batch)
                 batch, used = [], 0
+                next_first, next_last = item_first, item_last
             batch.append(item)
             used += cost
-        measure_frame(calendars[key], batch)
+            batch_first, batch_last = next_first, next_last
+        measure_frame(calendar, batch)

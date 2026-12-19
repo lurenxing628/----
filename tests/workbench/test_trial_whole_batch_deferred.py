@@ -27,6 +27,7 @@ from core.services.workbench.run.candidates import WorkbenchRunCandidateQuerySer
 from core.services.workbench.run.decision_queries import load_decision_details, normalize_filters
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
 from tests._support.gantt_current_js import run_current_js
@@ -886,11 +887,11 @@ def test_stage_trial_cannot_leave_work_ready_inside_the_source_window_unarranged
     draft, _waiting = _readiness_day_trial(case, "inside-window", b1_wait=b1_wait, b2=b2)
     if "ready_date" in b2:
         # 普通排产检查按来源同一组设置判 B2：齐套日 09-28 晚于这次排产止日 09-25，提示写出比较的这两个日期。
-        tasks = PreflightService(case.conn).evaluate_input(
+        tasks = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
             case.settings("B1", "B2", material_strategy="stage"),
             material_day=date.today().isoformat(),
             evaluated_at=datetime(2026, 9, 10, 12),
-        ).data["tasks"]
+        ))["tasks"]
         assert [row["issues"] for row in tasks if row["batch_id"] == "B2"] == [[{
             "code": "ready_after_window",
             "message": "这个批次 2026-09-28 齐套，晚于本序最晚排到的日期 2026-09-25，本次不排这道工序。",

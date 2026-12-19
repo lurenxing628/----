@@ -18,6 +18,7 @@ from core.services.workbench.facts.candidate_projection import unplanned_reason_
 from core.services.workbench.facts.run_input_rows import assignable_resource_ids
 from core.services.workbench.run.preflight import PreflightService, evaluate_preflight
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from tests._support.resource_measure import MACHINE, at, measure, resource_calendar, saved_calendar, task
 from tests._support.runtime_config_defaults import default_snapshot_values
 from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
@@ -179,11 +180,13 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     svc = PreflightService(pf.conn)
     pf.conn.execute("UPDATE BatchOperations SET unit_us=28800000000, setup_us=0 WHERE batch_id='PF-0000'")
     pf.conn.commit()
-    night_ov = svc.evaluate_input(
+    night_prepared = svc.evaluate_input(
         payload(pf, start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    )
+    night_ov = project_preflight_public_data(night_prepared)["capacity_overview"]
+    assert night_ov == night_prepared.capacity_overview
     assert night_ov["nominal_window_supply_hours"] == 0.47
 
     # 清除 seed_resources 的夜班特例并设标准 8h/日班表（08:00-16:00），验证 O(D0+R)、不双计与外协链（底盘 B1 未齐套被排除不应污染推荐止日）。
@@ -199,14 +202,14 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
     #    日历推算全在内核里，Python 侧不建日历。
     req = payload(pf, start_date="2026-09-09", end_date="2026-09-09")
     prepared = svc.evaluate_input(req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
-    overview = prepared.data["capacity_overview"]
+    overview = prepared.capacity_overview
     assert overview["evaluated"] is True
     assert overview["sufficient"] is False
     assert overview["required_internal_hours"] >= 24.0
     assert overview["recommended_end_date"] == "2026-09-11"
     assert not ({"parallel_slots", "probe_limit_reached", "reason"} & set(overview))
-    assert any(w["code"] == "capacity_window_insufficient" for w in prepared.data["warnings"])
-    assert prepared.data["ready_to_schedule"] is True
+    assert any(w["code"] == "capacity_window_insufficient" for w in prepared.warnings)
+    assert project_preflight_public_data(prepared)["ready_to_schedule"] is True
 
     # 2. 普通批 + 急单批共享唯一物理设备/人员（单日 8h）：6h + 6h = 12h > 8h 不得双计成 16h。
     insert_row(pf.conn, "Batches", dict(batch_id="PF-NORM", part_no="P1", quantity=1, priority="normal", ready_status="yes"))
@@ -267,7 +270,9 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
         start_date="2026-09-09",
         end_date="2026-09-09",
     )
-    shared_ov = svc.evaluate_input(shared_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).data["capacity_overview"]
+    shared_prepared = svc.evaluate_input(shared_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
+    shared_ov = project_preflight_public_data(shared_prepared)["capacity_overview"]
+    assert shared_ov == shared_prepared.capacity_overview
     assert shared_ov["sufficient"] is False
     assert shared_ov["nominal_window_supply_hours"] == 8.0
     assert shared_ov["recommended_end_date"] == "2026-09-10"
@@ -278,7 +283,7 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
         start_date="2026-09-09",
         end_date="2026-09-10",
     )
-    ext_ov = svc.evaluate_input(ext_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).data["capacity_overview"]
+    ext_ov = svc.evaluate_input(ext_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).capacity_overview
     assert ext_ov["sufficient"] is False
     assert ext_ov["recommended_end_date"] == "2026-09-17"
 
@@ -288,7 +293,7 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
         "VALUES ('2026-09-12','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',10000,'yes','yes','周六加班')"
     )
     pf.conn.commit()
-    ext_sat_ov = svc.evaluate_input(ext_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).data["capacity_overview"]
+    ext_sat_ov = svc.evaluate_input(ext_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0)).capacity_overview
     assert ext_sat_ov["sufficient"] is False
     assert ext_sat_ov["recommended_end_date"] == "2026-09-15"
     pf.conn.execute("DELETE FROM WorkCalendar WHERE date='2026-09-12'")
@@ -299,16 +304,16 @@ def test_default_preflight_window_and_bounded_capacity_overview(pf, monkeypatch)
         loaded = svc.load(
             prepared.run_input,
             facts=facts,
-            expected_scope=(prepared.baseline_version, tuple(prepared.data["chassis_batch_refs"])),
+            expected_scope=(prepared.baseline_version, tuple(prepared.chassis_batch_refs)),
         )
     locked_prepared = evaluate_preflight(loaded, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
-    assert "capacity_overview" not in locked_prepared.data
+    assert "capacity_overview" not in project_preflight_public_data(locked_prepared)
 
     # 窗口跨度超过 MAX_CALENDAR_DATES 时安全返回 {"evaluated": False}，不带多余 reason。
     monkeypatch.setattr(preflight_capacity, "MAX_CALENDAR_DATES", 5)
     wide_req = payload(pf, start_date="2026-09-09", end_date="2026-09-20")
     wide_prepared = svc.evaluate_input(wide_req, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 0, 0))
-    assert wide_prepared.data["capacity_overview"] == {"evaluated": False}
+    assert wide_prepared.capacity_overview == {"evaluated": False}
 
 
 def test_worker_deterministic_business_failure_terminalizes_and_logs_info(runtime_api, caplog):
@@ -638,7 +643,7 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-BLK-R2")], start_date="2026-09-09", end_date="2026-09-09", missing_resource_policy="auto_assign"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    ).capacity_overview
     assert blk_ov["required_internal_hours"] == 0.0
     assert blk_ov["sufficient"] is True
 
@@ -648,11 +653,13 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         "VALUES ('2026-09-09','workday','[{\"start\":\"08:00\",\"end\":\"16:00\",\"day_offset\":0}]',15000,'yes','no','150%普通班')"
     )
     pf.conn.commit()
-    eff150 = svc.evaluate_input(
+    eff150_prepared = svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-EFF-N")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    )
+    eff150 = project_preflight_public_data(eff150_prepared)["capacity_overview"]
+    assert eff150 == eff150_prepared.capacity_overview
     assert eff150["nominal_window_supply_hours"] == 12.0
     assert eff150["sufficient"] is True
 
@@ -661,7 +668,7 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-EFF-N"), ref_for(pf.conn, "PF-EFF-U")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    ).capacity_overview
     assert urg_sep["sufficient"] is False
     assert urg_sep["recommended_end_date"] == "2026-09-10"
 
@@ -677,7 +684,7 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-EFF-N")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"])
+    ).capacity_overview)
     assert eff80["nominal_window_supply_hours"] == 6.4
     assert eff80["sufficient"] is False
     assert set(eff80_calendar_reads) == set(_CALENDAR_TABLES)
@@ -700,7 +707,7 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
     )
-    ext_only_ov = ext_only.data["capacity_overview"]
+    ext_only_ov = ext_only.capacity_overview
     assert ext_only_ov["sufficient"] is False
     assert ext_only_ov["recommended_end_date"] == "2026-09-10"
     with pf.application.app_context():
@@ -714,9 +721,10 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
     )
-    assert [(row["batch_id"], row["status"]) for row in internal_only.data["tasks"] if row["batch_id"] == "PF-EFF-N"] == [
+    internal_tasks = project_preflight_public_data(internal_only)["tasks"]
+    assert [(row["batch_id"], row["status"]) for row in internal_tasks if row["batch_id"] == "PF-EFF-N"] == [
         ("PF-EFF-N", "eligible")]
-    assert all(row["held"] is None for row in internal_only.data["tasks"])
+    assert all(row["held"] is None for row in internal_tasks)
     with pf.application.app_context():
         internal_input = admit_preflight_input_token(issue_preflight_input_token(internal_only)[0])
         internal_preview = run_service(pf.conn).preview(internal_input, now=datetime(2026, 9, 9, 8, 0, 0))
@@ -735,11 +743,11 @@ def test_r2_preflight_topology_efficiency_priority_and_zero_calendar_read(pf):
              source="internal", setup_us=0, unit_us=HOUR_US, machine_id="M1", operator_id="O1"),
     )
     pf.conn.commit()
-    hours_missing, hours_missing_reads = _calendar_reads(pf.conn, lambda: svc.evaluate_input(
+    hours_missing, hours_missing_reads = _calendar_reads(pf.conn, lambda: project_preflight_public_data(svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-HRS-R2")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data)
+    )))
     hours_tasks = {row["sequence"]: row for row in hours_missing["tasks"] if row["batch_id"] == "PF-HRS-R2"}
     assert (hours_tasks[1]["status"], [item["code"] for item in hours_tasks[1]["issues"]]) == (
         "blocked", ["hours_missing", "operation_blocked"])
@@ -767,9 +775,9 @@ def test_pinned_arrangement_before_the_run_start_is_rejected_without_reading_cal
     assert pinned["result"] == "committed", pinned
 
     def checked_reads(start_date):
-        return _calendar_reads(case.conn, lambda: PreflightService(case.conn).evaluate_input(
+        return _calendar_reads(case.conn, lambda: project_preflight_public_data(PreflightService(case.conn).evaluate_input(
             case.settings("B1", start_date=start_date), material_day=start_date, evaluated_at=datetime(2026, 9, 10, 9),
-        ).data)
+        )))
 
     held = {"basis": "batch_pinned", "start": "2026-09-09T08:00:00", "end": "2026-09-09T08:45:00"}
     on_plan_day, on_plan_day_reads = checked_reads("2026-09-09")
@@ -907,12 +915,12 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
     pf.conn.commit()
 
     # 断言 1：晚齐套且静态设备池为空 -> 不捞回产能、不给推荐止日、详情保留完整原因。
-    empty_data = svc.evaluate_input(
+    empty_data = project_preflight_public_data(svc.evaluate_input(
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-R3-EMPTY")], start_date="2026-09-09", end_date="2026-09-09",
                 missing_resource_policy="auto_assign"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data
+    ))
     assert empty_data["capacity_overview"]["required_internal_hours"] == 0.0
     assert empty_data["capacity_overview"]["recommended_end_date"] is None
     empty_row = next(row for row in empty_data["tasks"] if row["batch_id"] == "PF-R3-EMPTY")
@@ -924,7 +932,7 @@ def test_r3_a1_a2_preflight_expandable_criterion_budget_cache_and_combo_grouping
                 missing_resource_policy="auto_assign"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data["capacity_overview"]
+    ).capacity_overview
     assert bulk_ov["required_internal_hours"] == 10.0
     assert bulk_ov["recommended_end_date"] == "2026-09-10"
 
@@ -991,11 +999,11 @@ def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate
 
     pf_svc = PreflightService(case.conn)
     for end_day in ("2026-09-09", "2026-09-10"):
-        pf_fixed = pf_svc.evaluate_input(
+        pf_fixed = project_preflight_public_data(pf_svc.evaluate_input(
             case.settings("B_FIXED", start_date="2026-09-09", end_date=end_day, hold_window=None),
             material_day="2026-09-09",
             evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-        ).data
+        ))
         assert pf_fixed["ready_to_schedule"] is True
         assert pf_fixed["capacity_overview"]["sufficient"] is False
         assert pf_fixed["capacity_overview"]["recommended_end_date"] is None
@@ -1005,7 +1013,7 @@ def test_r3_fixed_successor_preflight_early_stop_and_healthy_isolation(candidate
         case.settings("B_FIXED", "B_HLTH", start_date="2026-09-09", end_date="2026-09-09", hold_window=None),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-    ).data["capacity_overview"]
+    ).capacity_overview
     assert pf_mixed["sufficient"] is False
     assert pf_mixed["required_internal_hours"] == 16.0
     assert pf_mixed["recommended_end_date"] == "2026-09-10"
@@ -1262,7 +1270,7 @@ def test_r4_b_late_material_before_paused_fixed_successor_and_disposition_orthog
     prepared_pf = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 13, 10, 0)
     )
-    pf_data = prepared_pf.data
+    pf_data = project_preflight_public_data(prepared_pf)
     assert pf_data["ready_to_schedule"] is True
     assert pf_data["capacity_overview"]["sufficient"] is False
     assert pf_data["capacity_overview"]["recommended_end_date"] is None
@@ -1355,11 +1363,11 @@ def test_r4_b_serial_two_ops_exceed_fixed_successor_in_preflight_and_worker(cand
     settings = case.settings("B1", "B_SER_FIX", start_date="2026-09-08", end_date="2026-09-08", hold_window=None)
     pf_data = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-08", evaluated_at=datetime(2026, 9, 9, 13, 10, 0)
-    ).data
-    assert pf_data["capacity_overview"]["sufficient"] is False
+    )
+    assert pf_data.capacity_overview["sufficient"] is False
     assert any(
         w["code"] == "capacity_window_insufficient" and "固定后道" in w["message"]
-        for w in pf_data["warnings"]
+        for w in pf_data.warnings
     )
 
     accepted = case.accept(
@@ -1557,13 +1565,13 @@ def test_r4_b_unprovable_no_shift_chain_isolation_preserves_healthy_recommended_
         payload(pf, batch_refs=[ref_for(pf.conn, "PF-WKND")], start_date="2026-09-09", end_date="2026-09-09"),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data
-    assert alone["capacity_overview"]["sufficient"] is False
-    assert alone["capacity_overview"]["recommended_end_date"] is None
-    assert alone["capacity_overview"]["required_internal_hours"] == 0.0
+    )
+    assert alone.capacity_overview["sufficient"] is False
+    assert alone.capacity_overview["recommended_end_date"] is None
+    assert alone.capacity_overview["required_internal_hours"] == 0.0
     assert any(
         w["code"] == "capacity_window_insufficient" and "无可用班段" in w["message"]
-        for w in alone["warnings"]
+        for w in alone.warnings
     )
 
     # 2. 混选无班段批次（ready 09-25, 6h）与健康晚齐套批次（ready 09-15, 2h）：
@@ -1577,8 +1585,8 @@ def test_r4_b_unprovable_no_shift_chain_isolation_preserves_healthy_recommended_
         ),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data
-    ov = mixed["capacity_overview"]
+    )
+    ov = mixed.capacity_overview
     assert ov["sufficient"] is False
     assert ov["recommended_end_date"] == "2026-09-15"
     assert ov["required_internal_hours"] == 2.0
@@ -1587,7 +1595,7 @@ def test_r4_b_unprovable_no_shift_chain_isolation_preserves_healthy_recommended_
         w["code"] == "capacity_window_insufficient"
         and "无可用班段" in w["message"]
         and "2026-09-15" in w["message"]
-        for w in mixed["warnings"]
+        for w in mixed.warnings
     )
 
 
@@ -1887,11 +1895,11 @@ def test_r5_a2_inactive_shift_isolation_and_worker_pre_exclusion_e2e(candidate_c
         case.settings("B_INACT", "B_HLTH_LATE", start_date="2026-09-09", end_date="2026-09-09", hold_window=None),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 8, 0, 0),
-    ).data
-    assert pf_mixed["capacity_overview"]["evaluated"] is True
-    assert pf_mixed["capacity_overview"]["sufficient"] is False
-    assert pf_mixed["capacity_overview"]["recommended_end_date"] == "2026-09-15"
-    assert pf_mixed["capacity_overview"]["required_internal_hours"] == 2.0
+    )
+    assert pf_mixed.capacity_overview["evaluated"] is True
+    assert pf_mixed.capacity_overview["sufficient"] is False
+    assert pf_mixed.capacity_overview["recommended_end_date"] == "2026-09-15"
+    assert pf_mixed.capacity_overview["required_internal_hours"] == 2.0
 
     # 2. 个人日历优先：O_PERS 在 2026-09-09 有个人日历，Worker 完整排入 B_PERS，且 certified_slot_window 正常。
     acc_pers = case.accept(
@@ -2543,10 +2551,10 @@ def test_r7_a1_fixed_successor_narrow_read_and_tristate(candidate_case, monkeypa
         case.settings("B_OFF_FIX", start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-    ).data
-    assert pf_off["capacity_overview"]["sufficient"] is False
-    assert pf_off["capacity_overview"]["recommended_end_date"] is None
-    warn_msgs = [w["message"] for w in pf_off["warnings"]]
+    )
+    assert pf_off.capacity_overview["sufficient"] is False
+    assert pf_off.capacity_overview["recommended_end_date"] is None
+    warn_msgs = [w["message"] for w in pf_off.warnings]
     assert any("无可用班段" in msg and "固定后道" not in msg for msg in warn_msgs), warn_msgs
 
     # 仅排 B_OFF_ONLY：零行拒绝报 calendar_no_working_time，文案覆盖停机与占用。
@@ -2734,10 +2742,10 @@ def test_r8_a1_single_shift_and_downtime_fixed_successor_deadline_all_cards(cand
         case.settings("B_LONG_FIX", start_date="2026-09-09", end_date="2026-09-10", hold_window=None),
         material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 9, 13, 10, 0),
-    ).data
-    assert pf_long["capacity_overview"]["sufficient"] is False
-    assert pf_long["capacity_overview"]["recommended_end_date"] is None
-    long_warns = [w["message"] for w in pf_long["warnings"]]
+    )
+    assert pf_long.capacity_overview["sufficient"] is False
+    assert pf_long.capacity_overview["recommended_end_date"] is None
+    long_warns = [w["message"] for w in pf_long.warnings]
     assert any("固定后道" in msg for msg in long_warns), long_warns
     assert not any("无可用班段" in msg for msg in long_warns), long_warns
 

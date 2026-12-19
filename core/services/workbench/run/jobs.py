@@ -106,7 +106,7 @@ class WorkbenchRunService:
         prepared = self.input_resolver(
             loaded, admitted_input, material_day=now.date().isoformat(), evaluated_at=now
         )
-        if prepared.data["blockers"]:
+        if prepared.blockers:
             return PreparedAdmission(preflight=prepared, business_input=None, issues=())
         return prepare_candidate_admission(prepared=prepared)
 
@@ -176,7 +176,7 @@ class WorkbenchRunService:
 
     def _reasons(self, admission):
         reasons = [
-            *admission.preflight.data["blockers"],
+            *admission.preflight.blockers,
             *(present_reason(item) for item in admission.issues),
         ]
         if not self.integration_enabled:
@@ -198,7 +198,7 @@ class WorkbenchRunService:
 
         admission = run_with_stamp_retry(check)
         prepared = admission.preflight
-        settings, data = prepared.run_input.settings, prepared.data
+        settings = prepared.run_input.settings
         reasons = self._reasons(admission)
         context = {"write_token": None, "expires_at": None,
                    "capabilities": {"scheduling.run": False}, "blocked_reasons": reasons}
@@ -209,7 +209,7 @@ class WorkbenchRunService:
             )
         return {"input_ref": input_ref, "normalized_input": settings, "write_context": context,
                 "run_options": prepared.run_options,
-                "calendar_check": data["calendar_check"], "warnings": data["warnings"]}
+                "calendar_check": prepared.calendar_check, "warnings": list(prepared.warnings)}
 
     def accept(self, input_ref, write_token, request_key):
         input_ref = admit_input_ref(input_ref)

@@ -22,6 +22,7 @@ from core.services.workbench.history_entries.packets import RunPacket
 from core.services.workbench.run import preflight as preflight_module
 from core.services.workbench.run.fixed_topology import build_retention_fixed_bounds, build_retention_topology
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -129,7 +130,7 @@ def test_auto_includes_active_chassis_when_selecting_only_a_new_batch(candidate_
 
     b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
     prepared = _preflight(case, "B2")
-    data = prepared.data
+    data = project_preflight_public_data(prepared)
     assert data["blockers"] == [], data["blockers"]
     assert data["selected_batch_refs"] == [b2_ref]
     assert data["chassis_batch_refs"] == [b1_ref]
@@ -138,10 +139,15 @@ def test_auto_includes_active_chassis_when_selecting_only_a_new_batch(candidate_
     assert data["normalized_input"]["batch_refs"] == expected_effective
     assert data["scope"]["batch_refs"] == expected_effective
     assert prepared.run_input.settings["batch_refs"] == expected_effective
-    assert all(row["blocked"] is False for row in data["tasks"])
+    op_refs = prepared.preflight_facts.operation_refs
+    assert len(data["tasks"]) == 2
+    assert {(row["batch_ref"], row["batch_id"], row["operation_ref"], row["blocked"]) for row in data["tasks"]} == {
+        (b1_ref, "B1", op_refs[case.op_id], False),
+        (b2_ref, "B2", op_refs[op_b2], False),
+    }
 
     # 手选同时包含底盘 B1 与新批 B2 时，selected_batch_refs 仍扣除底盘只保留纯手选增补 B2。
-    both_data = _preflight(case, "B1", "B2").data
+    both_data = project_preflight_public_data(_preflight(case, "B1", "B2"))
     assert both_data["selected_batch_refs"] == [b2_ref]
     assert both_data["chassis_batch_refs"] == [b1_ref]
     assert both_data["effective_batch_refs"] == expected_effective
@@ -159,7 +165,7 @@ def test_empty_manual_selection_succeeds_with_active_chassis_and_blocks_without_
     _adopt(case, "v1-empty", v1_cand)
 
     b1_ref = case.ref("batch", "B1")
-    data = _preflight(case).data
+    data = project_preflight_public_data(_preflight(case))
     assert data["blockers"] == [], data["blockers"]
     assert data["selected_batch_refs"] == []
     assert data["chassis_batch_refs"] == [b1_ref]
@@ -173,7 +179,7 @@ def test_empty_manual_selection_succeeds_with_active_chassis_and_blocks_without_
     # 钉死后再撤出最后一批：撤出后无活跃底盘，空选拒绝；重选 B1 可照常排且不再产生钉死种子。
     _pin(case, "B1", True, key="pin-before-wd-1")
     withdraw_batch(case.conn, "B1")
-    empty = _preflight(case).data
+    empty = project_preflight_public_data(_preflight(case))
     assert empty["selected_batch_refs"] == []
     assert empty["chassis_batch_refs"] == []
     assert empty["effective_batch_refs"] == []
@@ -250,7 +256,7 @@ def test_pinned_batch_retains_original_arrangement_and_schedules_arrived_deferre
     _pin(case, "B1", True, key="pin-b1-retain-1")
 
     # 1. 无新批、仅重算全钉死底盘（B1-2 仍按阶段等料）：不被 no_eligible_operations 拦截。
-    pf_only = _preflight(case, material_strategy="stage").data
+    pf_only = project_preflight_public_data(_preflight(case, material_strategy="stage"))
     assert pf_only["blockers"] == [], pf_only["blockers"]
     by_op = {row["operation_ref"]: row for row in pf_only["tasks"]}
     assert by_op[_op_ref(case, case.op_id)]["held"] == {
@@ -309,10 +315,10 @@ def test_pinned_conflicts_block_preflight(candidate_case):
     _pin(case, "B1", True, key="pin-b1-conf-001")
 
     # 1. 起日前未报工的钉死工序（v1 排在 09-09，新排产起日 09-10）：预检即阻断并提示解钉。
-    before_start_pf = _preflight(case, "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 9)).data
-    before_codes = [item["code"] for item in before_start_pf["blockers"]]
-    assert "locked_before_run_start" in before_codes, before_start_pf["blockers"]
-    assert any("解除" in item["message"] for item in before_start_pf["blockers"] if item["code"] == "locked_before_run_start")
+    before_start_pf = _preflight(case, "B1", start_date="2026-09-10", evaluated_at=datetime(2026, 9, 10, 9))
+    before_codes = [item["code"] for item in before_start_pf.blockers]
+    assert "locked_before_run_start" in before_codes, before_start_pf.blockers
+    assert any("解除" in item["message"] for item in before_start_pf.blockers if item["code"] == "locked_before_run_start")
 
     # 2. 钉死工序撞新停机：预检阻断并提示解除钉死。
     case.conn.execute(
@@ -321,9 +327,9 @@ def test_pinned_conflicts_block_preflight(candidate_case):
         (datetime_to_us(datetime(2026, 9, 9, 8)), datetime_to_us(datetime(2026, 9, 9, 9))),
     )
     case.conn.commit()
-    dt_pf = _preflight(case, "B1", start_date="2026-09-09").data
-    dt_blockers = [item for item in dt_pf["blockers"] if item["code"] == "locked_downtime_conflict"]
-    assert dt_blockers, dt_pf["blockers"]
+    dt_pf = _preflight(case, "B1", start_date="2026-09-09")
+    dt_blockers = [item for item in dt_pf.blockers if item["code"] == "locked_downtime_conflict"]
+    assert dt_blockers, dt_pf.blockers
     assert "解除" in dt_blockers[0]["message"]
     case.conn.execute("DELETE FROM MachineDowntimes")
     case.conn.commit()
@@ -344,9 +350,9 @@ def test_pinned_conflicts_block_preflight(candidate_case):
     )
     assert eta_outcome["result"] == "committed", eta_outcome
 
-    eta_pf = _preflight(case, "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 40)).data
-    eta_blockers = [item for item in eta_pf["blockers"] if item["code"] == "locked_predecessor_finish_conflict"]
-    assert eta_blockers, eta_pf["blockers"]
+    eta_pf = _preflight(case, "B1", start_date="2026-09-09", evaluated_at=datetime(2026, 9, 9, 8, 40))
+    eta_blockers = [item for item in eta_pf.blockers if item["code"] == "locked_predecessor_finish_conflict"]
+    assert eta_blockers, eta_pf.blockers
     assert eta_blockers[0]["operation_ref"] == _op_ref(case, op2)
     assert eta_blockers[0]["summary_title"] == "保留安排与同批工序前后顺序冲突"
     assert "解除" in eta_blockers[0]["message"]
@@ -544,14 +550,14 @@ def test_retained_predecessor_blocks_started_successor_in_preflight_and_admissio
         hold_window={"start": "2026-09-09T08:00:00", "end": "2026-09-09T08:30:00"},
         evaluated_at=eval_now,
     )
-    hold_tasks = {row["operation_ref"]: row for row in hold_pf.data["tasks"]}
+    hold_tasks = {row["operation_ref"]: row for row in project_preflight_public_data(hold_pf)["tasks"]}
     assert hold_tasks[_op_ref(case, op2)]["held"] is None
     hold_blockers = {
         item["operation_ref"]: item
-        for item in hold_pf.data["blockers"]
+        for item in hold_pf.blockers
         if item["code"] == "locked_predecessor_finish_conflict"
     }
-    assert set(hold_blockers) == {op3_ref, b2_op2_ref}, hold_pf.data["blockers"]
+    assert set(hold_blockers) == {op3_ref, b2_op2_ref}, hold_pf.blockers
     for ref in (op3_ref, b2_op2_ref):
         assert hold_blockers[ref]["summary_title"] == "保留安排与同批工序前后顺序冲突"
         msg = hold_blockers[ref]["message"]
@@ -585,10 +591,10 @@ def test_retained_predecessor_blocks_started_successor_in_preflight_and_admissio
     pin_pf = _preflight(case, "B1", "B2", hold_window=None, evaluated_at=eval_now)
     pin_blockers = {
         item["operation_ref"]: item
-        for item in pin_pf.data["blockers"]
+        for item in pin_pf.blockers
         if item["code"] == "locked_predecessor_finish_conflict"
     }
-    assert set(pin_blockers) == {op3_ref, b2_op2_ref}, pin_pf.data["blockers"]
+    assert set(pin_blockers) == {op3_ref, b2_op2_ref}, pin_pf.blockers
     assert "已钉死" in pin_blockers[b2_op2_ref]["message"]
     assert "2026-09-09 08:15:00" in pin_blockers[b2_op2_ref]["message"]
     assert "2026-09-09 08:45:00" in pin_blockers[b2_op2_ref]["message"]

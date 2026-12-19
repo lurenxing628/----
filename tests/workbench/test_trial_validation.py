@@ -17,6 +17,7 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.run import schedule_occupancy_constraints
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.trial.protection import TrialProtection
 from core.shared.local_datetime import datetime_to_us
@@ -240,9 +241,9 @@ def test_confirmed_merged_return_replaces_estimate_in_real_trial_adoption(trial_
     case = trial_case
     members, _ = _mixed_external_cycle(case)
     settings = case.settings('B2')
-    checked = PreflightService(case.conn).evaluate_input(
+    checked = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    ))
     assert checked['blockers'] == []
     prepared = prepare_run_input(case.conn, settings, case.projections('B2'))
     assert set(prepared.batches) == {'B2'} and not prepared.execution_guard.execution_completed_op_ids

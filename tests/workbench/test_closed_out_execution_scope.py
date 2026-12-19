@@ -22,6 +22,7 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.run import reported_execution
 from core.services.workbench.run.preflight import PreflightService, evaluate_preflight
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
@@ -127,8 +128,8 @@ def test_two_shift_closed_out_batch_does_not_block_the_next_scope(candidate_case
     settings = case.settings("B2", start_date="2026-09-10")
     data = PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert data["blockers"] == [], data["blockers"]
+    )
+    assert not data.blockers, data.blockers
     preview = _run_preview(case.conn, case.preflight(settings))
     assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
     ref = _candidate(case, "v2", "B2", start_date="2026-09-10")
@@ -628,8 +629,8 @@ def test_positive_work_closed_out_with_single_zero_duration_report_succeeds_next
     settings = case.settings("B1", "B2", start_date="2026-09-10")
     data = PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert data["blockers"] == [], data["blockers"]
+    )
+    assert not data.blockers, data.blockers
     preview = _run_preview(case.conn, case.preflight(settings))
     assert preview["write_context"]["blocked_reasons"] == [], preview["write_context"]
     ref = _candidate(case, "single-zero-v2", "B1", "B2", start_date="2026-09-10")
@@ -681,9 +682,9 @@ def test_preflight_and_admission_with_two_shift_closed_out_batch_and_merged_exte
 
     # 三批同选（B1 + EXT + B2）：合并外协预检不把无关已结案的 B1 送进守卫，预检与受理预览均通过。
     settings = case.settings("B1", "EXT", "B2", start_date="2026-09-10")
-    data = PreflightService(conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    ))
     assert data["blockers"] == [], data["blockers"]
     by_ref = {row["operation_ref"]: row for row in data["tasks"]}
     ext_second_row = by_ref[operation_ref(case, ext_second)]
@@ -946,11 +947,11 @@ def test_preflight_external_cycles_excludes_separate_external_operations(candida
     _external(case, v1, s10, 1, "2026-09-09T13:00:00", "2026-09-09T14:00:00")
 
     # 同选 EXT_M + EXT_S 且 start_date=09-09（EXT_S 未结案）：合并外协预检排除 separate 组，成功推导出 m20 周期。
-    data = PreflightService(conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(conn).evaluate_input(
         case.settings("EXT_M", "EXT_S", start_date="2026-09-09"),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
     by_ref = {row["operation_ref"]: row for row in data["tasks"]}
     assert by_ref[operation_ref(case, m20)]["status"] == "protected"
     assert [item["code"] for item in by_ref[operation_ref(case, m20)]["issues"]] == ["external_group_actuals_preserved"]
@@ -1130,8 +1131,8 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
     b2_settings = case.settings("B2", start_date="2026-09-09")
     b2_pf = PreflightService(case.conn).evaluate_input(
         b2_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert b2_pf["blockers"] == [], b2_pf["blockers"]
+    )
+    assert not b2_pf.blockers, b2_pf.blockers
     b2_preview = _run_preview(case.conn, case.preflight(b2_settings))
     assert b2_preview["write_context"]["blocked_reasons"] == [], b2_preview["write_context"]
     b2_cand = _candidate(case, "r5-m2-b2", "B2", start_date="2026-09-09")
@@ -1140,9 +1141,9 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
 
     # 2. 回拨起日到 09-09 排固定在 M1/O1 的 B3：预检、受理预览与采用复核一致报 execution_resource_interval_unknown。
     b3_settings = case.settings("B2", "B3", start_date="2026-09-09")
-    b3_pf = PreflightService(case.conn).evaluate_input(
+    b3_pf = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         b3_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    ))
     b3_task = next(row for row in b3_pf["tasks"] if row["operation_ref"] == operation_ref(case, b3))
     assert b3_task["status"] == "blocked"
     assert "execution_resource_interval_unknown" in {item["code"] for item in b3_task["issues"]}
@@ -1156,8 +1157,8 @@ def test_backdated_outside_zero_duration_blocks_only_affected_resources_across_a
     b4_settings = case.settings("B2", "B4", start_date="2026-09-09")
     b4_pf = PreflightService(case.conn).evaluate_input(
         b4_settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert b4_pf["blockers"] == [], b4_pf["blockers"]
+    )
+    assert not b4_pf.blockers, b4_pf.blockers
     b4_cand = _candidate(case, "r5-m2-b4", "B2", "B4", start_date="2026-09-09")
     assert _tasks(case, b4_cand)[b4][2:] == ("M2", "O2")
     _adoptable(case, b4_cand)
@@ -1427,9 +1428,9 @@ def test_consecutive_held_ops_on_unproven_resource_clear_held_without_predecesso
         "B2", "B3", start_date="2026-09-09", end_date="2026-09-15",
         hold_window={"start": "2026-09-09T00:00:00", "end": "2026-09-11T00:00:00"},
     )
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         settings, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    ))
     by_seq = {row["sequence"]: row for row in data["tasks"] if row["batch_id"] == "B3"}
     for seq in (1, 2):
         assert by_seq[seq]["status"] == "blocked", by_seq[seq]
@@ -1461,16 +1462,16 @@ def test_in_window_zero_duration_completed_positive_work_blocks_preflight_and_ad
     in_window = case.settings("B1", "B2", start_date="2026-09-09")
     pf_data = PreflightService(case.conn).evaluate_input(
         in_window, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
+    )
     b1_ref = operation_ref(case, case.op_id)
     review_blockers = [
-        item for item in pf_data["blockers"]
+        item for item in pf_data.blockers
         if item["code"] == "execution_review_required" and item.get("operation_ref") == b1_ref
     ]
-    assert len(review_blockers) == 1, pf_data["blockers"]
+    assert len(review_blockers) == 1, pf_data.blockers
     assert "排程种子" in review_blockers[0]["message"]
     assert "尚未完工" not in review_blockers[0]["message"]
-    assert "operation_blocked" not in {item["code"] for item in pf_data["blockers"]}
+    assert "operation_blocked" not in {item["code"] for item in pf_data.blockers}
 
     preview = _run_preview(case.conn, case.preflight(in_window))
     assert preview["write_context"]["capabilities"]["scheduling.run"] is False
@@ -1487,8 +1488,8 @@ def test_in_window_zero_duration_completed_positive_work_blocks_preflight_and_ad
     next_day = case.settings("B1", "B2", start_date="2026-09-10")
     pf_next = PreflightService(case.conn).evaluate_input(
         next_day, material_day=date.today().isoformat(), evaluated_at=datetime(2026, 9, 10, 12)
-    ).data
-    assert pf_next["blockers"] == [], pf_next["blockers"]
+    )
+    assert not pf_next.blockers, pf_next.blockers
     preview_next = _run_preview(case.conn, case.preflight(next_day))
     assert preview_next["write_context"]["blocked_reasons"] == [], preview_next["write_context"]
 
@@ -1591,9 +1592,9 @@ def test_split_merged_external_cycle_stays_unclosed_across_selection_preflight_a
         settings = case.settings(*selected_batches, start_date="2026-09-11")
         pf = PreflightService(case.conn).evaluate_input(
             settings, material_day="2026-09-11", evaluated_at=datetime(2026, 9, 11, 12)
-        ).data
-        split_blockers = [item for item in pf["blockers"] if item["code"] == "external_cycle_actuals_differ"]
-        assert len(split_blockers) == 1, pf["blockers"]
+        )
+        split_blockers = [item for item in pf.blockers if item["code"] == "external_cycle_actuals_differ"]
+        assert len(split_blockers) == 1, pf.blockers
         assert split_blockers[0]["batch_id"] == "EXT_M"
         adm_preview = _run_preview(case.conn, case.preflight(settings))
         assert adm_preview["write_context"]["capabilities"]["scheduling.run"] is False
@@ -1639,9 +1640,9 @@ def test_partially_reported_merged_external_member_blocks_preflight_and_adoption
     pf = PreflightService(case.conn).evaluate_input(
         case.settings("B1", "EXT_M", start_date="2026-09-09"), material_day="2026-09-09",
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    )
     ref = operation_ref(case, ext_first)
-    pf_items = [item for item in pf["blockers"] if item["operation_ref"] == ref]
+    pf_items = [item for item in pf.blockers if item["operation_ref"] == ref]
     preview = candidate_adoption(case.conn).preview(next_candidate)
     assert preview["validation"]["can_adopt"] is False
     issues = preview["validation"]["issues"]
@@ -1670,22 +1671,22 @@ def test_merged_external_partial_start_conflict_detected_while_unreported_peer_d
     settings = case.settings("EXT_P", "B2", start_date="2026-09-09")
     pf_ok = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
-    ).data
-    assert pf_ok["blockers"] == [], pf_ok["blockers"]
+    )
+    assert not pf_ok.blockers, pf_ok.blockers
 
     # 第 2 道先按同一开工时间部分报工（1/2 件，结束时间 09-09 18:00 不等同整道完工）：不判外协周期分裂。
     _external(case, v1, ext_second, 1, "2026-09-09T08:00:00", "2026-09-09T18:00:00")
     pf_partial_same = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
-    ).data
-    assert "external_cycle_actuals_differ" not in {item["code"] for item in pf_partial_same["blockers"]}
+    )
+    assert "external_cycle_actuals_differ" not in {item["code"] for item in pf_partial_same.blockers}
 
     # 更正第 2 道部分报工的开工时间到 09-09 09:00：与第 1 道 first_actual_start 不一致，立即报分裂。
     _correct_latest_report(case, ext_second, start="2026-09-09T09:00:00", end="2026-09-09T18:00:00")
     pf_partial_diff = PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 12)
-    ).data
-    assert "external_cycle_actuals_differ" in {item["code"] for item in pf_partial_diff["blockers"]}
+    )
+    assert "external_cycle_actuals_differ" in {item["code"] for item in pf_partial_diff.blockers}
 
 
 def test_candidate_closed_out_merged_external_split_before_and_after_trial_create(candidate_case):

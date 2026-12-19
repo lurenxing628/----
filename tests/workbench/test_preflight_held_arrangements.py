@@ -12,6 +12,7 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.run_compute_support import run_case as run_case  # noqa: F401
 from tests.workbench.test_closed_out_execution_scope import _correct_latest_report, _external
@@ -22,11 +23,11 @@ UNPROVEN = ("，但按现在的工作日历、个人日历和班次算不出这�
 
 
 def _held_blockers(case, *batch_ids):
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings(*batch_ids, hold_window=HOLD),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
     return data["blockers"], data
 
 
@@ -278,11 +279,11 @@ def test_pinned_batch_marked_unready_blocks_immediately_at_preflight_and_deferre
     case.conn.execute("UPDATE Batches SET pinned=1, ready_status='no' WHERE batch_id='B1'")
     case.conn.commit()
 
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("B2", hold_window=None),
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 10, 12),
-    ).data
+    ))
     b1_op1_ref = _operation_ref(data, 1)
     b1_op2_ref = _operation_ref(data, 2)
     tasks_by_ref = {row["operation_ref"]: row for row in data["tasks"]}
@@ -313,9 +314,9 @@ def test_pure_chassis_all_in_hold_window_passes_preflight_and_computes_cards(run
     ])
     case.conn.commit()
     settings = case.settings("B1", "B2", hold_window=HOLD)
-    data = PreflightService(case.conn).evaluate_input(
+    data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         settings, material_day="2026-09-09", evaluated_at=datetime(2026, 9, 9, 7, 30)
-    ).data
+    ))
     assert data["blockers"] == [], data["blockers"]
     assert data["counts"]["eligible_tasks"] == 2
     assert data["counts"]["held_tasks"] == 2
@@ -372,7 +373,7 @@ def test_mixed_piece_route_retained_seed_catches_cross_piece_transitive_finish_c
         material_day=date.today().isoformat(),
         evaluated_at=datetime(2026, 9, 9, 12, 5),
     )
-    data = prepared.data
+    data = project_preflight_public_data(prepared)
     tasks_by_code = {row["operation_code"]: row for row in data["tasks"]}
     p2_30_ref = tasks_by_code["B1-P2-30"]["operation_ref"]
     p1_30_ref = tasks_by_code["B1-P1-30"]["operation_ref"]
@@ -412,10 +413,10 @@ def test_merged_external_lead_days_blocks_each_affected_operation_in_group(run_c
     ))["result"] == "committed"
 
     # start_date=09-09 -> L + 2d = 09-11 00:00 > U_mandatory(09-10 08:00) -> 组内两道工序各产出一条阻断。
-    blocked_data = PreflightService(case.conn).evaluate_input(
+    blocked_data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("EXT", start_date="2026-09-09", end_date="2026-09-15", hold_window=None),
         material_day="2026-09-09", evaluated_at=datetime(2026, 9, 10, 9, 0),
-    ).data
+    ))
     ext_blockers = [b for b in blocked_data["blockers"] if b["code"] == "predecessor_window_blocked_by_fixed_successor"]
     first_ref, second_ref = (
         case.conn.execute(
@@ -431,10 +432,10 @@ def test_merged_external_lead_days_blocks_each_affected_operation_in_group(run_c
     assert all(b["successor_sequence"] == 30 and b["successor_start"] == "2026-09-10 08:00:00" for b in ext_blockers)
 
     # start_date=09-08 -> L + 2d = 09-10 00:00 <= U_mandatory(09-10 08:00) -> 放行。
-    ok_data = PreflightService(case.conn).evaluate_input(
+    ok_data = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
         case.settings("EXT", start_date="2026-09-08", end_date="2026-09-15", hold_window=None),
         material_day="2026-09-08", evaluated_at=datetime(2026, 9, 10, 9, 0),
-    ).data
+    ))
     assert ok_data["blockers"] == [], ok_data["blockers"]
     assert ok_data["counts"]["blocked_tasks"] == 0
 

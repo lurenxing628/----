@@ -12,8 +12,19 @@ def pressure_threshold(threshold: float) -> Fraction:
 
 
 def pressure_signal(ratio: Optional[Fraction], unknown: bool, threshold: Fraction) -> Optional[bool]:
-    """唯一的高负荷判定：可计算的占用比达到关注线为 True；有未测量的潜在工作时为 None；否则为 False。"""
+    """Fraction 口径的高负荷判定（与 ``pressure_signal_us`` 同口径）：达到关注线为 True；有未知潜在工作为 None；否则为 False。"""
     return True if ratio is not None and ratio >= threshold else None if unknown else False
+
+
+def pressure_signal_us(
+    occupied_us: int, cap_us: int, ratio_known: bool, unknown: bool, threshold_num: int, threshold_den: int
+) -> Optional[bool]:
+    """整数交叉相乘口径的高负荷判定（与 ``pressure_signal`` 同口径）：以 ``occupied_us * den >= cap_us * num`` 避免逐日构 Fraction。"""
+    return (
+        True
+        if ratio_known and occupied_us * threshold_den >= cap_us * threshold_num
+        else None if unknown else False
+    )
 
 
 def pressure_from_index(index, resource, calendar):

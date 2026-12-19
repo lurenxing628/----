@@ -146,14 +146,51 @@ def encode_decision_read_models(read_models):
     run = {name + "_json": canonical_json(model[name]) for name in _FINISHED_MODEL_FIELDS}
     candidates = [{"candidate_ref": cand["candidate_ref"], **{name + "_json": canonical_json(cand[name]) for name in _CANDIDATE_MODEL_FIELDS}}
                   for cand in read_models["candidate_models"]]
-    side_batches = [{**{k: v for k, v in row.items() if k != "detail"}, "detail_json": canonical_json(row["detail"])}
-                    for row in read_models["side_batches"]]
-    operation_catalog = [{**{k: v for k, v in row.items() if k != "label"}, "label_json": canonical_json(row["label"])}
-                         for row in read_models["operation_catalog"]]
-    side_operations = [{**{k: v for k, v in row.items() if k not in ("resource_refs", "arrangement", "preparation")},
-         "resource_refs_json": canonical_json(row["resource_refs"]),
-         "arrangement_json": None if row["arrangement"] is None else canonical_json(row["arrangement"]),
-         "preparation_json": canonical_json(row["preparation"])} for row in read_models["side_operations"]]
+    side_batches = [
+        {
+            "side_key": row["side_key"],
+            "batch_ref": row["batch_ref"],
+            "batch_label": row["batch_label"],
+            "status": row["status"],
+            "deferred_count": row["deferred_count"],
+            "unplanned_count": row["unplanned_count"],
+            "detail_json": canonical_json(row["detail"]),
+        }
+        for row in read_models["side_batches"]
+    ]
+    operation_catalog = [
+        {
+            "operation_ref": row["operation_ref"],
+            "batch_ref": row["batch_ref"],
+            "batch_label": row["batch_label"],
+            "sequence": row["sequence"],
+            "saved_machine_ref": row["saved_machine_ref"],
+            "label_json": canonical_json(row["label"]),
+        }
+        for row in read_models["operation_catalog"]
+    ]
+    side_operations = [
+        {
+            "side_key": row["side_key"],
+            "operation_ref": row["operation_ref"],
+            "arranged": row["arranged"],
+            "deferred": row["deferred"],
+            "allocation_state": row["allocation_state"],
+            "is_remaining": row["is_remaining"],
+            "start_us": row["start_us"],
+            "end_us": row["end_us"],
+            "machine_identity": row["machine_identity"],
+            "operator_identity": row["operator_identity"],
+            "supplier_identity": row["supplier_identity"],
+            "source": row["source"],
+            "setup_us": row["setup_us"],
+            "required_us": row["required_us"],
+            "resource_refs_json": canonical_json(row["resource_refs"]),
+            "arrangement_json": None if row["arrangement"] is None else canonical_json(row["arrangement"]),
+            "preparation_json": canonical_json(row["preparation"]),
+        }
+        for row in read_models["side_operations"]
+    ]
     return {"run_model": run, "candidate_models": candidates, "side_batches": side_batches,
             "operation_catalog": operation_catalog, "side_operations": side_operations,
             "catalog_machines": read_models["catalog_machines"]}

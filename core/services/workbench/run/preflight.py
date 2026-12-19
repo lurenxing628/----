@@ -53,7 +53,7 @@ from .preflight_reasons import (
     reported_dispositions,
     resource_admission_reasons,
 )
-from .preflight_result import summarize
+from .preflight_result import preflight_verdict
 from .retained_seed_validation import SeedCheckFacts
 
 if TYPE_CHECKING:
@@ -65,7 +65,6 @@ PREFLIGHT_CHANGED = "排产检查之后批次范围或现场记录有变化，�
 
 @dataclass(frozen=True)
 class PreparedPreflight:
-    data: dict
     fingerprint: str
     #: 这次检查的排产输入：settings 已补上本次生效的搜索深度（``search_depth_tier``），日期范围与不重排时段三态是
     #: 准入时定型的那一份；签票、排产受理的业务准备与决策读模型都读它。
@@ -87,6 +86,17 @@ class PreparedPreflight:
     #: 本次预检与同次受理共用的墙钟时刻，用于判断在制工序预计完工是否过期。
     evaluated_at: datetime
     held_arrangements: RetainedArrangements
+    #: 续用与首检共用的预检结论：已补齐权威分类标题的阻断、提醒、日历评估标记与有效批次切分。
+    blockers: Tuple[Dict[str, Any], ...]
+    warnings: Tuple[Dict[str, Any], ...]
+    calendar_check: str
+    selected_batch_refs: Tuple[str, ...]
+    chassis_batch_refs: Tuple[str, ...]
+    #: 首检公开页投影所需的紧凑原始输入（续用路径不构造页面明细）。
+    hold_window_spec: Tuple[Any, str]
+    no_route_batches: Tuple[Dict[str, Any], ...]
+    unready_batches: Tuple[Dict[str, Any], ...]
+    capacity_overview: Optional[Dict[str, Any]] = None
     config_error: Optional[ValidationError] = None
     run_options: Any = None
 
@@ -374,7 +384,7 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         ready_day, ready_date_invalid = batch_ready_date(batch)
         ready_dates[batch["batch_id"]] = (ready_day, ready_date_invalid)
         if checks.readiness(batch, material_day) or stage_issues:
-            unready.append({"batch_ref": batch["ref"], "batch_id": batch["batch_id"]})
+            unready.append(batch)
         if stage_blocked:
             stage_reasons.append(
                 issue(
@@ -483,17 +493,38 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         capacity_overview, capacity_warnings = preflight_capacity_overview(
             response if evaluate_capacity else None, frame=verdict.frame, catalogs=checks.catalogs,
         )
-    data = summarize(settings, batches, rows, no_route, unready,
-                     closeout_reasons + split_reasons + stage_reasons + dependency_reasons
-                     + held + held_overlap_reasons + protected_seed_reasons + precedence_reasons + outside_reasons,
-                     notes + precedence_warnings + capacity_warnings, hold=hold, dates=dates,
-                     active_official_op_ids=scope.active_official_op_ids,
-                     selected_batch_refs=loaded.selected_batch_refs, chassis_batch_refs=loaded.chassis_batch_refs,
-                     capacity_overview=capacity_overview)
-    data["run_options"] = options
+    blockers, warnings, calendar_check = preflight_verdict(
+        settings,
+        rows,
+        no_route,
+        closeout_reasons + split_reasons + stage_reasons + dependency_reasons
+        + held + held_overlap_reasons + protected_seed_reasons + precedence_reasons + outside_reasons,
+        notes + precedence_warnings + capacity_warnings,
+        active_official_op_ids=scope.active_official_op_ids,
+    )
     return PreparedPreflight(
-        data, facts.fingerprint(), run_input, facts.capture, facts, config, admitted, tuple(rows),
-        baseline_version=loaded.baseline_version, official_scope=scope, selection=selection,
+        fingerprint=facts.fingerprint(),
+        run_input=run_input,
+        capture=facts.capture,
+        preflight_facts=facts,
+        config_snapshot=config,
+        execution_projections=admitted,
+        evaluation_rows=tuple(rows),
+        baseline_version=loaded.baseline_version,
+        official_scope=scope,
+        selection=selection,
         ready_date_invalid_by_batch={batch_id: invalid for batch_id, (_, invalid) in ready_dates.items()},
-        evaluated_at=evaluated_at, config_error=config_error, run_options=options, held_arrangements=held_obj,
+        evaluated_at=evaluated_at,
+        held_arrangements=held_obj,
+        blockers=blockers,
+        warnings=warnings,
+        calendar_check=calendar_check,
+        selected_batch_refs=loaded.selected_batch_refs,
+        chassis_batch_refs=loaded.chassis_batch_refs,
+        hold_window_spec=hold,
+        no_route_batches=tuple(no_route),
+        unready_batches=tuple(unready),
+        capacity_overview=capacity_overview,
+        config_error=config_error,
+        run_options=options,
     )

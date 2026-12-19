@@ -72,7 +72,7 @@ def _execute_run(case, key: str, *batches: str, evaluated_at: datetime = RUN_NOW
     prepared = PreflightService(case.conn).evaluate_input(
         raw, material_day=date.today().isoformat(), evaluated_at=evaluated_at
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = run_service(case.conn, clock=lambda: evaluated_at)
     preview = svc.preview(admit_preflight_input_token(input_ref), now=evaluated_at)
@@ -447,7 +447,7 @@ def test_mandatory_fixed_successor_downtime_infeasible_reports_exact_attribution
         case.settings("B1", start_date="2026-09-09", end_date="2026-09-12"),
         material_day=date.today().isoformat(), evaluated_at=eval_now,
     )
-    assert prepared.data["blockers"] == [], prepared.data["blockers"]
+    assert not prepared.blockers, prepared.blockers
     input_ref = issue_preflight_input_token(prepared)[0]
     svc = run_service(case.conn, clock=clock)
     preview = svc.preview(admit_preflight_input_token(input_ref), now=eval_now)
