@@ -8,40 +8,80 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
+// batchOrderCandidate 组装批次序单道待排工序的候选（不借活跃记忆槽、直调 slot.Place）。
+func (d *decoder) batchOrderCandidate(op uint32) candidate {
+	c := candidate{op: op}
+	prevEndUs := d.prevEnd(op)
+	if d.c.Request().SolveOps[op].External {
+		c.extStart, c.extEnd = d.externalWindow(op, prevEndUs)
+	} else {
+		c.internal = d.estimateInternal(op, prevEndUs, nil)
+	}
+	return c
+}
+
+// failBatchRemainder 在批次序一道工序失败后作废该批资源需求并记其余待排工序连带跳过。
+func (d *decoder) failBatchRemainder(b, failedOp uint32, rest []uint32) {
+	d.demand.blockBatch(b)
+	for _, s := range rest {
+		d.failedOps++
+		d.recordFailure(s, wire.SolveFailSkippedAfterBatchFailure, false, 0, true, failedOp)
+	}
+}
+
 // runBatchOrder 是批次序派工：按 (批次名次, Seq, OpIdx) 逐道排；一道失败后同批的资源需求声明整批作废，其余工序记连带跳过（来源是
 // 这道失败工序）。
 func (d *decoder) runBatchOrder() {
-	ops := d.c.Request().SolveOps
 	for _, b := range d.batchOrder {
 		pending := d.c.PendingOps(b)
 		for k, op := range pending {
-			c := candidate{op: op}
-			prevEndUs := d.prevEnd(op)
-			if ops[op].External {
-				c.extStart, c.extEnd = d.externalWindow(op, prevEndUs)
-			} else {
-				c.internal = d.estimateInternal(op, prevEndUs)
-			}
-			d.dispatch(c)
+			d.dispatch(d.batchOrderCandidate(op))
 			if d.done[op] {
 				continue
 			}
-			d.demand.blockBatch(b)
-			for _, s := range pending[k+1:] {
-				d.failedOps++
-				d.recordFailure(s, wire.SolveFailSkippedAfterBatchFailure, false, 0, true, op)
-			}
+			d.failBatchRemainder(b, op, pending[k+1:])
 			break
 		}
 	}
 }
 
 // runSgs 是 SGS 派工：每轮给候选打分、派键最小者。线性模式的候选是各未阻塞批次的批头；图模式的候选是就绪（待排前道全部排出）、未
-// 完成、未阻塞且所在批次未阻塞的工序。候选集随成功与失败增量维护（见 succeed、fail）。
+// 完成、未阻塞且所在批次未阻塞的工序。候选集随成功与失败增量维护（见 succeed、fail）。线性模式首现全员受罚时，失败不再释放资源或
+// 改变其余批头估算，一次性按派键序收尾。
 func (d *decoder) runSgs() {
 	d.initReady()
 	for len(d.ready) > 0 {
-		d.dispatch(d.pickCandidate())
+		best := d.pickCandidate()
+		if !d.graph && best.key.penalty {
+			d.drainLinearPenaltyTail()
+			return
+		}
+		d.dispatch(best)
+	}
+}
+
+// linearPenaltyTailCandidates 从当前就绪集与活跃槽提取线性全罚尾段的独立候选快照，并按派键升序排好。
+func (d *decoder) linearPenaltyTailCandidates() []candidate {
+	ops := d.c.Request().SolveOps
+	tail := make([]candidate, len(d.ready))
+	for i, op := range d.ready {
+		m := &d.activeOps[d.memoOf[op]-1]
+		c := candidate{op: op, key: m.lastKey}
+		if ops[op].External {
+			c.extStart, c.extEnd = m.lastKeyIn.startUs, m.lastKeyIn.endUs
+		} else {
+			c.internal = m.est
+		}
+		tail[i] = c
+	}
+	slices.SortFunc(tail, func(a, b candidate) int { return d.compareKeys(&a.key, &b.key) })
+	return tail
+}
+
+// drainLinearPenaltyTail 是线性 SGS 全员受罚尾段的一次性收尾：按派键序逐项派发独立候选快照。
+func (d *decoder) drainLinearPenaltyTail() {
+	for _, c := range d.linearPenaltyTailCandidates() {
+		d.dispatch(c)
 	}
 }
 
@@ -112,8 +152,12 @@ func (d *decoder) addReady(op uint32) {
 	d.ready = append(d.ready, op)
 }
 
-// removeReady 把工序移出候选集（不在集里时不变）：有图优先秩时保持有序删除，否则末位候选换到它的位置。
+// removeReady 把工序移出候选集并归还其活跃记忆槽（不在集里或未评分时对应动作不变）：有图优先秩时保持有序删除，否则末位候选换到它的位置。
 func (d *decoder) removeReady(op uint32) {
+	if ref := d.memoOf[op]; ref != 0 {
+		d.memoOf[op] = 0
+		d.freeSlots = append(d.freeSlots, ref-1)
+	}
 	if d.ranked {
 		if k, found := slices.BinarySearchFunc(d.ready, op, d.compareRanked); found {
 			d.ready = slices.Delete(d.ready, k, k+1)

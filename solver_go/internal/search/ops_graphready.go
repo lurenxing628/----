@@ -179,9 +179,16 @@ func rankOf(n int, compare func(a, b int) int) []uint32 {
 // profileRanks 把特征表 f 上档案 spec 的键排成工序行的图优先秩：键相同的工序同秩，秩从 0 起连续（稠密）。
 func (f *graphFeatures) profileRanks(spec profileSpec, rows []uint32, opCount int) []uint32 {
 	n := len(rows)
+	width := len(spec.terms)
+	if spec.v1 {
+		width = 2
+	}
+	flat := make([]int64, n*width)
 	keys := make([][]int64, n)
 	for k := range keys {
-		keys[k] = f.key(spec, k)
+		dst := flat[k*width : (k+1)*width]
+		f.writeKey(spec, k, dst)
+		keys[k] = dst
 	}
 	order := make([]int, n)
 	for k := range order {
@@ -199,12 +206,12 @@ func (f *graphFeatures) profileRanks(spec profileSpec, rows []uint32, opCount in
 	return out
 }
 
-// key 是档案 spec 下第 k 道工序的键：v1 是 (−加分, 关键路径位次)；v2 逐项取特征秩（取负项取相反数），扰动取原值。
-func (f *graphFeatures) key(spec profileSpec, k int) []int64 {
+// writeKey 把档案 spec 下第 k 道工序的键写入 dst：v1 是 (−加分, 关键路径位次)；v2 逐项取特征秩（取负项取相反数），扰动取原值。
+func (f *graphFeatures) writeKey(spec profileSpec, k int, dst []int64) {
 	if spec.v1 {
-		return []int64{-f.bonus(spec.w, k), f.critRank[k]}
+		dst[0], dst[1] = -f.bonus(spec.w, k), f.critRank[k]
+		return
 	}
-	out := make([]int64, len(spec.terms))
 	for j, t := range spec.terms {
 		var v int64
 		switch {
@@ -218,9 +225,8 @@ func (f *graphFeatures) key(spec profileSpec, k int) []int64 {
 		if t.neg {
 			v = -v
 		}
-		out[j] = v
+		dst[j] = v
 	}
-	return out
 }
 
 // jitterOf 是扰动特征的确定性整数散列：取 mixed mod 10^6，同值同序。

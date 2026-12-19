@@ -66,9 +66,9 @@ type Outcome struct {
 	Scope     Scope
 }
 
-// Workspace 是一个并发槽的可复用解码缓冲（时间线、几何槽位缓存、就绪集、资源需求与评估的计数），按建它的卡所在 Frame 的维度分配，
+// Workspace 是一个并发槽的可复用解码缓冲（时间线、活跃工序记忆槽、就绪集、资源需求与评估的计数），按建它的卡所在 Frame 的维度分配，
 // 可在同一 Frame 的各卡之间复用。每趟解码开始时全部复位，结果与复用历史无关。一个 Workspace 只归一个 goroutine，不可复制后并用
-// （副本共享底层数组与缓存）；每个槽各用 NewWorkspace 建一份。
+// （副本共享底层数组与记忆槽）；每个槽各用 NewWorkspace 建一份。
 type Workspace struct{ d decoder }
 
 // NewWorkspace 为卡 c 所在的 Frame 建一个解码槽。

@@ -57,7 +57,7 @@ func (c goldenCase) line(env *model.CardEnv) string {
 		head += " 人占" + clockText(g.StartUs) + "~" + clockText(g.EndUs)
 	}
 	machine, operator := timelineOf(c.machineOcc), timelineOf(c.operatorOcc)
-	s, aborted := Place(env, p, bound, p.ReleaseUs, &machine, &operator)
+	s, aborted, _ := Place(env, p, bound, p.ReleaseUs, &machine, &operator)
 	if aborted {
 		return head + " = 放弃"
 	}

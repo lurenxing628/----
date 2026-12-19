@@ -77,6 +77,9 @@ func (d *decoder) evaluate() Outcome {
 			unexplained = unexplained || !t.evidence[b]
 			continue
 		}
+		if scope.CompleteBatches == nil {
+			scope.CompleteBatches = make([]uint32, 0, len(batches))
+		}
 		scope.CompleteBatches = append(scope.CompleteBatches, uint32(b))
 		if d.dueKnown[b] && t.finish[b] >= d.dueExclUs[b] {
 			late := uint64(t.finish[b] - d.dueExclUs[b])
@@ -94,9 +97,12 @@ func (d *decoder) evaluate() Outcome {
 	default:
 		m.CompletionKind = wire.SolvePartialKnown
 	}
-	for i, done := range d.done {
-		if done {
-			scope.ScheduledOps = append(scope.ScheduledOps, uint32(i))
+	if n := len(d.results) + len(d.c.Seeds()); n > 0 {
+		scope.ScheduledOps = make([]uint32, 0, n)
+		for i, done := range d.done {
+			if done {
+				scope.ScheduledOps = append(scope.ScheduledOps, uint32(i))
+			}
 		}
 	}
 	scope.IsComplete = m.CompletionKind == wire.SolveComplete

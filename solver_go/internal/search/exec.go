@@ -51,16 +51,21 @@ func workspaces(card *model.CardEnv) []decode.Workspace {
 	return pool
 }
 
-// decodeAll 并发解码一代候选：槽 k 依次做第 k、k+w、k+2w… 个，结果按候选下标落位，与槽数和调度无关。
+// decodeAll 并发解码一代候选：w 个工作协程各占一槽从 jobs 动态领取下标，结果按候选下标落位，与槽数和调度无关。
 func decodeAll(card *model.CardEnv, pool []decode.Workspace, props []proposal, stage wire.SolveStage, dir wire.SolveObjective) []attempt {
 	out := make([]attempt, len(props))
+	jobs := make(chan int, len(props))
+	for i := range len(props) {
+		jobs <- i
+	}
+	close(jobs)
 	w := min(len(pool), len(props))
 	var wg sync.WaitGroup
 	for k := range w {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := k; i < len(props); i += w {
+			for i := range jobs {
 				out[i] = attemptOn(card, &pool[k], props[i], stage, dir)
 			}
 		}()

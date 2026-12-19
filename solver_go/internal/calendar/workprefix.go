@@ -117,18 +117,34 @@ func (c *Calendar) ForwardBounded(
 		}
 		return slot, slot, ForwardOK
 	}
-	// 终点是累计缩放工时首次达到 target 的时刻：target 不超过整条轴的累计量时，落点段 k 的余量不超过一段的容量，商落在 int64。
-	target := wp.prefix[i].Add(num.Mul64(uint64(slot-first.startUs), first.effBp)).Add(num.Mul64(uint64(workUs), FullEffBp))
-	if !wp.prefix[len(segs)].Less(target) {
-		k := sort.Search(len(segs), func(k int) bool { return !wp.prefix[k+1].Less(target) })
-		last := segs[k]
-		end := last.startUs + int64(target.Sub(wp.prefix[k]).CeilDiv64(last.effBp))
-		if end <= horizonEnd {
-			if hasFinishBy && end > finishByUs {
-				return slot, end, ForwardDeadlineExceeded
+	// 首段剩余有效产能足够时直接算终点；否则从下一段起先线性探查 8 段，未命中再对剩余后缀二分，落点段余量不超过一段容量，商落在 int64。
+	need := num.Mul64(uint64(workUs), FullEffBp)
+	rem := num.Mul64(uint64(first.endUs-slot), first.effBp)
+	var end int64
+	found := false
+	if !rem.Less(need) {
+		end, found = slot+int64(need.CeilDiv64(first.effBp)), true
+	} else if target := wp.prefix[i+1].Add(need.Sub(rem)); !wp.prefix[len(segs)].Less(target) {
+		tail := wp.prefix[i+2:]
+		probe := min(8, len(tail))
+		k, hit := 0, false
+		for d, v := range tail[:probe] {
+			if !v.Less(target) {
+				k, hit = i+1+d, true
+				break
 			}
-			return slot, end, ForwardOK
 		}
+		if !hit {
+			k = i + 1 + probe + sort.Search(len(tail)-probe, func(d int) bool { return !tail[probe+d].Less(target) })
+		}
+		last := segs[k]
+		end, found = last.startUs+int64(target.Sub(wp.prefix[k]).CeilDiv64(last.effBp)), true
+	}
+	if found && end <= horizonEnd {
+		if hasFinishBy && end > finishByUs {
+			return slot, end, ForwardDeadlineExceeded
+		}
+		return slot, end, ForwardOK
 	}
 	if hasFinishBy {
 		j := sort.Search(len(segs), func(j int) bool { return segs[j].startUs >= horizonEnd }) - 1

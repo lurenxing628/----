@@ -16,15 +16,30 @@ func pubRows(startUs, endUs int64, ops ...uint32) []wire.SolveResultRow {
 	return rows
 }
 
-// TestCheckPublicationPointAndEmpty 核点见证与空方案：首个排成零时长却不是零工时自制工序的结果行被拒（正长行与零工时行放过）；
-// 硬底种子、保留底盘与结果三者都空才是空方案。
+// TestCheckPublicationPointAndEmpty 核点见证、空方案与零种子短路：首个排成零时长却不是零工时自制工序的结果行（如暂停已报满
+// 余量为 0 而原定额非零）被拒，正长行、合法零工时点事件与真实顺排前缀部分结果放过；硬底种子、保留底盘与结果三者都空才是空方案。
 func TestCheckPublicationPointAndEmpty(t *testing.T) {
 	c := newFillCase()
-	a, pt, d, e := c.pending(), c.point(), c.pending(), c.pending()
-	c.fill(a, at(monday, 9), at(monday, 10), 1, 1)
+	p := c.pending()
+	a := c.pending(p)
+	pt := c.point(a)
+	pausedZero := func(preds ...uint32) uint32 {
+		return c.add(wire.SolveOpRow{
+			Role: wire.SolveOpPending, HasWorkType: true, WorkUs: 0, PointEligible: false,
+			HasExecRelease: true, ExecReleaseUs: at(monday, 10),
+		}, preds...)
+	}
+	d := pausedZero(pt)
+	e := pausedZero(d)
+	c.fill(p, at(monday, 8), at(monday, 9), 1, 1)
 	f := c.frame(t)
 	hard, kept := f.Card(CardSpec{}), f.Card(CardSpec{Fills: []uint32{0}})
-	results := append(pubRows(at(monday, 9), at(monday, 10), a), pubRows(at(monday, 10), at(monday, 10), pt, d, e)...)
+	if len(hard.Seeds()) != 0 {
+		t.Fatalf("硬底卡应为零种子，实际种子数 %d", len(hard.Seeds()))
+	}
+	prefix := append(pubRows(at(monday, 8), at(monday, 9), p), pubRows(at(monday, 9), at(monday, 10), a)...)
+	withPoint := append(slices.Clone(prefix), pubRows(at(monday, 10), at(monday, 10), pt)...)
+	withIllegalPoints := append(slices.Clone(withPoint), pubRows(at(monday, 10), at(monday, 10), d, e)...)
 	cases := []struct {
 		name    string
 		card    *CardEnv
@@ -32,9 +47,11 @@ func TestCheckPublicationPointAndEmpty(t *testing.T) {
 		want    wire.SolveCardRejectionRow
 		reject  bool
 	}{
-		{"首个零时长非零工时结果行", &hard, results, wire.SolveCardRejectionRow{Code: wire.SolveRejectPointDurationNonzero, OpIdx: d}, true},
-		{"正长与零工时结果行放过", &hard, results[:2], wire.SolveCardRejectionRow{}, false},
-		{"三者都空", &hard, nil, wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}, true},
+		{"零种子首个暂停报满零时长非零工时结果行仍拒", &hard, withIllegalPoints,
+			wire.SolveCardRejectionRow{Code: wire.SolveRejectPointDurationNonzero, OpIdx: d}, true},
+		{"零种子正长与合法零工时结果行通过", &hard, withPoint, wire.SolveCardRejectionRow{}, false},
+		{"零种子真实顺排前缀部分结果通过", &hard, prefix, wire.SolveCardRejectionRow{}, false},
+		{"零种子三者都空仍拒", &hard, nil, wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}, true},
 		{"只有保留底盘不算空", &kept, nil, wire.SolveCardRejectionRow{}, false},
 	}
 	for _, tc := range cases {

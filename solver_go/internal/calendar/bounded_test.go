@@ -269,6 +269,139 @@ func TestDayCursor(t *testing.T) {
 	}
 }
 
+// TestForwardBoundedScanAndFastPathBoundaries 定向核对首段快路径（含首段恰满）、跨第 1~8 段局部线性探查、跨超过 8 段转后缀
+// 二分、跨午夜视界截断与闭截止判定，逐项与逐段参考算法 refBounded 对账。
+func TestForwardBoundedScanAndFastPathBoundaries(t *testing.T) {
+	firstDay, lastDay := dec10, dec10+12
+	nightDay := dec10 + 11
+	f := newFixture(firstDay, lastDay)
+	daySet := f.set(period(8, 0, 11, 0), period(13, 0, 17, 0))
+	nightSet := f.set(period(22, 0, 6, 0))
+	tailSet := f.set(period(8, 0, 12, 0))
+	effs := []uint16{10000, 7500, 12500, 5000, 8000}
+	for d := dec11; d <= dec10+10; d++ {
+		f.global(d, workday(daySet).withEff(effs[int(d-dec11)%len(effs)]))
+	}
+	f.global(nightDay, workday(nightSet).withEff(7500))
+	f.global(lastDay, workday(tailSet).withEff(10000))
+
+	tables := f.tables()
+	c, rejection, ok := AdmitEval(tables)
+	if !ok {
+		t.Fatalf("准入被拒 %s", renderRejection(rejection))
+	}
+	m := newRefModel(tables)
+	daySegs := make([][]refSeg, lastDay-firstDay+1)
+	for d := firstDay + 1; d <= lastDay; d++ {
+		daySegs[d-firstDay] = m.refDaySegments(global, d)
+	}
+
+	hits := map[string]int{}
+	verify := func(start, work int64, maxDay int32, extraBys ...int64) (int64, string) {
+		t.Helper()
+		pieces := refPieces(tables, daySegs, false, start, maxDay)
+		_, wantEnd, want := refBounded(pieces, work, false, 0)
+		checkBounded(t, c, global, false, start, work, maxDay, pieces, false, 0, hits)
+		bys := append([]int64{}, extraBys...)
+		if wantEnd != 0 {
+			bys = append(bys, wantEnd)
+		}
+		for _, by := range bys {
+			for _, delta := range []int64{-1, 0, 1} {
+				checkBounded(t, c, global, false, start, work, maxDay, pieces, true, by+delta, hits)
+			}
+		}
+		return wantEnd, want
+	}
+
+	// 1. 首段恰满、跨第 1~8 段局部线性探查、跨超过 8 段转后缀二分（分别从首段起点与中段内部出发）。
+	scanOffsets := make([]int, 9)
+	fastExactHits, bsearchFirstHits, bsearchLaterHits, overTotalHits := 0, 0, 0, 0
+	for _, start := range []int64{at(dec11, 8, 0), at(dec12, 9, 30)} {
+		pieces := refPieces(tables, daySegs, false, start, lastDay)
+		if len(pieces) < 18 {
+			t.Fatalf("测试夹具班段数不足：%d", len(pieces))
+		}
+		var cumScaled int64
+		for segIdx, g := range pieces {
+			segCap := (g.end - g.start) * g.eff
+			if segCap%refBpScale != 0 {
+				t.Fatalf("测试夹具第 %d 段容量应整除基点刻度：%d", segIdx, segCap)
+			}
+			prevWork := cumScaled / refBpScale
+			cumScaled += segCap
+			exactWork := cumScaled / refBpScale
+			midWork := prevWork + (exactWork-prevWork)/2
+
+			if segIdx == 0 {
+				verify(start, 1, lastDay)
+				verify(start, exactWork-1, lastDay)
+			} else {
+				verify(start, prevWork+1, lastDay)
+				verify(start, midWork, lastDay)
+			}
+			end, st := verify(start, exactWork, lastDay)
+			if st != "ok" || end != g.end {
+				t.Fatalf("第 %d 段恰满期望 ok 且止于段尾 %s，得 %s %s", segIdx, clock(g.end), st, clock(end))
+			}
+			switch {
+			case segIdx == 0:
+				fastExactHits++
+			case segIdx <= 8:
+				scanOffsets[segIdx]++
+			case segIdx == 9:
+				bsearchFirstHits++
+			default:
+				bsearchLaterHits++
+			}
+		}
+		totalWork := cumScaled / refBpScale
+		_, st := verify(start, totalWork+1, lastDay, pieces[len(pieces)-1].end)
+		if st != "exhausted" {
+			t.Fatalf("超出全轴容量应为 exhausted，得 %s", st)
+		}
+		overTotalHits++
+	}
+
+	// 2. 跨午夜视界截断与闭截止判定：首段快路径、局部扫描路径、后缀二分路径各覆盖一次。
+	midnight := dayStart(nightDay + 1)
+	crossMidnightHits := 0
+	for _, start := range []int64{at(nightDay, 22, 0), at(nightDay-2, 13, 0), at(dec11, 8, 0)} {
+		pieces := refPieces(tables, daySegs, false, start, nightDay)
+		var capToMidnight int64
+		for _, g := range pieces {
+			capToMidnight += (g.end - g.start) * g.eff
+		}
+		workToMidnight := capToMidnight / refBpScale
+		verify(start, workToMidnight-1, nightDay, midnight)
+		end, st := verify(start, workToMidnight, nightDay, midnight)
+		if st != "ok" || end != midnight {
+			t.Fatalf("恰止于午夜视界期望 ok %s，得 %s %s", clock(midnight), st, clock(end))
+		}
+		_, stOver := verify(start, workToMidnight+1, nightDay, midnight)
+		if stOver != "exhausted" {
+			t.Fatalf("越过午夜视界 1µs（无截止）期望 exhausted，得 %s", stOver)
+		}
+		verify(start, workToMidnight+10*hourUs, nightDay, midnight)
+		crossMidnightHits++
+	}
+
+	if fastExactHits == 0 || bsearchFirstHits == 0 || bsearchLaterHits == 0 || overTotalHits == 0 || crossMidnightHits != 3 {
+		t.Fatalf("边界覆盖计数异常：fastExact=%d bsearchFirst=%d bsearchLater=%d overTotal=%d crossMidnight=%d",
+			fastExactHits, bsearchFirstHits, bsearchLaterHits, overTotalHits, crossMidnightHits)
+	}
+	for d := 1; d <= 8; d++ {
+		if scanOffsets[d] == 0 {
+			t.Errorf("局部探查第 %d 段命中计数为 0", d)
+		}
+	}
+	for _, name := range []string{"ok", "ok 完工恰在截止", "deadline 完工晚于截止", "deadline 推不完", "exhausted 有截止", "exhausted"} {
+		if hits[name] == 0 {
+			t.Errorf("命中计数器“%s”为 0", name)
+		}
+	}
+}
+
 // TestSearchEndDay：单次推进的搜索视界是起点所在自然日起的 3660 个自然日；零点前一刻仍属前一日。
 func TestSearchEndDay(t *testing.T) {
 	for _, c := range []struct {

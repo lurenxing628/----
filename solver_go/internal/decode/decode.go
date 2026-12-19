@@ -32,7 +32,9 @@ type decoder struct {
 	machineTypes [][]typeEntry // 按 ResourceID（只用机台段）：机台的工种邻接表，按 (起, 止, OpID) 升序
 	progress     []int64       // 非图模式：批次进度
 	groups       []groupBlock
-	cache        slot.Cache // 几何槽位缓存，全部派工模式共用
+	memoOf       []int32  // SGS 活跃工序 → activeOps 下标 + 1（0 表示未分配）
+	activeOps    []opMemo // SGS 活跃工序记忆槽池（跨调用只存下标，防扩容悬空）
+	freeSlots    []int32  // 已归还的记忆槽下标
 
 	pinOf []int32 // 工序 → Decision.Pins 下标，没有钉选为 -1
 
@@ -62,7 +64,7 @@ func newDecoder(c *model.CardEnv) decoder {
 		dueExclUs: make([]int64, nb), dueKnown: make([]bool, nb),
 		batchRank: make([]uint32, nb),
 		timelines: make([]slot.Timeline, nr), busyUs: make([]int64, nr), machineTypes: make([][]typeEntry, nr),
-		progress: make([]int64, nb), groups: make([]groupBlock, len(req.SolveExtGroups)), cache: slot.NewCache(),
+		progress: make([]int64, nb), groups: make([]groupBlock, len(req.SolveExtGroups)), memoOf: make([]int32, n),
 		pinOf: make([]int32, n), done: make([]bool, n), lower: make([]int64, n), blocked: make([]bool, n),
 		remainingPred: make([]uint32, n), nextIdx: make([]int, nb), readyPos: make([]int, n),
 		demand: newDemandState(n, nb), tally: newTally(nb),
@@ -73,7 +75,7 @@ func newDecoder(c *model.CardEnv) decoder {
 	return d
 }
 
-// reset 让槽从干净状态开始卡 c 上按决策 dec 的一趟：清空时间线、缓存、忙时、工种邻接、组块与完成标记，批次进度回到起点，重建
+// reset 让槽从干净状态开始卡 c 上按决策 dec 的一趟：清空时间线、活跃工序记忆槽、忙时、工种邻接、组块与完成标记，批次进度回到起点，重建
 // 钉选、批次名次与资源需求链。只在某一派工模式下才读的状态由该模式的初始化覆盖（见 initReady）。
 //
 // 按工艺图就绪派工只在 SGS 下，且卡有活动分件图（每趟都按图）或决策带图优先秩；非分件卡上不带秩的解码（构造、局部搜索、GRASP/IG）
@@ -89,14 +91,20 @@ func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 	clear(d.busyUs)
 	clear(d.groups)
 	clear(d.done)
-	d.cache.Reset()
+	clear(d.memoOf)
+	d.freeSlots = d.freeSlots[:0]
+	for i := range d.activeOps {
+		d.freeSlots = append(d.freeSlots, int32(i))
+	}
+	d.ready = d.ready[:0]
 	for b, batch := range c.Request().SolveBatches {
 		d.progress[b] = batch.BaseUs
 	}
 	d.setPins()
 	d.rankBatches()
 	d.demand.reset(c, d.batchOrder, c.Request().AutoAssign)
-	d.results, d.failures, d.conflicts, d.failedOps = nil, nil, nil, 0
+	d.results = make([]wire.SolveResultRow, 0, len(c.Pending()))
+	d.failures, d.conflicts, d.failedOps = nil, nil, 0
 }
 
 // setPins 按决策重建工序到钉选的索引。

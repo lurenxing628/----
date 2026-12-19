@@ -72,6 +72,10 @@ type keyInput struct {
 //     所选人员的日历量取。
 func (d *decoder) scoreCandidate(op uint32) candidate {
 	row := d.c.Request().SolveOps[op]
+	m := d.borrowMemo(op)
+	if row.External && !row.HasExtGroup && m.hasKey {
+		return candidate{op: op, key: m.lastKey, extStart: m.lastKeyIn.startUs, extEnd: m.lastKeyIn.endUs}
+	}
 	prevEndUs := d.prevEnd(op)
 	c := candidate{op: op}
 	in := keyInput{subject: model.NoResource}
@@ -81,7 +85,7 @@ func (d *decoder) scoreCandidate(op uint32) candidate {
 		in.startUs, in.endUs, in.fixedUs = c.extStart, c.extEnd, c.extEnd-c.extStart
 		_, in.penalty = d.boundViolation(op, in.startUs, in.endUs)
 	default:
-		c.internal = d.estimateInternal(op, prevEndUs)
+		c.internal = d.estimateInternal(op, prevEndUs, m)
 		if !c.internal.found {
 			in.startUs, in.endUs, in.fixedUs, in.penalty = prevEndUs, prevEndUs, row.WorkUs, true
 			break
@@ -91,7 +95,12 @@ func (d *decoder) scoreCandidate(op uint32) candidate {
 		in.measured = s.EndProven
 		in.penalty = d.blockKindOf(op, s) != blockNone
 	}
+	if m.hasKey && m.lastKeyIn == in {
+		c.key = m.lastKey
+		return c
+	}
 	c.key = d.dispatchKey(op, in)
+	m.hasKey, m.lastKeyIn, m.lastKey = true, in, c.key
 	return c
 }
 

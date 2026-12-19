@@ -18,8 +18,11 @@ func (c *CardEnv) CheckPublication(results []wire.SolveResultRow) (wire.SolveCar
 			return wire.SolveCardRejectionRow{Code: wire.SolveRejectPointDurationNonzero, OpIdx: r.OpIdx}, true
 		}
 	}
-	if len(results) == 0 && len(c.Seeds()) == 0 {
-		return wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}, true
+	if len(c.Seeds()) == 0 {
+		if len(results) == 0 {
+			return wire.SolveCardRejectionRow{Code: wire.SolveRejectEmptyPlan}, true
+		}
+		return wire.SolveCardRejectionRow{}, false
 	}
 	placed := make([]bool, len(ops))
 	for _, r := range results {
