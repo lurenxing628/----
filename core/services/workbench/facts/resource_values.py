@@ -1,6 +1,6 @@
 """One kernel occupancy cell's public values over the calendar days it covers, and a span's statistics over its days.
 
-A cell's 17 integer measures (``OccCellRow`` / ``OccDayCellRow``) become hour facts published as exact microseconds
+A cell's 15 integer measures (``OccCellRow`` / ``OccDayCellRow``) become hour facts published as exact microseconds
 beside hours (``put_hours``), exact ratios on positive capacity and the tri-state signals. Complete facts need every
 calendar day of the cell known; known subtotals need known coverage: a known day, or the proven coverage the cell
 reaches (``has_known_coverage``, such as a night shift's tail on an unknown day). ``window_statistics`` folds a span's
@@ -39,10 +39,10 @@ def cell_measures(cell) -> Dict[str, int]:
         "occupied_hours": cell.occupied_us,
         "summed_load_hours": cell.load_us,
         "outside_calendar_hours": cell.known_span_us - cell.occupied_us,
-        "overlap_hours": cell.conflict_load_us - cell.conflict_avail_occupied_us,
+        "overlap_hours": cell.avail_excess_us,
         "span_occupied_hours": cell.span_occupied_us,
         "span_summed_hours": cell.span_summed_us,
-        "span_overlap_hours": cell.conflict_summed_us - cell.conflict_occupied_us,
+        "span_overlap_hours": cell.span_excess_us,
         "overlap_span_hours": cell.conflict_overlap_span_us,
     }
 
@@ -88,7 +88,7 @@ def cell_signals(
     signal_unknown = potential_work and not complete
     off_shift = True if cell.actual_outside_us > 0 else None if cell.actual_unknown_us > 0 else False
     zero_capacity = True if cell.zero_cap_true_us > 0 else None if cell.zero_cap_unknown_us > 0 else False
-    conflict = True if cell.conflict_load_us > cell.conflict_avail_occupied_us else None if signal_unknown else False
+    conflict = True if cell.avail_excess_us > 0 else None if signal_unknown else False
     return signal_unknown, off_shift, zero_capacity, conflict
 
 
@@ -179,7 +179,7 @@ def _fold_daily(
             overload_count += count
         elif signal_unknown:
             overload_unknown = True
-        if work_available and cell.conflict_load_us > cell.conflict_avail_occupied_us:
+        if work_available and cell.avail_excess_us > 0:
             conflict_count += count
         elif signal_unknown:
             conflict_unknown = True

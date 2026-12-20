@@ -481,7 +481,9 @@ def evaluate_preflight(loaded: LoadedPreflight, *, material_day: str, evaluated_
         facts, verdict.frame, verdict.ops,
         tail_downtimes=response.tail_downtimes, scan_conflicts=response.scan_conflicts,
         held_by_op=held_by_op,
-        ledger_changes_by_op=ledger_changes_by_op, hold_window=held_obj.freeze.hold_window,
+        ledger_changes_by_op=ledger_changes_by_op,
+        operators=checks.catalogs["operator"],
+        hold_window=held_obj.freeze.hold_window,
     )
     protected_seed_reasons = active_seed_reasons(facts, rows, verdict.ops, ledger_changes_by_op, ext_groups=ext_groups)
     precedence_reasons, precedence_warnings = fixed_execution_precedence_reasons(rows, response, verdict.chain)

@@ -7,11 +7,38 @@ returned HTTP rows with the injected business inputs; they never write a plan.
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
+from typing import List, Sequence, Tuple
 
 
 def require(value, message):
     if not value:
         raise RuntimeError(message)
+
+
+def check_positive_interval_capacity(
+    spans: Sequence[Tuple[datetime, datetime, str]],
+    capacity: int,
+    *,
+    resource_label: str,
+) -> int:
+    """正长半开区间 ``[start, end)`` 并发容量事件扫描：同刻先结束再开始，校验每刻活跃数不超过 ``capacity``，
+    返回已检相邻对数 ``max(0, len(spans) - 1)``。"""
+    events: List[Tuple[datetime, int, str]] = []
+    for start, end, label in spans:
+        events.append((start, 1, label))
+        events.append((end, -1, label))
+    events.sort(key=lambda item: (item[0], item[1]))
+    active: List[str] = []
+    for at, delta, label in events:
+        if delta < 0:
+            active.remove(label)
+        else:
+            active.append(label)
+            require(
+                len(active) <= capacity,
+                f"{resource_label}在 {at} 并发占用超出容量 {capacity}（并发 {len(active)}）：{active}。",
+            )
+    return max(0, len(spans) - 1)
 
 
 def _resource_ref(task, kind):
@@ -92,14 +119,15 @@ def _check_resources(task, operation, seed, machines, operators, permissions, oc
     return 0
 
 
-def _check_resource_nonoverlap(occupied):
-    overlap_checks = 0
-    for (kind, ref), spans in occupied.items():
-        spans.sort()
-        for first, second in zip(spans, spans[1:]):
-            require(first[1] <= second[0], f"{kind}资源{ref}发生工序重叠：{first[2]} / {second[2]}。")
-            overlap_checks += 1
-    return overlap_checks
+def _check_resource_nonoverlap(occupied, operators):
+    return sum(
+        check_positive_interval_capacity(
+            spans,
+            1 if kind == "machine" else operators[ref]["fields"]["max_concurrent_machines"],
+            resource_label=f"{kind}资源{ref}",
+        )
+        for (kind, ref), spans in occupied.items()
+    )
 
 
 def check_candidate(workspace, seed, preflight):
@@ -126,7 +154,7 @@ def check_candidate(workspace, seed, preflight):
             previous = sequence, task
             qualifications += _check_resources(task, operation, seed, machines, operators, permissions, occupied, start, end)
         merges += len(part["groups"])
-    overlap_checks = _check_resource_nonoverlap(occupied)
+    overlap_checks = _check_resource_nonoverlap(occupied, operators)
     return {"scope_complete": True, "operation_count": len(tasks), "batch_count": len(blueprint["batches"]),
             "source_counts": dict(Counter(row["source"] for row in tasks)),
             "qualified_internal_tasks": qualifications, "precedence_checks": chain_checks,

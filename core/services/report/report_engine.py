@@ -4,7 +4,7 @@ Utilization and downtime impact take two steps: ``ReportEngine.utilization_facts
 bounded raw rows inside the caller's read transaction, then, after that transaction is released, each report sends
 the stored integer microseconds to the aps-solver kernel in one round trip and converts its integer results to hours
 once at the exit: ``utilization_report`` asks for each occupied resource's calendar projection over the report window
-together with its occupancy against that calendar (calendar days and report utilization in one frame), and
+together with its occupancy against that calendar (calendar days and plan occupancy in one frame), and
 ``downtime_report`` for the machine-window downtime summary."""
 
 from __future__ import annotations
@@ -16,13 +16,11 @@ from typing import Any, BinaryIO, Callable, ClassVar, Dict, List, Optional, Tupl
 from core.infrastructure.kernel_session import default_kernel_session
 from core.infrastructure.wire_codec import (
     BIT_DOWNTIME_OVERLAP,
-    BIT_REPORT_UTILIZATION,
     PROJECT_MODE_MACHINE_WINDOW_SUMMARY,
     DowntimeInputRow,
+    OccCellRow,
     ProjectRequest,
     TaskInputRow,
-    UtilResourceRow,
-    UtilTaskRow,
 )
 from core.models.duration import rounded_hours
 from core.models.report_export import ReportExport, ReportExportDecision
@@ -39,13 +37,14 @@ from core.services.workbench.facts.calendar_facts import (
 )
 from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
 from core.services.workbench.facts.project_frame import ProjectFrame
+from core.services.workbench.facts.resource_intervals import OccupancyQueries
 from core.shared.local_datetime import LocalWindow, datetime_to_us
 from data.repositories.machine_downtime_repo import MachineDowntimeRepository
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
-# 整窗占用率的计算方式版本：班表内占用并集 ÷ 可用工时，导出与页面一并标注。
-METRIC_VERSION = "available_occupancy_v1"
+# 整窗占用率的计算方式版本：班表内有效占用 ÷ 机位可用容量，导出与页面一并标注。
+METRIC_VERSION = "available_occupancy_v2"
 _KINDS = ("machine", "operator")
 
 
@@ -164,11 +163,9 @@ class ReportEngine:
         }
 
 
-def _resource_groups(schedule_rows, *, include_tasks: bool) -> Dict[Tuple[str, str], Dict[str, Any]]:
-    """每个被占用的设备、人员：计划任务数与名称（取最后一行的）；``include_tasks`` 时（日历读到了，内核要算占用）另给
-    ``tasks``：未裁剪的计划行区间（同一工序的多段带同一个序号，内核先并集再叠放）。"""
+def _resource_groups(schedule_rows) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """每个被占用的设备、人员：计划任务数与名称（取最后一行的）。"""
     groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    ranks: Dict[Tuple[str, str], Dict[Any, int]] = {}
     for row in schedule_rows:
         for kind in _KINDS:
             key = row[kind + "_id"]
@@ -177,67 +174,72 @@ def _resource_groups(schedule_rows, *, include_tasks: bool) -> Dict[Tuple[str, s
             group = groups.setdefault((kind, key), {"task_count": 0, "label": None})
             group["task_count"] += 1
             group["label"] = row[kind + "_name"]
-            if include_tasks:
-                operations = ranks.setdefault((kind, key), {})
-                rank = operations.setdefault(row["op_id"], len(operations))
-                group.setdefault("tasks", []).append(UtilTaskRow(rank, row["start_us"], row["end_us"]))
     return groups
 
 
-#: 一个资源的 ``(可用、班表内占用、累计负荷、占用跨度)`` 微秒（容量未知时为 None）与日历问题。
-_Measured = Tuple[Optional[Tuple[int, int, int, int]], List[Dict[str, Any]]]
+#: 一个资源的整窗占用格（容量未知时为 None）与日历问题。
+_Measured = Tuple[Optional[OccCellRow], List[Dict[str, Any]]]
 
 
 def _project_utilization(facts, groups) -> Dict[Tuple[str, str], _Measured]:
-    """每个资源的 ``(可用、班表内占用、累计负荷、占用跨度)`` 微秒，或容量未知时的 None 连同日历问题。整份报表一帧：
-    日历日位给出各资源在统计窗上的投影，报表利用率位在同一投影上算占用；资源记录缺失或日历未读时不查。"""
+    """每个资源的整窗占用格（容量未知时为 None）连同日历问题。整份报表一帧：
+    日历日位给出各资源在统计窗上的逐日已知判定，计划占用位在同一投影上算整窗容量与占用；资源记录缺失或日历未读时不查。"""
     rows, limit = facts["calendar_rows"], facts["calendar_limit"]
     result: Dict[Tuple[str, str], _Measured] = {}
     if rows is None:
         result.update((key, (None, [issue(limit)])) for key in groups)
         return result
-    records = {kind: {row[kind + "_id"] for row in rows[kind + "s"]} for kind in _KINDS}
+    machines = {row["machine_id"]: row for row in rows["machines"]}
+    operators = {row["operator_id"]: row for row in rows["operators"]}
+    records = {"machine": machines, "operator": operators}
     result.update((key, (None, [issue("resource_missing")])) for key in groups if key[1] not in records[key[0]])
     queried = [key for key in groups if key not in result]
     if not queried:
         return result
     frame = ProjectFrame(facts["resource_ids"]["machine"], facts["resource_ids"]["operator"])
-    frame.calendar(facts_calendar_encoder(rows))
+    frame.calendar(facts_calendar_encoder(rows, machines=machines, operators=operators))
     days = CalendarDayQueries(frame)
+    occupancy = OccupancyQueries(frame)
     bounds = datetime_to_us(facts["start_dt"]), datetime_to_us(facts["end_dt_excl"])
-    handles = [days.projection(kind, key, *bounds) for kind, key in queried]
+    source = occupancy.source(*bounds, cross_window=False)
+    op_index: Dict[Any, int] = {}
+    for row in facts["schedule_rows"]:
+        op = op_index.setdefault(row["op_id"], len(op_index))
+        arrangement = frame.arrangement(row["start_us"], row["end_us"], op, row["machine_id"], row["operator_id"])
+        occupancy.row(source, arrangement, actual=False)
+    day_handles = [days.projection(kind, key, *bounds) for kind, key in queried]
+    occ_handles = [occupancy.window(occupancy.subject(source, kind, key), *bounds, whole=True) for kind, key in queried]
     days.submit(need_pieces=False, need_owned=False)
-    frame.add(BIT_REPORT_UTILIZATION,
-              util_resources=[UtilResourceRow(handle, len(groups[key]["tasks"])) for key, handle in zip(queried, handles)],
-              util_tasks=[task for key in queried for task in groups[key]["tasks"]])
+    occupancy.submit()
     response = frame.run()
     calendar_days = days.decode(response)
-    for key, handle, measured in zip(queried, handles, response.util_results):
-        projection = calendar_days.projection(handle)
+    occ_result = occupancy.decode(response)
+    for key, day_handle, occ_handle in zip(queried, day_handles, occ_handles):
+        projection = calendar_days.projection(day_handle)
         unknown = projection.first_unknown()
         if unknown is not None:
             result[key] = (None, [issue("calendar_invalid", policy_date=epoch_date(unknown.day).isoformat())])
         else:
-            result[key] = ((projection.totals().available_us, measured.occupied_us, measured.load_us, measured.span_us), [])
+            result[key] = (occ_result.cell(occ_handle).measures, [])
     return result
 
 
 def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
     """读事务外：按资源汇总统计窗口里的计划工序，一次内核调用投影各资源的日历并算班表内占用，再换算成整窗占用率。
     同类资源按班表内占用的整数微秒从大到小排，容量算不出来的排最后，同值按编号。"""
-    groups = _resource_groups(facts["schedule_rows"], include_tasks=facts["calendar_rows"] is not None)
+    groups = _resource_groups(facts["schedule_rows"])
     measured = _project_utilization(facts, groups) if groups else {}
     result: Dict[str, List[Dict[str, Any]]] = {kind: [] for kind in _KINDS}
 
     def occupied_order(resource):
-        values = measured[resource][0]
-        return values is None, 0 if values is None else -values[1], resource[1]
+        cell = measured[resource][0]
+        return cell is None, 0 if cell is None else -cell.occupied_us, resource[1]
 
     for kind, key in sorted(groups, key=occupied_order):
         group = groups[kind, key]
-        values, issues = measured[kind, key]
+        cell, issues = measured[kind, key]
         row = {kind + "_id": key, kind + "_name": group["label"], "task_count": group["task_count"],
-               **_utilization_measures(values, issues), "metric_version": METRIC_VERSION}
+               **_utilization_measures(cell, issues), "metric_version": METRIC_VERSION}
         result[kind].append(row)
     return {
         "metric_version": METRIC_VERSION,
@@ -245,23 +247,23 @@ def utilization_report(facts: Dict[str, Any]) -> Dict[str, Any]:
         "machines": result["machine"],
         "operators": result["operator"],
         # 利用率报表只有“资源容量算不出来”这一种降级。
-        "report_degraded": any(values is None for values, _issues in measured.values()),
+        "report_degraded": any(cell is None for cell, _issues in measured.values()),
     }
 
 
-def _utilization_measures(values: Optional[Tuple[int, int, int, int]], issues: List[Dict[str, Any]]) -> Dict[str, Any]:
+def _utilization_measures(cell: Optional[OccCellRow], issues: List[Dict[str, Any]]) -> Dict[str, Any]:
     """一行的公开指标：时长在整数微秒上相减后各从精确有理数舍入一次成小时（保留 6 位）；占用率（6 位）与百分比（2 位）各自从
     整数微秒的精确比值舍入一次；容量未知时全为空，计算说明列出日历问题；可用工时为 0 时占用率为空并说明。"""
-    if values is None:
+    if cell is None:
         return {"hours": None, "capacity_hours": None, "utilization": None, "summed_load_hours": None,
                 "overlap_hours": None, "outside_calendar_hours": None, "utilization_percent": None,
                 "availability_note": "；".join(item["message"] for item in issues)}
-    capacity, occupied, load, span = values
+    capacity, occupied, load, span = cell.cap_us, cell.occupied_us, cell.load_us, cell.span_occupied_us
     measured = capacity > 0
     return {"hours": rounded_hours(occupied, ndigits=6), "capacity_hours": rounded_hours(capacity, ndigits=6),
             "utilization": float(round(Fraction(occupied, capacity), 6)) if measured else None,
             "summed_load_hours": rounded_hours(load, ndigits=6),
-            "overlap_hours": rounded_hours(load - occupied, ndigits=6),
+            "overlap_hours": rounded_hours(cell.avail_excess_us, ndigits=6),
             "outside_calendar_hours": rounded_hours(span - occupied, ndigits=6),
             "utilization_percent": float(round(Fraction(occupied * 100, capacity), 2)) if measured else None,
             "availability_note": "" if measured else "此范围无可用工时"}

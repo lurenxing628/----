@@ -59,7 +59,7 @@ class CalendarFactsRepository(BaseRepository):
                            "ORDER BY machine_id,op_type_id", machine_ids, (), limit)
 
     def operators(self, operator_ids: Collection[str], *, limit: int) -> List[Dict[str, Any]]:
-        return self._keyed("SELECT operator_id,name,status FROM Operators "
+        return self._keyed("SELECT operator_id,name,status,max_concurrent_machines FROM Operators "
                            "WHERE operator_id IN (SELECT value FROM json_each(?)) ORDER BY operator_id", operator_ids, (), limit)
 
     def operation_types(self, op_type_refs: Collection[str], *, limit: int) -> List[Dict[str, Any]]:

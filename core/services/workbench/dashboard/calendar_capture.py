@@ -53,6 +53,7 @@ from core.services.workbench.plan.occupancy import (
 )
 from core.services.workbench.plan.occupancy_constraints import RowConstraints, recorded_op_type_refs
 from core.shared.local_datetime import datetime_to_us, row_interval
+from data.repositories.calendar_facts_repo import CalendarFactsRepository
 
 _RESOURCE_DAYS_LOCK = threading.Lock()
 
@@ -73,8 +74,8 @@ def _named(values, resource):
     return dict(values, window_metrics=dict(values["window_metrics"], label=resource["label"]))
 
 
-def _capture(conn, ids, checked_rows, first, last, start, end, machines, downtimes):
-    """The calendar sources of the window's resources: the snapshot's own machine and downtime rows, the rest read.
+def _capture(conn, ids, checked_rows, first, last, start, end, machine_rows, operator_rows, downtimes):
+    """The calendar sources of the window's resources: the snapshot's own machine, operator and downtime rows, the rest read.
 
     Work types are those the ``checked_rows`` task feasibility checks recorded. Downtimes are the selected machines'
     active rows overlapping [start, end), the condition the calendar repository reads them under.
@@ -82,7 +83,8 @@ def _capture(conn, ids, checked_rows, first, last, start, end, machines, downtim
     reader = CalendarFacts(conn)
     reader.calendar(first.isoformat(), last.isoformat(), ids["operator"])
     selected = set(ids["machine"])
-    reader.captured("machines", [row for row in machines if row["machine_id"] in selected])
+    reader.captured("machines", machine_rows)
+    reader.captured("operators", operator_rows)
     reader.assignments(ids["machine"], ids["operator"], recorded_op_type_refs(checked_rows))
     start_us, end_us = datetime_to_us(start), datetime_to_us(end)
     reader.captured("downtimes", [row for row in downtimes if row["machine_id"] in selected
@@ -381,6 +383,8 @@ class ResourceCalendarCapture:
     schema_version: Any
     plan_tasks: Tuple[Any, Any]
     occupancy: VersionOccupancy
+    machines: Mapping[str, Mapping[str, Any]]
+    operators: Mapping[str, Mapping[str, Any]]
 
 
 def capture_resource_calendar(conn, *, selected, scope, resources, machines, downtimes, schema_version, plan_tasks,
@@ -395,16 +399,25 @@ def capture_resource_calendar(conn, *, selected, scope, resources, machines, dow
     start, end = selected.window.start, selected.window.end
     span = calendar_read_span(selected.window)
     ids = occupancy_resource_ids(rows, selected.window, occupancy)
+    selected_machines = set(ids["machine"])
+    machine_rows = [row for row in machines if row["machine_id"] in selected_machines]
+    operator_rows = (
+        CalendarFactsRepository(conn).operators(ids["operator"], limit=len(ids["operator"]))
+        if ids["operator"]
+        else []
+    )
     sources, reason = None, None
     try:
         if span.natural_days > MAX_CALENDAR_DATES:
             raise ProjectionLimit("calendar_range_limit")
         sources = _capture(conn, ids, checked_rows, span.first_policy_date, span.last_policy_date, start, end,
-                           machines, downtimes).rows
+                           machine_rows, operator_rows, downtimes).rows
     except ProjectionLimit as exc:
         reason = str(exc)
+    machine_dir = {row["machine_id"]: row for row in machine_rows} if sources is None else {}
+    operator_dir = {row["operator_id"]: row for row in operator_rows} if sources is None else {}
     return ResourceCalendarCapture(selected, scope.plan_ref, resources, ids, checked_rows, sources, reason,
-                                   schema_version, plan_tasks, occupancy)
+                                   schema_version, plan_tasks, occupancy, machine_dir, operator_dir)
 
 
 def project_resource_pressure(captured: ResourceCalendarCapture):
@@ -418,9 +431,23 @@ def project_resource_pressure(captured: ResourceCalendarCapture):
         factory = calendar_from_sources(captured.sources, schema_version=captured.schema_version,
                                         identities=identities, plan_ref=captured.plan_ref, start=start, end=end)
     constraint_issues, global_state = _constraint_frame(captured, factory)
-    metrics = ResourcePressureMetrics(captured.plan_tasks, start, end,
-                                      factory if factory is not None else UnreadCalendar([issue(captured.reason)]),
-                                      occupancy=captured.occupancy)
+    if factory is not None:
+        frame_calendar: FrameCalendar = factory
+    else:
+        unread_machines = {
+            value.ref: captured.machines[key]
+            for key, value in effective_resources["machine"].items()
+            if value.active and key in captured.machines
+        }
+        unread_operators = {
+            value.ref: captured.operators[key]
+            for key, value in effective_resources["operator"].items()
+            if value.active and key in captured.operators
+        }
+        frame_calendar = UnreadCalendar(
+            [issue(captured.reason)], machines=unread_machines, operators=unread_operators
+        )
+    metrics = ResourcePressureMetrics(captured.plan_tasks, start, end, frame_calendar, occupancy=captured.occupancy)
     calendar_state = "unavailable"
     if factory is not None:
         specs = [{"kind": kind, "saved_id": key,

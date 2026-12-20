@@ -52,7 +52,7 @@ func slotEnv(t *testing.T) model.CardEnv {
 	personal = append(personal, wire.CalPersonalDayRow{
 		OperatorIdx: 2, Day: monday + 5, AllowNormal: true, AllowUrgent: true, EffBp: 10000,
 	})
-	none := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone}
+	none := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1}
 	req := wire.SolveRequest{
 		AlgoMode: wire.SolveAlgoGreedy, SearchDepthTier: wire.SolveDepthFast, Objective: wire.SolveObjMinOverdue,
 		DispatchMode: wire.SolveDispatchSgs, SortStrategy: wire.SolveSortPriority, DispatchRule: wire.SolveRuleSlack,

@@ -65,10 +65,9 @@ function searchText(task, searchLabels, labels, directory) {
     ...ArrangementExecutor.searchWords(task.source, { supplier: task.supplier_label, machine: ownTerm('machine'), operator: ownTerm('operator') }),
     ...task.occupied_segments.flatMap(seg => [segTerm(seg, 'machine'), segTerm(seg, 'operator')])].filter(value => value != null).join(' ').toLocaleLowerCase();
 }
-function tracks(items, conflicts = null) {
+function tracks(items) {
   return SegmentLaneModel.packLanes(items, {
     tieBreak: (a, b) => a.task.task_ref.localeCompare(b.task.task_ref),
-    onOverlap: conflicts ? (a, b) => { conflicts.add(a.task.task_ref); conflicts.add(b.task.task_ref); } : null,
   });
 }
 // 一道安排（当前或原安排）的甘特事实：整道起止、实占段与完整占用包络（SegmentLaneModel.laneFact）及搜索文本（resourceTerm），换维度只重新分组。
@@ -197,8 +196,8 @@ function groupPrepared(prepared, mode) {
   const conflicts = new Set(), barConflicts = new Set(), G = PointGanttModel, bounds = range || G.bounds(start, end, items.some(item => item.point));
   const facts = [];
   for (const group of groupBars(items, mode, labels, directory, range).values()) {
-    const overlap = new Set(), resource = occupancy.get(group.id);
-    const currentNormal = tracks(group.items.filter(item => !item.point), overlap);
+    const resource = occupancy.get(group.id);
+    const currentNormal = tracks(group.items.filter(item => !item.point));
     if (resource && resource.conflictSegments.length) {
       const intervalsByTask = resourceConflictIntervals(resource);
       for (const item of group.items) {
@@ -210,7 +209,7 @@ function groupPrepared(prepared, mode) {
       }
     }
     facts.push({ group, currentNormal, currentPoints: G.prepareTracks(group.items.filter(item => item.point)),
-      overlap: overlap.size, occupancy: resource && resource.resource });
+      occupancy: resource && resource.resource });
   }
   if (mode === 'batch') {
     for (const entry of occupancy.values()) {
@@ -255,7 +254,7 @@ function selectPrepared(grouped, query = '', changedOnly = false, baseline = fal
   const current = fact => {
     const bars = fact.group.items.filter(item => shown.has(item.task));
     return { group: fact.group, shown, taskCount: SegmentLaneModel.taskCount(bars, item => item.task), currentNormal: fact.currentNormal.map(lane => lane.filter(item => shown.has(item.task))),
-      currentPoints: fact.currentPoints, overlap: fact.overlap, occupancy: fact.occupancy };
+      currentPoints: fact.currentPoints, occupancy: fact.occupancy };
   };
   let groups, start = grouped.start, end = grouped.end;
   if (!baseline) {
@@ -277,7 +276,7 @@ function selectPrepared(grouped, query = '', changedOnly = false, baseline = fal
       groups.push({
         group: bFact.group, baselineGroup: bFact.group, shown, taskCount: 0, currentNormal: [], currentPoints: [],
         oldNormal: bFact.oldNormal.map(lane => lane.filter(item => shown.has(item.task))),
-        oldPoints: bFact.oldPoints, overlap: 0, occupancy: null
+        oldPoints: bFact.oldPoints, occupancy: null
       });
     }
     start = baselineGrouped.baselineStart;
@@ -317,7 +316,7 @@ function layoutPrepared(prepared, width, { collapsed = null, printing = false } 
       rows.push({
         id: group.id, label: group.label, code: group.code, taskCount: ops.size, groupTaskCount: fact.taskCount,
         items: [], top, height, before: false, occupancy: null, point: false, track: 0, trackCount: 1, subrow: 1,
-        overlap: 0, key: group.id + ':collapsed', collapsedGroup: true,
+        key: group.id + ':collapsed', collapsedGroup: true,
       });
       top += height; groupCount++;
       continue;
@@ -330,7 +329,7 @@ function layoutPrepared(prepared, width, { collapsed = null, printing = false } 
       if (!items.length) return;
       const height = before ? 26 : 56, groupFirst = rows.length === firstRow;
       const row = { id: rowGroup.id, label: rowGroup.label, code: rowGroup.code, taskCount: SegmentLaneModel.taskCount(items, item => item.task), groupTaskCount: fact.taskCount, items, top, height, before, occupancy: before ? null : fact.occupancy, point, track,
-        trackCount, subrow, overlap: point ? 0 : fact.overlap, key: group.id + ':' + index, groupFirst,
+        trackCount, subrow, key: group.id + ':' + index, groupFirst,
         collapsibleGroup: !printing && groupFirst && group.id === 'external' && canCollapseExternal };
       items.forEach(item => SegmentLaneModel.place(barLocations, item.task.task_ref, before, { row: rows.length, top, item }));
       rows.push(row); top += height;

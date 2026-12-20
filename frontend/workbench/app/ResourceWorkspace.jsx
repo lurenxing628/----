@@ -22,7 +22,7 @@ const readScopeKeys = ['query', 'status', 'page', 'size', 'sort', 'direction', '
 function readColumns(config) {
   const fields = config.kind === 'op_type' ? config.category === 'internal' ? ['available_machines', 'available_operators', 'remark']
     : ['default_merge_mode', 'remark'] : { material: ['spec', 'stock_qty'], machine: ['op_type_ref', 'group_ref'],
-      operator: ['skill_refs', 'shift_profile_ref'], supplier: ['op_type_refs', 'default_days'] }[config.kind];
+      operator: ['skill_refs', 'shift_profile_ref', 'max_concurrent_machines'], supplier: ['op_type_refs', 'default_days'] }[config.kind];
   return ['business_code', 'label', ...fields, ...(config.kind === 'op_type' ? [] : ['status'])];
 }
 function resourceReadView(view, node) {

@@ -4,6 +4,7 @@ from typing import Any, Dict, Optional
 
 from core.errors import ValidationError
 from core.models.duration import admit_external_cycle_us, us_to_days
+from core.models.enums import OPERATOR_MAX_CONCURRENT_MACHINES_MAX
 from core.models.resource_capabilities import supports_source
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_resource_action import ResourceColumnRejected
@@ -22,6 +23,7 @@ from core.models.workbench_resource_input import (
 )
 from core.models.workbench_terms import MAINTENANCE_ENTRY_PATHS
 from core.services.workbench.facts.export_cells import boolean_text
+from core.shared.strict_parse import parse_required_int
 
 
 def _selected_record_violation(kind, raw, *, category) -> Optional[str]:
@@ -121,6 +123,25 @@ class ResourceFileInput:
                 cycle_us = admit_external_cycle_us(value, field=key, label=column_label(self.kind, key))
                 if stored is None or cycle_us != stored["default_ext_us"]:
                     changes["default_ext_us"] = cycle_us
+            elif key == "max_concurrent_machines" and value is not None:
+                # 同时看机上限先精确准入为 1..16 的整数，再与原记录比较，防止布尔或非法值绕过校验。
+                # 显式 \N 照常进变更集，由 _clear_fields 拒绝。
+                try:
+                    limit = parse_required_int(
+                        value,
+                        field=key,
+                        min_value=1,
+                        max_value=OPERATOR_MAX_CONCURRENT_MACHINES_MAX,
+                        reject_integer_float=True,
+                    )
+                except ValidationError:
+                    label = column_label(self.kind, key)
+                    raise ValidationError(
+                        f"「{label}」这一列必须填 1 至 {OPERATOR_MAX_CONCURRENT_MACHINES_MAX} 的整数，这一行没有导入。",
+                        field=key,
+                    ) from None
+                if stored is None or limit != stored["max_concurrent_machines"]:
+                    changes[key] = limit
             elif self._field_changed(key, value, values, before):
                 changes[key] = value
         return changes
@@ -145,6 +166,8 @@ class ResourceFileInput:
             changes.setdefault("category", category)
         elif "status" not in changes and "status" not in errored_fields:
             raise ValidationError("新增的记录必须填状态，这一行没有导入。请在" + _column(self.kind, "status") + "里填好状态。", field="status")
+        if self.kind == "operator" and "max_concurrent_machines" not in errored_fields:
+            changes.setdefault("max_concurrent_machines", 1)
 
     def _clear_fields(self, changes):
         for key, value in changes.items():

@@ -92,6 +92,7 @@ def _machine(entity, raw, state):
 
 
 def _operator(entity, raw, state):
+    entity["fields"]["max_concurrent_machines"] = raw["max_concurrent_machines"]
     relations = entity["relationships"]
     relations["counts"] = state["dependencies"]
     relations["skills"] = [_related(item) for item in state["skill_types"]]

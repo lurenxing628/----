@@ -93,8 +93,9 @@ class OccupancyDetail(NamedTuple):
 
 
 class ConflictSpan(NamedTuple):
-    """A span of a detail cell where a planned row is active alongside rows of more than one operation; ``ops`` and
-    ``ranks`` are the active rows' operation indexes and row ranks, ascending and distinct."""
+    """A span of a detail cell where a planned row is active and active distinct operations exceed the resource
+    capacity ``cap``; ``ops`` and ``ranks`` are the active rows' operation indexes and row ranks, ascending and
+    distinct."""
 
     start_us: int
     end_us: int
@@ -103,7 +104,7 @@ class ConflictSpan(NamedTuple):
 
 
 class OccupancyCell(NamedTuple):
-    """One cell's 17 measures and counts (``measures``, the kernel row); detail cells also list their rows, the
+    """One cell's 15 measures and counts (``measures``, the kernel row); detail cells also list their rows, the
     conflicts of their calendar-clipped pieces and the overlaps of their whole reservation spans."""
 
     measures: OccCellRow
@@ -130,8 +131,9 @@ class OccupancySegment(NamedTuple):
 
 
 class OccupancyConflictSegment(NamedTuple):
-    """A sub-segment of a block where more than one conflict layer overlaps the work windows: the block's layer
-    count and the operations whose union meets the sub-segment (ascending indexes)."""
+    """A sub-segment of a block overlapping the work windows where a planned row is active and active distinct
+    operations exceed the resource capacity ``cap``: the block's layer count and the operations whose union meets
+    the sub-segment (ascending indexes)."""
 
     start_us: int
     end_us: int

@@ -52,7 +52,7 @@ def _utilization_facts(schedule_rows, start_dt, end_dt_excl, *, global_days=(), 
     calendar_rows = {"defaults": [], "global": list(global_days), "personal": list(personal_days), "profiles": [],
                      "shift_profiles": [], "patterns": [],
                      "machines": [{"machine_id": key, "status": "active"} for key in machines],
-                     "operators": [{"operator_id": key, "status": "active"} for key in operators], "downtimes": []}
+                     "operators": [{"operator_id": key, "status": "active", "max_concurrent_machines": 1} for key in operators], "downtimes": []}
     return {"schedule_rows": schedule_rows, "resource_ids": resource_ids, "calendar_rows": calendar_rows,
             "calendar_limit": None, "start_dt": start_dt, "end_dt_excl": end_dt_excl}
 

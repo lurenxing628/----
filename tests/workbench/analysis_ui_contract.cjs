@@ -99,7 +99,7 @@ const unavailablePressureTree = renderUIPressure({ plan: null, time_scope: null,
 assert.equal(nodes(unavailablePressureTree).find(node => node.type === 'empty-state').props.title, '资源压力暂时无法计算。');
 const knownPressureRows = text(renderUIPressure({ plan: { plan_ref: 'a'.repeat(48) }, time_scope: null, pressure: { state: 'partial' }, resource_common: { cohort: [1], calendar_state: 'partial' }, resources: [{ kind: 'machine', resource_ref: 'm'.repeat(48), label: '车床 M1', window_metrics: { state: 'partial', operation_count: 2, available_hours: null, occupied_hours: 3, span_occupied_hours: 3, utilization_ratio: null, overlap_span_hours: 1, overlap_hours: 1, outside_calendar_hours: 0, summed_load_hours: 4, span_summed_hours: 4, demand_ratio: null, unknown_days: 1, issues: [] } }] }));
 assert(knownPressureRows.includes('排程冲突时长（小时）') && knownPressureRows.includes('安排跨度跨非工作时段（小时）') && !knownPressureRows.includes('班外占用') && knownPressureRows.includes('班内排程冲突') && knownPressureRows.includes('现场合法历史并行') && knownPressureRows.includes('车床 M1'), knownPressureRows);
-assert(knownPressureRows.includes('排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外）'), knownPressureRows);
+assert(knownPressureRows.includes('同时看机上限') && knownPressureRows.includes('排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外）'), knownPressureRows);
 assert(knownPressureRows.includes('使用本次读取的正式计划班表，包含 1 项设备、人员。'), knownPressureRows);
 const spanFallbackTree = renderUIPressure({ plan: { plan_ref: 'a'.repeat(48) }, time_scope: null, pressure: { state: 'partial' }, resource_common: { cohort: [1], calendar_state: 'unavailable' }, resources: [{ kind: 'machine', resource_ref: 'm'.repeat(48), label: '车床 M2', window_metrics: { state: 'partial', operation_count: 2, available_hours: null, occupied_hours: null, span_occupied_hours: 5, utilization_ratio: null, overlap_span_hours: 1, overlap_hours: null, outside_calendar_hours: null, summed_load_hours: null, span_summed_hours: 6, demand_ratio: null, unknown_days: 2, issues: [{ code: 'calendar_fact_limit', message: '班表记录超限，未读取班表。' }, { code: 'resource_local_gap', message: '该设备当日班表缺口。' }] } }] });
 const spanFallbackPressure = text(spanFallbackTree).replace(/\s+/g, ' ');
@@ -565,7 +565,7 @@ assert(candBatchesHeader.includes('原安排 / 预计完工') && candBatchesHead
   const unspecified = { code: 'common_due_unspecified', message: '两份安排都已排齐工序的批次均未填写交期。' };
   const changed = { code: 'delivery_basis_changed', message: '交付依据或实绩时间不同' };
   const incomplete = { code: 'resource_evidence_incomplete', message: '归档班表、任务时间或资源身份缺项，显示可核对的已知小计。' };
-  const ratio = { ...entry, unit: '%', precision: 1, scope: 'fixed_resource_window', source: 'archived_resource_calendar', metric_version: 'decision-resource-v5',
+  const ratio = { ...entry, unit: '%', precision: 1, scope: 'fixed_resource_window', source: 'archived_resource_calendar', metric_version: 'decision-resource-v6',
     metric_key: 'machine_utilization_ratio', label: '设备占用比例' };
   for (const [item, expected, sides] of [
     [{ ...entry, state: 'unavailable', reference_value: null, selected_value: null, reference_state: 'unavailable', selected_state: 'unavailable', reason: empty, text: '超期批次：' + empty.message }, '超期批次：' + empty.message, ['未知', '未知']],
@@ -725,10 +725,10 @@ for (const [mode, sourceData] of [['delivery', timelineData], ['downtime', downt
   if (mode === 'delivery') {
     const pointOnlyRow = model.rows.find(row => row.id === reference(202));
     assert(pointOnlyRow && pointOnlyRow.point && pointOnlyRow.label === 'Lathe 2', '仅排零工时点工序、不在 resource_common.cohort 中的设备保留真实名称');
-    assert(model.rows.some(row => row.point) && model.rows.filter(row => row.point).every(row => row.overlap === 0), '点轨不是重叠冲突');
+    assert(model.rows.some(row => row.point) && model.rows.filter(row => row.point).every(row => !('overlap' in row) && row.trackCount === 1), '点轨不带旧 overlap 标记且不产生分轨');
   } else {
     assert.equal(model.rows.length, 1, '设备 200 上两道序贯工序合为单轨，不制造同机冲突分轨');
-    assert(model.rows.every(row => !row.point && row.overlap === 0), '停机模式仅含正重叠时长工序，不含零工时点轨与同机冲突');
+    assert(model.rows.every(row => !row.point && !('overlap' in row) && row.trackCount === 1), '停机模式仅含正重叠时长工序，不含零工时点轨与分轨');
     assert.equal(realTimelineModel.wire(model.start), timelineData.time_scope.range_start, '历史停机登记不拉宽当前计划时间轴起点');
     assert.equal(realTimelineModel.wire(model.end), timelineData.time_scope.range_end, '历史停机登记不拉宽当前计划时间轴终点');
     assert.deepEqual(Array.from(model.windows.get(reference(200)), stop => stop.downtime_ref), [reference(500)], '历史停机登记不进入当前计划时间轴阴影');

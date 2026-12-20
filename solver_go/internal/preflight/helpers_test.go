@@ -35,7 +35,7 @@ func newWorld(mode wire.PreflightMode, machines, operators int) *world {
 		req.QualMachineTypes = append(req.QualMachineTypes, wire.RcMachineTypeInputRow{MachineIdx: uint32(m)})
 	}
 	for o := range operators {
-		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone})
+		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1})
 		for m := range machines {
 			req.QualAuthorizations = append(req.QualAuthorizations, wire.RcAuthorizationInputRow{OperatorIdx: uint32(o), MachineIdx: uint32(m)})
 		}

@@ -139,61 +139,59 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"RejectInvalidCalendarOperator", "REJECT_INVALID_CALENDAR_OPERATOR", 18},
 		{"RejectInvalidCalDayPolicyQuery", "REJECT_INVALID_CAL_DAY_POLICY_QUERY", 19},
 		{"RejectInvalidCalDayProjectionQuery", "REJECT_INVALID_CAL_DAY_PROJECTION_QUERY", 20},
-		{"RejectInvalidUtilResource", "REJECT_INVALID_UTIL_RESOURCE", 21},
-		{"RejectInvalidUtilTask", "REJECT_INVALID_UTIL_TASK", 22},
-		{"RejectInvalidArrangement", "REJECT_INVALID_ARRANGEMENT", 23},
-		{"RejectInvalidRcWindow", "REJECT_INVALID_RC_WINDOW", 24},
-		{"RejectInvalidRcRow", "REJECT_INVALID_RC_ROW", 25},
-		{"RejectInvalidRcMachineType", "REJECT_INVALID_RC_MACHINE_TYPE", 26},
-		{"RejectInvalidRcAuthorization", "REJECT_INVALID_RC_AUTHORIZATION", 27},
-		{"RejectInvalidRcSkill", "REJECT_INVALID_RC_SKILL", 28},
-		{"RejectInvalidOccSource", "REJECT_INVALID_OCC_SOURCE", 29},
-		{"RejectInvalidOccRow", "REJECT_INVALID_OCC_ROW", 30},
-		{"RejectInvalidOccSubject", "REJECT_INVALID_OCC_SUBJECT", 31},
-		{"RejectInvalidOccQuery", "REJECT_INVALID_OCC_QUERY", 32},
-		{"RejectInvalidChgArrangement", "REJECT_INVALID_CHG_ARRANGEMENT", 33},
-		{"RejectInvalidChgScan", "REJECT_INVALID_CHG_SCAN", 34},
-		{"RejectInvalidChgScopeOperation", "REJECT_INVALID_CHG_SCOPE_OPERATION", 35},
-		{"RejectInvalidDeliveryBatch", "REJECT_INVALID_DELIVERY_BATCH", 36},
-		{"RejectInvalidDeliveryOperation", "REJECT_INVALID_DELIVERY_OPERATION", 37},
-		{"RejectInvalidDeliveryMember", "REJECT_INVALID_DELIVERY_MEMBER", 38},
-		{"RejectInvalidDeliveryPair", "REJECT_INVALID_DELIVERY_PAIR", 39},
-		{"RejectInvalidOverdueMember", "REJECT_INVALID_OVERDUE_MEMBER", 40},
-		{"RejectInvalidEvalQualQuery", "REJECT_INVALID_EVAL_QUAL_QUERY", 41},
-		{"RejectInvalidEvalQualOperators", "REJECT_INVALID_EVAL_QUAL_OPERATORS", 42},
-		{"RejectInvalidEvalDurQuery", "REJECT_INVALID_EVAL_DUR_QUERY", 43},
-		{"RejectInvalidEvalDowntimeQuery", "REJECT_INVALID_EVAL_DOWNTIME_QUERY", 44},
-		{"RejectInvalidEvalPredEdge", "REJECT_INVALID_EVAL_PRED_EDGE", 45},
-		{"RejectInvalidEvalSplitGroup", "REJECT_INVALID_EVAL_SPLIT_GROUP", 46},
-		{"RejectInvalidEvalOccInterval", "REJECT_INVALID_EVAL_OCC_INTERVAL", 47},
-		{"RejectInvalidEvalOccHolder", "REJECT_INVALID_EVAL_OCC_HOLDER", 48},
-		{"RejectInvalidEvalOccCheck", "REJECT_INVALID_EVAL_OCC_CHECK", 49},
-		{"RejectInvalidEvalAdoptSegment", "REJECT_INVALID_EVAL_ADOPT_SEGMENT", 50},
-		{"RejectInvalidEvalAdjustment", "REJECT_INVALID_EVAL_ADJUSTMENT", 51},
-		{"RejectInvalidEvalCascadeRow", "REJECT_INVALID_EVAL_CASCADE_ROW", 52},
-		{"RejectInvalidEvalCascadeOp", "REJECT_INVALID_EVAL_CASCADE_OP", 53},
-		{"RejectInvalidEvalCascadePred", "REJECT_INVALID_EVAL_CASCADE_PRED", 54},
-		{"RejectInvalidPfOp", "REJECT_INVALID_PF_OP", 55},
-		{"RejectInvalidPfPred", "REJECT_INVALID_PF_PRED", 56},
-		{"RejectInvalidPfChain", "REJECT_INVALID_PF_CHAIN", 57},
-		{"RejectInvalidPfLedger", "REJECT_INVALID_PF_LEDGER", 58},
-		{"RejectInvalidPfFrozenSegment", "REJECT_INVALID_PF_FROZEN_SEGMENT", 59},
-		{"RejectInvalidPfCycle", "REJECT_INVALID_PF_CYCLE", 60},
-		{"RejectInvalidPfSeed", "REJECT_INVALID_PF_SEED", 61},
-		{"RejectInvalidPfOutside", "REJECT_INVALID_PF_OUTSIDE", 62},
-		{"RejectInvalidPfUnproven", "REJECT_INVALID_PF_UNPROVEN", 63},
-		{"RejectInvalidSolveBatch", "REJECT_INVALID_SOLVE_BATCH", 64},
-		{"RejectInvalidSolveOp", "REJECT_INVALID_SOLVE_OP", 65},
-		{"RejectInvalidSolvePred", "REJECT_INVALID_SOLVE_PRED", 66},
-		{"RejectInvalidSolveExtGroup", "REJECT_INVALID_SOLVE_EXT_GROUP", 67},
-		{"RejectInvalidSolveSeed", "REJECT_INVALID_SOLVE_SEED", 68},
-		{"RejectInvalidSolveSeedSeg", "REJECT_INVALID_SOLVE_SEED_SEG", 69},
-		{"RejectInvalidSolveOutside", "REJECT_INVALID_SOLVE_OUTSIDE", 70},
-		{"RejectInvalidSolveChangeoverBg", "REJECT_INVALID_SOLVE_CHANGEOVER_BG", 71},
-		{"RejectSolveResourceUnavailable", "REJECT_SOLVE_RESOURCE_UNAVAILABLE", 72},
-		{"RejectInvalidSolveFill", "REJECT_INVALID_SOLVE_FILL", 73},
-		{"RejectInvalidSolveUnproven", "REJECT_INVALID_SOLVE_UNPROVEN", 74},
-		{"RejectInvalidSolveAuthorization", "REJECT_INVALID_SOLVE_AUTHORIZATION", 75},
+		{"RejectInvalidArrangement", "REJECT_INVALID_ARRANGEMENT", 21},
+		{"RejectInvalidRcWindow", "REJECT_INVALID_RC_WINDOW", 22},
+		{"RejectInvalidRcRow", "REJECT_INVALID_RC_ROW", 23},
+		{"RejectInvalidRcMachineType", "REJECT_INVALID_RC_MACHINE_TYPE", 24},
+		{"RejectInvalidRcAuthorization", "REJECT_INVALID_RC_AUTHORIZATION", 25},
+		{"RejectInvalidRcSkill", "REJECT_INVALID_RC_SKILL", 26},
+		{"RejectInvalidOccSource", "REJECT_INVALID_OCC_SOURCE", 27},
+		{"RejectInvalidOccRow", "REJECT_INVALID_OCC_ROW", 28},
+		{"RejectInvalidOccSubject", "REJECT_INVALID_OCC_SUBJECT", 29},
+		{"RejectInvalidOccQuery", "REJECT_INVALID_OCC_QUERY", 30},
+		{"RejectInvalidChgArrangement", "REJECT_INVALID_CHG_ARRANGEMENT", 31},
+		{"RejectInvalidChgScan", "REJECT_INVALID_CHG_SCAN", 32},
+		{"RejectInvalidChgScopeOperation", "REJECT_INVALID_CHG_SCOPE_OPERATION", 33},
+		{"RejectInvalidDeliveryBatch", "REJECT_INVALID_DELIVERY_BATCH", 34},
+		{"RejectInvalidDeliveryOperation", "REJECT_INVALID_DELIVERY_OPERATION", 35},
+		{"RejectInvalidDeliveryMember", "REJECT_INVALID_DELIVERY_MEMBER", 36},
+		{"RejectInvalidDeliveryPair", "REJECT_INVALID_DELIVERY_PAIR", 37},
+		{"RejectInvalidOverdueMember", "REJECT_INVALID_OVERDUE_MEMBER", 38},
+		{"RejectInvalidEvalQualQuery", "REJECT_INVALID_EVAL_QUAL_QUERY", 39},
+		{"RejectInvalidEvalQualOperators", "REJECT_INVALID_EVAL_QUAL_OPERATORS", 40},
+		{"RejectInvalidEvalDurQuery", "REJECT_INVALID_EVAL_DUR_QUERY", 41},
+		{"RejectInvalidEvalDowntimeQuery", "REJECT_INVALID_EVAL_DOWNTIME_QUERY", 42},
+		{"RejectInvalidEvalPredEdge", "REJECT_INVALID_EVAL_PRED_EDGE", 43},
+		{"RejectInvalidEvalSplitGroup", "REJECT_INVALID_EVAL_SPLIT_GROUP", 44},
+		{"RejectInvalidEvalOccInterval", "REJECT_INVALID_EVAL_OCC_INTERVAL", 45},
+		{"RejectInvalidEvalOccHolder", "REJECT_INVALID_EVAL_OCC_HOLDER", 46},
+		{"RejectInvalidEvalOccCheck", "REJECT_INVALID_EVAL_OCC_CHECK", 47},
+		{"RejectInvalidEvalAdoptSegment", "REJECT_INVALID_EVAL_ADOPT_SEGMENT", 48},
+		{"RejectInvalidEvalAdjustment", "REJECT_INVALID_EVAL_ADJUSTMENT", 49},
+		{"RejectInvalidEvalCascadeRow", "REJECT_INVALID_EVAL_CASCADE_ROW", 50},
+		{"RejectInvalidEvalCascadeOp", "REJECT_INVALID_EVAL_CASCADE_OP", 51},
+		{"RejectInvalidEvalCascadePred", "REJECT_INVALID_EVAL_CASCADE_PRED", 52},
+		{"RejectInvalidPfOp", "REJECT_INVALID_PF_OP", 53},
+		{"RejectInvalidPfPred", "REJECT_INVALID_PF_PRED", 54},
+		{"RejectInvalidPfChain", "REJECT_INVALID_PF_CHAIN", 55},
+		{"RejectInvalidPfLedger", "REJECT_INVALID_PF_LEDGER", 56},
+		{"RejectInvalidPfFrozenSegment", "REJECT_INVALID_PF_FROZEN_SEGMENT", 57},
+		{"RejectInvalidPfCycle", "REJECT_INVALID_PF_CYCLE", 58},
+		{"RejectInvalidPfSeed", "REJECT_INVALID_PF_SEED", 59},
+		{"RejectInvalidPfOutside", "REJECT_INVALID_PF_OUTSIDE", 60},
+		{"RejectInvalidPfUnproven", "REJECT_INVALID_PF_UNPROVEN", 61},
+		{"RejectInvalidSolveBatch", "REJECT_INVALID_SOLVE_BATCH", 62},
+		{"RejectInvalidSolveOp", "REJECT_INVALID_SOLVE_OP", 63},
+		{"RejectInvalidSolvePred", "REJECT_INVALID_SOLVE_PRED", 64},
+		{"RejectInvalidSolveExtGroup", "REJECT_INVALID_SOLVE_EXT_GROUP", 65},
+		{"RejectInvalidSolveSeed", "REJECT_INVALID_SOLVE_SEED", 66},
+		{"RejectInvalidSolveSeedSeg", "REJECT_INVALID_SOLVE_SEED_SEG", 67},
+		{"RejectInvalidSolveOutside", "REJECT_INVALID_SOLVE_OUTSIDE", 68},
+		{"RejectInvalidSolveChangeoverBg", "REJECT_INVALID_SOLVE_CHANGEOVER_BG", 69},
+		{"RejectSolveResourceUnavailable", "REJECT_SOLVE_RESOURCE_UNAVAILABLE", 70},
+		{"RejectInvalidSolveFill", "REJECT_INVALID_SOLVE_FILL", 71},
+		{"RejectInvalidSolveUnproven", "REJECT_INVALID_SOLVE_UNPROVEN", 72},
+		{"RejectInvalidSolveAuthorization", "REJECT_INVALID_SOLVE_AUTHORIZATION", 73},
 	}},
 	{goType: "ProjectMode", values: []enumValue{
 		{"ProjectModeMachineWindowSummary", "PROJECT_MODE_MACHINE_WINDOW_SUMMARY", 0},
@@ -547,12 +545,13 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"SolveRejectPointDurationNonzero", "SOLVE_REJECT_POINT_DURATION_NONZERO", 2},
 		{"SolveRejectPredBlockedByFixed", "SOLVE_REJECT_PRED_BLOCKED_BY_FIXED", 3},
 	}},
-	// A 卡底盘原安排可行性问题的 S1～S4（S0 种子判定链的问题走 HeldIssues，码是 PfSeedCode）。
+	// A 卡底盘原安排可行性问题的 S1～S5（S0 种子判定链的问题走 HeldIssues，码是 PfSeedCode）。
 	{goType: "SolveFillIssueCode", values: []enumValue{
 		{"SolveFillExecutionOverlap", "SOLVE_FILL_EXECUTION_OVERLAP", 1},
 		{"SolveFillResourceIntervalUnknown", "SOLVE_FILL_RESOURCE_INTERVAL_UNKNOWN", 2},
 		{"SolveFillHardSeedOverlap", "SOLVE_FILL_HARD_SEED_OVERLAP", 3},
 		{"SolveFillPredecessorOrder", "SOLVE_FILL_PREDECESSOR_ORDER", 4},
+		{"SolveFillCapacityExceeded", "SOLVE_FILL_CAPACITY_EXCEEDED", 5},
 	}},
 	{goType: "SolvePreExcludeCode", values: []enumValue{
 		{"SolvePreExcludeCalendarNoWorkingTime", "SOLVE_PRE_EXCLUDE_CALENDAR_NO_WORKING_TIME", 1},
@@ -584,11 +583,8 @@ var plainConsts = []constDef{
 	{"BitCalendarDays", "BIT_CALENDAR_DAYS", "uint16", 4},
 	{"BitRowConstraints", "BIT_ROW_CONSTRAINTS", "uint16", 8},
 	{"BitPlanOccupancy", "BIT_PLAN_OCCUPANCY", "uint16", 16},
-	{"BitReportUtilization", "BIT_REPORT_UTILIZATION", "uint16", 32},
 	{"BitChangeovers", "BIT_CHANGEOVERS", "uint16", 64},
 	{"BitDeliveryVerdict", "BIT_DELIVERY_VERDICT", "uint16", 128},
-	// 单个利用率资源的任务段上限：负荷 ≤ 20000 × 视界 3661 日的微秒数 < 2^63。
-	{"MaxUtilResourceTasks", "MAX_UTIL_RESOURCE_TASKS", "uint32", 20000},
 	// 交期未齐原因位（DlvVerdictRow.Reasons）。
 	{"DlvReasonOperationsUnscheduled", "DLV_REASON_OPERATIONS_UNSCHEDULED", "uint8", 1},
 	{"DlvReasonMaterialDeferred", "DLV_REASON_MATERIAL_DEFERRED", "uint8", 2},
@@ -738,11 +734,13 @@ var calMachineRow = &message{name: "CalMachineRow", fields: []field{
 	{name: "State", kind: kindU8, named: "CalResourceState"},
 }}
 
-// 人员状态与班次绑定，日历已读时恰好 OperatorCount 行；Shift 不是 CalShiftProfile 时 ShiftProfileIdx 为 0。
+// 人员状态、班次绑定与最大同时看机数，日历已读或携带静态目录时恰好 OperatorCount 行；Shift 不是 CalShiftProfile 时 ShiftProfileIdx 为 0；
+// 在岗/停用人员 MaxMachines ∈ [1, 16]，Missing 人员 MaxMachines == 0。
 var calOperatorRow = &message{name: "CalOperatorRow", fields: []field{
 	{name: "State", kind: kindU8, named: "CalResourceState"},
 	{name: "Shift", kind: kindU8, named: "CalShiftBinding"},
 	{name: "ShiftProfileIdx", kind: kindU32},
+	{name: "MaxMachines", kind: kindU8},
 }}
 
 // 共享查询窗口 [StartUs, EndExclUs)；点窗口 StartUs == EndExclUs。
@@ -775,19 +773,6 @@ var calDayProjectionQueryRow = &message{name: "CalDayProjectionQueryRow", fields
 	{name: "Kind", kind: kindU8, named: "CalSubjectKind"},
 	{name: "Idx", kind: kindU32},
 	{name: "WindowIdx", kind: kindU32},
-}}
-
-// 利用率资源引用一个投影查询（其窗口即统计窗），TaskCount 段铺满 UtilTasks。
-var utilResourceRow = &message{name: "UtilResourceRow", fields: []field{
-	{name: "ProjectionIdx", kind: kindU32},
-	{name: "TaskCount", kind: kindU32},
-}}
-
-// 利用率任务段：未裁剪的计划行区间；OpRank 是宿主按工序身份排定的 0 基序号。
-var utilTaskRow = &message{name: "UtilTaskRow", fields: []field{
-	{name: "OpRank", kind: kindU32},
-	{name: "StartUs", kind: kindI64},
-	{name: "EndUs", kind: kindI64},
 }}
 
 // 行约束：每行引用一条安排。
@@ -985,13 +970,6 @@ var calDayPieceRow = &message{name: "CalDayPieceRow", fields: []field{
 	{name: "Provenance", kind: kindU8, named: "CalProvenance"},
 }}
 
-// 与 UtilResources 逐行对齐。
-var utilResultRow = &message{name: "UtilResultRow", fields: []field{
-	{name: "OccupiedUs", kind: kindI64},
-	{name: "LoadUs", kind: kindI64},
-	{name: "SpanUs", kind: kindI64},
-}}
-
 // 占用测度（µs）与计数，单元格与日格共用；HasKnownCoverage 为真当且仅当区间与已证覆盖 K 有正长交集（点区间则是该时刻落在 K 内）。
 var occMeasureFields = []field{
 	{name: "SpanOccupiedUs", kind: kindI64},
@@ -999,11 +977,9 @@ var occMeasureFields = []field{
 	{name: "CapUs", kind: kindI64},
 	{name: "OccupiedUs", kind: kindI64},
 	{name: "LoadUs", kind: kindI64},
-	{name: "ConflictSummedUs", kind: kindI64},
-	{name: "ConflictOccupiedUs", kind: kindI64},
+	{name: "SpanExcessUs", kind: kindI64},
 	{name: "ConflictOverlapSpanUs", kind: kindI64},
-	{name: "ConflictLoadUs", kind: kindI64},
-	{name: "ConflictAvailOccupiedUs", kind: kindI64},
+	{name: "AvailExcessUs", kind: kindI64},
 	{name: "ConflictAvailOverlapUs", kind: kindI64},
 	{name: "KnownSpanUs", kind: kindI64},
 	{name: "ActualUs", kind: kindI64},
@@ -1215,8 +1191,6 @@ var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "Arrangements", kind: kindList, row: arrangementInputRow},
 	{name: "CalDayPolicyQueries", kind: kindList, row: calDayPolicyQueryRow},
 	{name: "CalDayProjectionQueries", kind: kindList, row: calDayProjectionQueryRow},
-	{name: "UtilResources", kind: kindList, row: utilResourceRow},
-	{name: "UtilTasks", kind: kindList, row: utilTaskRow},
 	{name: "RcRows", kind: kindList, row: rcRowInputRow},
 	{name: "RcWorkTypes", kind: kindList, row: rcWorkTypeInputRow},
 	{name: "RcMachines", kind: kindList, row: rcMachineInputRow},
@@ -1254,7 +1228,6 @@ var projectResponse = &message{name: "ProjectResponse", fields: []field{
 	{name: "CalDayNaturalDays", kind: kindList, row: calDayNaturalDayRow},
 	{name: "CalDayPieces", kind: kindList, row: calDayPieceRow},
 	{name: "CalDayDowntimes", kind: kindList, row: calDaySpanRow},
-	{name: "UtilResults", kind: kindList, row: utilResultRow},
 	{name: "RcIssueCounts", kind: kindList, row: rcIssueCountRow},
 	{name: "OccSubjectFacts", kind: kindList, row: occSubjectRow},
 	{name: "OccQueryFacts", kind: kindList, row: occQueryRow},
@@ -2015,8 +1988,8 @@ var solveRequest = &message{name: "SolveRequest", fields: []field{
 	{name: "SolveChangeoverBg", kind: kindList, row: solveChangeoverBgRow},
 }}
 
-// A 卡底盘原安排可行性问题 S1～S4（S0 在 HeldIssues）：S1 按工序编号序、S2～S4 按同一遍原安排顺序，每条候选在 S0～S4 里至多
-// 一条（先命中者）。IsOperator/ResourceIdx 与 [AtUs, UntilUs) 只在执行实占重叠时是重叠的资源与那段实占，其余为 0。
+// A 卡底盘原安排可行性问题 S1～S5（S0 在 HeldIssues）：S1 按工序编号序、S2～S4 按同一遍原安排顺序、S5 按原安排顺序，每条候选在
+// S0～S5 里至多一条（先命中者）。IsOperator/ResourceIdx 与 [AtUs, UntilUs) 只在执行实占重叠与集合超容时是命中的资源与首个满载段，其余为 0。
 var solveFillIssueRow = &message{name: "SolveFillIssueRow", fields: []field{
 	{name: "FillIdx", kind: kindU32},
 	{name: "Code", kind: kindU8, named: "SolveFillIssueCode"},
@@ -2029,11 +2002,11 @@ var solveFillIssueRow = &message{name: "SolveFillIssueRow", fields: []field{
 // 卡头：按卡序（有底盘时 A、B、C；无底盘时各业务代表），各卡子表按卡序连续铺满（FillCount 条 SolveCardFills、RushCount 条
 // SolveCardRushBatches、ResultCount 条 SolveResults、FailureCount 条 SolveFailures、PreExcludedCount 条 SolveCardPreExclusions；
 // HasRejection 时 1 条 SolveCardRejections）。Rejected 卡零底盘：没有底盘、急单、结果行与资源事实（FillCount、RushCount、ResultCount
-// 与 5 项内部资源事实都为 0），失败、预隔离与拒绝行是它的诊断依据；没有拒绝行的 Rejected 卡是本卡不可用。HasReusedFrom 时本卡直接复用卡 ReusedFrom 的安排。CutStatus 只在 RushMinimalShift 卡非 SolveCutNone。
+// 与 7 项内部资源事实都为 0），失败、预隔离与拒绝行是它的诊断依据；没有拒绝行的 Rejected 卡是本卡不可用。HasReusedFrom 时本卡直接复用卡 ReusedFrom 的安排。CutStatus 只在 RushMinimalShift 卡非 SolveCutNone。
 // FirstFoundSeq 是产出本卡安排的那一次解码的序号（解码序号从 1 起），0 表示本卡没有解码（不可用卡：来源元数据取配置决策、
 // CompletionKind 为 SolvePartialUnknown，其余指标为 0）；来源元数据是那一次解码的决策，HasProfile 时 ProfileIdx 是工艺图就绪档案。9 项目标标量口径同单趟评估：CompletionKind
 // 区分全部完工、缺口全有失败证据（指标只覆盖已完工批次）与缺口无证据；FailedOps 含预隔离与连带跳过、不含固定后继顺序冲突；总拖期与
-// 加权拖期（拖期微秒 × 优先级权重 3/2/1）各是 Hi·2^64 + Lo；MakespanUs 是全部结果（含种子）的最早开工到最晚完工。5 项内部资源事实
+// 加权拖期（拖期微秒 × 优先级权重 3/2/1）各是 Hi·2^64 + Lo；MakespanUs 是全部结果（含种子）的最早开工到最晚完工。7 项内部资源事实
 // 只计本卡新排的正长自制结果、自制种子正长实际分段与本卡结果工序的范围外历史段。
 var solveCardRow = &message{name: "SolveCardRow", fields: []field{
 	{name: "Role", kind: kindU8, named: "SolveCardRole"},
@@ -2066,8 +2039,10 @@ var solveCardRow = &message{name: "SolveCardRow", fields: []field{
 	{name: "MakespanInternalUs", kind: kindI64},
 	{name: "MachineUsedCount", kind: kindU32},
 	{name: "OperatorUsedCount", kind: kindU32},
+	{name: "OperatorUsedCapacityTotal", kind: kindU32},
 	{name: "MachineBusyUsTotal", kind: kindI64},
 	{name: "OperatorBusyUsTotal", kind: kindI64},
+	{name: "OperatorEffectiveBusyUsTotal", kind: kindI64},
 	{name: "FillCount", kind: kindU32},
 	{name: "RushCount", kind: kindU32},
 	{name: "ResultCount", kind: kindU32},

@@ -32,7 +32,7 @@ const fieldLabels = Object.freeze({
   end_sequence: '外协段末序', group_ref: '外协段标识', merge_mode: '外协周期计算方式', sequence: '外协工序序号',
   start_sequence: '外协段首序', total_days: '整段周期（天）', supplier_facts: '供应商资料', default_days: '默认外协周期（天）',
   internal_work_type_eligible: '工种可用于自制', resource_ref: '资源标识', work_type_ref: '设备支持工种',
-  work_type_eligible: '人员具备该工种资格', authorization: '人员设备授权', is_primary: '主操设备', skill_rank: '技能等级序位',
+  work_type_eligible: '人员具备该工种资格', max_concurrent_machines: '同时看机上限', authorization: '人员设备授权', is_primary: '主操设备', skill_rank: '技能等级序位',
   effective_hours: '当日有效工时', allow_normal: '允许普通件', allow_urgent: '允许急件', efficiency: '时段效率',
   end: '窗口结束', start: '窗口开始',
   pinned: '批次钉死', execution_state: '执行状态', first_actual_start: '首次实际开工时间', confirmed_finish: '已确认完工时间',

@@ -130,14 +130,15 @@ func enumerateDemand(d *decoder, current uint32, pair resourcePair) int {
 }
 
 func hitsEveryCandidate(d *decoder, h uint32, pair resourcePair) bool {
+	opExclusive := d.c.Capacity(pair.operator) == 1
 	for _, p := range d.dec.Pins {
 		if p.Op == h {
-			return p.Machine == pair.machine || p.Operator == pair.operator
+			return p.Machine == pair.machine || opExclusive && p.Operator == pair.operator
 		}
 	}
 	for _, mc := range d.c.Candidates(int(h)) {
 		for _, ro := range mc.Operators {
-			if mc.Machine != pair.machine && ro.Operator != pair.operator {
+			if mc.Machine != pair.machine && !(opExclusive && ro.Operator == pair.operator) {
 				return false
 			}
 		}

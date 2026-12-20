@@ -41,9 +41,9 @@ func (m *PairMemo) Place(env *model.CardEnv, p Probe, bound Bound, machine, oper
 		case Placed:
 			hit := false
 			if p.WorkUs > 0 {
-				_, _, hit = machine.shiftEnd(m.slot.StartUs, m.slot.EndUs)
+				_, hit = machine.shiftEnd(m.slot.StartUs, m.slot.EndUs)
 				if !hit {
-					_, _, hit = operator.shiftEnd(m.slot.StartUs, m.slot.EndUs)
+					_, hit = operator.shiftEnd(m.slot.StartUs, m.slot.EndUs)
 				}
 			}
 			if !hit {

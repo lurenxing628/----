@@ -205,8 +205,9 @@ def test_pinned_rush_of_a_work_type_no_pending_operation_consumes_draws_no_cutpo
 
 def test_rush_seed_presetting_only_its_operator_draws_the_operators_machine(candidate_case):
     """M2 能做 T1、T2，本次只排 T1；O3 授权 M2。急单 R0 的唯一工序只预设 O3，正式版排在 M2/O3、08:00 开工后一直开着
-    （预计 09:15 完工），之后 O3 只剩 T2 技能：R0 是续占种子，经 O3 的授权把 M2 拉进急单争用，B3 的 09:15 多出一个切点，
-    B 卡只保留 B2 前 5 道与 B3 共 6 道底盘。"""
+    （预计 09:15 完工），之后 O3 只剩 T2 技能：R0 是续占种子，经 O3 的授权把 M2 拉进全局急单争用，B3 的 09:15 多出一个
+    切点，全局扫描跳过 11:00 先落 10:30，再由二阶段定向切点（narrowCuts，仅看未达急单 R 的 M1/O1）精炼回 11:00
+    （first_found_seq=12），最终保留 B2 前 6 道与 B3 共 7 道底盘。"""
     case = candidate_case
     case.conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T2','Milling')")
     add_machine_operator(case, "M2", "O2")
@@ -229,7 +230,8 @@ def test_rush_seed_presetting_only_its_operator_draws_the_operators_machine(cand
     case.conn.commit()
 
     rush = _rush_card_beside_the_chassis(case, evaluated_at=now)
-    assert retained_fills(rush) == {*b2_ops[:5], b3_op}
+    assert retained_fills(rush) == {*b2_ops[:6], b3_op}
+    assert rush.artifact["first_found_seq"] == 12
     assert seed_sources(rush)[seed_op] == "wip_continuation"
     assert _arrangement(rush)[seed_op] == ("M2", "O3", datetime(2026, 9, 9, 8), datetime(2026, 9, 9, 9, 15))
 

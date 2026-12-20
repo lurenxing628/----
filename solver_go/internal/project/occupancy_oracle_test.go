@@ -19,7 +19,9 @@ import (
 var occOracleCases = []string{
 	"多道实绩工序且有计划", "多道实绩工序且无计划", "零容量确认", "零容量未知", "跨窗外扩", "外扩越出视界", "不跨窗的伸出行",
 	"班段冲突", "预约冲突", "冲突段", "扫描段截断", "休息占位", "未知占位", "同工序空隙", "实绩班外", "实绩未知日",
-	"点窗口", "停用主体", "缺失主体", "日历未读", "未知日的许可尾段", "未知日的休息尾段", "未知日的未证余段", "点片段占位",
+	"点窗口", "停用主体", "缺失主体", "日历未读", "日历未读带静态人员目录", "日历未读缺失人员",
+	"多人机位合法并行", "多人机位超容冲突", "缺失人员有并发但不报冲突",
+	"未知日的许可尾段", "未知日的休息尾段", "未知日的未证余段", "点片段占位",
 	"碰到可证覆盖的单元格", "没碰到可证覆盖的单元格",
 }
 
@@ -36,6 +38,9 @@ func (o *occOracleSubject) details(lo, hi int64, want *wire.ProjectResponse, hit
 			hitRows = append(hitRows, r)
 		}
 	}
+	if o.cap == 0 {
+		return uint32(len(hitRows)), 0
+	}
 	spans := uint32(0)
 	for _, kind := range []wire.OccSpanKind{wire.OccSpanCalendar, wire.OccSpanReservation} {
 		type minuteSpan struct {
@@ -48,10 +53,9 @@ func (o *occOracleSubject) details(lo, hi int64, want *wire.ProjectResponse, hit
 				continue
 			}
 			var ops, ranks []uint32
-			planned, active := false, 0
+			planned := false
 			for _, r := range hitRows {
 				if r.lo <= t && t < r.hi {
-					active++
 					planned = planned || !r.actual
 					ops, ranks = append(ops, r.op), append(ranks, r.rank)
 				}
@@ -59,7 +63,7 @@ func (o *occOracleSubject) details(lo, hi int64, want *wire.ProjectResponse, hit
 			slices.Sort(ops)
 			slices.Sort(ranks)
 			ops, ranks = slices.Compact(ops), slices.Compact(ranks)
-			if !planned || active < 2 || len(ops) < 2 {
+			if !planned || len(ops) <= int(o.cap) {
 				continue
 			}
 			if last := len(out) - 1; last >= 0 && out[last].hi == t && slices.Equal(out[last].ops, ops) && slices.Equal(out[last].ranks, ranks) {
@@ -190,21 +194,21 @@ func (o *occOracleSubject) segments(multiOnly bool, want *wire.ProjectResponse, 
 	return count, truncated
 }
 
-// conflictSegments 逐分钟取 c' 多于一层且许可的分钟；层数或许可变化、或落在工序并集端点上时另起一段。
+// conflictSegments 逐分钟取 q > 0 且许可的分钟；超容层数变化、许可变化或落在工序并集端点上时另起一段，层数为 q + cap。
 func (o *occOracleSubject) conflictSegments(want *wire.ProjectResponse, hits *coverage) uint32 {
 	count := uint32(0)
 	open := false
-	for i, cp := range o.conflict {
+	for i, q := range o.excess {
 		t := o.ws + int64(i)*occTestMinute
-		in := cp > 1 && o.allowed[i]
+		in := q > 0 && o.allowed[i]
 		if !in {
 			open = false
 			continue
 		}
-		cut := !open || o.conflict[i-1] != cp || o.endpoint(t)
+		cut := !open || o.excess[i-1] != q || o.endpoint(t)
 		if cut {
 			want.OccConflictSegments = append(want.OccConflictSegments, wire.OccConflictSegmentRow{
-				StartUs: t, EndUs: t + occTestMinute, Layers: uint32(cp), OpCount: uint32(len(o.opsAt[i])),
+				StartUs: t, EndUs: t + occTestMinute, Layers: uint32(q) + uint32(o.cap), OpCount: uint32(len(o.opsAt[i])),
 			})
 			for _, op := range o.opsAt[i] {
 				want.OccConflictSegmentOps = append(want.OccConflictSegmentOps, wire.OccOpRow{OpIdx: op})
@@ -273,8 +277,8 @@ func occOracle(f *occTestFrame, hits *coverage) wire.ProjectResponse {
 			c := occOracleCell(o.measure(d.StartUs, d.EndUs), tasks, ops, o.knownCoverage(d.StartUs, d.EndUs, hits))
 			want.OccDayCells = append(want.OccDayCells, wire.OccDayCellRow{
 				SpanOccupiedUs: c.SpanOccupiedUs, SpanSummedUs: c.SpanSummedUs, CapUs: c.CapUs, OccupiedUs: c.OccupiedUs, LoadUs: c.LoadUs,
-				ConflictSummedUs: c.ConflictSummedUs, ConflictOccupiedUs: c.ConflictOccupiedUs, ConflictOverlapSpanUs: c.ConflictOverlapSpanUs,
-				ConflictLoadUs: c.ConflictLoadUs, ConflictAvailOccupiedUs: c.ConflictAvailOccupiedUs, ConflictAvailOverlapUs: c.ConflictAvailOverlapUs,
+				SpanExcessUs: c.SpanExcessUs, ConflictOverlapSpanUs: c.ConflictOverlapSpanUs,
+				AvailExcessUs: c.AvailExcessUs, ConflictAvailOverlapUs: c.ConflictAvailOverlapUs,
 				KnownSpanUs: c.KnownSpanUs, ActualUs: c.ActualUs, ActualOutsideUs: c.ActualOutsideUs, ActualUnknownUs: c.ActualUnknownUs,
 				ZeroCapTrueUs: c.ZeroCapTrueUs, ZeroCapUnknownUs: c.ZeroCapUnknownUs, TaskCount: tasks, OperationCount: ops,
 				HasKnownCoverage: c.HasKnownCoverage,

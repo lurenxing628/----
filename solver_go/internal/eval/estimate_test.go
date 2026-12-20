@@ -19,7 +19,7 @@ func applied(estStart, end int64) wire.EvalAdjustResultRow {
 func withUnprovenOperator(req wire.EvalRequest) (wire.EvalRequest, uint32) {
 	idx := req.OperatorCount
 	req.OperatorCount++
-	req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid})
+	req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1})
 	return req, idx
 }
 

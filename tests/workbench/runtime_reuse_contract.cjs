@@ -2492,6 +2492,15 @@ async function main() {
   const resourceContext = vm.createContext({ window: resourceWindow, __wbStubs: resourceStubs, React: resourceHooks.React, AbortController, DOMException });
   withTransport(resourceContext, resourceRoutes); load(resourceContext, 'shared/session/command-session.js'); const ResourceAPI = load(resourceContext, 'resource-api.js'); ResourceAPI.useCounts = () => ({ summary: { reload() {}, reloadAndWait: async () => {} } });
   const ResourceWorkspace = load(resourceContext, 'ResourceWorkspace.jsx');
+  const opReadView = ResourceWorkspace.navigation({ source: 'production', kind: 'operator', read_view: {
+    scope: { query: '', status: '', page: 1, size: 20, sort: 'max_concurrent_machines', direction: 'desc', column_filters: { max_concurrent_machines: { mode: 'include', values: ['2'] } } },
+    selected_refs: [], sort_active: true, detail: null } });
+  assert.equal(opReadView.error, undefined, 'operator read_view 必须允许按 max_concurrent_machines 排序与列筛选');
+  assert.equal(opReadView.context.read_view.scope.sort, 'max_concurrent_machines');
+  const badMachineReadView = ResourceWorkspace.navigation({ source: 'production', kind: 'machine', read_view: {
+    scope: { query: '', status: '', page: 1, size: 20, sort: 'max_concurrent_machines', direction: 'asc' },
+    selected_refs: [], sort_active: true, detail: null } });
+  assert(badMachineReadView.error, 'machine read_view 必须拒绝不属于设备的 max_concurrent_machines 列');
   const resourceContextInput = { source: 'production', kind: 'machine', read_view: { scope: { query: '', status: '', page: 3, size: 20, sort: 'business_code', direction: 'asc' },
     selected_refs: [], sort_active: false, detail: null } };
   const resourceRender = () => resourceHooks.render(() => ResourceWorkspace({ host: {}, admittedTarget: ResourceWorkspace.navigation(resourceContextInput), onNavigationReady() {} }));
@@ -2852,7 +2861,7 @@ async function main() {
     const remarkRelations = { machine: { op_type_refs: [], group_ref: null }, operator: { skill_refs: [], shift_profile_ref: null, skills_declared: true }, supplier: { op_type_refs: [] } };
     for (const [index, kind] of ['machine', 'operator', 'supplier'].entries()) {
       const remarkEntity = { ref: String(index + 5).repeat(48), business_code: 'R-' + kind, label: '备注资料', status: 'active',
-        fields: { remark: '原备注', ...(kind === 'supplier' ? { default_days: 2 } : {}) }, relationships: remarkRelations[kind], issues: [], write_context: remarkToken };
+        fields: { remark: '原备注', ...(kind === 'supplier' ? { default_days: 2 } : kind === 'operator' ? { max_concurrent_machines: 1 } : {}) }, relationships: remarkRelations[kind], issues: [], write_context: remarkToken };
       const remarkBasis = { current: envelope(remarkEntity), loadFailed: false, usable: () => true, publish() {}, fail() {} };
       const renderRemark = () => remarkHooks.render(() => RemarkForms({ kind, action: 'update', basis: remarkBasis, readLatest() {}, command: remarkCommand,
         onClose() {}, settlement: { loading: false, done: false, error: null, retry() {} }, openCatalog() {} }), kind);
@@ -2866,6 +2875,45 @@ async function main() {
       assert.deepEqual(remarkSubmits.splice(0), [JSON.stringify({ label: '改名资料' }), JSON.stringify({ label: '改名资料', fields: { remark: '新备注' } }),
         JSON.stringify({ label: '改名资料', fields: { remark: null } })], kind + ' sends the remark only when it changed');
     }
+    // 人员同时看机上限（max_concurrent_machines）表单、校验、三方合并、列表列、浏览位置与导入预览契约。
+    const ResC = remarkContext.__wbRuntime.getModule('resource-contract.js').default;
+    assert.equal(ResC.fieldLabels('operator').max_concurrent_machines, '同时看机上限（台）');
+    const createdOpDraft = ResC.draft('operator', null);
+    assert.equal(createdOpDraft.fields.max_concurrent_machines, '1', '新增人员同时看机上限默认为 1');
+    createdOpDraft.business_code = 'OP-1'; createdOpDraft.label = '张师傅'; createdOpDraft.fields.status = 'active';
+    assert.equal(ResC.input('operator', createdOpDraft, null).fields.max_concurrent_machines, 1);
+    for (const badVal of ['', ' ', '0', '-1', '17', '1.5', '2.0', 'abc']) {
+      const badDraft = { ...createdOpDraft, fields: { ...createdOpDraft.fields, max_concurrent_machines: badVal } };
+      assert.throws(() => ResC.input('operator', badDraft, null), err => Array.isArray(err.fields) && err.fields.some(f => f.path === 'fields.max_concurrent_machines'),
+        '非法同时看机上限必须被拒绝: ' + JSON.stringify(badVal));
+    }
+    const opBefore = { ref: '7'.repeat(48), business_code: 'OP-1', label: '张师傅', status: 'active',
+      fields: { remark: '', max_concurrent_machines: 2 }, relationships: remarkRelations.operator, issues: [], write_context: remarkToken };
+    const opAfter = { ...opBefore, fields: { remark: '远端备注', max_concurrent_machines: 2 } };
+    const opOrig = ResC.draft('operator', opBefore);
+    const opLocal = { ...opOrig, fields: { ...opOrig.fields, max_concurrent_machines: '4' } };
+    assert.equal(ResC.input('operator', opLocal, opBefore).fields.max_concurrent_machines, 4);
+    const opRebased = ResC.rebaseDraft('operator', opLocal, opOrig, opAfter);
+    assert.deepEqual([opRebased.draft.fields.max_concurrent_machines, opRebased.draft.fields.remark, opRebased.conflicts.length], ['4', '远端备注', 0],
+      '远端只改备注、本地改同时看机上限时三方合并保留双方修改');
+    const opDecimalKeep = ResC.rebaseDraft('operator', { ...opOrig, fields: { ...opOrig.fields, max_concurrent_machines: '2.0' } }, opOrig, opAfter);
+    assert.deepEqual([opDecimalKeep.draft.fields.max_concurrent_machines, opDecimalKeep.conflicts.length], ['2.0', 0],
+      'base=2、local="2.0"、fresh=2 时按整数等价规则判定本地有改且远端未改，保留 "2.0" 不被静默抹平');
+    const opAfterCap3 = { ...opBefore, fields: { remark: '', max_concurrent_machines: 3 } };
+    const opDecimalConflict = ResC.rebaseDraft('operator', { ...opOrig, fields: { ...opOrig.fields, max_concurrent_machines: '3.0' } }, opOrig, opAfterCap3);
+    assert.deepEqual([opDecimalConflict.draft.fields.max_concurrent_machines, Array.from(opDecimalConflict.conflicts)], ['3', ['同时看机上限（台）']],
+      'base=2、local="3.0"、fresh=3 时三方不等价，采用远端 "3" 并记录冲突');
+    const opRender = remarkHooks.render(() => RemarkForms({ kind: 'operator', action: 'update',
+      basis: { current: envelope(opBefore), loadFailed: false, usable: () => true, publish() {}, fail() {} },
+      readLatest() {}, command: remarkCommand, onClose() {}, settlement: { loading: false, done: false, error: null, retry() {} }, openCatalog() {} }), 'op-concurrent');
+    const opCapInput = find(opRender, 'input', props => props.name === 'max_concurrent_machines');
+    assert.deepEqual([opCapInput.type, opCapInput.min, opCapInput.max, opCapInput.step, opCapInput.value], ['number', 1, 16, 1, '2']);
+    const FileC = load(remarkContext, 'ResourceFileContract.js').create('operator');
+    assert.equal(FileC.displayValue('max_concurrent_machines', 3), '3 台');
+    const Tables = load(remarkContext, 'ResourceTables.jsx').ResourceTables;
+    const opTableTree = remarkHooks.render(() => Tables({ kind: 'operator', entities: [opBefore], selected: [], onSelect() {}, onOpen() {}, onDelete() {},
+      scope: { query: '', status: '', column_filters: {} }, matchingCount: 1, sort: 'max_concurrent_machines', direction: 'desc', sortActive: true, onSort() {}, onColumnFilter() {} }), 'op-table');
+    assert(find(opTableTree, 'th', props => props['data-column'] === 'max_concurrent_machines'), '人员列表必须包含 max_concurrent_machines 列');
     remarkHooks.unmount();
   }
   const relatedBoth = await opTypeWorkspace('supplier', true);

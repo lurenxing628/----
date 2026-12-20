@@ -76,9 +76,9 @@ func (m *occModel) cellRow(c occCellSpec, resp *wire.ProjectResponse) wire.OccCe
 	v := m.measure(c.lo, c.hi)
 	row := wire.OccCellRow{
 		SpanOccupiedUs: v[0], SpanSummedUs: v[1], CapUs: v[2], OccupiedUs: v[3], LoadUs: v[4],
-		ConflictSummedUs: v[5], ConflictOccupiedUs: v[6], ConflictOverlapSpanUs: v[7], ConflictLoadUs: v[8],
-		ConflictAvailOccupiedUs: v[9], ConflictAvailOverlapUs: v[10], KnownSpanUs: v[11], ActualUs: v[12],
-		ActualOutsideUs: v[13], ActualUnknownUs: v[14], ZeroCapTrueUs: v[15], ZeroCapUnknownUs: v[16],
+		SpanExcessUs: v[5], ConflictOverlapSpanUs: v[6], AvailExcessUs: v[7], ConflictAvailOverlapUs: v[8],
+		KnownSpanUs: v[9], ActualUs: v[10], ActualOutsideUs: v[11], ActualUnknownUs: v[12],
+		ZeroCapTrueUs: v[13], ZeroCapUnknownUs: v[14],
 		TaskCount: c.tasks, OperationCount: c.ops, HasKnownCoverage: m.proj.KnownMeets(c.lo, c.hi),
 	}
 	if c.details {
@@ -91,9 +91,9 @@ func (m *occModel) dayCellRow(c occCellSpec) wire.OccDayCellRow {
 	v := m.measure(c.lo, c.hi)
 	return wire.OccDayCellRow{
 		SpanOccupiedUs: v[0], SpanSummedUs: v[1], CapUs: v[2], OccupiedUs: v[3], LoadUs: v[4],
-		ConflictSummedUs: v[5], ConflictOccupiedUs: v[6], ConflictOverlapSpanUs: v[7], ConflictLoadUs: v[8],
-		ConflictAvailOccupiedUs: v[9], ConflictAvailOverlapUs: v[10], KnownSpanUs: v[11], ActualUs: v[12],
-		ActualOutsideUs: v[13], ActualUnknownUs: v[14], ZeroCapTrueUs: v[15], ZeroCapUnknownUs: v[16],
+		SpanExcessUs: v[5], ConflictOverlapSpanUs: v[6], AvailExcessUs: v[7], ConflictAvailOverlapUs: v[8],
+		KnownSpanUs: v[9], ActualUs: v[10], ActualOutsideUs: v[11], ActualUnknownUs: v[12],
+		ZeroCapTrueUs: v[13], ZeroCapUnknownUs: v[14],
 		TaskCount: c.tasks, OperationCount: c.ops, HasKnownCoverage: m.proj.KnownMeets(c.lo, c.hi),
 	}
 }
@@ -204,8 +204,8 @@ func (m *occModel) appendDetails(lo, hi int64, resp *wire.ProjectResponse) (uint
 		resp.OccDetails = append(resp.OccDetails, wire.OccDetailRow{OccRowIdx: r.idx, SpanStartUs: first, SpanEndUs: last, InsideUs: total})
 		reserved = append(reserved, occSweepEntry{lo: r.lo, hi: r.hi, op: r.op, rank: r.rank, actual: r.actual})
 	}
-	spans := appendSpans(wire.OccSpanCalendar, occSweep(inside, lo, hi), resp) +
-		appendSpans(wire.OccSpanReservation, occSweep(reserved, lo, hi), resp)
+	spans := appendSpans(wire.OccSpanCalendar, occSweep(inside, lo, hi, m.cap), resp) +
+		appendSpans(wire.OccSpanReservation, occSweep(reserved, lo, hi, m.cap), resp)
 	return uint32(len(hits)), spans
 }
 
@@ -224,9 +224,12 @@ func appendSpans(kind wire.OccSpanKind, spans []occConflictSpan, resp *wire.Proj
 	return uint32(len(spans))
 }
 
-// occSweep 扫描各项在 [lo, hi] 内的并发：某段时间里有计划项活跃、活跃项分属不止一道工序时成一段冲突，
-// 工序与行秩各自升序去重；首尾相接且两张表都相同的段合并。
-func occSweep(entries []occSweepEntry, lo, hi int64) []occConflictSpan {
+// occSweep 扫描各项在 [lo, hi] 内的并发：cap > 0 且某段时间里有计划项活跃、活跃项分属不同工序数超过 cap 时成一段冲突，
+// 工序与行秩各自升序去重；首尾相接且两张表都相同的段合并。cap == 0（缺失人员）不生成未证冲突。
+func occSweep(entries []occSweepEntry, lo, hi int64, cap uint8) []occConflictSpan {
+	if cap == 0 {
+		return nil
+	}
 	type event struct {
 		at  int64
 		idx int
@@ -251,7 +254,7 @@ func occSweep(entries []occSweepEntry, lo, hi int64) []occConflictSpan {
 			slices.Sort(ops)
 			slices.Sort(ranks)
 			ops, ranks = slices.Compact(ops), slices.Compact(ranks)
-			if len(ops) > 1 {
+			if len(ops) > int(cap) {
 				if last := len(out) - 1; last >= 0 && out[last].hi == prev && slices.Equal(out[last].ops, ops) &&
 					slices.Equal(out[last].ranks, ranks) {
 					out[last].hi = at
@@ -297,16 +300,16 @@ func (m *occModel) appendSegments(multiOnly bool, resp *wire.ProjectResponse) bo
 	return truncated
 }
 
-// appendConflictSegments 输出 c' 多于一层且落在许可班段内的块，每块在严格落在块内的工序并集端点处再切分；
-// 子段的层数取所在块的 c'，工序取并集与子段相交的工序（工序秩升序）。
+// appendConflictSegments 输出超容（q > 0）且落在许可班段内的块，每块在严格落在块内的工序并集端点处再切分；
+// 子段的层数取所在块的真实冲突层数（q + cap），工序取并集与子段相交的工序（工序秩升序）。
 func (m *occModel) appendConflictSegments(resp *wire.ProjectResponse) {
 	var blocks []occRun
-	for _, r := range m.conflict {
-		if r.layers < 2 {
+	for _, r := range m.excess {
+		if r.layers == 0 {
 			continue
 		}
 		for _, a := range m.allowedIn(r.lo, r.hi) {
-			blocks = append(blocks, occRun{lo: max(r.lo, a.StartUs), hi: min(r.hi, a.EndUs), layers: r.layers})
+			blocks = append(blocks, occRun{lo: max(r.lo, a.StartUs), hi: min(r.hi, a.EndUs), layers: r.layers + uint32(m.cap)})
 		}
 	}
 	byStart := slices.Clone(m.opPieces)

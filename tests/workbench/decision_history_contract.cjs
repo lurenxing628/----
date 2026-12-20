@@ -63,9 +63,9 @@ const { context: mainContext, window, historyControls } = runtime(), A = getMod(
 { browser(mainContext, fetch); loadTransport(mainContext); }
 const keys = ['overdue_count', 'machine_utilization_ratio'];
 const definitions = [{ key: keys[0], label: '超期批次', group: 'delivery', unit: '批次', precision: 0, improvement: 'lower', scope: 'full_admission', source: 'archived_delivery', common: true, metric_version: 'decision-delivery-v1' },
-  { key: keys[1], label: '设备占用比例', group: 'resources', unit: '%', precision: 1, improvement: 'neutral', scope: 'fixed_resource_window', source: 'archived_resource_calendar', common: false, metric_version: 'decision-resource-v5' }];
+  { key: keys[1], label: '设备占用比例', group: 'resources', unit: '%', precision: 1, improvement: 'neutral', scope: 'fixed_resource_window', source: 'archived_resource_calendar', common: false, metric_version: 'decision-resource-v6' }];
 function metric(value, unit, extra = {}) { return { value, state: value === null ? 'unavailable' : 'complete', known_subtotal: value, known_count: value === null ? 0 : 1, unknown_count: value === null ? 1 : 0, total_count: 1,
-  scope: unit === '%' ? 'fixed_resource_window' : 'full_admission', metric_version: unit === '%' ? 'decision-resource-v5' : 'decision-delivery-v1', reason: value === null ? { code: 'not_recorded', message: '原来源未保存。' } : null,
+  scope: unit === '%' ? 'fixed_resource_window' : 'full_admission', metric_version: unit === '%' ? 'decision-resource-v6' : 'decision-delivery-v1', reason: value === null ? { code: 'not_recorded', message: '原来源未保存。' } : null,
   source: { kind: 'run_archive', ref: ref(1), path: 'saved.metrics' }, unit, member_unit: unit === '%' ? 'machine' : 'batch',
   numerator_hours: unit === '%' && value !== null ? 1 : null, denominator_hours: unit === '%' && value !== null ? 8 : null, unknown_workload_count: 0, ...extra }; }
 const windowScope = { mode: 'fixed_days', start: '2026-10-01T08:30:12.250123', end: '2026-10-08T08:30:12.250123', days: 7, anchor: 'source_start', time_basis: 'factory_local', boundary: 'half_open', state: 'available', reason: null,

@@ -143,6 +143,7 @@ function ResourceForms({ openCatalog, kind, category, action, basis, basisLoadin
     ...(kind === 'material' ? ['fields.spec', 'fields.unit', 'fields.stock_qty'] : []),
     ...(kind === 'op_type' ? ['fields.category',
       ...(['external', 'both'].includes(opCategory) ? ['fields.default_merge_mode'] : [])] : []),
+    ...(kind === 'operator' ? ['fields.max_concurrent_machines'] : []),
     ...(kind === 'supplier' ? ['fields.default_days'] : []), ...(C.statuses[kind] ? ['fields.status'] : []),
     ...C.relations[kind].flatMap(field => [field.key, 'relationships.' + field.key])];
   async function close(detail) {
@@ -208,7 +209,9 @@ function ResourceForms({ openCatalog, kind, category, action, basis, basisLoadin
   const text = (key, label, options = {}) => <Field key={key} label={label} path={options.top ? key : 'fields.' + key} error={currentError} required={options.required} full={options.full} hint={options.hint}>
     {options.multiline ? <textarea name={key} value={draft.fields[key]} disabled={editLocked || options.disabled} onChange={event => change('fields', key, event.target.value)} /> :
       <input name={key} value={options.top ? draft[key] : draft.fields[key]} disabled={editLocked || options.disabled} readOnly={options.readOnly}
-        type={options.number ? 'number' : 'text'} step={options.number ? 'any' : undefined} min={options.number ? 0 : undefined}
+        type={options.number ? 'number' : 'text'} step={options.number ? (options.step !== undefined ? options.step : 'any') : undefined}
+        min={options.number ? (options.min !== undefined ? options.min : 0) : undefined}
+        max={options.number && options.max !== undefined ? options.max : undefined}
         style={options.number ? { textAlign: 'right', fontVariantNumeric: 'tabular-nums' } : undefined}
         onChange={event => change(options.top ? null : 'fields', key, event.target.value)} />}</Field>;
   const materialRefCount = kind === 'material' && action === 'update' ? entity.relationships.batch_requirement_count : 0;
@@ -240,6 +243,10 @@ function ResourceForms({ openCatalog, kind, category, action, basis, basisLoadin
           disabled={editLocked} error={currentError} onChange={value => change('relationships', field.key, value)} onCatalog={catalog} catalogBusy={catalogBusy} />
           {kind === 'operator' && field.key === 'skill_refs' && !baseline.skillsDeclared && !draft.relationships.skill_refs.length
             && <SkillDeclaration checked={draft.skillsDeclared} disabled={editLocked} onChange={value => change(null, 'skillsDeclared', value)} />}</React.Fragment>)}
+        {kind === 'operator' && text('max_concurrent_machines', '同时看机上限（台）', {
+          number: true, required: true, min: 1, max: 16, step: 1,
+          hint: '允许该人员在同一时间最多同时看管几台设备（1 到 16 的整数，默认 1）。'
+        })}
         {kind === 'supplier' && text('default_days', '默认周期（天）', { number: true, required: true })}
         {C.statuses[kind] && stateField()}
         {text('remark', kind === 'op_type' && opCategory === 'internal' ? '产能备注' : '备注', { full: true, multiline: true })}

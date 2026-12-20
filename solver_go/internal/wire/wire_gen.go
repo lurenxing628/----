@@ -6,7 +6,7 @@ package wire
 import "encoding/binary"
 
 // SchemaHash 是协议表的 FNV-1a 64 位指纹，请求帧头与响应帧头都以它开头。
-const SchemaHash uint64 = 0x0dad1394a8a449d6
+const SchemaHash uint64 = 0xf1b9eaad4138c12d
 
 const (
 	RequestHeaderSize  = 20
@@ -55,61 +55,59 @@ const (
 	RejectInvalidCalendarOperator      RejectCode = 18
 	RejectInvalidCalDayPolicyQuery     RejectCode = 19
 	RejectInvalidCalDayProjectionQuery RejectCode = 20
-	RejectInvalidUtilResource          RejectCode = 21
-	RejectInvalidUtilTask              RejectCode = 22
-	RejectInvalidArrangement           RejectCode = 23
-	RejectInvalidRcWindow              RejectCode = 24
-	RejectInvalidRcRow                 RejectCode = 25
-	RejectInvalidRcMachineType         RejectCode = 26
-	RejectInvalidRcAuthorization       RejectCode = 27
-	RejectInvalidRcSkill               RejectCode = 28
-	RejectInvalidOccSource             RejectCode = 29
-	RejectInvalidOccRow                RejectCode = 30
-	RejectInvalidOccSubject            RejectCode = 31
-	RejectInvalidOccQuery              RejectCode = 32
-	RejectInvalidChgArrangement        RejectCode = 33
-	RejectInvalidChgScan               RejectCode = 34
-	RejectInvalidChgScopeOperation     RejectCode = 35
-	RejectInvalidDeliveryBatch         RejectCode = 36
-	RejectInvalidDeliveryOperation     RejectCode = 37
-	RejectInvalidDeliveryMember        RejectCode = 38
-	RejectInvalidDeliveryPair          RejectCode = 39
-	RejectInvalidOverdueMember         RejectCode = 40
-	RejectInvalidEvalQualQuery         RejectCode = 41
-	RejectInvalidEvalQualOperators     RejectCode = 42
-	RejectInvalidEvalDurQuery          RejectCode = 43
-	RejectInvalidEvalDowntimeQuery     RejectCode = 44
-	RejectInvalidEvalPredEdge          RejectCode = 45
-	RejectInvalidEvalSplitGroup        RejectCode = 46
-	RejectInvalidEvalOccInterval       RejectCode = 47
-	RejectInvalidEvalOccHolder         RejectCode = 48
-	RejectInvalidEvalOccCheck          RejectCode = 49
-	RejectInvalidEvalAdoptSegment      RejectCode = 50
-	RejectInvalidEvalAdjustment        RejectCode = 51
-	RejectInvalidEvalCascadeRow        RejectCode = 52
-	RejectInvalidEvalCascadeOp         RejectCode = 53
-	RejectInvalidEvalCascadePred       RejectCode = 54
-	RejectInvalidPfOp                  RejectCode = 55
-	RejectInvalidPfPred                RejectCode = 56
-	RejectInvalidPfChain               RejectCode = 57
-	RejectInvalidPfLedger              RejectCode = 58
-	RejectInvalidPfFrozenSegment       RejectCode = 59
-	RejectInvalidPfCycle               RejectCode = 60
-	RejectInvalidPfSeed                RejectCode = 61
-	RejectInvalidPfOutside             RejectCode = 62
-	RejectInvalidPfUnproven            RejectCode = 63
-	RejectInvalidSolveBatch            RejectCode = 64
-	RejectInvalidSolveOp               RejectCode = 65
-	RejectInvalidSolvePred             RejectCode = 66
-	RejectInvalidSolveExtGroup         RejectCode = 67
-	RejectInvalidSolveSeed             RejectCode = 68
-	RejectInvalidSolveSeedSeg          RejectCode = 69
-	RejectInvalidSolveOutside          RejectCode = 70
-	RejectInvalidSolveChangeoverBg     RejectCode = 71
-	RejectSolveResourceUnavailable     RejectCode = 72
-	RejectInvalidSolveFill             RejectCode = 73
-	RejectInvalidSolveUnproven         RejectCode = 74
-	RejectInvalidSolveAuthorization    RejectCode = 75
+	RejectInvalidArrangement           RejectCode = 21
+	RejectInvalidRcWindow              RejectCode = 22
+	RejectInvalidRcRow                 RejectCode = 23
+	RejectInvalidRcMachineType         RejectCode = 24
+	RejectInvalidRcAuthorization       RejectCode = 25
+	RejectInvalidRcSkill               RejectCode = 26
+	RejectInvalidOccSource             RejectCode = 27
+	RejectInvalidOccRow                RejectCode = 28
+	RejectInvalidOccSubject            RejectCode = 29
+	RejectInvalidOccQuery              RejectCode = 30
+	RejectInvalidChgArrangement        RejectCode = 31
+	RejectInvalidChgScan               RejectCode = 32
+	RejectInvalidChgScopeOperation     RejectCode = 33
+	RejectInvalidDeliveryBatch         RejectCode = 34
+	RejectInvalidDeliveryOperation     RejectCode = 35
+	RejectInvalidDeliveryMember        RejectCode = 36
+	RejectInvalidDeliveryPair          RejectCode = 37
+	RejectInvalidOverdueMember         RejectCode = 38
+	RejectInvalidEvalQualQuery         RejectCode = 39
+	RejectInvalidEvalQualOperators     RejectCode = 40
+	RejectInvalidEvalDurQuery          RejectCode = 41
+	RejectInvalidEvalDowntimeQuery     RejectCode = 42
+	RejectInvalidEvalPredEdge          RejectCode = 43
+	RejectInvalidEvalSplitGroup        RejectCode = 44
+	RejectInvalidEvalOccInterval       RejectCode = 45
+	RejectInvalidEvalOccHolder         RejectCode = 46
+	RejectInvalidEvalOccCheck          RejectCode = 47
+	RejectInvalidEvalAdoptSegment      RejectCode = 48
+	RejectInvalidEvalAdjustment        RejectCode = 49
+	RejectInvalidEvalCascadeRow        RejectCode = 50
+	RejectInvalidEvalCascadeOp         RejectCode = 51
+	RejectInvalidEvalCascadePred       RejectCode = 52
+	RejectInvalidPfOp                  RejectCode = 53
+	RejectInvalidPfPred                RejectCode = 54
+	RejectInvalidPfChain               RejectCode = 55
+	RejectInvalidPfLedger              RejectCode = 56
+	RejectInvalidPfFrozenSegment       RejectCode = 57
+	RejectInvalidPfCycle               RejectCode = 58
+	RejectInvalidPfSeed                RejectCode = 59
+	RejectInvalidPfOutside             RejectCode = 60
+	RejectInvalidPfUnproven            RejectCode = 61
+	RejectInvalidSolveBatch            RejectCode = 62
+	RejectInvalidSolveOp               RejectCode = 63
+	RejectInvalidSolvePred             RejectCode = 64
+	RejectInvalidSolveExtGroup         RejectCode = 65
+	RejectInvalidSolveSeed             RejectCode = 66
+	RejectInvalidSolveSeedSeg          RejectCode = 67
+	RejectInvalidSolveOutside          RejectCode = 68
+	RejectInvalidSolveChangeoverBg     RejectCode = 69
+	RejectSolveResourceUnavailable     RejectCode = 70
+	RejectInvalidSolveFill             RejectCode = 71
+	RejectInvalidSolveUnproven         RejectCode = 72
+	RejectInvalidSolveAuthorization    RejectCode = 73
 )
 
 type ProjectMode uint8
@@ -642,6 +640,7 @@ const (
 	SolveFillResourceIntervalUnknown SolveFillIssueCode = 2
 	SolveFillHardSeedOverlap         SolveFillIssueCode = 3
 	SolveFillPredecessorOrder        SolveFillIssueCode = 4
+	SolveFillCapacityExceeded        SolveFillIssueCode = 5
 )
 
 type SolvePreExcludeCode uint8
@@ -687,13 +686,9 @@ const BitRowConstraints uint16 = 8
 
 const BitPlanOccupancy uint16 = 16
 
-const BitReportUtilization uint16 = 32
-
 const BitChangeovers uint16 = 64
 
 const BitDeliveryVerdict uint16 = 128
-
-const MaxUtilResourceTasks uint32 = 20000
 
 const DlvReasonOperationsUnscheduled uint8 = 1
 
@@ -747,7 +742,7 @@ const (
 	calShiftProfileRowSize       = 8
 	calShiftDayRowSize           = 4
 	calMachineRowSize            = 1
-	calOperatorRowSize           = 6
+	calOperatorRowSize           = 7
 	downtimeInputRowSize         = 28
 	rcMachineTypeInputRowSize    = 8
 	rcAuthorizationInputRowSize  = 8
@@ -786,7 +781,7 @@ const (
 	solveOutsideRowSize          = 37
 	solveChangeoverBgRowSize     = 33
 	solveFillIssueRowSize        = 26
-	solveCardRowSize             = 140
+	solveCardRowSize             = 152
 	solveCardFillRowSize         = 4
 	solveCardRushBatchRowSize    = 5
 	solveResultRowSize           = 30
@@ -830,8 +825,6 @@ const (
 	arrangementInputRowSize      = 30
 	calDayPolicyQueryRowSize     = 13
 	calDayProjectionQueryRowSize = 9
-	utilResourceRowSize          = 8
-	utilTaskRowSize              = 20
 	rcRowInputRowSize            = 11
 	rcWorkTypeInputRowSize       = 1
 	rcMachineInputRowSize        = 1
@@ -858,13 +851,12 @@ const (
 	calDayOwnedRowSize           = 8
 	calDayNaturalDayRowSize      = 73
 	calDayPieceRowSize           = 25
-	utilResultRowSize            = 24
 	rcIssueCountRowSize          = 5
 	occSubjectRowSize            = 13
 	occQueryRowSize              = 4
 	occBucketRowSize             = 21
-	occCellRowSize               = 153
-	occDayCellRowSize            = 145
+	occCellRowSize               = 137
+	occDayCellRowSize            = 129
 	occDetailRowSize             = 28
 	occSpanRowSize               = 25
 	occOpRowSize                 = 4
@@ -928,6 +920,7 @@ type CalOperatorRow struct {
 	State           CalResourceState
 	Shift           CalShiftBinding
 	ShiftProfileIdx uint32
+	MaxMachines     uint8
 }
 
 type DowntimeInputRow struct {
@@ -1257,44 +1250,46 @@ type SolveFillIssueRow struct {
 }
 
 type SolveCardRow struct {
-	Role                SolveCardRole
-	PubStatus           SolvePubStatus
-	HasReusedFrom       bool
-	ReusedFrom          SolveCardRole
-	CutStatus           SolveCutStatus
-	Relaxed             bool
-	FirstFoundSeq       uint32
-	OriginStage         SolveStage
-	OriginObjective     SolveObjective
-	DispatchMode        SolveDispatchMode
-	SortStrategy        SolveSortStrategy
-	DispatchRule        SolveDispatchRule
-	AtcKNum             uint32
-	AtcKDen             uint32
-	HasProfile          bool
-	ProfileIdx          uint16
-	CompletionKind      SolveCompletionKind
-	FailedOps           uint32
-	OverdueCount        uint32
-	TotalTardinessHi    uint64
-	TotalTardinessLo    uint64
-	WeightedTardinessHi uint64
-	WeightedTardinessLo uint64
-	MakespanUs          int64
-	ChangeoverCount     uint32
-	CompletedBatches    uint32
-	UnscheduledBatches  uint32
-	MakespanInternalUs  int64
-	MachineUsedCount    uint32
-	OperatorUsedCount   uint32
-	MachineBusyUsTotal  int64
-	OperatorBusyUsTotal int64
-	FillCount           uint32
-	RushCount           uint32
-	ResultCount         uint32
-	FailureCount        uint32
-	PreExcludedCount    uint32
-	HasRejection        bool
+	Role                         SolveCardRole
+	PubStatus                    SolvePubStatus
+	HasReusedFrom                bool
+	ReusedFrom                   SolveCardRole
+	CutStatus                    SolveCutStatus
+	Relaxed                      bool
+	FirstFoundSeq                uint32
+	OriginStage                  SolveStage
+	OriginObjective              SolveObjective
+	DispatchMode                 SolveDispatchMode
+	SortStrategy                 SolveSortStrategy
+	DispatchRule                 SolveDispatchRule
+	AtcKNum                      uint32
+	AtcKDen                      uint32
+	HasProfile                   bool
+	ProfileIdx                   uint16
+	CompletionKind               SolveCompletionKind
+	FailedOps                    uint32
+	OverdueCount                 uint32
+	TotalTardinessHi             uint64
+	TotalTardinessLo             uint64
+	WeightedTardinessHi          uint64
+	WeightedTardinessLo          uint64
+	MakespanUs                   int64
+	ChangeoverCount              uint32
+	CompletedBatches             uint32
+	UnscheduledBatches           uint32
+	MakespanInternalUs           int64
+	MachineUsedCount             uint32
+	OperatorUsedCount            uint32
+	OperatorUsedCapacityTotal    uint32
+	MachineBusyUsTotal           int64
+	OperatorBusyUsTotal          int64
+	OperatorEffectiveBusyUsTotal int64
+	FillCount                    uint32
+	RushCount                    uint32
+	ResultCount                  uint32
+	FailureCount                 uint32
+	PreExcludedCount             uint32
+	HasRejection                 bool
 }
 
 type SolveCardFillRow struct {
@@ -1619,17 +1614,6 @@ type CalDayProjectionQueryRow struct {
 	WindowIdx uint32
 }
 
-type UtilResourceRow struct {
-	ProjectionIdx uint32
-	TaskCount     uint32
-}
-
-type UtilTaskRow struct {
-	OpRank  uint32
-	StartUs int64
-	EndUs   int64
-}
-
 type RcRowInputRow struct {
 	ArrangementIdx  uint32
 	PriorityUrgent  bool
@@ -1817,12 +1801,6 @@ type CalDayPieceRow struct {
 	Provenance  CalProvenance
 }
 
-type UtilResultRow struct {
-	OccupiedUs int64
-	LoadUs     int64
-	SpanUs     int64
-}
-
 type RcIssueCountRow struct {
 	Code           RcIssue
 	OperationCount uint32
@@ -1847,51 +1825,47 @@ type OccBucketRow struct {
 }
 
 type OccCellRow struct {
-	SpanOccupiedUs          int64
-	SpanSummedUs            int64
-	CapUs                   int64
-	OccupiedUs              int64
-	LoadUs                  int64
-	ConflictSummedUs        int64
-	ConflictOccupiedUs      int64
-	ConflictOverlapSpanUs   int64
-	ConflictLoadUs          int64
-	ConflictAvailOccupiedUs int64
-	ConflictAvailOverlapUs  int64
-	KnownSpanUs             int64
-	ActualUs                int64
-	ActualOutsideUs         int64
-	ActualUnknownUs         int64
-	ZeroCapTrueUs           int64
-	ZeroCapUnknownUs        int64
-	TaskCount               uint32
-	OperationCount          uint32
-	HasKnownCoverage        bool
-	DetailCount             uint32
-	SpanCount               uint32
+	SpanOccupiedUs         int64
+	SpanSummedUs           int64
+	CapUs                  int64
+	OccupiedUs             int64
+	LoadUs                 int64
+	SpanExcessUs           int64
+	ConflictOverlapSpanUs  int64
+	AvailExcessUs          int64
+	ConflictAvailOverlapUs int64
+	KnownSpanUs            int64
+	ActualUs               int64
+	ActualOutsideUs        int64
+	ActualUnknownUs        int64
+	ZeroCapTrueUs          int64
+	ZeroCapUnknownUs       int64
+	TaskCount              uint32
+	OperationCount         uint32
+	HasKnownCoverage       bool
+	DetailCount            uint32
+	SpanCount              uint32
 }
 
 type OccDayCellRow struct {
-	SpanOccupiedUs          int64
-	SpanSummedUs            int64
-	CapUs                   int64
-	OccupiedUs              int64
-	LoadUs                  int64
-	ConflictSummedUs        int64
-	ConflictOccupiedUs      int64
-	ConflictOverlapSpanUs   int64
-	ConflictLoadUs          int64
-	ConflictAvailOccupiedUs int64
-	ConflictAvailOverlapUs  int64
-	KnownSpanUs             int64
-	ActualUs                int64
-	ActualOutsideUs         int64
-	ActualUnknownUs         int64
-	ZeroCapTrueUs           int64
-	ZeroCapUnknownUs        int64
-	TaskCount               uint32
-	OperationCount          uint32
-	HasKnownCoverage        bool
+	SpanOccupiedUs         int64
+	SpanSummedUs           int64
+	CapUs                  int64
+	OccupiedUs             int64
+	LoadUs                 int64
+	SpanExcessUs           int64
+	ConflictOverlapSpanUs  int64
+	AvailExcessUs          int64
+	ConflictAvailOverlapUs int64
+	KnownSpanUs            int64
+	ActualUs               int64
+	ActualOutsideUs        int64
+	ActualUnknownUs        int64
+	ZeroCapTrueUs          int64
+	ZeroCapUnknownUs       int64
+	TaskCount              uint32
+	OperationCount         uint32
+	HasKnownCoverage       bool
 }
 
 type OccDetailRow struct {
@@ -2259,8 +2233,6 @@ type ProjectRequest struct {
 	Arrangements            []ArrangementInputRow
 	CalDayPolicyQueries     []CalDayPolicyQueryRow
 	CalDayProjectionQueries []CalDayProjectionQueryRow
-	UtilResources           []UtilResourceRow
-	UtilTasks               []UtilTaskRow
 	RcRows                  []RcRowInputRow
 	RcWorkTypes             []RcWorkTypeInputRow
 	RcMachines              []RcMachineInputRow
@@ -2298,7 +2270,6 @@ type ProjectResponse struct {
 	CalDayNaturalDays     []CalDayNaturalDayRow
 	CalDayPieces          []CalDayPieceRow
 	CalDayDowntimes       []CalDaySpanRow
-	UtilResults           []UtilResultRow
 	RcIssueCounts         []RcIssueCountRow
 	OccSubjectFacts       []OccSubjectRow
 	OccQueryFacts         []OccQueryRow
@@ -2529,6 +2500,7 @@ func DecodePreflightRequest(b []byte) (PreflightRequest, bool) {
 			State:           CalResourceState(row[0]),
 			Shift:           CalShiftBinding(row[1]),
 			ShiftProfileIdx: binary.LittleEndian.Uint32(row[2:]),
+			MaxMachines:     row[6],
 		}
 	}
 	b = b[n*calOperatorRowSize:]
@@ -3163,6 +3135,7 @@ func DecodeSolveRequest(b []byte) (SolveRequest, bool) {
 			State:           CalResourceState(row[0]),
 			Shift:           CalShiftBinding(row[1]),
 			ShiftProfileIdx: binary.LittleEndian.Uint32(row[2:]),
+			MaxMachines:     row[6],
 		}
 	}
 	b = b[n*calOperatorRowSize:]
@@ -3561,8 +3534,10 @@ func EncodeSolveResponse(m SolveResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.MakespanInternalUs))
 		b = binary.LittleEndian.AppendUint32(b, row.MachineUsedCount)
 		b = binary.LittleEndian.AppendUint32(b, row.OperatorUsedCount)
+		b = binary.LittleEndian.AppendUint32(b, row.OperatorUsedCapacityTotal)
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.MachineBusyUsTotal))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.OperatorBusyUsTotal))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.OperatorEffectiveBusyUsTotal))
 		b = binary.LittleEndian.AppendUint32(b, row.FillCount)
 		b = binary.LittleEndian.AppendUint32(b, row.RushCount)
 		b = binary.LittleEndian.AppendUint32(b, row.ResultCount)
@@ -3851,6 +3826,7 @@ func DecodeEvalRequest(b []byte) (EvalRequest, bool) {
 			State:           CalResourceState(row[0]),
 			Shift:           CalShiftBinding(row[1]),
 			ShiftProfileIdx: binary.LittleEndian.Uint32(row[2:]),
+			MaxMachines:     row[6],
 		}
 	}
 	b = b[n*calOperatorRowSize:]
@@ -4578,6 +4554,7 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 			State:           CalResourceState(row[0]),
 			Shift:           CalShiftBinding(row[1]),
 			ShiftProfileIdx: binary.LittleEndian.Uint32(row[2:]),
+			MaxMachines:     row[6],
 		}
 	}
 	b = b[n*calOperatorRowSize:]
@@ -4653,33 +4630,6 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 		}
 	}
 	b = b[n*calDayProjectionQueryRowSize:]
-	n, b, ok = listRows(b, utilResourceRowSize)
-	if !ok {
-		return m, false
-	}
-	m.UtilResources = make([]UtilResourceRow, n)
-	for i := range m.UtilResources {
-		row := b[i*utilResourceRowSize:]
-		m.UtilResources[i] = UtilResourceRow{
-			ProjectionIdx: binary.LittleEndian.Uint32(row[0:]),
-			TaskCount:     binary.LittleEndian.Uint32(row[4:]),
-		}
-	}
-	b = b[n*utilResourceRowSize:]
-	n, b, ok = listRows(b, utilTaskRowSize)
-	if !ok {
-		return m, false
-	}
-	m.UtilTasks = make([]UtilTaskRow, n)
-	for i := range m.UtilTasks {
-		row := b[i*utilTaskRowSize:]
-		m.UtilTasks[i] = UtilTaskRow{
-			OpRank:  binary.LittleEndian.Uint32(row[0:]),
-			StartUs: int64(binary.LittleEndian.Uint64(row[4:])),
-			EndUs:   int64(binary.LittleEndian.Uint64(row[12:])),
-		}
-	}
-	b = b[n*utilTaskRowSize:]
 	n, b, ok = listRows(b, rcRowInputRowSize)
 	if !ok {
 		return m, false
@@ -5077,7 +5027,7 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 }
 
 func EncodeProjectResponse(m ProjectResponse) []byte {
-	b := make([]byte, 0, 5+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.UtilResults)*utilResultRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize)
+	b := make([]byte, 0, 5+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize)
 	b = appendBool(b, m.LimitExceeded)
 	b = binary.LittleEndian.AppendUint32(b, m.OverlappedTaskCount)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.MachineImpacts)))
@@ -5163,12 +5113,6 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.StartUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.EndUs))
 	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.UtilResults)))
-	for _, row := range m.UtilResults {
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.OccupiedUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.LoadUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.SpanUs))
-	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.RcIssueCounts)))
 	for _, row := range m.RcIssueCounts {
 		b = append(b, byte(row.Code))
@@ -5199,11 +5143,9 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.CapUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.OccupiedUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.LoadUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictSummedUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictOccupiedUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.SpanExcessUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictOverlapSpanUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictLoadUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictAvailOccupiedUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.AvailExcessUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictAvailOverlapUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.KnownSpanUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ActualUs))
@@ -5224,11 +5166,9 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.CapUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.OccupiedUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.LoadUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictSummedUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictOccupiedUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.SpanExcessUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictOverlapSpanUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictLoadUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictAvailOccupiedUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.AvailExcessUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ConflictAvailOverlapUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.KnownSpanUs))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.ActualUs))

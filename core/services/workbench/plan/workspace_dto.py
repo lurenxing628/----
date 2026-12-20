@@ -6,7 +6,7 @@ from typing import Any, Dict, Optional, Set, Tuple
 
 from core.infrastructure.wire_codec import ProjectResponse
 from core.services.workbench.facts.calendar_days import CalendarDayQueries
-from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
+from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder, unread_calendar_encoder
 from core.services.workbench.facts.gantt_graph import gantt_graph_summary, project_scoped_gantt_graph
 from core.services.workbench.facts.history_documents import HistoryDocuments
 from core.services.workbench.facts.project_frame import ProjectFrame
@@ -55,7 +55,11 @@ class _CapacityFrame:
                  detailed: bool) -> None:
         self.calendar, self.selected, self.occupancy, self.detailed = calendar, selected, occupancy, detailed
         self.frame = ProjectFrame(calendar.ids["machine"], calendar.ids["operator"])
-        self.frame.calendar(facts_calendar_encoder(calendar.rows))
+        self.frame.calendar(
+            unread_calendar_encoder(calendar.machines, calendar.operators)
+            if calendar.rows is None
+            else facts_calendar_encoder(calendar.rows, machines=calendar.machines, operators=calendar.operators)
+        )
         self.days = CalendarDayQueries(self.frame)
         self.queries = plan_calendar_queries(self.days, calendar, selected=selected)
         if self.queries is not None:

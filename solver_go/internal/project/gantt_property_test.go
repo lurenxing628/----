@@ -15,10 +15,25 @@ import (
 // 正时长外协任务。cyclic 为真时再让两条任务互为前驱（或一条任务以自己为前驱），使前驱关系成环。
 func randomGantt(r *splitMix, cyclic bool) wire.ProjectRequest {
 	const width = 12
-	n := 1 + r.intn(9)
+	n := 1 + r.intn(12)
 	req := wire.ProjectRequest{
 		OutputMask: wire.BitGanttGraph, Mode: wire.ProjectModeGanttCriticalChain,
 		MachineCount: uint32(1 + r.intn(3)), OperatorCount: uint32(1 + r.intn(3)),
+	}
+	req.CalOperators = make([]wire.CalOperatorRow, req.OperatorCount)
+	for i := range req.CalOperators {
+		switch r.intn(8) {
+		case 0:
+			req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceMissing, MaxMachines: 0}
+		case 1, 2, 3:
+			req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceActive, MaxMachines: 1}
+		case 4, 5:
+			req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceActive, MaxMachines: 2}
+		case 6:
+			req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceInactive, MaxMachines: 3}
+		default:
+			req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceActive, MaxMachines: uint8(4 + r.intn(13))}
+		}
 	}
 	perm, ranks := make([]int, n), make([]int, n)
 	for i := range n {
@@ -131,6 +146,10 @@ func (c *coverage) observeGantt(req wire.ProjectRequest, want wire.ProjectRespon
 	c.add("点事件任务", point)
 	c.add("不占资源的正时长任务", bare)
 	c.add("汇点时刻并列", sinkTie)
+	c.add("缺失人员跳过", st.missingOperatorSkips > 0)
+	c.add("K>1 未饱和跳过", st.underCapSkips > 0)
+	c.add("K>1 饱和解除见证", st.multiCapWitness > 0)
+	c.add("K>1 排除自身不足饱和", st.selfExcludedDepthSkips > 0)
 }
 
 // TestGanttMatchesBruteForce 用固定种子造 2,000 组无环与 400 组成环的随机甘特请求：无环的与暴力对拍器逐表比对并核对
@@ -139,7 +158,8 @@ func TestGanttMatchesBruteForce(t *testing.T) {
 	r := splitMix{state: 20261213}
 	cov := newCoverage("成环拒绝", "自环", "成环拒绝的出错任务不在下标 0", "有边的链", "工艺边", "设备边", "人员边", "边带前段段号",
 		"边带后段段号", "同一任务经不同段重入", "最晚释放的是自己的前段", "候选并列靠收集先后", "回溯跳过已访问状态",
-		"回溯跳过更晚一段的候选", "同起止的工艺前驱", "点事件任务", "不占资源的正时长任务", "汇点时刻并列")
+		"回溯跳过更晚一段的候选", "同起止的工艺前驱", "点事件任务", "不占资源的正时长任务", "汇点时刻并列",
+		"缺失人员跳过", "K>1 未饱和跳过", "K>1 饱和解除见证", "K>1 排除自身不足饱和")
 	for i := 0; i < 2400; i++ {
 		cyclic := i%6 == 5
 		req := randomGantt(&r, cyclic)

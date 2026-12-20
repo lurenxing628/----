@@ -26,7 +26,7 @@ func layout(t Tables, profiles int) ([]bucket, []operatorRef) {
 		case wire.CalShiftInvalid:
 			b = invalidBucket
 		}
-		operators[i] = operatorRef{state: o.State, bucket: b}
+		operators[i] = operatorRef{state: o.State, maxMachines: o.MaxMachines, bucket: b}
 	}
 	rows := t.PersonalDays
 	for lo := 0; lo < len(rows); {

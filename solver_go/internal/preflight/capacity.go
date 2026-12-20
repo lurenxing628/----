@@ -54,9 +54,10 @@ type machineMask struct {
 	mask    uint8
 }
 
-// operatorEdges 是需求桶里的一名人员：所在日历桶的游标下标，与名下各设备。
+// operatorEdges 是需求桶里的一名人员：所在日历桶的游标下标、同时看机容量与名下各设备。
 type operatorEdges struct {
 	cal      int
+	cap      uint8
 	machines []machineMask
 }
 
@@ -125,7 +126,7 @@ func (s *supply) prepare(b *supplyBucket) {
 			}
 		}
 		cal := s.cal(operator)
-		b.operators = append(b.operators, operatorEdges{cal: cal, machines: machines})
+		b.operators = append(b.operators, operatorEdges{cal: cal, cap: s.env.Capacity(operator), machines: machines})
 		b.cals = append(b.cals, cal)
 	}
 	slices.Sort(b.cals)
@@ -193,20 +194,20 @@ func (s *supply) rate(b *supplyBucket) uint64 {
 		if !cv.ok {
 			continue
 		}
-		used := false
+		matched := 0
 		for _, e := range op.machines {
 			if cv.bits&e.mask == 0 {
 				continue
 			}
-			used = true
+			matched++
 			if !s.seen[e.machine] {
 				s.seen[e.machine], s.best[e.machine] = true, 0
 				s.touched = append(s.touched, e.machine)
 			}
 			s.best[e.machine] = max(s.best[e.machine], cv.eff)
 		}
-		if used {
-			operators += cv.eff
+		if matched > 0 {
+			operators += uint64(min(int(op.cap), matched)) * cv.eff
 		}
 	}
 	for _, m := range s.touched {

@@ -13,7 +13,7 @@ import (
 // 有底盘端到端测试：经真实准入、卡派生、底盘保留与可行性、解码与发布复核跑 Run，读三张策略卡。
 // 请求底座用 scenarioRequest（search_test.go），时刻写成距 09-09 00:00 的 小时:分钟。
 
-// renderChassis 把有底盘响应渲染成可读文本：推荐与过程标量、A 卡底盘可行性问题（S0 的保留原安排问题与 S1～S4 的底盘问题）、三张卡
+// renderChassis 把有底盘响应渲染成可读文本：推荐与过程标量、A 卡底盘可行性问题（S0 的保留原安排问题与 S1～S5 的底盘问题）、三张卡
 // 的卡头要点（复用来源、切点结论、松弛、保留底盘、未达标急单批次、拒绝行）与有效卡的安排、方向赢家。
 func renderChassis(resp *wire.SolveResponse) string {
 	var b strings.Builder
@@ -513,21 +513,26 @@ func checkChassisInvariants(t *testing.T, name string, resp *wire.SolveResponse)
 	}
 }
 
-// rejectedBare 是被拒卡的零底盘契约：没有保留底盘、未达标急单与结果行，5 项资源事实全为 0。
+// rejectedBare 是被拒卡的零底盘契约：没有保留底盘、未达标急单与结果行，7 项资源事实全为 0。
 func rejectedBare(r *wire.SolveCardRow) bool {
 	return r.FillCount == 0 && r.RushCount == 0 && r.ResultCount == 0 && factsOf(r) == (cardFacts{})
 }
 
-// cardFacts 是卡头的 5 项资源事实。
+// cardFacts 是卡头的 7 项资源事实。
 type cardFacts struct {
-	makespanInternalUs, machineBusyUs, operatorBusyUs int64
-	machines, operators                               uint32
+	makespanInternalUs, machineBusyUs, operatorBusyUs, operatorEffectiveBusyUs int64
+	machines, operators, operatorUsedCapacity                                  uint32
 }
 
 func factsOf(r *wire.SolveCardRow) cardFacts {
 	return cardFacts{
-		makespanInternalUs: r.MakespanInternalUs, machineBusyUs: r.MachineBusyUsTotal, operatorBusyUs: r.OperatorBusyUsTotal,
-		machines: r.MachineUsedCount, operators: r.OperatorUsedCount,
+		makespanInternalUs:      r.MakespanInternalUs,
+		machineBusyUs:           r.MachineBusyUsTotal,
+		operatorBusyUs:          r.OperatorBusyUsTotal,
+		operatorEffectiveBusyUs: r.OperatorEffectiveBusyUsTotal,
+		machines:                r.MachineUsedCount,
+		operators:               r.OperatorUsedCount,
+		operatorUsedCapacity:    r.OperatorUsedCapacityTotal,
 	}
 }
 

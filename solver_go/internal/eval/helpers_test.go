@@ -35,6 +35,7 @@ func frame(mode wire.EvalMode, machines, operators int) wire.EvalRequest {
 	}
 	for i := range req.CalOperators {
 		req.CalOperators[i].State = wire.CalResourceActive
+		req.CalOperators[i].MaxMachines = 1
 	}
 	if mode == wire.EvalModeValidateOnly {
 		req.QualOperators = make([]wire.RcOperatorInputRow, operators)

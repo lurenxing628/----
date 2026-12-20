@@ -24,7 +24,7 @@ func boundRequest(ops []wire.SolveOpRow, preds [][]uint32) wire.SolveRequest {
 		CalPeriods:    []wire.CalPeriodRow{{LowMin: 8 * 60, HighMin: 16 * 60}},
 		CalMachines:   []wire.CalMachineRow{{State: active}, {State: active}},
 		CalOperators: []wire.CalOperatorRow{
-			{State: active, Shift: wire.CalShiftNone}, {State: active, Shift: wire.CalShiftNone}, {State: active, Shift: wire.CalShiftNone},
+			{State: active, Shift: wire.CalShiftNone, MaxMachines: 1}, {State: active, Shift: wire.CalShiftNone, MaxMachines: 1}, {State: active, Shift: wire.CalShiftNone, MaxMachines: 1},
 		},
 		QualMachineTypes: []wire.RcMachineTypeInputRow{{MachineIdx: 0, WorkTypeIdx: 0}, {MachineIdx: 1, WorkTypeIdx: 0}},
 		QualOperators:    make([]wire.RcOperatorInputRow, 3),

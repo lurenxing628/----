@@ -9,7 +9,7 @@ from core.shared.local_datetime import datetime_to_us
 STAMP = "2020-02-03 04:05:06"
 SEED_ROWS = {
     "OpTypes": dict(op_type_id="OT1", name="turning", category="internal", remark="op-note"),
-    "Operators": dict(operator_id="O1", name="operator", status="active", remark="operator-note", team_id="T1"),
+    "Operators": dict(operator_id="O1", name="operator", status="active", max_concurrent_machines=1, remark="operator-note", team_id="T1"),
     "Machines": dict(machine_id="M1", name="lathe", category="precision", status="maintain",
                      remark="machine-note", team_id="T1"),
     "MachineOpTypes": dict(machine_id="M1", op_type_id="OT1"),

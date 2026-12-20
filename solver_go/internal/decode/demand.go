@@ -126,7 +126,9 @@ func (d *decoder) refreshDemand() {
 		if pin := d.pinOf[h]; pin >= 0 {
 			p := d.dec.Pins[pin]
 			s.resMask[p.Machine] |= bit
-			s.resMask[p.Operator] |= bit
+			if d.c.Capacity(p.Operator) == 1 {
+				s.resMask[p.Operator] |= bit
+			}
 		} else {
 			d.c.AddDemandMask(h, bit, s.resMask, exact)
 		}

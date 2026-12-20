@@ -358,6 +358,7 @@ def prepare_official_plan(
         relations,
         scope="full_plan",
         task_intervals=task_intervals,
+        operators=prepared.facts.capture.resource_facts().operators,
     )
     plan_start_time = format_local_iso(plan_start)
     plan_end_time = format_local_iso(plan_end)

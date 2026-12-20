@@ -126,7 +126,6 @@ function title(t, segIndex = null) {
 function tracks(items) {
   return SegmentLaneModel.packLanes(items, {
     tieBreak: (a, b) => a.task.row_ref.localeCompare(b.task.row_ref),
-    onOverlap: (a, b) => { a.overlap = true; b.overlap = true; },
   });
 }
 function specialLaneLabel(id, mode) {

@@ -176,7 +176,7 @@ function heapPop(heap) {
   }
   heap[index] = last; return first;
 }
-function packLanes(items, { tieBreak, onOverlap = null, partitionKey = null } = {}) {
+function packLanes(items, { tieBreak, partitionKey = null }) {
   const sorted = items.sort((a, b) => a.start - b.start || a.end - b.end || tieBreak(a, b));
   const result = [];
   if (partitionKey) {
@@ -197,12 +197,7 @@ function packLanes(items, { tieBreak, onOverlap = null, partitionKey = null } = 
     return result;
   }
   const heap = [];
-  let furthest = null;
   for (const item of sorted) {
-    if (onOverlap) {
-      if (furthest && item.start < furthest.end) onOverlap(furthest, item);
-      if (!furthest || item.end > furthest.end) furthest = item;
-    }
     const lane = heap.length && heap[0].end <= item.start ? heapPop(heap).lane : result.length;
     if (!result[lane]) result[lane] = [];
     result[lane].push(item);

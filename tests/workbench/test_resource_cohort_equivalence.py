@@ -217,7 +217,7 @@ def _multi_resource_calendar(machine_days=None, operator_days_by_id=None) -> Arc
             for r in (MACHINE, MACHINE2)
         ],
         "Operators": [
-            {"operator_id": r["saved_id"], "name": r["label"], "status": "active"}
+            {"operator_id": r["saved_id"], "name": r["label"], "status": "active", "max_concurrent_machines": 1}
             for r in (OPERATOR, OPERATOR2)
         ],
         "WorkCalendar": [day_row(date, periods) for date, periods in sorted((machine_days or {}).items())],
@@ -451,7 +451,11 @@ def test_zero_capacity_unread_calendar_work_unavailable_and_point_window():
         [idx_unavail.cohort_window(MACHINE, work_days)], kind="machine", work_available=False
     ) == resource_summary([idx_unavail.window(MACHINE, work_days)], kind="machine", work_available=False)
     # 3. UnreadCalendar (multiple days collapsed into 1 span cell with count=3)
-    unread = UnreadCalendar([{"code": "calendar_read_limit", "message": "limit"}])
+    unread = UnreadCalendar(
+        [{"code": "calendar_read_limit", "message": "limit"}],
+        machines={MACHINE["ref"]: {"status": "active"}},
+        operators={OPERATOR["ref"]: {"status": "active", "max_concurrent_machines": 1}},
+    )
     idx_unread = ResourceTaskIndex(
         rows, datetime.fromisoformat(start), datetime.fromisoformat(end),
         calendar=unread, cross_window=True, task_intervals=task_interval_map(rows),

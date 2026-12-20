@@ -71,7 +71,8 @@ func TestRespondLaysOutCardsInOrder(t *testing.T) {
 				OriginObjective: wire.SolveObjMinOverdue, DispatchMode: wire.SolveDispatchSgs, SortStrategy: wire.SolveSortPriority,
 				DispatchRule: wire.SolveRuleAtc, AtcKNum: 2, AtcKDen: 1, CompletionKind: wire.SolveComplete, MakespanUs: 2 * hourUs,
 				CompletedBatches: 1, MakespanInternalUs: 2 * hourUs, MachineUsedCount: 2, OperatorUsedCount: 2,
-				MachineBusyUsTotal: 2 * hourUs, OperatorBusyUsTotal: 2 * hourUs, ResultCount: 2,
+				OperatorUsedCapacityTotal: 2, MachineBusyUsTotal: 2 * hourUs, OperatorBusyUsTotal: 2 * hourUs,
+				OperatorEffectiveBusyUsTotal: 2 * hourUs, ResultCount: 2,
 			},
 		},
 		results: []wire.SolveResultRow{
@@ -94,7 +95,8 @@ func TestRespondLaysOutCardsInOrder(t *testing.T) {
 			OriginStage: wire.SolveStageConstruct, OriginObjective: wire.SolveObjMinOverdue, DispatchMode: wire.SolveDispatchSgs,
 			SortStrategy: wire.SolveSortPriority, DispatchRule: wire.SolveRuleSlack, CompletionKind: wire.SolvePartialKnown, FailedOps: 2,
 			MakespanUs: 9 * hourUs, CompletedBatches: 3, UnscheduledBatches: 1, MakespanInternalUs: 9 * hourUs, MachineUsedCount: 2,
-			OperatorUsedCount: 2, MachineBusyUsTotal: 18 * hourUs, OperatorBusyUsTotal: 18 * hourUs, ResultCount: 5, FailureCount: 2,
+			OperatorUsedCount: 2, OperatorUsedCapacityTotal: 2, MachineBusyUsTotal: 18 * hourUs,
+			OperatorBusyUsTotal: 18 * hourUs, OperatorEffectiveBusyUsTotal: 18 * hourUs, ResultCount: 5, FailureCount: 2,
 		}},
 		results: []wire.SolveResultRow{
 			{OpIdx: 1, HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0, StartUs: h(8), EndUs: h(10)},

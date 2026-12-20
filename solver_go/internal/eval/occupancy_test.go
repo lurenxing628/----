@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"aps/solver_go/internal/calendar"
 	"aps/solver_go/internal/model"
 	"aps/solver_go/internal/wire"
 )
@@ -749,5 +750,201 @@ func TestOccupancyMatchesOracle(t *testing.T) {
 	}
 	if withIssues < 200 || overLimit < 200 {
 		t.Fatalf("样本覆盖不足: 多条问题 %d 帧，超限 %d 帧", withIssues, overLimit)
+	}
+}
+
+// TestOccupancyMultiCapSingleEndedAndOracle：验证 K > 1 人员桶上的三类超容区间判定、单端输出（HasTask=true, HasRelated=false）、
+// 纯历史豁免、同工序多段归并、上限熔断，以及与逐点离散网格 Oracle 在 K ∈ [2..4] 上的随机差分一致。
+func TestOccupancyMultiCapSingleEndedAndOracle(t *testing.T) {
+	opFrame := func(cap uint8, ivs ...wire.EvalOccIntervalRow) wire.EvalRequest {
+		req := occFrame(0, 1, ivs...)
+		req.CalOperators[0].MaxMachines = cap
+		return req
+	}
+	// 1. 2 条 TrialPlanned 在 K=2 下合法无冲突。
+	requireOcc(t, opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(tp, 2, 20, hm(9, 0), hm(11, 0), none, 0),
+	), nil)
+	// 2. 3 条 TrialPlanned 在 K=2 下全部命中单端 ViolationOperatorOverlap（HasRelated=false）。
+	requireOcc(t, opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(tp, 2, 20, hm(8, 30), hm(10, 30), none, 0),
+		seg(tp, 3, 30, hm(9, 0), hm(10, 0), none, 0),
+	), []wire.EvalOccIssueRow{
+		taskIssue(operatorOverlap, 10),
+		taskIssue(operatorOverlap, 20),
+		taskIssue(operatorOverlap, 30),
+	})
+	// 3. 1 TrialPlanned + 2 OccRoleActual（R=1 < 2，H=2 > 0）：仅报 ViolationExecutionResourceOverlap，不报 ViolationOperatorOverlap。
+	requireOcc(t, opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(ac, 2, 0, hm(8, 0), hm(10, 0), none, 0),
+		seg(ac, 3, 0, hm(8, 0), hm(10, 0), none, 0),
+	), []wire.EvalOccIssueRow{
+		taskIssue(execOverlap, 10),
+	})
+	// 4. 1 TrialPlanned + 1 OutsideActual + 1 OccRoleActual（R=2, H=2）：同时报 ViolationOperatorOverlap 与 ViolationExecutionResourceOverlap。
+	requireOcc(t, opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(oa, 2, 0, hm(8, 0), hm(10, 0), none, 0),
+		seg(ac, 3, 0, hm(8, 0), hm(10, 0), none, 0),
+	), []wire.EvalOccIssueRow{
+		taskIssue(operatorOverlap, 10),
+		taskIssue(execOverlap, 10),
+	})
+	// 5. 1 TrialActual + 2 OutsidePlanned（R=3, H=1）：TrialActual 仅报 ViolationOperatorOverlap，不报 ViolationExecutionResourceOverlap。
+	requireOcc(t, opFrame(2,
+		seg(ta, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(op, 2, 0, hm(8, 0), hm(10, 0), none, 0),
+		seg(op, 3, 0, hm(8, 0), hm(10, 0), none, 0),
+	), []wire.EvalOccIssueRow{
+		taskIssue(operatorOverlap, 10),
+	})
+	// 6. 3 条纯历史实占（P=0）：豁免无冲突。
+	requireOcc(t, opFrame(2,
+		seg(ta, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(oa, 2, 0, hm(8, 0), hm(10, 0), none, 0),
+		seg(ac, 3, 0, hm(8, 0), hm(10, 0), none, 0),
+	), nil)
+	// 7. 同工序多段（含计划与历史重叠）按工序归并只计 1，且存在计划按计划计（不自造 H）：与另一工序合计 P=2 <= K=2 无冲突。
+	requireOcc(t, opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(ta, 1, 10, hm(8, 30), hm(9, 30), none, 0),
+		seg(tp, 2, 20, hm(8, 0), hm(10, 0), none, 0),
+	), nil)
+	// 8. 超上限立即熔断。
+	limited := opFrame(2,
+		seg(tp, 1, 10, hm(8, 0), hm(10, 0), none, 0),
+		seg(tp, 2, 20, hm(8, 0), hm(10, 0), none, 0),
+		seg(tp, 3, 30, hm(8, 0), hm(10, 0), none, 0),
+	)
+	limited.MaxOccupancyIssues = 2
+	if resp := run(t, limited); !resp.OccLimitExceeded || len(resp.OccIssues) != 0 {
+		t.Fatalf("超上限应熔断：over=%v issues=%+v", resp.OccLimitExceeded, resp.OccIssues)
+	}
+
+	// 9. 随机差分：在离散时间格上用朴素按点计数 Oracle 对账 K ∈ [2..4]；每道工序预先定死试调或非试调归属（对齐生产 active_refs 前置条件）。
+	rng := rand.New(rand.NewPCG(91, 97))
+	trialRoles := []wire.OccRole{tp, ta}
+	otherRoles := []wire.OccRole{op, oa, ac}
+	const horizon = 10
+	nonEmpty := 0
+	for i := range 1000 {
+		cap := uint8(2 + rng.IntN(3))
+		nSegs := 4 + rng.IntN(10)
+		var isTrial [6]bool
+		for o := range isTrial {
+			isTrial[o] = rng.IntN(2) == 0
+		}
+		ivs := make([]wire.EvalOccIntervalRow, 0, nSegs)
+		for range nSegs {
+			opID := uint32(rng.IntN(len(isTrial)))
+			var role wire.OccRole
+			taskID := uint32(0)
+			if isTrial[opID] {
+				role = trialRoles[rng.IntN(len(trialRoles))]
+				taskID = opID
+			} else {
+				role = otherRoles[rng.IntN(len(otherRoles))]
+			}
+			s := rng.IntN(horizon - 1)
+			e := s + 1 + rng.IntN(min(6, horizon-s))
+			ivs = append(ivs, seg(role, opID, taskID, hm(8, int64(s)), hm(8, int64(e)), none, 0))
+		}
+		req := opFrame(cap, ivs...)
+		resp := run(t, req)
+		// 朴素离散时间格 Oracle：每个分钟点计算去重后的 P, H, R。
+		overlapHit := make([]bool, horizon)
+		execHit := make([]bool, horizon)
+		for tick := range horizon {
+			tUs := hm(8, int64(tick))
+			hasP := [6]bool{}
+			hasA := [6]bool{}
+			hasR := [6]bool{}
+			for _, iv := range ivs {
+				if iv.StartUs <= tUs && tUs < iv.EndUs {
+					if actualRole(iv.Role) {
+						hasA[iv.OperationIdx] = true
+					} else {
+						hasP[iv.OperationIdx] = true
+					}
+					if iv.Role != wire.OccRoleActual {
+						hasR[iv.OperationIdx] = true
+					}
+				}
+			}
+			pCnt, hCnt, rCnt := 0, 0, 0
+			for o := range 6 {
+				if hasP[o] {
+					pCnt++
+				} else if hasA[o] {
+					hCnt++
+				}
+				if hasR[o] {
+					rCnt++
+				}
+			}
+			if pCnt > 0 && pCnt+hCnt > int(cap) {
+				if rCnt >= 2 {
+					overlapHit[tick] = true
+				}
+				if hCnt > 0 {
+					execHit[tick] = true
+				}
+			}
+		}
+		var want []wire.EvalOccIssueRow
+		seen := map[[2]uint32]bool{}
+		emit := func(code wire.ViolationCode, task uint32) {
+			key := [2]uint32{uint32(code), task}
+			if !seen[key] {
+				seen[key] = true
+				want = append(want, taskIssue(code, task))
+			}
+		}
+		for _, iv := range ivs {
+			if !trialRole(iv.Role) {
+				continue
+			}
+			sTick := int((iv.StartUs - hm(8, 0)) / (60 * 1_000_000))
+			eTick := int((iv.EndUs - hm(8, 0)) / (60 * 1_000_000))
+			ov, ex := false, false
+			for tick := sTick; tick < eTick; tick++ {
+				ov = ov || overlapHit[tick]
+				ex = ex || execHit[tick]
+			}
+			if ov {
+				emit(operatorOverlap, iv.TaskIdx)
+			}
+			if iv.Role == wire.OccRoleTrialPlanned && ex {
+				emit(execOverlap, iv.TaskIdx)
+			}
+		}
+		if resp.OccLimitExceeded || !slices.Equal(resp.OccIssues, want) {
+			t.Fatalf("样本 %d (K=%d) 与网格 Oracle 不符：\n得到 %+v\n期望 %+v", i, cap, resp.OccIssues, want)
+		}
+		if len(want) > 0 {
+			nonEmpty++
+		}
+	}
+	if nonEmpty < 200 {
+		t.Fatalf("K>1 随机差分有效命中不足：%d", nonEmpty)
+	}
+}
+
+func TestMergeAndSubtractSpans(t *testing.T) {
+	merged := mergeSpans([]calendar.Span{{StartUs: 20, EndUs: 30}, {StartUs: 10, EndUs: 20}, {StartUs: 40, EndUs: 50}})
+	wantMerged := []calendar.Span{{StartUs: 10, EndUs: 30}, {StartUs: 40, EndUs: 50}}
+	if !slices.Equal(merged, wantMerged) {
+		t.Fatalf("mergeSpans 相接段应合并：got=%+v want=%+v", merged, wantMerged)
+	}
+	sub := subtractSpans(
+		[]calendar.Span{{StartUs: 10, EndUs: 20}, {StartUs: 30, EndUs: 40}},
+		[]calendar.Span{{StartUs: 10, EndUs: 14}, {StartUs: 16, EndUs: 20}, {StartUs: 32, EndUs: 35}},
+	)
+	wantSub := []calendar.Span{{StartUs: 14, EndUs: 16}, {StartUs: 30, EndUs: 32}, {StartUs: 35, EndUs: 40}}
+	if !slices.Equal(sub, wantSub) {
+		t.Fatalf("subtractSpans 差集不符：got=%+v want=%+v", sub, wantSub)
 	}
 }

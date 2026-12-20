@@ -49,7 +49,7 @@ _REASON_SUMMARY_TITLES = {
     "locked_calendar_unproven": "保留安排按当前工作日历无法计算完工时间",
     "locked_point_conflict": "保留零工时安排在当前日历下该时刻不可开工",
     "locked_operation_excluded": "保留安排按当前条件被跳过，无法保留",
-    "locked_execution_resource_overlap": "保留安排或在制续占与实际生产占用重叠",
+    "locked_execution_resource_overlap": "保留安排或在制续占超出资源容量",
     "external_cycle_locked_conflict": "保留安排与合并外协组实际周期不一致",
     "external_cycle_actuals_differ": "合并外协组实际周期不一致",
     "execution_resource_interval_unknown": "涉及范围外未确认占用时段的设备或人员",

@@ -28,7 +28,7 @@ func newFillCase() *fillCase {
 	}
 	for m := range uint32(3) {
 		req.CalMachines = append(req.CalMachines, wire.CalMachineRow{State: active})
-		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: active, Shift: wire.CalShiftNone})
+		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: active, Shift: wire.CalShiftNone, MaxMachines: 1})
 		req.QualMachineTypes = append(req.QualMachineTypes, wire.RcMachineTypeInputRow{MachineIdx: m})
 		for o := range uint32(3) {
 			req.SolveAuthorizations = append(req.SolveAuthorizations, wire.SolveAuthorizationRow{MachineIdx: m, OperatorIdx: o})

@@ -5,8 +5,8 @@
 //
 // 甘特关键链（BitGanttGraph，模式 2）：从结束最晚的任务沿工艺、设备、人员前驱逆序回溯出控制链，见 gantt.go。
 //
-// 以上两位各自单独成帧。其余六位可任意按位或组合成一帧（利用率须同时置日历日）：日历日（caldays.go）、
-// 计划行约束（row_constraints.go）、计划占用（occupancy*.go）、报表利用率（utilization.go）、换型（changeovers*.go）、
+// 以上两位各自单独成帧。其余五位可任意按位或组合成一帧：日历日（caldays.go）、
+// 计划行约束（row_constraints.go）、计划占用（occupancy*.go）、换型（changeovers*.go）、
 // 交期判定（delivery*.go）。组合帧先一次准入共享的日历上下文、窗口表与安排表，再按位准入各自的表，全部通过后才计算。
 package project
 
@@ -21,9 +21,10 @@ import (
 // 组合帧的输出位，以及读共享日历上下文、窗口表、安排表的位。
 const (
 	combinedBits = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy |
-		wire.BitReportUtilization | wire.BitChangeovers | wire.BitDeliveryVerdict
-	calendarBits    = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy
-	windowBits      = calendarBits | wire.BitChangeovers
+		wire.BitChangeovers | wire.BitDeliveryVerdict
+	calendarBits          = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy
+	operatorDirectoryBits = calendarBits | wire.BitGanttGraph
+	windowBits            = calendarBits | wire.BitChangeovers
 	arrangementBits = wire.BitRowConstraints | wire.BitPlanOccupancy
 )
 
@@ -31,7 +32,7 @@ const (
 func Run(req wire.ProjectRequest) (wire.ProjectResponse, wire.AdmissionRejection, bool) {
 	m := req.OutputMask
 	single := m == wire.BitDowntimeOverlap || m == wire.BitGanttGraph
-	combined := m != 0 && m&^combinedBits == 0 && (m&wire.BitReportUtilization == 0 || m&wire.BitCalendarDays != 0)
+	combined := m != 0 && m&^combinedBits == 0
 	if !single && !combined {
 		return wire.ProjectResponse{}, wire.AdmissionRejection{Code: wire.RejectInvalidOutputMask}, false
 	}
@@ -54,18 +55,17 @@ func unclaimedInputsEmpty(req *wire.ProjectRequest) bool {
 			req.WindowStartUs == 0 && req.WindowEndExclUs == 0 && len(req.Tasks) == 0)) &&
 		(claimed(wire.BitDowntimeOverlap|calendarBits) || len(req.Downtimes) == 0) &&
 		(claimed(wire.BitDowntimeOverlap|wire.BitGanttGraph|windowBits) || req.MachineCount == 0) &&
-		(claimed(wire.BitGanttGraph|calendarBits) || req.OperatorCount == 0) &&
+		(claimed(operatorDirectoryBits) || req.OperatorCount == 0 && len(req.CalOperators) == 0) &&
 		(claimed(wire.BitGanttGraph) ||
 			len(req.GanttTasks) == 0 && len(req.GanttPredecessors) == 0 && len(req.GanttSegments) == 0) &&
 		(claimed(calendarBits) || !req.CalUnread && req.CalFirstDay == 0 && req.CalLastDay == 0 &&
 			req.CalDefaultPeriodSet == 0 && len(req.CalPeriodSets) == 0 && len(req.CalPeriods) == 0 &&
 			len(req.CalGlobalDays) == 0 && len(req.CalPersonalDays) == 0 && len(req.CalShiftProfiles) == 0 &&
-			len(req.CalShiftDays) == 0 && len(req.CalMachines) == 0 && len(req.CalOperators) == 0) &&
+			len(req.CalShiftDays) == 0 && len(req.CalMachines) == 0) &&
 		(claimed(windowBits) || len(req.Windows) == 0) &&
 		(claimed(arrangementBits) || len(req.Arrangements) == 0) &&
 		(claimed(wire.BitCalendarDays) || !req.CalDayNeedPieces && !req.CalDayNeedOwned &&
 			len(req.CalDayPolicyQueries) == 0 && len(req.CalDayProjectionQueries) == 0) &&
-		(claimed(wire.BitReportUtilization) || len(req.UtilResources) == 0 && len(req.UtilTasks) == 0) &&
 		(claimed(wire.BitRowConstraints) || req.RcWindowIdx == 0 && !req.RcEndIncludesPoint && len(req.RcRows) == 0 &&
 			len(req.RcWorkTypes) == 0 && len(req.RcMachines) == 0 && len(req.RcMachineTypes) == 0 &&
 			len(req.RcAuthorizations) == 0 && len(req.RcOperators) == 0 && len(req.RcSkills) == 0) &&
@@ -79,7 +79,7 @@ func unclaimedInputsEmpty(req *wire.ProjectRequest) bool {
 }
 
 // runCombined 是组合帧：先核不属任何已置位的字段为空；日历位再准入日历上下文；窗口一律不倒置，日历已读时还须落在日历视界内；行约束与占用共用的
-// 安排表准入一次；再逐位准入。全部通过后按位计算，日历日、利用率、行约束与占用共用一份按（主体，窗口）缓存的投影。
+// 安排表准入一次；再逐位准入。全部通过后按位计算，日历日、行约束与占用共用一份按（主体，窗口）缓存的投影。
 func runCombined(req *wire.ProjectRequest) (wire.ProjectResponse, wire.AdmissionRejection, bool) {
 	if !unclaimedInputsEmpty(req) {
 		return wire.ProjectResponse{}, wire.AdmissionRejection{Code: wire.RejectMalformedBody}, false
@@ -105,11 +105,6 @@ func runCombined(req *wire.ProjectRequest) (wire.ProjectResponse, wire.Admission
 	}
 	if m&wire.BitCalendarDays != 0 {
 		if rejection, ok := admitCalendarDays(req, cal); !ok {
-			return wire.ProjectResponse{}, rejection, false
-		}
-	}
-	if m&wire.BitReportUtilization != 0 {
-		if rejection, ok := admitUtilization(req); !ok {
 			return wire.ProjectResponse{}, rejection, false
 		}
 	}
@@ -143,9 +138,6 @@ func runCombined(req *wire.ProjectRequest) (wire.ProjectResponse, wire.Admission
 	projections := newFrameProjections(cal, req.Windows)
 	if m&wire.BitCalendarDays != 0 {
 		calendarDays(req, cal, &projections, &resp)
-		if m&wire.BitReportUtilization != 0 {
-			reportUtilization(req, &projections, &resp)
-		}
 	}
 	if m&wire.BitRowConstraints != 0 {
 		resp.RcIssueCounts = rowConstraints(rc, cal, &projections)

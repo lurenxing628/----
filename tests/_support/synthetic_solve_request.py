@@ -23,7 +23,7 @@ def synthetic_solve_request(
     search_depth_tier: int = wire_codec.SOLVE_DEPTH_DEEP,
 ) -> wire_codec.SolveRequest:
     machine = wire_codec.CalMachineRow(wire_codec.CAL_RESOURCE_ACTIVE)
-    operator = wire_codec.CalOperatorRow(wire_codec.CAL_RESOURCE_ACTIVE, wire_codec.CAL_SHIFT_NONE, 0)
+    operator = wire_codec.CalOperatorRow(wire_codec.CAL_RESOURCE_ACTIVE, wire_codec.CAL_SHIFT_NONE, 0, 1)
     authorizations = [
         wire_codec.SolveAuthorizationRow(
             m, o, m == o, wire_codec.SOLVE_SKILL_EXPERT if m == o else wire_codec.SOLVE_SKILL_NORMAL

@@ -75,7 +75,7 @@ def _resources(anchor):
         base = index % 8
         operators.append({"business_code": f"CS-PERSON-{index + 1:02d}",
                           "label": "样例人员" + "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳"[index],
-                          "fields": {"status": "active", "remark": "复杂样例跨设备共享人员"},
+                          "fields": {"status": "active", "max_concurrent_machines": 1, "remark": "复杂样例跨设备共享人员"},
                           "relationships": {"skill_codes": [_op_code(skill) for skill in
                                                             (base, (base + 1) % 8, (base + 3) % 8)],
                                             "shift_profile_code": "CS-SHIFT-DAY" if index < 8 else "CS-SHIFT-NIGHT"}})

@@ -49,50 +49,124 @@ type Slot struct {
 	EndProven      bool
 }
 
-// Timeline 按起点存正长占用，maxEnd、maxOwner 记每个前缀的最大终点及其归属。固定占用的 owner 为 -1。
-type Timeline struct {
-	segs     []calendar.Span
-	owners   []int32
-	maxEnd   []int64
-	maxOwner []int32
+// BlockerSet 是冷路径人员侧最后一次有效推进覆盖阻塞点的可移动工序集合（值类型、上限 16）。
+type BlockerSet struct {
+	Ops [calendar.MaxOperatorMachines]int32
+	N   uint8
 }
 
-// Occupy 写入正长占用。同终点保留先达段。
+// Timeline 按起点存正长占用，并按容量 cap（须先 Init，cap >= 1）维护严格递增的饱和推进记录 steps。固定占用的 owner 为 -1。
+type Timeline struct {
+	cap    uint8
+	segs   []calendar.Span
+	owners []int32
+	steps  []calendar.Span
+}
+
+// Init 设定时间线容量（cap >= 1）并清空占用，保留底层数组复用。
+func (t *Timeline) Init(cap uint8) {
+	t.cap = cap
+	t.Reset()
+}
+
+// Occupy 写入正长占用并更新饱和推进记录。
 func (t *Timeline) Occupy(startUs, endUs int64, owner int32) {
 	k := sort.Search(len(t.segs), func(i int) bool { return t.segs[i].StartUs > startUs })
+	tail := k == len(t.segs)
 	t.segs = slices.Insert(t.segs, k, calendar.Span{StartUs: startUs, EndUs: endUs})
 	t.owners = slices.Insert(t.owners, k, owner)
-	t.maxEnd = append(t.maxEnd, 0)
-	t.maxOwner = append(t.maxOwner, 0)
-	for ; k < len(t.segs); k++ {
-		end, who := t.segs[k].EndUs, t.owners[k]
-		if k > 0 {
-			prev, prior := t.maxEnd[k-1], t.maxOwner[k-1]
-			if end <= prev {
-				end, who = prev, prior
+	if t.cap == 1 && tail {
+		if n := len(t.steps); n == 0 || endUs > t.steps[n-1].EndUs {
+			if n > 0 && t.steps[n-1].StartUs == startUs {
+				t.steps[n-1].EndUs = endUs
+			} else {
+				t.steps = append(t.steps, calendar.Span{StartUs: startUs, EndUs: endUs})
 			}
 		}
-		t.maxEnd[k], t.maxOwner[k] = end, who
+		return
+	}
+	t.rebuildSteps()
+}
+
+// rebuildSteps 按起点合批扫描原始占用段，维护截至当前起点已开始段中第 cap 大的终点，仅保留严格递升的新高推进记录。
+func (t *Timeline) rebuildSteps() {
+	t.steps = t.steps[:0]
+	cap := int(t.cap)
+	var top [calendar.MaxOperatorMachines]int64
+	count := 0
+	for i := 0; i < len(t.segs); {
+		at := t.segs[i].StartUs
+		for ; i < len(t.segs) && t.segs[i].StartUs == at; i++ {
+			end := t.segs[i].EndUs
+			if count < cap {
+				top[count] = end
+				count++
+				if count == cap {
+					slices.Sort(top[:cap])
+				}
+			} else {
+				top[0] = max(top[0], end)
+				slices.Sort(top[:cap])
+			}
+		}
+		if count == cap {
+			e := top[0]
+			if e > at && (len(t.steps) == 0 || e > t.steps[len(t.steps)-1].EndUs) {
+				t.steps = append(t.steps, calendar.Span{StartUs: at, EndUs: e})
+			}
+		}
 	}
 }
 
 // Len 是时间线当前已写入的占用段数，供槽位记忆判断该资源是否新增过占用。
 func (t *Timeline) Len() int { return len(t.segs) }
 
-// shiftEnd 是正长尝试 [startUs, endUs) 须避让到的时刻：起点早于 endUs 的段里最大的终点晚于 startUs 时就是它。
-func (t *Timeline) shiftEnd(startUs, endUs int64) (to int64, owner int32, hit bool) {
-	n := len(t.segs)
-	if n == 0 || t.maxEnd[n-1] <= startUs || t.segs[0].StartUs >= endUs {
-		return 0, -1, false
+// shiftEnd 是正长尝试 [startUs, endUs) 须避让到的时刻：取最后一个起点早于 endUs 的饱和推进记录，其终点晚于 startUs 时命中。
+func (t *Timeline) shiftEnd(startUs, endUs int64) (to int64, hit bool) {
+	n := len(t.steps)
+	if n == 0 || t.steps[n-1].EndUs <= startUs || t.steps[0].StartUs >= endUs {
+		return 0, false
 	}
-	if t.segs[n-1].StartUs < endUs {
-		return t.maxEnd[n-1], t.maxOwner[n-1], true
+	if t.steps[n-1].StartUs < endUs {
+		return t.steps[n-1].EndUs, true
 	}
-	k := sort.Search(n, func(k int) bool { return t.segs[k].StartUs >= endUs })
-	if t.maxEnd[k-1] > startUs {
-		return t.maxEnd[k-1], t.maxOwner[k-1], true
+	k := sort.Search(n, func(k int) bool { return t.steps[k].StartUs >= endUs })
+	if t.steps[k-1].EndUs > startUs {
+		return t.steps[k-1].EndUs, true
 	}
-	return 0, -1, false
+	return 0, false
+}
+
+// firstBlocker 提取机台时间线（cap=1）上首个终点等于 to 的段归属（t.segs 按起点升序，且存在起点早于 endUs 且终点为 to 的段）。
+func (t *Timeline) firstBlocker(to int64) int32 {
+	for i, seg := range t.segs {
+		if seg.EndUs == to {
+			return t.owners[i]
+		}
+	}
+	return -1
+}
+
+// collectBlockers 提取人员时间线上参与覆盖最后阻塞点 to-1 的全部可移动工序（起点早于 min(endUs, to)、终点不早于 to 且 owner >= 0），
+// 按原始段序收集，上限 16 个。
+func (t *Timeline) collectBlockers(endUs, to int64) BlockerSet {
+	var set BlockerSet
+	cutoff := min(endUs, to)
+	for i, seg := range t.segs {
+		if seg.StartUs >= cutoff {
+			break
+		}
+		owner := t.owners[i]
+		if seg.EndUs < to || owner < 0 {
+			continue
+		}
+		set.Ops[set.N] = owner
+		set.N++
+		if int(set.N) == len(set.Ops) {
+			break
+		}
+	}
+	return set
 }
 
 // downtimeShiftEnd 是正长尝试 [startUs, endUs) 在停机并集（升序、互不相交也不相接）上须避让到的时刻。
@@ -111,34 +185,28 @@ func downtimeShiftEnd(spans []calendar.Span, startUs, endUs int64) (int64, bool)
 	return 0, false
 }
 
-// Place 求 Probe 在两条时间线上的最早可行槽位，从起点 startCur 出发：从放行下界出发时传 ReleaseUs，无截止续算时可传一个不早于
-// 放行下界且 [ReleaseUs, startCur) 里没有可行开工的起点（有截止时须从 ReleaseUs 重算，结局取决于首次越截止的尝试），结局与从
-// 放行下界出发相同，未证的结局照旧交出 (ReleaseUs, ReleaseUs)。每轮从当前起点 cur 出发：日历族在人员日历上推进 WorkUs 得出尝
-// 试槽位（搜索视界见 calendar.SearchEndDay），日历耗尽即 CalendarExhausted；尝试越过截止时，若视界内推出了真实槽位且它不与任
-// 何互斥族冲突，就是已证的 DeadlineExceeded，否则是未证的。其余尝试与互斥族冲突时 cur 移到各族避让时刻的最大者再推（避让时刻都
-// 晚于尝试开工，cur 严格递增，至多经过每个占用段一次）；不冲突时尝试即槽位（Placed）。
-//
-// 能放下的尝试开工越过早停界 bound 即在互斥族之前放弃（aborted 为真，Slot 无意义，lbStartUs 是该次尝试开工的合法开工下界；未放弃
-// 时 lbStartUs 为 0）：起点只增不减，被放弃的尝试最终的开工也必然不早于 lbStartUs，调用方本就会剪掉它（只在已有最优配对时设界，此
-// 时越截止或日历耗尽的配对同样不会入选）。
+// Place 求 Probe 在两条时间线上的最早可行槽位，从起点 startCur 出发。
 func Place(env *model.CardEnv, p Probe, bound Bound, startCur int64, machine, operator *Timeline) (s Slot, aborted bool, lbStartUs int64) {
 	var b blockers
-	return b.place(env, p, bound, startCur, machine, operator)
+	return b.place(env, p, bound, startCur, machine, operator, false)
 }
 
-// PlaceWithBlockers 从放行时刻完整放置，Placed 时返回最后一次推进到最远终点的机台和人员占用者，非 Placed 返回 (-1, -1)。
-func PlaceWithBlockers(env *model.CardEnv, p Probe, machine, operator *Timeline) (s Slot, machBlocker, operBlocker int32) {
-	b := blockers{-1, -1}
-	s, _, _ = b.place(env, p, Bound{}, p.ReleaseUs, machine, operator)
+// PlaceWithBlockers 从放行时刻完整放置，Placed 时返回最后一次推进到最远终点的机台阻塞者与人员阻塞集合，非 Placed 返回 (-1, 空集合)。
+func PlaceWithBlockers(env *model.CardEnv, p Probe, machine, operator *Timeline) (s Slot, machBlocker int32, operBlockers BlockerSet) {
+	b := blockers{machine: -1}
+	s, _, _ = b.place(env, p, Bound{}, p.ReleaseUs, machine, operator, true)
 	if s.Outcome != Placed {
-		return s, -1, -1
+		return s, -1, BlockerSet{}
 	}
-	return s, b.machine, b.operator
+	return s, b.machine, b.oper
 }
 
-type blockers struct{ machine, operator int32 }
+type blockers struct {
+	machine int32
+	oper    BlockerSet
+}
 
-func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, machine, operator *Timeline) (Slot, bool, int64) {
+func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, machine, operator *Timeline, record bool) (Slot, bool, int64) {
 	for {
 		start, end, status := env.ForwardBounded(p.Operator, p.Urgent, cur, p.WorkUs,
 			calendar.SearchEndDay(cur), p.HasFinishBy, p.FinishByUs)
@@ -157,26 +225,35 @@ func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, ma
 			}
 		}
 		if p.WorkUs > 0 {
-			mTo, mOwner, mHit := machine.shiftEnd(start, end)
-			oTo, oOwner, oHit := operator.shiftEnd(start, end)
+			mTo, mHit := machine.shiftEnd(start, end)
+			oTo, oHit := operator.shiftEnd(start, end)
 			dtTo, dtHit := downtimeShiftEnd(env.Downtimes(p.Machine), start, end)
 			if mHit || oHit || dtHit {
 				if outcome == DeadlineExceeded {
 					return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: outcome}, false, 0
 				}
-				*b = blockers{-1, -1}
+				next := cur
 				if mHit {
-					cur, b.machine = mTo, mOwner
+					next = mTo
 				}
-				if oHit && oTo >= cur {
-					if oTo > cur {
-						b.machine = -1
+				if oHit {
+					next = max(next, oTo)
+				}
+				if dtHit {
+					next = max(next, dtTo)
+				}
+				if record {
+					b.machine, b.oper = -1, BlockerSet{}
+					if !(dtHit && dtTo == next) {
+						if mHit && mTo == next {
+							b.machine = machine.firstBlocker(mTo)
+						}
+						if oHit && oTo == next {
+							b.oper = operator.collectBlockers(end, oTo)
+						}
 					}
-					cur, b.operator = oTo, oOwner
 				}
-				if dtHit && dtTo >= cur {
-					cur, *b = dtTo, blockers{-1, -1}
-				}
+				cur = next
 				continue
 			}
 		}
@@ -184,8 +261,9 @@ func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, ma
 	}
 }
 
-// Reset 清空时间线，保留底层数组供下一趟解码复用。
+// Reset 清空时间线占用与饱和推进记录，保留容量配置与底层数组供下一趟解码复用。
 func (t *Timeline) Reset() {
-	t.segs, t.maxEnd = t.segs[:0], t.maxEnd[:0]
-	t.owners, t.maxOwner = t.owners[:0], t.maxOwner[:0]
+	t.segs = t.segs[:0]
+	t.owners = t.owners[:0]
+	t.steps = t.steps[:0]
 }

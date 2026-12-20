@@ -10,7 +10,7 @@ const importHint = '按编号更新已有资料，新增尚未登记的编号。
 const codeListHint = '工种列表可填多个工种编号，用顿号分开。';
 const authorizationHint = '设备权限需在人员或设备详情设置。';
 // 人员的“技能已声明”这一格是否为空会参与导入解释；上传前拿不到后端说明，这里写清前提，再指向 Excel 模板的「填写说明」和说明书“人员”一节。
-const operatorImportHint = '原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。';
+const operatorImportHint = '同时看机上限可填 1 到 16 的整数，新增留空默认为 1，已有记录留空保持原值，不能清除。原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。';
 const importHints = {
   machine: importHint + codeListHint + authorizationHint,
   operator: importHint + codeListHint + authorizationHint + operatorImportHint,
@@ -29,6 +29,7 @@ const detailFields = {
 };
 function displayValue(key, value) {
   if (key === 'default_days') return WorkbenchFormat.number(value, { exact: true }) + ' 天';
+  if (key === 'max_concurrent_machines') return value + ' 台';
   if (!C.own(detailFields, key)) return undefined;
   if (!value.length) return '未选';
   return value.map(item => Object.keys(detailFields[key]).map(field => {

@@ -56,7 +56,17 @@ _COLUMNS: Dict[str, Tuple[TableColumn, ...]] = {
         TableColumn("status", lambda row: status_cell("material", row.raw["status"]), _STATUS_ORDER),
     ),
     "machine": _resource("machine", "machine_id", _relation("op_type_ref"), _relation("group_ref")),
-    "operator": _resource("operator", "operator_id", _relation("skill_refs"), _relation("shift_profile_ref", missing=DEFAULT_SHIFT_PROFILE_LABEL)),
+    "operator": _resource(
+        "operator",
+        "operator_id",
+        _relation("skill_refs"),
+        _relation("shift_profile_ref", missing=DEFAULT_SHIFT_PROFILE_LABEL),
+        TableColumn(
+            "max_concurrent_machines",
+            lambda row: count_cell(row.raw["max_concurrent_machines"], "台"),
+            SqlOrder("max_concurrent_machines", "number"),
+        ),
+    ),
     "supplier": _resource("supplier", "supplier_id", _relation("op_type_refs"), TableColumn(
         "default_days", lambda row: number_cell(us_to_days(row.raw["default_ext_us"]), "天"),
         SqlOrder("default_ext_us", "number"))),

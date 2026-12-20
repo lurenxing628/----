@@ -71,7 +71,7 @@ func withResources(req *wire.SolveRequest, types [][]uint32, operators uint32, a
 	}
 	req.CalOperators = make([]wire.CalOperatorRow, operators)
 	for o := range req.CalOperators {
-		req.CalOperators[o] = wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone}
+		req.CalOperators[o] = wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1}
 	}
 	req.QualOperators = make([]wire.RcOperatorInputRow, operators)
 	req.QualMachineTypes = nil

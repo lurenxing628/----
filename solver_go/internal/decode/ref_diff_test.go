@@ -2,6 +2,7 @@ package decode
 
 import (
 	"cmp"
+	"math/big"
 	"reflect"
 	"slices"
 	"testing"
@@ -11,8 +12,23 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
+func refCompareNormalizedBusy(a, b pairScore) int {
+	ka, kb := big.NewInt(int64(a.operatorCap)), big.NewInt(int64(b.operatorCap))
+	kab := new(big.Int).Mul(ka, kb)
+	lhs := new(big.Int).Add(
+		new(big.Int).Mul(big.NewInt(a.machineBusyUs), kab),
+		new(big.Int).Mul(big.NewInt(a.operatorBusyUs), kb),
+	)
+	rhs := new(big.Int).Add(
+		new(big.Int).Mul(big.NewInt(b.machineBusyUs), kab),
+		new(big.Int).Mul(big.NewInt(b.operatorBusyUs), ka),
+	)
+	return lhs.Cmp(rhs)
+}
+
 func comparePairScore(a, b pairScore) int {
-	return cmp.Or(cmp.Compare(a.endUs, b.endUs), cmp.Compare(a.changeover, b.changeover), cmp.Compare(a.loadUs, b.loadUs),
+	return cmp.Or(cmp.Compare(a.endUs, b.endUs), cmp.Compare(a.changeover, b.changeover),
+		refCompareNormalizedBusy(a, b),
 		cmp.Compare(a.rank, b.rank), cmp.Compare(a.pair.machine, b.pair.machine), cmp.Compare(a.pair.operator, b.pair.operator))
 }
 
@@ -70,7 +86,8 @@ func (r *refDecoder) estimateInternal(op uint32, prevEndUs int64) estimate {
 			penalty, _ := d.changeoverOf(op, c.Machine, s)
 			score := pairScore{
 				endUs: s.EndUs, changeover: penalty,
-				loadUs: d.busyUs[c.Machine] + d.busyUs[ro.Operator], rank: ro.Rank, pair: pair,
+				machineBusyUs: d.busyUs[c.Machine], operatorBusyUs: d.busyUs[ro.Operator],
+				operatorCap: d.c.Capacity(ro.Operator), rank: ro.Rank, pair: pair,
 			}
 			if !hasBest || r.prefers(op, score, best) {
 				best, bestSlot, hasBest = score, s, true
@@ -234,7 +251,7 @@ func assertMatchesRef(t *testing.T, c *model.CardEnv, dec *Decision, ws *Workspa
 func TestDecodeMatchesReferenceRandom(t *testing.T) {
 	r := splitMix{state: 20261219}
 	totalSteps, tailDrains, reusedPasses := 0, 0, 0
-	for range 400 {
+	for range 450 {
 		req := randomRequest(&r)
 		frame, rejection, ok := model.AdmitFrame(&req)
 		if !ok {

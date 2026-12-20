@@ -41,6 +41,12 @@ func occUnreadFrame(mask uint16, machines, operators int) *occTestFrame {
 	f.req.OutputMask = mask
 	f.req.MachineCount, f.req.OperatorCount = uint32(machines), uint32(operators)
 	f.req.CalUnread = true
+	if machines > 0 {
+		f.req.CalMachines = make([]wire.CalMachineRow, machines)
+	}
+	if operators > 0 {
+		f.req.CalOperators = make([]wire.CalOperatorRow, operators)
+	}
 	return f
 }
 
@@ -63,7 +69,7 @@ func (f *occTestFrame) arrangement(lo, hi int64, op uint32, machine, operator in
 }
 
 func occActiveOperator() wire.CalOperatorRow {
-	return wire.CalOperatorRow{State: wire.CalResourceActive}
+	return wire.CalOperatorRow{State: wire.CalResourceActive, MaxMachines: 1}
 }
 
 // admittedCalendar 是测试直接用到的准入日历（与 runCombined 同一组装）。

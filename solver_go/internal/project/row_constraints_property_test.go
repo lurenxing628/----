@@ -18,6 +18,9 @@ func rcRandomFrame(rng *rand.Rand) *occTestFrame {
 	operators := make([]wire.CalOperatorRow, 1+rng.Intn(3))
 	for i := range operators {
 		operators[i].State = states[rng.Intn(len(states))]
+		if operators[i].State != wire.CalResourceMissing {
+			operators[i].MaxMachines = 1
+		}
 		if rng.Intn(4) == 0 {
 			operators[i].Shift = wire.CalShiftInvalid
 		}

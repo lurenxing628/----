@@ -373,6 +373,8 @@ _ISSPACE_CHAR_SQL = "char(" + ", ".join(str(cp) for cp in PYTHON38_ISSPACE_CODEP
 #: 班次轮换周期 1..SHIFT_CYCLE_DAYS_MAX 天；轮换日偏移是周期内第几天，从 0 起。
 SHIFT_CYCLE_DAYS_MAX = 366
 SHIFT_DAY_OFFSET_MAX = SHIFT_CYCLE_DAYS_MAX - 1
+#: 人员同时看机上限 1..OPERATOR_MAX_CONCURRENT_MACHINES_MAX 台；默认 1。
+OPERATOR_MAX_CONCURRENT_MACHINES_MAX = 16
 
 
 def _business_code_predicate(column: str) -> str:
@@ -421,7 +423,7 @@ def flag_check(column: str) -> str:
 
 
 def integer_range_check(column: str, low: int, high: int) -> str:
-    """必填整数区间列（班次周期、轮换日偏移）的约束：typeof 加区间把列定型，列本身另写 ``NOT NULL``。"""
+    """必填整数区间列（班次周期、轮换日偏移、人员同时看机上限）的约束：typeof 加区间把列定型，列本身另写 ``NOT NULL``。"""
     return "CHECK(" + _integer_between(column, low, high) + ")"
 
 

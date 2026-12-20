@@ -18,7 +18,7 @@ func reject(code wire.RejectCode, idx int) (wire.AdmissionRejection, bool) {
 	return wire.AdmissionRejection{Code: code, SubjectIdx: uint32(idx)}, false
 }
 
-// Admit 是 CMD_PROJECT 的日历准入：原料未读只认零值上下文，已读时视界至多 maxHorizonDays 日。
+// Admit 是 CMD_PROJECT 的日历准入：原料未读时动态日历表全空、静态机台与人员目录与计数等长，已读时视界至多 maxHorizonDays 日。
 func Admit(t Tables) (Calendar, wire.AdmissionRejection, bool) {
 	if t.Unread {
 		return admitUnread(t)
@@ -80,18 +80,31 @@ func admitWithHorizon(t Tables, maxDays int32) (Calendar, wire.AdmissionRejectio
 	}, wire.AdmissionRejection{}, true
 }
 
-// admitUnread：日历原料未读时只认零值上下文；全部主体日未知，机台与人员状态一律 Missing。
+// admitUnread：日历原料未读时动态日历字段须全空，静态机台与人员目录须与各自计数等长（计数为 0 时切片为空）；
+// 静态机台按 admitMachines 核对状态，静态人员按 AdmitOperators 核对状态、MaxMachines 与零班次绑定。
 func admitUnread(t Tables) (Calendar, wire.AdmissionRejection, bool) {
 	if t.FirstDay != 0 || t.LastDay != 0 || t.DefaultPeriodSet != 0 || len(t.PeriodSets) != 0 || len(t.Periods) != 0 ||
 		len(t.GlobalDays) != 0 || len(t.PersonalDays) != 0 || len(t.ShiftProfiles) != 0 || len(t.ShiftDays) != 0 ||
-		len(t.Machines) != 0 || len(t.Operators) != 0 || len(t.Downtimes) != 0 {
+		len(t.Downtimes) != 0 {
 		rejection, ok := reject(wire.RejectMalformedBody, 0)
 		return Calendar{}, rejection, ok
 	}
+	machines, rejection, ok := admitMachines(t.Machines, t.MachineCount)
+	if !ok {
+		return Calendar{}, rejection, false
+	}
+	caps, rejection, ok := AdmitOperators(t.Operators, t.OperatorCount)
+	if !ok {
+		return Calendar{}, rejection, false
+	}
+	operators := make([]operatorRef, len(caps))
+	for i, o := range t.Operators {
+		operators[i] = operatorRef{state: o.State, maxMachines: caps[i]}
+	}
 	return Calendar{
 		unread:    true,
-		machines:  make([]wire.CalResourceState, t.MachineCount),
-		operators: make([]operatorRef, t.OperatorCount),
+		machines:  machines,
+		operators: operators,
 	}, wire.AdmissionRejection{}, true
 }
 
@@ -185,28 +198,76 @@ func admitShiftProfiles(t Tables, nSets uint32) ([]shiftProfile, wire.AdmissionR
 	return profiles, wire.AdmissionRejection{}, true
 }
 
-// admitResources 核对机台与人员各恰好一行：状态在枚举内；人员绑定班次档时下标在范围内，否则下标为 0。
-func admitResources(t Tables, nProfiles uint32) ([]wire.CalResourceState, wire.AdmissionRejection, bool) {
-	if len(t.Machines) != int(t.MachineCount) || len(t.Operators) != int(t.OperatorCount) {
+// AdmitOperators 核对静态人员目录：恰好 count 行，状态在枚举内，在岗/停用人员 MaxMachines ∈ [1, 16]，Missing 人员 MaxMachines == 0，
+// 且均不绑班次（Shift == CalShiftNone && ShiftProfileIdx == 0）。通过后交出各人员的 MaxMachines。
+func AdmitOperators(rows []wire.CalOperatorRow, count uint32) ([]uint8, wire.AdmissionRejection, bool) {
+	if len(rows) != int(count) {
 		rejection, ok := reject(wire.RejectMalformedBody, 0)
 		return nil, rejection, ok
 	}
-	machines := make([]wire.CalResourceState, len(t.Machines))
-	for i, m := range t.Machines {
+	caps := make([]uint8, len(rows))
+	for i, o := range rows {
+		if !operatorRowValid(o, 0, true) {
+			rejection, ok := reject(wire.RejectInvalidCalendarOperator, i)
+			return nil, rejection, ok
+		}
+		caps[i] = o.MaxMachines
+	}
+	return caps, wire.AdmissionRejection{}, true
+}
+
+func operatorRowValid(o wire.CalOperatorRow, nProfiles uint32, static bool) bool {
+	if o.State > wire.CalResourceInactive {
+		return false
+	}
+	if o.State == wire.CalResourceMissing {
+		if o.MaxMachines != 0 {
+			return false
+		}
+	} else if o.MaxMachines < 1 || o.MaxMachines > MaxOperatorMachines {
+		return false
+	}
+	if static {
+		return o.Shift == wire.CalShiftNone && o.ShiftProfileIdx == 0
+	}
+	if o.Shift > wire.CalShiftInvalid {
+		return false
+	}
+	if o.Shift == wire.CalShiftProfile {
+		return o.ShiftProfileIdx < nProfiles
+	}
+	return o.ShiftProfileIdx == 0
+}
+
+func admitMachines(rows []wire.CalMachineRow, count uint32) ([]wire.CalResourceState, wire.AdmissionRejection, bool) {
+	if len(rows) != int(count) {
+		rejection, ok := reject(wire.RejectMalformedBody, 0)
+		return nil, rejection, ok
+	}
+	machines := make([]wire.CalResourceState, len(rows))
+	for i, m := range rows {
 		if m.State > wire.CalResourceInactive {
 			rejection, ok := reject(wire.RejectInvalidCalendarMachine, i)
 			return nil, rejection, ok
 		}
 		machines[i] = m.State
 	}
+	return machines, wire.AdmissionRejection{}, true
+}
+
+// admitResources 核对机台与人员各恰好一行：状态在枚举内；在岗/停用人员 MaxMachines ∈ [1, 16]、Missing 为 0；人员绑定班次档时下标
+// 在范围内，否则下标为 0。
+func admitResources(t Tables, nProfiles uint32) ([]wire.CalResourceState, wire.AdmissionRejection, bool) {
+	if len(t.Operators) != int(t.OperatorCount) {
+		rejection, ok := reject(wire.RejectMalformedBody, 0)
+		return nil, rejection, ok
+	}
+	machines, rejection, ok := admitMachines(t.Machines, t.MachineCount)
+	if !ok {
+		return nil, rejection, false
+	}
 	for i, o := range t.Operators {
-		bad := o.State > wire.CalResourceInactive || o.Shift > wire.CalShiftInvalid
-		if o.Shift == wire.CalShiftProfile {
-			bad = bad || o.ShiftProfileIdx >= nProfiles
-		} else {
-			bad = bad || o.ShiftProfileIdx != 0
-		}
-		if bad {
+		if !operatorRowValid(o, nProfiles, false) {
 			rejection, ok := reject(wire.RejectInvalidCalendarOperator, i)
 			return nil, rejection, ok
 		}

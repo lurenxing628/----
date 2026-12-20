@@ -6,11 +6,12 @@ CREATE TABLE SchemaVersion (
     version     INTEGER NOT NULL,
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-INSERT INTO SchemaVersion (id, version) VALUES (1, 54);
+INSERT INTO SchemaVersion (id, version) VALUES (1, 55);
 CREATE TABLE Operators (
     operator_id     TEXT PRIMARY KEY NOT NULL CHECK(typeof(operator_id) = 'text' AND length(operator_id) > 0 AND instr(operator_id, char(0)) = 0 AND trim(operator_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = operator_id),
     name            TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'inactive')),
+    max_concurrent_machines INTEGER NOT NULL DEFAULT 1 CHECK(typeof(max_concurrent_machines) = 'integer' AND max_concurrent_machines BETWEEN 1 AND 16),
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP
@@ -1420,7 +1421,7 @@ CREATE TRIGGER wb_src_rev_machinedowntimes_insert AFTER INSERT ON "MachineDownti
 CREATE TRIGGER wb_src_rev_machinedowntimes_update AFTER UPDATE ON "MachineDowntimes" WHEN OLD."id" IS NOT NEW."id" OR OLD."machine_id" IS NOT NEW."machine_id" OR OLD."scope_type" IS NOT NEW."scope_type" OR OLD."scope_value" IS NOT NEW."scope_value" OR OLD."start_time" IS NOT NEW."start_time" OR OLD."end_time" IS NOT NEW."end_time" OR OLD."start_us" IS NOT NEW."start_us" OR OLD."end_us" IS NOT NEW."end_us" OR OLD."reason_code" IS NOT NEW."reason_code" OR OLD."reason_detail" IS NOT NEW."reason_detail" OR OLD."status" IS NOT NEW."status" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'machine_downtimes'; END;
 CREATE TRIGGER wb_src_rev_machinedowntimes_delete AFTER DELETE ON "MachineDowntimes" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'machine_downtimes'; END;
 CREATE TRIGGER wb_src_rev_operators_insert AFTER INSERT ON "Operators" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operators'; END;
-CREATE TRIGGER wb_src_rev_operators_update AFTER UPDATE ON "Operators" WHEN OLD."operator_id" IS NOT NEW."operator_id" OR OLD."name" IS NOT NEW."name" OR OLD."status" IS NOT NEW."status" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operators'; END;
+CREATE TRIGGER wb_src_rev_operators_update AFTER UPDATE ON "Operators" WHEN OLD."operator_id" IS NOT NEW."operator_id" OR OLD."name" IS NOT NEW."name" OR OLD."status" IS NOT NEW."status" OR OLD."max_concurrent_machines" IS NOT NEW."max_concurrent_machines" OR OLD."remark" IS NOT NEW."remark" OR OLD."created_at" IS NOT NEW."created_at" OR OLD."updated_at" IS NOT NEW."updated_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operators'; END;
 CREATE TRIGGER wb_src_rev_operators_delete AFTER DELETE ON "Operators" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operators'; END;
 CREATE TRIGGER wb_src_rev_operatorskill_insert AFTER INSERT ON "OperatorSkill" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_skills'; END;
 CREATE TRIGGER wb_src_rev_operatorskill_update AFTER UPDATE ON "OperatorSkill" WHEN OLD."id" IS NOT NEW."id" OR OLD."operator_id" IS NOT NEW."operator_id" OR OLD."op_type_id" IS NOT NEW."op_type_id" OR OLD."skill_level" IS NOT NEW."skill_level" OR OLD."is_primary" IS NOT NEW."is_primary" OR OLD."created_at" IS NOT NEW."created_at" BEGIN UPDATE WorkbenchSourceRevisions SET revision = revision + 1 WHERE source_key = 'operator_skills'; END;

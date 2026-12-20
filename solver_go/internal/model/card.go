@@ -179,20 +179,25 @@ func (c *CardEnv) MarkHardRushResources(i int, used []bool) {
 }
 
 // AddDemandMask 把挡住 op 全部候选的资源记上链首位 bit（只供 AutoAssign 下本卡待排自制工序调用）。
-// 挡住首对至少要占它的一侧，其余候选若共用另一侧，则仅两者组成的精确配对能全部挡住；exact 回调允许重复或与单侧掩码重叠，由调用方按位或吸收。
+// 挡住首对至少要占它的一侧，其余候选若共用另一侧，则仅两者组成的精确配对能全部挡住；采用静态独占语义，
+// 仅当该侧人员容量为 1 时才登记人员单侧与涉人精确配对掩码。exact 回调允许重复或与单侧掩码重叠，由调用方按位或吸收。
 func (c *CardEnv) AddDemandMask(op uint32, bit uint64, resMask []uint64, exact func(ResourceID, ResourceID, uint64)) {
 	cv := c.covers[op]
 	switch cv.offMachine.distinct {
 	case 0:
 		resMask[cv.firstMachine] |= bit
 	case 1:
-		exact(cv.firstMachine, cv.offMachine.only, bit)
+		if c.Capacity(cv.offMachine.only) == 1 {
+			exact(cv.firstMachine, cv.offMachine.only, bit)
+		}
 	}
-	switch cv.offOperator.distinct {
-	case 0:
-		resMask[cv.firstOperator] |= bit
-	case 1:
-		exact(cv.offOperator.only, cv.firstOperator, bit)
+	if c.Capacity(cv.firstOperator) == 1 {
+		switch cv.offOperator.distinct {
+		case 0:
+			resMask[cv.firstOperator] |= bit
+		case 1:
+			exact(cv.offOperator.only, cv.firstOperator, bit)
+		}
 	}
 }
 

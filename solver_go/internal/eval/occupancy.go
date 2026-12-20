@@ -3,7 +3,9 @@ package eval
 import (
 	"cmp"
 	"slices"
+	"sort"
 
+	"aps/solver_go/internal/calendar"
 	"aps/solver_go/internal/model"
 	"aps/solver_go/internal/wire"
 )
@@ -88,7 +90,7 @@ func (s *occSink) collect(env *model.Env, req *wire.EvalRequest) bool {
 	intervals := req.OccIntervals
 	buckets, order := occupancyBuckets(env, len(intervals))
 	for _, r := range order {
-		if !s.scan(env.IsMachine(r), intervals, buckets[r]) {
+		if cap := int(env.Capacity(r)); cap > 0 && !s.scan(env.IsMachine(r), cap, intervals, buckets[r]) {
 			return false
 		}
 	}
@@ -228,10 +230,10 @@ func sweep(intervals []wire.EvalOccIntervalRow, pool []int, startUs int64) []int
 	return slices.DeleteFunc(pool, func(j int) bool { return intervals[j].EndUs <= startUs })
 }
 
-// scan 扫一个资源桶；桶里有试调段、也有非历史实占段才可能配出问题。段按 (StartUs, EndUs) 稳定排序后依次到达，与目标池里
-// 的活动段按到达先后配对：试调段是配对的试调一方，非试调段的目标池只有试调段、由池里的段作试调一方；同一道工序的段互不配对。
+// scan 扫一个资源桶；桶里有试调段、也有非历史实占段才可能配出问题。cap == 1 保持角色池二元无序对逻辑；
+// cap > 1 按工序归并执行 O(n log n) 同刻事件扫描判定三类超容区间，对命中试调任务发单端问题（HasTask=true, HasRelated=false）。
 // 超过上限即返回 false。
-func (s *occSink) scan(machine bool, intervals []wire.EvalOccIntervalRow, segs []int) bool {
+func (s *occSink) scan(machine bool, cap int, intervals []wire.EvalOccIntervalRow, segs []int) bool {
 	if !slices.ContainsFunc(segs, func(k int) bool { return trialRole(intervals[k].Role) }) ||
 		!slices.ContainsFunc(segs, func(k int) bool { return !actualRole(intervals[k].Role) }) {
 		return true
@@ -239,6 +241,9 @@ func (s *occSink) scan(machine bool, intervals []wire.EvalOccIntervalRow, segs [
 	overlap := wire.ViolationOperatorOverlap
 	if machine {
 		overlap = wire.ViolationMachineOverlap
+	}
+	if cap > 1 {
+		return s.scanMultiCap(overlap, cap, intervals, segs)
 	}
 	slices.SortStableFunc(segs, func(a, b int) int {
 		return cmp.Or(cmp.Compare(intervals[a].StartUs, intervals[b].StartUs), cmp.Compare(intervals[a].EndUs, intervals[b].EndUs))
@@ -257,6 +262,160 @@ func (s *occSink) scan(machine bool, intervals []wire.EvalOccIntervalRow, segs [
 			if !s.pairIssues(intervals, overlap, t, o) {
 				return false
 			}
+		}
+	}
+	return true
+}
+
+type occEventKind uint8
+
+const (
+	occEventPlanned occEventKind = iota
+	occEventHistory
+	occEventArrange
+)
+
+type occEvent struct {
+	at    int64
+	delta int
+	kind  occEventKind
+}
+
+func mergeSpans(xs []calendar.Span) []calendar.Span {
+	if len(xs) <= 1 {
+		return xs
+	}
+	slices.SortFunc(xs, func(a, b calendar.Span) int {
+		return cmp.Or(cmp.Compare(a.StartUs, b.StartUs), cmp.Compare(a.EndUs, b.EndUs))
+	})
+	out := xs[:1]
+	for _, s := range xs[1:] {
+		if last := &out[len(out)-1]; s.StartUs <= last.EndUs {
+			last.EndUs = max(last.EndUs, s.EndUs)
+		} else {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func subtractSpans(base, sub []calendar.Span) []calendar.Span {
+	var out []calendar.Span
+	for _, b := range base {
+		cur := b.StartUs
+		for _, s := range sub {
+			if hi := min(b.EndUs, s.StartUs); cur < hi {
+				out = append(out, calendar.Span{StartUs: cur, EndUs: hi})
+			}
+			cur = max(cur, s.EndUs)
+		}
+		if cur < b.EndUs {
+			out = append(out, calendar.Span{StartUs: cur, EndUs: b.EndUs})
+		}
+	}
+	return out
+}
+
+func appendMergedSpan(dst []calendar.Span, lo, hi int64) []calendar.Span {
+	if n := len(dst); n > 0 && dst[n-1].EndUs == lo {
+		dst[n-1].EndUs = hi
+		return dst
+	}
+	return append(dst, calendar.Span{StartUs: lo, EndUs: hi})
+}
+
+func spansIntersect(spans []calendar.Span, lo, hi int64) bool {
+	if len(spans) == 0 {
+		return false
+	}
+	k := sort.Search(len(spans), func(i int) bool { return spans[i].EndUs > lo })
+	return k < len(spans) && spans[k].StartUs < hi
+}
+
+// scanMultiCap 在 cap > 1 的资源桶上按工序归并并执行 O(n log n) 同刻事件扫描：
+// 涉计划超容判据为 P > 0 && P + H > cap（记 q > 0）；q > 0 && R >= 2 命中的试调段发 overlap 单端问题，
+// q > 0 && H > 0 命中的试调预约段发 ViolationExecutionResourceOverlap 单端问题。
+func (s *occSink) scanMultiCap(overlap wire.ViolationCode, cap int, intervals []wire.EvalOccIntervalRow, segs []int) bool {
+	byOp := slices.Clone(segs)
+	slices.SortFunc(byOp, func(a, b int) int {
+		return cmp.Compare(intervals[a].OperationIdx, intervals[b].OperationIdx)
+	})
+	var events []occEvent
+	var pSpans, aSpans, rSpans []calendar.Span
+	appendEvents := func(xs []calendar.Span, kind occEventKind) {
+		for _, sp := range xs {
+			events = append(events, occEvent{sp.StartUs, 1, kind}, occEvent{sp.EndUs, -1, kind})
+		}
+	}
+	for lo := 0; lo < len(byOp); {
+		op := intervals[byOp[lo]].OperationIdx
+		hi := lo + 1
+		for hi < len(byOp) && intervals[byOp[hi]].OperationIdx == op {
+			hi++
+		}
+		pSpans, aSpans, rSpans = pSpans[:0], aSpans[:0], rSpans[:0]
+		for _, k := range byOp[lo:hi] {
+			iv := intervals[k]
+			sp := calendar.Span{StartUs: iv.StartUs, EndUs: iv.EndUs}
+			if actualRole(iv.Role) {
+				aSpans = append(aSpans, sp)
+			} else {
+				pSpans = append(pSpans, sp)
+			}
+			if iv.Role != wire.OccRoleActual {
+				rSpans = append(rSpans, sp)
+			}
+		}
+		pSpans = mergeSpans(pSpans)
+		aSpans = mergeSpans(aSpans)
+		hSpans := subtractSpans(aSpans, pSpans)
+		rSpans = mergeSpans(rSpans)
+		appendEvents(pSpans, occEventPlanned)
+		appendEvents(hSpans, occEventHistory)
+		appendEvents(rSpans, occEventArrange)
+		lo = hi
+	}
+	slices.SortFunc(events, func(a, b occEvent) int { return cmp.Compare(a.at, b.at) })
+	var overlapSpans, execSpans []calendar.Span
+	pCount, hCount, rCount := 0, 0, 0
+	for i := 0; i < len(events); {
+		t := events[i].at
+		for i < len(events) && events[i].at == t {
+			switch events[i].kind {
+			case occEventPlanned:
+				pCount += events[i].delta
+			case occEventHistory:
+				hCount += events[i].delta
+			case occEventArrange:
+				rCount += events[i].delta
+			}
+			i++
+		}
+		if i < len(events) && pCount > 0 && pCount+hCount > cap {
+			next := events[i].at
+			if rCount >= 2 {
+				overlapSpans = appendMergedSpan(overlapSpans, t, next)
+			}
+			if hCount > 0 {
+				execSpans = appendMergedSpan(execSpans, t, next)
+			}
+		}
+	}
+	if len(overlapSpans) == 0 && len(execSpans) == 0 {
+		return true
+	}
+	for _, k := range segs {
+		iv := intervals[k]
+		if !trialRole(iv.Role) {
+			continue
+		}
+		task := s.intervalTask[k]
+		if spansIntersect(overlapSpans, iv.StartUs, iv.EndUs) && !s.single(overlap, task) {
+			return false
+		}
+		if iv.Role == wire.OccRoleTrialPlanned && spansIntersect(execSpans, iv.StartUs, iv.EndUs) &&
+			!s.single(wire.ViolationExecutionResourceOverlap, task) {
+			return false
 		}
 	}
 	return true

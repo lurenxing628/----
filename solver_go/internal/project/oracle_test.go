@@ -71,8 +71,6 @@ var rejectNames = [...]string{
 	wire.RejectInvalidCalendarOperator:      "invalid_calendar_operator",
 	wire.RejectInvalidCalDayPolicyQuery:     "invalid_cal_day_policy_query",
 	wire.RejectInvalidCalDayProjectionQuery: "invalid_cal_day_projection_query",
-	wire.RejectInvalidUtilResource:          "invalid_util_resource",
-	wire.RejectInvalidUtilTask:              "invalid_util_task",
 	wire.RejectInvalidArrangement:           "invalid_arrangement",
 	wire.RejectInvalidRcWindow:              "invalid_rc_window",
 	wire.RejectInvalidRcRow:                 "invalid_rc_row",

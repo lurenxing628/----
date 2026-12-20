@@ -7,7 +7,7 @@ import (
 
 // cardOut 是一张出卡：角色、发布状态、复用来源、B 卡切点结论与松弛、来源解码 found（Valid 是产出本卡安排的解码与它的三方向评分；
 // Rejected 是最后一次被拒的解码或 undecoded 占位，不读评分）、产出 found 那张卡的求解前预隔离，以及只属于 Valid 卡的保留底盘、急单
-// 未达标批次（只 B 卡）与 5 项内部资源事实：Rejected 卡没有底盘，这三项都为空。
+// 未达标批次（只 B 卡）与 7 项内部资源事实：Rejected 卡没有底盘，这三项都为空。
 type cardOut struct {
 	role       wire.SolveCardRole
 	status     wire.SolvePubStatus
@@ -22,7 +22,7 @@ type cardOut struct {
 	facts      model.ResourceFacts
 }
 
-// respond 组装 SolveResponse：推荐卡与统一过程 v2 的标量、A 卡底盘可行性问题（S0 的 held 与 S1～S4 的 fill）、各卡卡头与按卡序
+// respond 组装 SolveResponse：推荐卡与统一过程 v2 的标量、A 卡底盘可行性问题（S0 的 held 与 S1～S5 的 fill）、各卡卡头与按卡序
 // 连续铺满的子表、过程表。
 func (s *solver) respond(
 	cards []cardOut, held []wire.HeldIssueRow, fill []wire.SolveFillIssueRow, selected uint32, hasSelected bool,

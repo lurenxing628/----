@@ -44,7 +44,7 @@ func (w world) request() wire.SolveRequest {
 		req.CalMachines = append(req.CalMachines, wire.CalMachineRow{State: wire.CalResourceActive})
 	}
 	for range w.operators {
-		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone})
+		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1})
 		req.QualOperators = append(req.QualOperators, wire.RcOperatorInputRow{})
 	}
 	for _, t := range w.types {

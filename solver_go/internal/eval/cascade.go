@@ -24,9 +24,6 @@ func later(l, r instant) instant {
 	return instant{set: true, us: max(l.us, r.us)}
 }
 
-// after 判断下界严格晚于时刻 at；没有下界时不晚于任何时刻。
-func (b instant) after(at int64) bool { return b.set && b.us > at }
-
 // pushedBy：有推挤下界 moved 时，向后道输出的推挤下界就是 b，否则没有。
 func pushedBy(moved, b instant) instant {
 	if moved.set {

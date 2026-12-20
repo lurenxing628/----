@@ -135,9 +135,10 @@ function reconcileDraft(local, base, fresh, specs) {
       continue;
     }
     const key = spec.key;
-    const localChanged = !sameFieldValue(spec.kind, local[key], base[key]);
-    const remoteChanged = !sameFieldValue(spec.kind, fresh[key], base[key]);
-    const sameAsFresh = sameFieldValue(spec.kind, local[key], fresh[key]);
+    const same = spec.same ?? ((a, b) => sameFieldValue(spec.kind, a, b));
+    const localChanged = !same(local[key], base[key]);
+    const remoteChanged = !same(fresh[key], base[key]);
+    const sameAsFresh = same(local[key], fresh[key]);
     if (!writable) {
       if (localChanged && !sameAsFresh) locked.push(spec.label);
     } else if (localChanged && !remoteChanged) {

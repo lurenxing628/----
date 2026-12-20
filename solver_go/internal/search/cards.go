@@ -86,9 +86,9 @@ func (s *solver) unavailable(role wire.SolveCardRole, sort wire.SolveSortStrateg
 	return cardOut{role: role, status: wire.SolvePubRejected, found: entry{a: s.undecoded(sort, stage)}}
 }
 
-// strategyCards 是有底盘求解的三张策略卡：A 卡保留集及其底盘原安排可行性问题（S0 的 held 与 S1～S4 的 fill）与个体不可行候选、硬
-// 底卡空方案判定，再依次 A、B（B 卡保留集由它自己按需推出）、C；推荐 B→C→A 第一张有效卡，方向赢家独立于推荐卡。三张都无效时
-// hasSelected 为假，宿主按最后一张带拒绝行的卡报错。
+// strategyCards 是有底盘求解的三张策略卡：A 卡保留集及其底盘原安排可行性复核（S0～S5 诊断与安全保留集）、硬底卡空方案判定，
+// 再依次 A、B（直接消费安全保留集）、C；推荐 B→C→A 第一张有效卡，方向赢家独立于推荐卡。三张都无效时 hasSelected 为假，宿主按最
+// 后一张带拒绝行的卡报错。
 func (s *solver) strategyCards() (
 	cards []cardOut, held []wire.HeldIssueRow, fill []wire.SolveFillIssueRow, selected uint32, hasSelected bool,
 	winners [dirCount]winner,
@@ -97,16 +97,16 @@ func (s *solver) strategyCards() (
 	r := chassisRun{del: newDelivery(f)}
 	r.derive(f, nil)
 	aFills := f.InsertOnlyFills()
-	held, fill, infeasible := f.FillIssues(aFills)
+	assessment := f.AssessFills(aFills)
 	if len(aFills) == 0 && planEmpty(&r.cards[0]) {
 		cards = s.emptyPlanCards(&r)
 	} else {
-		a := s.cardA(&r, aFills, len(infeasible) > 0)
-		b, bStats := s.cardB(&r, a, aFills, infeasible)
+		a := s.cardA(&r, aFills, len(assessment.HeldIssues) > 0 || len(assessment.FillIssues) > 0)
+		b, bStats := s.cardB(&r, a, assessment.Retained)
 		cards = []cardOut{a.out, b.out, s.cardC(&r, b, bStats.onTime)}
 	}
 	selected, hasSelected = recommend(cards)
-	return cards, held, fill, selected, hasSelected, directionWinners(cards)
+	return cards, assessment.HeldIssues, assessment.FillIssues, selected, hasSelected, directionWinners(cards)
 }
 
 // planEmpty 是卡上没有任何可排或已定安排：本卡待排（去掉预隔离）与固定安排都为空。

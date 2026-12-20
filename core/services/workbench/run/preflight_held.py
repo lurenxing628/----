@@ -157,11 +157,21 @@ def execution_fields(
     return {"pf_ledger": ledger, "pf_frozen_segs": segments, "pf_outside": outside}
 
 
-def _overlap_blocker(conflict: PfScanConflictRow, resource, ops, *, held_by_op, ledger_changes_by_op, window):
-    """一条资源重叠归责（``conflict``：归责工序与对照段，保留安排与续占重叠时归责保留安排、对照段是续占尾段）的
-    (归责工序行, 处置工序行或 None, 原因)；``ops`` 与本帧工序表逐行对齐。"""
+def _overlap_blocker(
+    conflict: PfScanConflictRow,
+    resource,
+    ops,
+    *,
+    held_by_op,
+    ledger_changes_by_op,
+    operators: Mapping[str, Mapping[str, Any]],
+    window,
+):
+    """一条资源超容归责（``conflict``：归责工序与代表对照段）的 (归责工序行, 处置工序行或 None, 原因)；
+    ``ops`` 与本帧工序表逐行对齐。"""
     kind, resource_id = resource
     resource_label = f"设备 {resource_id}" if kind == "machine_id" else f"人员 {resource_id}"
+    cap = 1 if kind == "machine_id" else operators[resource_id]["max_concurrent_machines"]
     blamed = ops[conflict.blamed_idx]
     other_span = (
         f"{format_held_time(us_to_datetime(conflict.other_start_us))} 至 "
@@ -169,29 +179,35 @@ def _overlap_blocker(conflict: PfScanConflictRow, resource, ops, *, held_by_op, 
     )
     if blamed["id"] in held_by_op:
         held = HeldSeedLabel(held_by_op[blamed["id"]], window)
-        cause = "实际生产占用" if conflict.other_is_history else "在制续占占用"
-        # 计划对照段是续占尾段或另一条仍保留的种子；保留种子都没有报工、不在处置里，处置只指向续占。
-        other = None if conflict.other_is_history else ops[conflict.other_idx]
-        disposition = other if other is not None and other["id"] in ledger_changes_by_op else None
-        return blamed, disposition, issue(
-            "locked_execution_resource_overlap",
-            f"{held.text}，但{resource_label}在 {other_span} 已有{cause}。"
-            + KEEP_MESSAGE
-            + held.action("核对现场记录"),
-        )
-    changes = ledger_changes_by_op[blamed["id"]]
-    own_span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
-    if conflict.other_is_history:
-        message = (
-            f"这道工序正在连续占机（{own_span}），但{resource_label}在 {other_span} 已有实际生产占用。"
-            "请到现场记录核对报工时间，或调整预计完工时间或登记暂停。"
-        )
+        prefix = held.text
+        if conflict.other_is_history:
+            disposition, cap1_cause, other_label, action = None, "实际生产占用", "实际生产占用", "核对现场记录"
+        else:
+            other = ops[conflict.other_idx]
+            if other["id"] in held_by_op:
+                disposition, cap1_cause, other_label, action = None, "另一道保留安排占用", "其他保留安排", "调整保留安排"
+            else:
+                disposition, cap1_cause, other_label, action = other, "在制续占占用", "在制续占", "核对现场记录"
+        suffix = KEEP_MESSAGE + held.action(action)
+    else:
+        changes = ledger_changes_by_op[blamed["id"]]
+        own_span = f"{format_held_time(changes['continuation_tail_start'])} 至 {format_held_time(changes['continuation_eta'])}"
+        prefix, disposition = f"这道工序正在连续占机（{own_span}）", blamed
+        if conflict.other_is_history:
+            cap1_cause, other_label = "实际生产占用", "实际生产占用"
+            suffix = "请到现场记录核对报工时间，或调整预计完工时间或登记暂停。"
+        else:
+            cap1_cause, other_label = "另一道在制工序连续占机", "另一道在制工序的续占"
+            suffix = "请到现场记录核对预计完工时间或登记暂停。"
+    if cap == 1:
+        message = f"{prefix}，但{resource_label}在 {other_span} 已有{cap1_cause}。" + suffix
     else:
         message = (
-            f"这道工序正在连续占机（{own_span}），但{resource_label}在 {other_span} 已有另一道在制工序连续占机。"
-            "请到现场记录核对预计完工时间或登记暂停。"
+            f"{prefix}，但{resource_label}已超过同时看管 {cap} 台设备的上限。"
+            f"参与超限的占用中，有一段是{other_label}（{other_span}）。"
+            + suffix
         )
-    return blamed, blamed, issue("locked_execution_resource_overlap", message)
+    return blamed, disposition, issue("locked_execution_resource_overlap", message)
 
 
 def held_execution_overlap_reasons(
@@ -203,6 +219,7 @@ def held_execution_overlap_reasons(
     scan_conflicts: Sequence[PfScanConflictRow],
     held_by_op: Mapping[int, Mapping[str, Any]],
     ledger_changes_by_op: Mapping[int, Mapping[str, Any]],
+    operators: Mapping[str, Mapping[str, Any]],
     hold_window,
 ):
     """内核判出的续占尾段停机（``tail_downtimes``）与续占尾段、保留安排（``held_by_op``，仍保留的种子）和历史实占的
@@ -222,7 +239,8 @@ def held_execution_overlap_reasons(
     for conflict in scan_conflicts:
         blamed, disposition, problem = _overlap_blocker(
             conflict, frame.resource_key(conflict.resource_idx), ops,
-            held_by_op=held_by_op, ledger_changes_by_op=ledger_changes_by_op, window=hold_window,
+            held_by_op=held_by_op, ledger_changes_by_op=ledger_changes_by_op,
+            operators=operators, window=hold_window,
         )
         blockers.append(facts.public_issue(problem, blamed, disposition_op=disposition))
     return blockers

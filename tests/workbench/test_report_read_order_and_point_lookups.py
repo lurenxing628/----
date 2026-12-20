@@ -13,7 +13,7 @@ from werkzeug.http import parse_options_header
 
 from core.infrastructure.kernel_session import KernelSession
 from core.infrastructure.transaction import has_active_transaction_on_current_thread
-from core.infrastructure.wire_codec import BIT_CALENDAR_DAYS, BIT_DOWNTIME_OVERLAP, BIT_REPORT_UTILIZATION
+from core.infrastructure.wire_codec import BIT_CALENDAR_DAYS, BIT_DOWNTIME_OVERLAP, BIT_PLAN_OCCUPANCY
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_report import REPORT_SCOPE_KEYS, ReportScope
 from core.models.workbench_report_catalog import ReportCatalogScope
@@ -299,7 +299,7 @@ def test_utilization_and_downtime_calculations_run_after_the_read_transaction(le
                     ("calendar projection and utilization", False, True), ("downtime rows", True, True),
                     ("downtime impact", False, True)]
     # 利用率与停机影响各让内核算一次：调用时当前线程不在任何 SQLite 事务里，仍在读额度内。
-    assert kernel_calls == [(BIT_CALENDAR_DAYS | BIT_REPORT_UTILIZATION, False, True), (BIT_DOWNTIME_OVERLAP, False, True)]
+    assert kernel_calls == [(BIT_CALENDAR_DAYS | BIT_PLAN_OCCUPANCY, False, True), (BIT_DOWNTIME_OVERLAP, False, True)]
     assert [row["capacity_hours"] is not None for row in utilization.get_json()["data"]["rows"]] == [True, True]
     assert [(row["downtime_hours"], row["schedule_overlap_hours"]) for row in downtime.get_json()["data"]["rows"]] == [(2.0, 1.0)]
 

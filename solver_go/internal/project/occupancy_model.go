@@ -9,8 +9,8 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// occMeasureCount 是每个单元格的测度列数，列序同 wire.OccCellRow 的前 17 列。
-const occMeasureCount = 17
+// occMeasureCount 是每个单元格的测度列数，列序同 wire.OccCellRow 的前 15 列。
+const occMeasureCount = 15
 
 // occRow 是一条裁到来源窗口的占用行。
 type occRow struct {
@@ -32,6 +32,7 @@ type occOpPiece struct {
 // occModel 是一个主体的全部可查询结构，建一次供它的全部单元格、桶、详情与段读取。
 type occModel struct {
 	ws, we    int64
+	cap       uint8               // 主体容量：机台恒 1；人员取 cal.OperatorCapacity（1..16，Missing 为 0）
 	proj      calendar.Projection // 主体在来源窗口上的日历投影；日历未读且不要日格与班次桶时不取，为空
 	dayFirst  []int               // proj.Days[i] 的班段在 proj.Pieces 中从 dayFirst[i] 起，共 PieceCount 段
 	allowed   []calendar.Span     // A：任一许可的班段并集
@@ -47,10 +48,10 @@ type occModel struct {
 	gaps      []calendar.Span     // 同工序相邻两段之间的空隙 (前段终点, 后段起点)
 	opCount   uint32              // 主体上的不同工序数
 	runs      []occRun            // c 的分段常数表示
-	conflict  []occRun            // c' 的分段常数表示
+	excess    []occRun            // q = min(P, max(c-cap, 0))（cap==0 时恒 0）的分段常数表示
 	cuts      []int64             // 基本划分的断点（升序、可重复），首个为 ws
-	prefix    []int64             // 每个断点处 17 列累计测度
-	density   []int64             // 每个基本区间 17 列测度的密度
+	prefix    []int64             // 每个断点处 15 列累计测度
+	density   []int64             // 每个基本区间 15 列测度的密度
 }
 
 func buildOccModel(in occInput, cal calendar.Calendar, projections *frameProjections, subject wire.OccSubjectInputRow,
@@ -58,11 +59,13 @@ func buildOccModel(in occInput, cal calendar.Calendar, projections *frameProject
 	source := in.sources[subject.SourceIdx]
 	w := in.windows[source.WindowIdx]
 	kind := wire.CalSubjectMachine
+	cap := uint8(1)
 	if subject.IsOperator {
 		kind = wire.CalSubjectOperator
+		cap = cal.OperatorCapacity(subject.ResourceIdx)
 	}
 	calSubject := calendar.Subject{Kind: kind, Idx: subject.ResourceIdx}
-	m := occModel{ws: w.StartUs, we: w.EndExclUs}
+	m := occModel{ws: w.StartUs, we: w.EndExclUs, cap: cap}
 	if !cal.Unread() || needDays {
 		m.proj = projections.get(calSubject, source.WindowIdx)
 	}
@@ -93,7 +96,7 @@ func buildOccModel(in occInput, cal calendar.Calendar, projections *frameProject
 	}
 	slices.Sort(m.ends)
 	m.buildOperations()
-	m.runs, m.conflict = m.layerRuns()
+	m.runs, m.excess = m.layerRuns()
 	var actual []calendar.Span
 	for _, r := range m.rows {
 		if r.actual {
@@ -203,9 +206,7 @@ type occRun struct {
 	layers uint32
 }
 
-// layerRuns 一次扫描出 c 与 c' 的分段常数表示。c 是此刻有行活跃的工序数；c' 是此刻有计划行活跃的工序数，再加上
-// “此刻有工序只剩实绩活跃”的一层实占包络，即各工序计划并集各自成层、全部“实绩减本工序计划”合成一层（有实绩的工序
-// 不超过一道时 c' = c）。
+// layerRuns 一次扫描出 c（活跃不同工序数）与 q（cap>=1 时 min(P, max(c-cap, 0))，cap==0 时恒 0）的分段常数表示。
 func (m *occModel) layerRuns() ([]occRun, []occRun) {
 	ops := make([]uint32, len(m.rows))
 	for i, r := range m.rows {
@@ -226,28 +227,32 @@ func (m *occModel) layerRuns() ([]occRun, []occRun) {
 	}
 	slices.SortFunc(events, func(a, b event) int { return cmp.Compare(a.at, b.at) })
 	planned, actual := make([]int32, len(ops)), make([]int32, len(ops))
-	state := func(op int) (int64, int64, int64) {
-		return occFlag(planned[op]+actual[op] > 0), occFlag(planned[op] > 0), occFlag(actual[op] > 0 && planned[op] == 0)
+	state := func(op int) (int64, int64) {
+		return occFlag(planned[op]+actual[op] > 0), occFlag(planned[op] > 0)
 	}
-	var activeOps, plannedOps, actualOnlyOps int64
-	runs, conflict := []occRun{{lo: m.ws, hi: m.ws}}, []occRun{{lo: m.ws, hi: m.ws}}
+	var activeOps, plannedOps int64
+	runs, excess := []occRun{{lo: m.ws, hi: m.ws}}, []occRun{{lo: m.ws, hi: m.ws}}
 	for k := 0; k < len(events); {
 		at := events[k].at
 		runs = extendRun(runs, at, activeOps)
-		conflict = extendRun(conflict, at, plannedOps+min(actualOnlyOps, 1))
+		var q int64
+		if m.cap > 0 {
+			q = min(plannedOps, max(activeOps-int64(m.cap), 0))
+		}
+		excess = extendRun(excess, at, q)
 		for ; k < len(events) && events[k].at == at; k++ {
 			e := events[k]
-			a0, p0, o0 := state(e.op)
+			a0, p0 := state(e.op)
 			if e.actual {
 				actual[e.op] += e.delta
 			} else {
 				planned[e.op] += e.delta
 			}
-			a1, p1, o1 := state(e.op)
-			activeOps, plannedOps, actualOnlyOps = activeOps+a1-a0, plannedOps+p1-p0, actualOnlyOps+o1-o0
+			a1, p1 := state(e.op)
+			activeOps, plannedOps = activeOps+a1-a0, plannedOps+p1-p0
 		}
 	}
-	return runs, conflict
+	return runs, excess
 }
 
 // extendRun 把 [末段终点, at) 以 layers 层接到段序列末尾：层数与末段相同就延长末段。
@@ -330,10 +335,10 @@ func spanSegments(spans []calendar.Span) segments {
 	return newSegments(starts, ends)
 }
 
-// 基本划分的指示列：c 与 c' 是层数，其余是 0/1。
+// 基本划分的指示列：c 与 q 是层数/超额数，其余是 0/1。
 const (
 	occColLayers = iota
-	occColConflict
+	occColExcess
 	occColAllowed
 	occColKnown
 	occColActual
@@ -348,7 +353,7 @@ type occEvent struct {
 	delta int64
 }
 
-// buildPartition 在全部断点上把主体窗口切成基本区间，区间内各指示列为常数，记下 17 列测度的密度与前缀和。
+// buildPartition 在全部断点上把主体窗口切成基本区间，区间内各指示列为常数，记下 15 列测度的密度与前缀和。
 // 每个事件前记一个断点，同一时刻的多个事件之间是零长区间；末个事件之后各列都归零，累计测度不再增长。
 func (m *occModel) buildPartition(known, actual, zeroTrue, zeroUnknown []calendar.Span) {
 	var events []occEvent
@@ -357,7 +362,7 @@ func (m *occModel) buildPartition(known, actual, zeroTrue, zeroUnknown []calenda
 			events = append(events, occEvent{s.StartUs, col, 1}, occEvent{s.EndUs, col, -1})
 		}
 	}
-	for col, runs := range [][]occRun{occColLayers: m.runs, occColConflict: m.conflict} {
+	for col, runs := range [][]occRun{occColLayers: m.runs, occColExcess: m.excess} {
 		for _, r := range runs {
 			events = append(events, occEvent{r.lo, col, int64(r.layers)}, occEvent{r.hi, col, -int64(r.layers)})
 		}
@@ -373,7 +378,7 @@ func (m *occModel) buildPartition(known, actual, zeroTrue, zeroUnknown []calenda
 	m.prefix = make([]int64, occMeasureCount)
 	for _, e := range events {
 		last := m.cuts[len(m.cuts)-1]
-		d := occDensity(v)
+		d := occDensity(v, m.cap)
 		base := len(m.prefix) - occMeasureCount
 		for c := 0; c < occMeasureCount; c++ {
 			m.prefix = append(m.prefix, m.prefix[base+c]+d[c]*(e.at-last))
@@ -384,14 +389,16 @@ func (m *occModel) buildPartition(known, actual, zeroTrue, zeroUnknown []calenda
 	}
 }
 
-func occDensity(v [occColCount]int64) [occMeasureCount]int64 {
-	c, cp := v[occColLayers], v[occColConflict]
+func occDensity(v [occColCount]int64, cap uint8) [occMeasureCount]int64 {
+	c, q := v[occColLayers], v[occColExcess]
+	capEff := int64(cap)
+	u := min(c, max(capEff, 1))
 	a, k, act := v[occColAllowed], v[occColKnown], v[occColActual]
-	span, conflictSpan, conflictMulti := occFlag(c > 0), occFlag(cp > 0), occFlag(cp > 1)
+	hasConflict := occFlag(q > 0)
 	return [occMeasureCount]int64{
-		span, c, a, span * a, c * a,
-		cp, conflictSpan, conflictMulti, cp * a, conflictSpan * a, conflictMulti * a,
-		span * k, act, act * k * (1 - a), act * (1 - k),
+		u, c, capEff * a, u * a, c * a,
+		q, hasConflict, q * a, hasConflict * a,
+		u * k, act, act * k * (1 - a), act * (1 - k),
 		v[occColZeroTrue], v[occColZeroUnknown],
 	}
 }
@@ -403,7 +410,7 @@ func occFlag(b bool) int64 {
 	return 0
 }
 
-// measure 是 [lo, hi) 上的 17 列测度：两端的累计值相减，端点落在基本区间内时按密度线性插值。
+// measure 是 [lo, hi) 上的 15 列测度：两端的累计值相减，端点落在基本区间内时按密度线性插值。
 func (m *occModel) measure(lo, hi int64) [occMeasureCount]int64 {
 	var out [occMeasureCount]int64
 	a, b := m.cumulative(lo), m.cumulative(hi)

@@ -419,3 +419,41 @@ func TestCapacityDemandBeyondInt64(t *testing.T) {
 		t.Fatalf("预算内补不齐时不推荐：%+v", overview(got))
 	}
 }
+
+// TestCapacityMultiMachineOperators：同班次不同人员配置不同 MaxMachines 时供给按各自容量计，单名人员按 min(cap, matched)*eff 限幅，
+// 且遍历完该人全部匹配设备以不漏更新 best[m]。
+func TestCapacityMultiMachineOperators(t *testing.T) {
+	// 1. 3 台设备 + 同班 2 名人员（op0 K=3 仅授权 1 台机台 0，op1 K=1 授权全部 3 台）：
+	//    机台侧触及 3 台（24h），人员侧 op0 按 min(3, 1)=1 限幅、op1 按 min(1, 3)=1 限幅，合 16h（若漏限幅按 K 计会错成 24h）。
+	w := capacityWorld(3, 2)
+	w.req.CalOperators[0].MaxMachines = 3
+	w.req.CalOperators[1].MaxMachines = 1
+	w.req.QualAuthorizations = []wire.RcAuthorizationInputRow{
+		{OperatorIdx: 0, MachineIdx: 0},
+		{OperatorIdx: 1, MachineIdx: 0},
+		{OperatorIdx: 1, MachineIdx: 1},
+		{OperatorIdx: 1, MachineIdx: 2},
+	}
+	w.internal(w.op(), 8*hourUs, -1, -1)
+	hi, lo := supplyOf(16)
+	if got := run(t, w); got.CapSupplyHi != hi || got.CapSupplyLo != lo {
+		t.Fatalf("K=3 仅授权 1 台机 + K=1 授权 3 台机供给应为 16h：got=(%d,%d) want=(%d,%d)", got.CapSupplyHi, got.CapSupplyLo, hi, lo)
+	}
+
+	// 2. 3 台设备 + 同班 2 名人员（op0 K=2 授权 3 台，op1 K=1 仅授权与 op0 共享的机台 0）：
+	//    op0 遍历 3 台机全更新 best[0..2]（若匹配满 K=2 提前 break 则漏记机台 2，退化为 16h），人员侧供给 2*8h + 1*8h = 24h，机台侧 3*8h = 24h -> 24h。
+	w = capacityWorld(3, 2)
+	w.req.CalOperators[0].MaxMachines = 2
+	w.req.CalOperators[1].MaxMachines = 1
+	w.req.QualAuthorizations = []wire.RcAuthorizationInputRow{
+		{OperatorIdx: 0, MachineIdx: 0},
+		{OperatorIdx: 0, MachineIdx: 1},
+		{OperatorIdx: 0, MachineIdx: 2},
+		{OperatorIdx: 1, MachineIdx: 0},
+	}
+	w.internal(w.op(), 8*hourUs, -1, -1)
+	hi, lo = supplyOf(24)
+	if got := run(t, w); got.CapSupplyHi != hi || got.CapSupplyLo != lo {
+		t.Fatalf("同班不同 K 供给应为 24h：got=(%d,%d) want=(%d,%d)", got.CapSupplyHi, got.CapSupplyLo, hi, lo)
+	}
+}

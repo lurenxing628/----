@@ -99,6 +99,7 @@ func mirrorEncodePreflightRequest(m wire.PreflightRequest) []byte {
 		b = append(b, byte(row.State))
 		b = append(b, byte(row.Shift))
 		b = binary.LittleEndian.AppendUint32(b, row.ShiftProfileIdx)
+		b = append(b, byte(row.MaxMachines))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Downtimes)))
 	for _, row := range m.Downtimes {
@@ -555,6 +556,7 @@ func mirrorEncodeSolveRequest(m wire.SolveRequest) []byte {
 		b = append(b, byte(row.State))
 		b = append(b, byte(row.Shift))
 		b = binary.LittleEndian.AppendUint32(b, row.ShiftProfileIdx)
+		b = append(b, byte(row.MaxMachines))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Downtimes)))
 	for _, row := range m.Downtimes {
@@ -748,7 +750,7 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 		if row[5] > 1 {
 			return m, false
 		}
-		if row[4] < byte(wire.SolveFillExecutionOverlap) || row[4] > byte(wire.SolveFillPredecessorOrder) {
+		if row[4] < byte(wire.SolveFillExecutionOverlap) || row[4] > byte(wire.SolveFillCapacityExceeded) {
 			return m, false
 		}
 		m.SolveFillIssues[i] = wire.SolveFillIssueRow{
@@ -777,7 +779,7 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 		if row[23] > 1 {
 			return m, false
 		}
-		if row[139] > 1 {
+		if row[151] > 1 {
 			return m, false
 		}
 		if row[0] > byte(wire.SolveCardGlobalReoptimize) {
@@ -811,44 +813,46 @@ func mirrorDecodeSolveResponse(b []byte) (wire.SolveResponse, bool) {
 			return m, false
 		}
 		m.SolveCards[i] = wire.SolveCardRow{
-			Role:                wire.SolveCardRole(row[0]),
-			PubStatus:           wire.SolvePubStatus(row[1]),
-			HasReusedFrom:       row[2] == 1,
-			ReusedFrom:          wire.SolveCardRole(row[3]),
-			CutStatus:           wire.SolveCutStatus(row[4]),
-			Relaxed:             row[5] == 1,
-			FirstFoundSeq:       binary.LittleEndian.Uint32(row[6:]),
-			OriginStage:         wire.SolveStage(row[10]),
-			OriginObjective:     wire.SolveObjective(row[11]),
-			DispatchMode:        wire.SolveDispatchMode(row[12]),
-			SortStrategy:        wire.SolveSortStrategy(row[13]),
-			DispatchRule:        wire.SolveDispatchRule(row[14]),
-			AtcKNum:             binary.LittleEndian.Uint32(row[15:]),
-			AtcKDen:             binary.LittleEndian.Uint32(row[19:]),
-			HasProfile:          row[23] == 1,
-			ProfileIdx:          binary.LittleEndian.Uint16(row[24:]),
-			CompletionKind:      wire.SolveCompletionKind(row[26]),
-			FailedOps:           binary.LittleEndian.Uint32(row[27:]),
-			OverdueCount:        binary.LittleEndian.Uint32(row[31:]),
-			TotalTardinessHi:    binary.LittleEndian.Uint64(row[35:]),
-			TotalTardinessLo:    binary.LittleEndian.Uint64(row[43:]),
-			WeightedTardinessHi: binary.LittleEndian.Uint64(row[51:]),
-			WeightedTardinessLo: binary.LittleEndian.Uint64(row[59:]),
-			MakespanUs:          int64(binary.LittleEndian.Uint64(row[67:])),
-			ChangeoverCount:     binary.LittleEndian.Uint32(row[75:]),
-			CompletedBatches:    binary.LittleEndian.Uint32(row[79:]),
-			UnscheduledBatches:  binary.LittleEndian.Uint32(row[83:]),
-			MakespanInternalUs:  int64(binary.LittleEndian.Uint64(row[87:])),
-			MachineUsedCount:    binary.LittleEndian.Uint32(row[95:]),
-			OperatorUsedCount:   binary.LittleEndian.Uint32(row[99:]),
-			MachineBusyUsTotal:  int64(binary.LittleEndian.Uint64(row[103:])),
-			OperatorBusyUsTotal: int64(binary.LittleEndian.Uint64(row[111:])),
-			FillCount:           binary.LittleEndian.Uint32(row[119:]),
-			RushCount:           binary.LittleEndian.Uint32(row[123:]),
-			ResultCount:         binary.LittleEndian.Uint32(row[127:]),
-			FailureCount:        binary.LittleEndian.Uint32(row[131:]),
-			PreExcludedCount:    binary.LittleEndian.Uint32(row[135:]),
-			HasRejection:        row[139] == 1,
+			Role:                         wire.SolveCardRole(row[0]),
+			PubStatus:                    wire.SolvePubStatus(row[1]),
+			HasReusedFrom:                row[2] == 1,
+			ReusedFrom:                   wire.SolveCardRole(row[3]),
+			CutStatus:                    wire.SolveCutStatus(row[4]),
+			Relaxed:                      row[5] == 1,
+			FirstFoundSeq:                binary.LittleEndian.Uint32(row[6:]),
+			OriginStage:                  wire.SolveStage(row[10]),
+			OriginObjective:              wire.SolveObjective(row[11]),
+			DispatchMode:                 wire.SolveDispatchMode(row[12]),
+			SortStrategy:                 wire.SolveSortStrategy(row[13]),
+			DispatchRule:                 wire.SolveDispatchRule(row[14]),
+			AtcKNum:                      binary.LittleEndian.Uint32(row[15:]),
+			AtcKDen:                      binary.LittleEndian.Uint32(row[19:]),
+			HasProfile:                   row[23] == 1,
+			ProfileIdx:                   binary.LittleEndian.Uint16(row[24:]),
+			CompletionKind:               wire.SolveCompletionKind(row[26]),
+			FailedOps:                    binary.LittleEndian.Uint32(row[27:]),
+			OverdueCount:                 binary.LittleEndian.Uint32(row[31:]),
+			TotalTardinessHi:             binary.LittleEndian.Uint64(row[35:]),
+			TotalTardinessLo:             binary.LittleEndian.Uint64(row[43:]),
+			WeightedTardinessHi:          binary.LittleEndian.Uint64(row[51:]),
+			WeightedTardinessLo:          binary.LittleEndian.Uint64(row[59:]),
+			MakespanUs:                   int64(binary.LittleEndian.Uint64(row[67:])),
+			ChangeoverCount:              binary.LittleEndian.Uint32(row[75:]),
+			CompletedBatches:             binary.LittleEndian.Uint32(row[79:]),
+			UnscheduledBatches:           binary.LittleEndian.Uint32(row[83:]),
+			MakespanInternalUs:           int64(binary.LittleEndian.Uint64(row[87:])),
+			MachineUsedCount:             binary.LittleEndian.Uint32(row[95:]),
+			OperatorUsedCount:            binary.LittleEndian.Uint32(row[99:]),
+			OperatorUsedCapacityTotal:    binary.LittleEndian.Uint32(row[103:]),
+			MachineBusyUsTotal:           int64(binary.LittleEndian.Uint64(row[107:])),
+			OperatorBusyUsTotal:          int64(binary.LittleEndian.Uint64(row[115:])),
+			OperatorEffectiveBusyUsTotal: int64(binary.LittleEndian.Uint64(row[123:])),
+			FillCount:                    binary.LittleEndian.Uint32(row[131:]),
+			RushCount:                    binary.LittleEndian.Uint32(row[135:]),
+			ResultCount:                  binary.LittleEndian.Uint32(row[139:]),
+			FailureCount:                 binary.LittleEndian.Uint32(row[143:]),
+			PreExcludedCount:             binary.LittleEndian.Uint32(row[147:]),
+			HasRejection:                 row[151] == 1,
 		}
 	}
 	b = b[n*solveCardRowSize:]
@@ -1216,6 +1220,7 @@ func mirrorEncodeEvalRequest(m wire.EvalRequest) []byte {
 		b = append(b, byte(row.State))
 		b = append(b, byte(row.Shift))
 		b = binary.LittleEndian.AppendUint32(b, row.ShiftProfileIdx)
+		b = append(b, byte(row.MaxMachines))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Downtimes)))
 	for _, row := range m.Downtimes {
@@ -1526,7 +1531,7 @@ func mirrorDecodeEvalResponse(b []byte) (wire.EvalResponse, bool) {
 }
 
 func mirrorEncodeProjectRequest(m wire.ProjectRequest) []byte {
-	b := make([]byte, 0, 32+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.Tasks)*taskInputRowSize+4+len(m.GanttTasks)*ganttTaskInputRowSize+4+len(m.GanttPredecessors)*ganttPredecessorInputRowSize+4+len(m.GanttSegments)*ganttSegmentInputRowSize+32+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Windows)*windowInputRowSize+4+len(m.Arrangements)*arrangementInputRowSize+4+len(m.CalDayPolicyQueries)*calDayPolicyQueryRowSize+4+len(m.CalDayProjectionQueries)*calDayProjectionQueryRowSize+4+len(m.UtilResources)*utilResourceRowSize+4+len(m.UtilTasks)*utilTaskRowSize+4+len(m.RcRows)*rcRowInputRowSize+4+len(m.RcWorkTypes)*rcWorkTypeInputRowSize+4+len(m.RcMachines)*rcMachineInputRowSize+4+len(m.RcMachineTypes)*rcMachineTypeInputRowSize+4+len(m.RcAuthorizations)*rcAuthorizationInputRowSize+4+len(m.RcOperators)*rcOperatorInputRowSize+4+len(m.RcSkills)*rcSkillInputRowSize+4+len(m.OccSources)*occSourceInputRowSize+4+len(m.OccRows)*occRowInputRowSize+4+len(m.OccSubjects)*occSubjectInputRowSize+4+len(m.OccQueries)*occQueryInputRowSize+4+len(m.ChgSources)*chgSourceRowSize+4+len(m.ChgArrangements)*chgArrangementRowSize+4+len(m.ChgScans)*chgScanRowSize+4+len(m.ChgScopeOperations)*chgScopeOperationRowSize+4+len(m.DlvBatches)*dlvBatchInputRowSize+4+len(m.DlvOperations)*dlvOperationInputRowSize+4+len(m.DlvSummaryGroups)*dlvSummaryGroupRowSize+4+len(m.DlvSummaryMembers)*dlvBatchRefRowSize+4+len(m.DlvPairs)*dlvPairRowSize+4+len(m.DlvOverdueMembers)*dlvBatchRefRowSize)
+	b := make([]byte, 0, 32+4+len(m.Downtimes)*downtimeInputRowSize+4+len(m.Tasks)*taskInputRowSize+4+len(m.GanttTasks)*ganttTaskInputRowSize+4+len(m.GanttPredecessors)*ganttPredecessorInputRowSize+4+len(m.GanttSegments)*ganttSegmentInputRowSize+32+4+len(m.CalPeriodSets)*calPeriodSetRowSize+4+len(m.CalPeriods)*calPeriodRowSize+4+len(m.CalGlobalDays)*calGlobalDayRowSize+4+len(m.CalPersonalDays)*calPersonalDayRowSize+4+len(m.CalShiftProfiles)*calShiftProfileRowSize+4+len(m.CalShiftDays)*calShiftDayRowSize+4+len(m.CalMachines)*calMachineRowSize+4+len(m.CalOperators)*calOperatorRowSize+4+len(m.Windows)*windowInputRowSize+4+len(m.Arrangements)*arrangementInputRowSize+4+len(m.CalDayPolicyQueries)*calDayPolicyQueryRowSize+4+len(m.CalDayProjectionQueries)*calDayProjectionQueryRowSize+4+len(m.RcRows)*rcRowInputRowSize+4+len(m.RcWorkTypes)*rcWorkTypeInputRowSize+4+len(m.RcMachines)*rcMachineInputRowSize+4+len(m.RcMachineTypes)*rcMachineTypeInputRowSize+4+len(m.RcAuthorizations)*rcAuthorizationInputRowSize+4+len(m.RcOperators)*rcOperatorInputRowSize+4+len(m.RcSkills)*rcSkillInputRowSize+4+len(m.OccSources)*occSourceInputRowSize+4+len(m.OccRows)*occRowInputRowSize+4+len(m.OccSubjects)*occSubjectInputRowSize+4+len(m.OccQueries)*occQueryInputRowSize+4+len(m.ChgSources)*chgSourceRowSize+4+len(m.ChgArrangements)*chgArrangementRowSize+4+len(m.ChgScans)*chgScanRowSize+4+len(m.ChgScopeOperations)*chgScopeOperationRowSize+4+len(m.DlvBatches)*dlvBatchInputRowSize+4+len(m.DlvOperations)*dlvOperationInputRowSize+4+len(m.DlvSummaryGroups)*dlvSummaryGroupRowSize+4+len(m.DlvSummaryMembers)*dlvBatchRefRowSize+4+len(m.DlvPairs)*dlvPairRowSize+4+len(m.DlvOverdueMembers)*dlvBatchRefRowSize)
 	b = binary.LittleEndian.AppendUint16(b, m.OutputMask)
 	b = append(b, byte(m.Mode))
 	b = mirrorAppendBool(b, m.NeedHitDetails)
@@ -1628,6 +1633,7 @@ func mirrorEncodeProjectRequest(m wire.ProjectRequest) []byte {
 		b = append(b, byte(row.State))
 		b = append(b, byte(row.Shift))
 		b = binary.LittleEndian.AppendUint32(b, row.ShiftProfileIdx)
+		b = append(b, byte(row.MaxMachines))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.Windows)))
 	for _, row := range m.Windows {
@@ -1656,17 +1662,6 @@ func mirrorEncodeProjectRequest(m wire.ProjectRequest) []byte {
 		b = append(b, byte(row.Kind))
 		b = binary.LittleEndian.AppendUint32(b, row.Idx)
 		b = binary.LittleEndian.AppendUint32(b, row.WindowIdx)
-	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.UtilResources)))
-	for _, row := range m.UtilResources {
-		b = binary.LittleEndian.AppendUint32(b, row.ProjectionIdx)
-		b = binary.LittleEndian.AppendUint32(b, row.TaskCount)
-	}
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.UtilTasks)))
-	for _, row := range m.UtilTasks {
-		b = binary.LittleEndian.AppendUint32(b, row.OpRank)
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.StartUs))
-		b = binary.LittleEndian.AppendUint64(b, uint64(row.EndUs))
 	}
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.RcRows)))
 	for _, row := range m.RcRows {
@@ -2023,20 +2018,6 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 		}
 	}
 	b = b[n*calDaySpanRowSize:]
-	n, b, ok = mirrorListRows(b, utilResultRowSize)
-	if !ok {
-		return m, false
-	}
-	m.UtilResults = make([]wire.UtilResultRow, n)
-	for i := range m.UtilResults {
-		row := b[i*utilResultRowSize:]
-		m.UtilResults[i] = wire.UtilResultRow{
-			OccupiedUs: int64(binary.LittleEndian.Uint64(row[0:])),
-			LoadUs:     int64(binary.LittleEndian.Uint64(row[8:])),
-			SpanUs:     int64(binary.LittleEndian.Uint64(row[16:])),
-		}
-	}
-	b = b[n*utilResultRowSize:]
 	n, b, ok = mirrorListRows(b, rcIssueCountRowSize)
 	if !ok {
 		return m, false
@@ -2108,32 +2089,30 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 	m.OccCells = make([]wire.OccCellRow, n)
 	for i := range m.OccCells {
 		row := b[i*occCellRowSize:]
-		if row[144] > 1 {
+		if row[128] > 1 {
 			return m, false
 		}
 		m.OccCells[i] = wire.OccCellRow{
-			SpanOccupiedUs:          int64(binary.LittleEndian.Uint64(row[0:])),
-			SpanSummedUs:            int64(binary.LittleEndian.Uint64(row[8:])),
-			CapUs:                   int64(binary.LittleEndian.Uint64(row[16:])),
-			OccupiedUs:              int64(binary.LittleEndian.Uint64(row[24:])),
-			LoadUs:                  int64(binary.LittleEndian.Uint64(row[32:])),
-			ConflictSummedUs:        int64(binary.LittleEndian.Uint64(row[40:])),
-			ConflictOccupiedUs:      int64(binary.LittleEndian.Uint64(row[48:])),
-			ConflictOverlapSpanUs:   int64(binary.LittleEndian.Uint64(row[56:])),
-			ConflictLoadUs:          int64(binary.LittleEndian.Uint64(row[64:])),
-			ConflictAvailOccupiedUs: int64(binary.LittleEndian.Uint64(row[72:])),
-			ConflictAvailOverlapUs:  int64(binary.LittleEndian.Uint64(row[80:])),
-			KnownSpanUs:             int64(binary.LittleEndian.Uint64(row[88:])),
-			ActualUs:                int64(binary.LittleEndian.Uint64(row[96:])),
-			ActualOutsideUs:         int64(binary.LittleEndian.Uint64(row[104:])),
-			ActualUnknownUs:         int64(binary.LittleEndian.Uint64(row[112:])),
-			ZeroCapTrueUs:           int64(binary.LittleEndian.Uint64(row[120:])),
-			ZeroCapUnknownUs:        int64(binary.LittleEndian.Uint64(row[128:])),
-			TaskCount:               binary.LittleEndian.Uint32(row[136:]),
-			OperationCount:          binary.LittleEndian.Uint32(row[140:]),
-			HasKnownCoverage:        row[144] == 1,
-			DetailCount:             binary.LittleEndian.Uint32(row[145:]),
-			SpanCount:               binary.LittleEndian.Uint32(row[149:]),
+			SpanOccupiedUs:         int64(binary.LittleEndian.Uint64(row[0:])),
+			SpanSummedUs:           int64(binary.LittleEndian.Uint64(row[8:])),
+			CapUs:                  int64(binary.LittleEndian.Uint64(row[16:])),
+			OccupiedUs:             int64(binary.LittleEndian.Uint64(row[24:])),
+			LoadUs:                 int64(binary.LittleEndian.Uint64(row[32:])),
+			SpanExcessUs:           int64(binary.LittleEndian.Uint64(row[40:])),
+			ConflictOverlapSpanUs:  int64(binary.LittleEndian.Uint64(row[48:])),
+			AvailExcessUs:          int64(binary.LittleEndian.Uint64(row[56:])),
+			ConflictAvailOverlapUs: int64(binary.LittleEndian.Uint64(row[64:])),
+			KnownSpanUs:            int64(binary.LittleEndian.Uint64(row[72:])),
+			ActualUs:               int64(binary.LittleEndian.Uint64(row[80:])),
+			ActualOutsideUs:        int64(binary.LittleEndian.Uint64(row[88:])),
+			ActualUnknownUs:        int64(binary.LittleEndian.Uint64(row[96:])),
+			ZeroCapTrueUs:          int64(binary.LittleEndian.Uint64(row[104:])),
+			ZeroCapUnknownUs:       int64(binary.LittleEndian.Uint64(row[112:])),
+			TaskCount:              binary.LittleEndian.Uint32(row[120:]),
+			OperationCount:         binary.LittleEndian.Uint32(row[124:]),
+			HasKnownCoverage:       row[128] == 1,
+			DetailCount:            binary.LittleEndian.Uint32(row[129:]),
+			SpanCount:              binary.LittleEndian.Uint32(row[133:]),
 		}
 	}
 	b = b[n*occCellRowSize:]
@@ -2144,30 +2123,28 @@ func mirrorDecodeProjectResponse(b []byte) (wire.ProjectResponse, bool) {
 	m.OccDayCells = make([]wire.OccDayCellRow, n)
 	for i := range m.OccDayCells {
 		row := b[i*occDayCellRowSize:]
-		if row[144] > 1 {
+		if row[128] > 1 {
 			return m, false
 		}
 		m.OccDayCells[i] = wire.OccDayCellRow{
-			SpanOccupiedUs:          int64(binary.LittleEndian.Uint64(row[0:])),
-			SpanSummedUs:            int64(binary.LittleEndian.Uint64(row[8:])),
-			CapUs:                   int64(binary.LittleEndian.Uint64(row[16:])),
-			OccupiedUs:              int64(binary.LittleEndian.Uint64(row[24:])),
-			LoadUs:                  int64(binary.LittleEndian.Uint64(row[32:])),
-			ConflictSummedUs:        int64(binary.LittleEndian.Uint64(row[40:])),
-			ConflictOccupiedUs:      int64(binary.LittleEndian.Uint64(row[48:])),
-			ConflictOverlapSpanUs:   int64(binary.LittleEndian.Uint64(row[56:])),
-			ConflictLoadUs:          int64(binary.LittleEndian.Uint64(row[64:])),
-			ConflictAvailOccupiedUs: int64(binary.LittleEndian.Uint64(row[72:])),
-			ConflictAvailOverlapUs:  int64(binary.LittleEndian.Uint64(row[80:])),
-			KnownSpanUs:             int64(binary.LittleEndian.Uint64(row[88:])),
-			ActualUs:                int64(binary.LittleEndian.Uint64(row[96:])),
-			ActualOutsideUs:         int64(binary.LittleEndian.Uint64(row[104:])),
-			ActualUnknownUs:         int64(binary.LittleEndian.Uint64(row[112:])),
-			ZeroCapTrueUs:           int64(binary.LittleEndian.Uint64(row[120:])),
-			ZeroCapUnknownUs:        int64(binary.LittleEndian.Uint64(row[128:])),
-			TaskCount:               binary.LittleEndian.Uint32(row[136:]),
-			OperationCount:          binary.LittleEndian.Uint32(row[140:]),
-			HasKnownCoverage:        row[144] == 1,
+			SpanOccupiedUs:         int64(binary.LittleEndian.Uint64(row[0:])),
+			SpanSummedUs:           int64(binary.LittleEndian.Uint64(row[8:])),
+			CapUs:                  int64(binary.LittleEndian.Uint64(row[16:])),
+			OccupiedUs:             int64(binary.LittleEndian.Uint64(row[24:])),
+			LoadUs:                 int64(binary.LittleEndian.Uint64(row[32:])),
+			SpanExcessUs:           int64(binary.LittleEndian.Uint64(row[40:])),
+			ConflictOverlapSpanUs:  int64(binary.LittleEndian.Uint64(row[48:])),
+			AvailExcessUs:          int64(binary.LittleEndian.Uint64(row[56:])),
+			ConflictAvailOverlapUs: int64(binary.LittleEndian.Uint64(row[64:])),
+			KnownSpanUs:            int64(binary.LittleEndian.Uint64(row[72:])),
+			ActualUs:               int64(binary.LittleEndian.Uint64(row[80:])),
+			ActualOutsideUs:        int64(binary.LittleEndian.Uint64(row[88:])),
+			ActualUnknownUs:        int64(binary.LittleEndian.Uint64(row[96:])),
+			ZeroCapTrueUs:          int64(binary.LittleEndian.Uint64(row[104:])),
+			ZeroCapUnknownUs:       int64(binary.LittleEndian.Uint64(row[112:])),
+			TaskCount:              binary.LittleEndian.Uint32(row[120:]),
+			OperationCount:         binary.LittleEndian.Uint32(row[124:]),
+			HasKnownCoverage:       row[128] == 1,
 		}
 	}
 	b = b[n*occDayCellRowSize:]
@@ -2521,7 +2498,7 @@ const (
 	calShiftProfileRowSize       = 8
 	calShiftDayRowSize           = 4
 	calMachineRowSize            = 1
-	calOperatorRowSize           = 6
+	calOperatorRowSize           = 7
 	downtimeInputRowSize         = 28
 	rcMachineTypeInputRowSize    = 8
 	rcAuthorizationInputRowSize  = 8
@@ -2560,7 +2537,7 @@ const (
 	solveOutsideRowSize          = 37
 	solveChangeoverBgRowSize     = 33
 	solveFillIssueRowSize        = 26
-	solveCardRowSize             = 140
+	solveCardRowSize             = 152
 	solveCardFillRowSize         = 4
 	solveCardRushBatchRowSize    = 5
 	solveResultRowSize           = 30
@@ -2604,8 +2581,6 @@ const (
 	arrangementInputRowSize      = 30
 	calDayPolicyQueryRowSize     = 13
 	calDayProjectionQueryRowSize = 9
-	utilResourceRowSize          = 8
-	utilTaskRowSize              = 20
 	rcRowInputRowSize            = 11
 	rcWorkTypeInputRowSize       = 1
 	rcMachineInputRowSize        = 1
@@ -2632,13 +2607,12 @@ const (
 	calDayOwnedRowSize           = 8
 	calDayNaturalDayRowSize      = 73
 	calDayPieceRowSize           = 25
-	utilResultRowSize            = 24
 	rcIssueCountRowSize          = 5
 	occSubjectRowSize            = 13
 	occQueryRowSize              = 4
 	occBucketRowSize             = 21
-	occCellRowSize               = 153
-	occDayCellRowSize            = 145
+	occCellRowSize               = 137
+	occDayCellRowSize            = 129
 	occDetailRowSize             = 28
 	occSpanRowSize               = 25
 	occOpRowSize                 = 4

@@ -13,10 +13,10 @@ import (
 // maxCutpoints 是 B 卡一次求解至多试算的切点规格数，含全保留与全释放两端。
 const maxCutpoints = 16
 
-// cardB 是急单按期最小挪动卡：先定 B 卡安排（searchB，aFills 与 infeasible 是 A 卡保留集与其中的个体不可行候选），自动派工且不是
-// 复用时再试受挤老批次松弛，最后出卡并写切点结论与未达标急单批次。stats 是最终 B 卡的急单统计。
-func (s *solver) cardB(r *chassisRun, a cardRun, aFills, infeasible []uint32) (b cardRun, stats rushStats) {
-	t, fromA, ok := s.searchB(r, a, aFills, infeasible)
+// cardB 是急单按期最小挪动卡：先定 B 卡安排（searchB，fills 是 AssessFills 产出的安全保留集），自动派工且不是复用时再试受挤老批
+// 次松弛，最后出卡并写切点结论与未达标急单批次。stats 是最终 B 卡的急单统计。
+func (s *solver) cardB(r *chassisRun, a cardRun, fills []uint32) (b cardRun, stats rushStats) {
+	t, fromA, ok := s.searchB(r, a, fills)
 	relaxed := false
 	if ok && !fromA && s.frame.Request().AutoAssign {
 		t, relaxed = s.relaxSqueezed(r, t)
@@ -64,13 +64,13 @@ func (r *chassisRun) assess(dc decodedCard) trial {
 }
 
 // searchB 先完整保留全局切点的救急机会。找到首个全按期基准后才用剩余额度缩小释放范围。
-func (s *solver) searchB(r *chassisRun, a cardRun, aFills, infeasible []uint32) (t trial, fromA, ok bool) {
+func (s *solver) searchB(r *chassisRun, a cardRun, fills []uint32) (t trial, fromA, ok bool) {
 	dec := s.configured(wire.SolveSortPriority)
 	if len(r.del.rush) == 0 {
 		if a.ok {
 			return trial{dc: a.dc}, true, true
 		}
-		dc := s.decodeOn(r, r.derive(&s.frame, s.frame.ReleaseFills(aFills, infeasible)), dec, wire.SolveStageCutpoints)
+		dc := s.decodeOn(r, r.derive(&s.frame, fills), dec, wire.SolveStageCutpoints)
 		if dc.found.a.rejected {
 			return trial{dc: dc}, false, false
 		}
@@ -85,7 +85,6 @@ func (s *solver) searchB(r *chassisRun, a cardRun, aFills, infeasible []uint32) 
 		}
 		tried = append(tried, aTrial)
 	}
-	fills := s.frame.ReleaseFills(aFills, infeasible)
 	var starts []int64
 	if len(fills) != 0 {
 		used := s.rushResources(r, r.del.isRush)

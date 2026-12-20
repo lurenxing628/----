@@ -9,6 +9,7 @@ from core.models.calendar_periods import normalize_periods_with_bounds, reject_r
 from core.models.enums import (
     MERGE_MODE_VALUES,
     OP_TYPE_CATEGORY_VALUES,
+    OPERATOR_MAX_CONCURRENT_MACHINES_MAX,
     PYTHON38_ISSPACE_CODEPOINTS,
     SHIFT_CYCLE_DAYS_MAX,
     SHIFT_DAY_OFFSET_MAX,
@@ -23,7 +24,7 @@ PYTHON38_ISSPACE_CHARS = "".join(chr(cp) for cp in PYTHON38_ISSPACE_CODEPOINTS)
 _FIELDS = {
     "op_type": {"category", "remark", "default_merge_mode"},
     "machine": {"status", "category", "remark"},
-    "operator": {"status", "remark"},
+    "operator": {"status", "max_concurrent_machines", "remark"},
     "machine_group": {"status", "remark"},
     "shift_profile": {"status", "remark", "anchor_date", "cycle_days", "pattern"},
 }
@@ -147,6 +148,10 @@ def _field(kind, name, value):
     if name == "cycle_days":
         if type(value) is not int or not 1 <= value <= SHIFT_CYCLE_DAYS_MAX:
             raise ValidationError(f"轮换周期必须是1至{SHIFT_CYCLE_DAYS_MAX}之间的整数。", field=path)
+        return value
+    if name == "max_concurrent_machines":
+        if type(value) is not int or not 1 <= value <= OPERATOR_MAX_CONCURRENT_MACHINES_MAX:
+            raise ValidationError(f"同时看机上限必须是1至{OPERATOR_MAX_CONCURRENT_MACHINES_MAX}之间的整数。", field=path)
         return value
     if name == "anchor_date":
         if stored_day(value) is None:

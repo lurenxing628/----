@@ -94,7 +94,7 @@ function PrintLane({ row, layout, model, ticks, active, deliveryRisks, geometry,
     data-gantt-row-kind={rowKind}
     data-gantt-subrow={row.subrow}>
     <div className="plan-print-band plan-print-main-band" data-print-band={0}>
-      <div className="plan-resource" title={[row.label, meta, summary, row.overlap ? '同一组存在同时进行的安排，已上下分行' : null].filter(Boolean).join(' · ')}>{row.before
+      <div className="plan-resource" title={[row.label, meta, summary, !row.before && !row.point && row.trackCount > 1 ? '同一组存在同时进行的安排，已上下分行' : null].filter(Boolean).join(' · ')}>{row.before
         ? <small className="plan-resource-meta">{row.label + ' · 原安排'}</small>
         : <><strong>{row.label}{!row.point && row.trackCount > 1 && <em className="wb-gantt-subrow-badge">{row.subrow}/{row.trackCount}</em>}</strong><small className="plan-resource-meta">{meta}</small>{summary && <small className="plan-resource-summary">{summary}</small>}</>}</div>
       <div className="plan-track"><div className="plan-print-canvas">
@@ -581,7 +581,7 @@ function PlanGantt({ data, prepared: facts, graph, asOf, selected, onSelect, que
               + (row.occupancy.utilization === null ? '' : ' · 班内占用 ' + F.percent(row.occupancy.utilization, { digits: 0 })) : '';
             if (printing) return <PrintLane key={row.key} row={row} layout={row.printLayout} model={effectiveModel} ticks={ticks} active={active} deliveryRisks={facts.deliveryRisks} geometry={geometry} bandPaths={printBandPaths.get(row.key)} width={width} meta={meta} summary={summary} />;
             return <div key={row.key} className={'plan-lane' + (row.before ? ' baseline' : '')} data-gantt-row-kind={row.before ? 'original' : row.point ? 'point' : row.trackCount > 1 ? 'overlap' : 'current'} data-gantt-subrow={row.subrow} style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}>
-              <div className="plan-resource" title={[row.label, meta, summary, row.overlap ? '同一组存在同时进行的安排，已上下分行' : null].filter(Boolean).join(' · ')}>{row.before
+              <div className="plan-resource" title={[row.label, meta, summary, !row.before && !row.point && row.trackCount > 1 ? '同一组存在同时进行的安排，已上下分行' : null].filter(Boolean).join(' · ')}>{row.before
                 ? <small className="plan-resource-meta">{row.collapsibleGroup
                   ? <><Button className="linkbtn plan-group-toggle" icon="chevron-down" aria-label={'折叠 ' + row.label} aria-expanded={true} onClick={() => setCollapsed(prev => ({ ...prev, [row.id]: true }))}>{row.label}</Button>{' · ' + meta}</>
                   : (row.groupFirst ? row.label + ' · ' : '') + meta}</small>

@@ -153,3 +153,52 @@ func TestScanTouchingSegments(t *testing.T) {
 		history(e, at(monday, 9)-1, at(monday, 10), 2),
 	})
 }
+
+// TestScanMultiMachineCapacityPriority：人员容量 K=2 下，2 条并行保留安排不冲突；续占到达时挤出第 2 条保留安排（留第 1 条与续占并行）；
+// 历史实占到达时优先挤出保留安排，第 2 条历史实占到达使 L=0 才归责续占；第 3 条并行保留安排到达时归责自身。
+func TestScanMultiMachineCapacityPriority(t *testing.T) {
+	// 1. 两条保留安排并行在人员 0（K=2）无冲突；续占到达后仅归责第 2 条保留安排。
+	w := newWorld(wire.PreflightModeEvaluate, 3, 1)
+	w.req.CalOperators[0].MaxMachines = 2
+	h1, h2, cont := w.op(), w.op(), w.op()
+	w.seed(h1, wire.PfSeedFreezeWindow, at(monday, 8), at(monday, 11), 3*hourUs, 0, 0)
+	w.seed(h2, wire.PfSeedFreezeWindow, at(monday, 8), at(monday, 11), 3*hourUs, 1, 0)
+	expectScan(t, w, nil)
+
+	w.mandatory(cont)
+	w.ledger(cont, wire.PfLedgerContinuation, at(monday, 9), at(monday, 10), 2, 0)
+	// 人员 0 的 ResourceIdx 为 MachineCount(3) + 0 = 3。
+	expectScan(t, w, []wire.PfScanConflictRow{
+		planned(h2, cont, at(monday, 9), at(monday, 10), 3),
+	})
+
+	// 2. 1 条历史 + 1 条续占 + 1 条保留安排在 K=2 下：历史(1) => L=1，续占安全、保留安排归责历史；
+	//    再加第 2 条历史 => L=0，续占归责第 2 条历史。
+	w2 := newWorld(wire.PreflightModeEvaluate, 4, 1)
+	w2.req.CalOperators[0].MaxMachines = 2
+	c1, h3 := w2.op(), w2.op()
+	w2.mandatory(c1)
+	w2.ledger(c1, wire.PfLedgerContinuation, at(monday, 8), at(monday, 12), 0, 0)
+	w2.seed(h3, wire.PfSeedFreezeWindow, at(monday, 8), at(monday, 12), 4*hourUs, 1, 0)
+	w2.outside(90, at(monday, 9), at(monday, 11), 2, 0)
+	expectScan(t, w2, []wire.PfScanConflictRow{
+		history(h3, at(monday, 9), at(monday, 11), 4),
+	})
+	w2.outside(91, at(monday, 9)+30*minuteUs, at(monday, 10)+30*minuteUs, 3, 0)
+	expectScan(t, w2, []wire.PfScanConflictRow{
+		history(h3, at(monday, 9), at(monday, 11), 4),
+		history(c1, at(monday, 9)+30*minuteUs, at(monday, 10)+30*minuteUs, 4),
+	})
+
+	// 3. K=2 下 1 条续占 + 1 条保留安排已占满容量，再到达第 2 条保留安排（activeCont=1, activeHeld=1, limit=2）应归责自身。
+	w3 := newWorld(wire.PreflightModeEvaluate, 3, 1)
+	w3.req.CalOperators[0].MaxMachines = 2
+	c3, ha, hb := w3.op(), w3.op(), w3.op()
+	w3.mandatory(c3)
+	w3.ledger(c3, wire.PfLedgerContinuation, at(monday, 8), at(monday, 12), 0, 0)
+	w3.seed(ha, wire.PfSeedFreezeWindow, at(monday, 8), at(monday, 12), 4*hourUs, 1, 0)
+	w3.seed(hb, wire.PfSeedFreezeWindow, at(monday, 9), at(monday, 11), 2*hourUs, 2, 0)
+	expectScan(t, w3, []wire.PfScanConflictRow{
+		planned(hb, c3, at(monday, 8), at(monday, 12), 3),
+	})
+}

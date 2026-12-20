@@ -73,7 +73,7 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
         resource: ArrangementExecutor.summary(item.task.source, item.task.supplier && item.task.supplier.label, P.laneResource(mode, kind => M.segmentResourceLabel(item.task, source, kind))) }, mode, geom.rawWidth);
       P.paintBar(ctx, { x, y: body.y, width: geom.width, height: body.height, fill: colorsForTask.fill,
         edge: chosen || isCursor || related || critical ? colors.gold : colorsForTask.edge, lineWidth: chosen || isCursor || critical ? 2 : related ? 1.5 : 1,
-        dashed: external, texture: external ? 'external' : item.overlap ? 'overlap' : null, textureColor: external ? colors.plan.edge : colors.overlap.edge,
+        dashed: external, texture: external ? 'external' : null, textureColor: colors.plan.edge,
         textColor: colorsForTask.ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !!active.target && !related && !critical,
         onTime: risk === 'on_time', retained: WorkbenchTerms.is_retained(item.task), statusColor: colors.success.edge });
@@ -527,7 +527,7 @@ function RunCandidateGantt({ data, prepared: facts, busy, canCompare, changedOps
     {zoom > 1 && <input type="range" aria-label={subject + '时间轴水平位置'} style={{ width: '100%' }} min="0" max={Math.max(0, width - viewport)} step="any" value={Math.min(scroll.left, Math.max(0, width - viewport))} onChange={e => pan(Number(e.target.value))} />}
     <div className="rc-legend rc-muted"><span><i />安排</span>
       <span><i className="rc-risk" />{hasActualDelivery ? '超期（含实绩）' : '预计超期'}</span><span><i className="rc-on-time" />{hasActualDelivery ? '按期（含实绩）' : '预计按期'}</span><span><i className="rc-fixed" />保留原安排</span><span><i className="rc-external" />外协工序</span>
-      <span><i className="rc-overlap" />同时段安排分子行显示</span><span>◇ 零工时点独立行，不占资源</span><span className="rc-tools"><Button icon="chevron-left" aria-label={'上一匹配' + subject + '任务'} disabled={busy || currentIndex <= 0} onClick={() => move(-1)} />
+      <span>◇ 零工时点独立行，不占资源</span><span className="rc-tools"><Button icon="chevron-left" aria-label={'上一匹配' + subject + '任务'} disabled={busy || currentIndex <= 0} onClick={() => move(-1)} />
         {currentIndex >= 0 && <span>第 {currentIndex + 1} 道匹配</span>}<Button icon="chevron-right" aria-label={'下一匹配' + subject + '任务'} disabled={busy || !model.tasks.length || currentIndex >= model.tasks.length - 1} onClick={() => move(1)} /></span></div>
     {PointContract.isPoint(selected) && <dl className="rc-meta" data-candidate-point-facts><div><dt>安排类型</dt><dd>零工时工序</dd></div><div><dt>发生时间</dt><dd title={M.timeLabel(selected.start)}>{WorkbenchFormat.dateTime(selected.start)}</dd></div><div><dt>本工序占用</dt><dd>0 小时 · 不占设备人员</dd></div></dl>}
     {hover && <div role="tooltip" className="rc-tooltip" style={{ left: Math.max(8, Math.min(innerWidth - 358, hover.x + 12)), top: Math.max(8, Math.min(innerHeight - 238, hover.y + 14)) }}>{hover.text}</div>}

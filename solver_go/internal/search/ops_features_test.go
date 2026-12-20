@@ -446,3 +446,39 @@ func TestDueFeatureBranches(t *testing.T) {
 		}
 	}
 }
+
+// TestSaturatedSpansOperatorCapacity：人员容量 K=2 时，单段固定/范围外占用不构成人员阻塞，两段叠加的饱和区间才构成阻塞并合并相邻满载段。
+func TestSaturatedSpansOperatorCapacity(t *testing.T) {
+	xs := []span{{10, 40}, {15, 25}, {25, 35}, {50, 60}}
+	if got := saturatedSpans(xs, 2); !slices.Equal(got, []span{{15, 35}}) {
+		t.Fatalf("K=2 饱和段应合并为 [15,35)，实际 %+v", got)
+	}
+	if got := saturatedSpans(xs, 3); len(got) != 0 {
+		t.Fatalf("K=3 无 3 层并发应为空，实际 %+v", got)
+	}
+	if got := saturatedSpans(xs, 0); len(got) != 0 {
+		t.Fatalf("K=0 应返回空，实际 %+v", got)
+	}
+	if got := saturatedSpans(nil, 2); len(got) != 0 {
+		t.Fatalf("空输入应为空，实际 %+v", got)
+	}
+	req := fxCapShop()
+	req.CalOperators[1].MaxMachines = 2
+	// 人员 1 在 fxCapShop 中有 1 段范围外占用（周一 13:00-14:00），K=2 时不饱和、blocks 应为空；再追加 1 段范围外占用（周一 13:30-14:00）则仅 [13:30,14:00) 饱和。
+	card1 := fxCard(t, &req)
+	o1 := newOps(&card1, fxConfigured(&card1))
+	cv1 := o1.newCapacityView()
+	if op1 := model.ResourceID(req.MachineCount + 1); len(cv1.blocks[op1]) != 0 {
+		t.Fatalf("K=2 单段范围外占用不应阻塞人员 1：%+v", cv1.blocks[op1])
+	}
+	req.SolveOutside = append(req.SolveOutside, wire.SolveOutsideRow{
+		OpID: 9999, MachineIdx: 0, OperatorIdx: 1, StartUs: fxAt(fxMonday, 13) + fxHour/2, EndUs: fxAt(fxMonday, 14),
+	})
+	card2 := fxCard(t, &req)
+	o2 := newOps(&card2, fxConfigured(&card2))
+	cv2 := o2.newCapacityView()
+	want := []span{{lo: fxAt(fxMonday, 13) + fxHour/2, hi: fxAt(fxMonday, 14)}}
+	if op1 := model.ResourceID(req.MachineCount + 1); !slices.Equal(cv2.blocks[op1], want) {
+		t.Fatalf("K=2 双段并发饱和段不符：got=%+v want=%+v", cv2.blocks[op1], want)
+	}
+}

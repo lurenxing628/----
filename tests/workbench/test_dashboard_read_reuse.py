@@ -167,6 +167,9 @@ def test_downtime_reads_avoid_temp_btree_and_both_read_modes_project_the_same_wi
         reader = CalendarFacts(case.conn)
         reader.calendar(first.isoformat(), last.isoformat(), ["DO1"])
         if mode == "resources":
+            repo = CalendarFactsRepository(case.conn)
+            reader.captured("machines", repo.machines(["DM1"], limit=1))
+            reader.captured("operators", repo.operators(["DO1"], limit=1))
             reader.resources(["DM1"], ["DO1"], [], start, end)
         else:
             reader.resource_states(["DM1"], ["DO1"], start, end)

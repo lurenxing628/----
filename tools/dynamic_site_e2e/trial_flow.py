@@ -2,7 +2,7 @@
 working day later with its successors pushed along (both ``CMD_EVALUATE``), saved as a scenario and adopted as v2."""
 
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from web.bootstrap.sample_constraint_checks import require
 from web.bootstrap.sample_http import BASE, SampleClient
@@ -54,7 +54,8 @@ def _resume_paused(client: SampleClient, path: str, changes: FieldChanges) -> Di
     return dict(_drag(client, path, draft, paused.operation_ref, resume), start=resume)
 
 
-def adopt_trial(client: SampleClient, summary: Summary, v1: Dict[str, Any], changes: FieldChanges) -> Dict[str, Any]:
+def adopt_trial(client: SampleClient, summary: Summary, v1: Dict[str, Any], changes: FieldChanges,
+                operator_capacities: Mapping[str, int]) -> Dict[str, Any]:
     rows = v1["document"]["data"]["tasks"]
     by_batch = batches(rows)
     with summary.step("C1", "试调建稿 + 拖动顺延 CMD_EVALUATE") as facts:
@@ -83,9 +84,9 @@ def adopt_trial(client: SampleClient, summary: Summary, v1: Dict[str, Any], chan
         document = formal_plan(client, plan["plan_ref"], draft["tasks"])
         tasks = document["data"]["tasks"]
         protected = protected_facts(tasks, changes)
-        verdict = plan_invariants(tasks)
+        verdict = plan_invariants(tasks, operator_capacities=operator_capacities)
         batch_refs = {row["batch_ref"] for row in draft["tasks"]}
         facts.append("v2 工序{} 批次{} 实绩保护{}道".format(document["data"]["task_count"], len(batch_refs), protected))
-        facts.append("前后道{}对 重叠0（{}对）".format(verdict["precedence_pairs"], verdict["resource_pairs"]))
+        facts.append("前后道{}对 资源超容0（{}对）".format(verdict["precedence_pairs"], verdict["resource_pairs"]))
     return {"plan": plan, "document": document, "scenario_ref": saved["scenario_ref"], "draft_ref": draft_ref,
             "batch_refs": batch_refs}

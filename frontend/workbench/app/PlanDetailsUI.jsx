@@ -20,7 +20,7 @@ function OccupancyDetails({ row }) {
   return <details className="plan-row-details"><summary>安排跨度明细</summary><Facts items={[
     ['工序区间累加', F.hours(row.arranged_hours, 2)], ['自然跨度已占', F.hours(row.occupied_hours, 2)],
     ['自然跨度重叠', F.hours(row.overlap_hours, 2)], ['安排跨度跨非工作时段', row.outside_available_hours === null ? '暂无数据' : F.hours(row.outside_available_hours, 2)]
-  ]} /><p className="plan-muted">工序区间累加重复计入重叠跨度，自然跨度已占只计一次；安排跨度跨非工作时段既含计划保留的休息和夜间等待，也含已保存的班外实绩。</p></details>;
+  ]} /><p className="plan-muted">工序区间累加按各道工序分别计时；自然跨度已占按资源同时看机上限计算（设备上限为 1，人员按所设上限，允许范围内并行全部计入）；自然跨度重叠只统计涉及计划安排且超过上限的时段（同一时段只计一次，纯历史实绩并行不计排程冲突）；非工作时段部分既含计划保留的休息和夜间等待，也含已保存的班外实绩。</p></details>;
 }
 function TimeValue({ value }) {
   if (!value) return '暂无数据';
@@ -242,8 +242,8 @@ function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, pag
       {!capacitySlice.error && capacitySlice.loading && <p className="plan-muted">正在加载可排时段明细…</p>}
     </div>}
     {tab === 'load' && <details className="plan-table-help"><summary>负荷怎么算</summary><div>
-      <p>占用比例 = 班表内已占时间 ÷ 可排总时长。同一资源的重叠安排只计一次已占时间。</p>
-      <p>班表内重叠表示同一资源在可排时段内同时安排多道工序的时间；安排跨度跨非工作时段（含计划保留与已保存班外实绩）单列在详情。</p>
+      <p>占用比例 = 班表内已占时间 ÷ 可排总时长。设备按单台计算，人员的可排总时长与班表内已占时间按所设“同时看机上限”的机位容量计算，允许范围内的并行安排均计入有效占用。</p>
+      <p>班表内重叠表示同一资源在可排时段内同时安排超过看机上限的冲突时间；落在非工作时段的部分（含计划保留与已保存班外实绩）单列在详情。</p>
     </div></details>}
     {tab === 'calendar' && <details className="plan-table-help"><summary>班表怎么算</summary><div>
       <p>可排总时长是允许排产的时段长度，已扣除停机和停用时间。</p>
@@ -264,7 +264,7 @@ function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, pag
         </tr>;
       })() : <tr key={row.resource_ref}><td className="wb-col-key"><Button className="linkbtn" disabled={!onResource} onClick={() => onResource(row)}>{row.label || labels.get(row.resource_ref) || '名称未填写'}</Button><div className="plan-muted">{M.kindLabels[row.kind]}</div></td>
         {tab === 'load' ? <><td>{M.number(row.available_hours)}</td><td>{M.number(row.available_occupied_hours)}</td>
-          <td>{row.utilization === null ? '待确认' : <>{F.percent(row.utilization, 2)}<span className="plan-meter"><i style={{ width: row.utilization * 100 + '%' }} /></span></>}</td>
+          <td>{row.utilization === null ? '待确认' : <>{F.percent(row.utilization, 2)}<span className="plan-meter"><i style={{ width: Math.min(100, row.utilization * 100) + '%' }} /></span></>}</td>
           <td>{row.has_overlap === true && <div className="plan-danger">班表内重叠 {F.hours(row.available_overlap_hours, 2)}</div>}{row.issues.length > 0 && <div className="plan-muted">{issueText(row.issues)}</div>}</td>
           <td><OccupancyDetails row={row} /></td></> :
           <><td>{M.number(row.available_hours)}</td><td><CalendarWindows windows={row.windows} windowsComplete={windowsComplete} loading={capacitySlice.loading} error={capacitySlice.error} onRetry={capacitySlice.request} /></td>

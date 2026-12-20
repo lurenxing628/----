@@ -159,6 +159,9 @@ func randomRequest(r *splitMix) wire.SolveRequest {
 	}
 	randomOutside(r, &req, types)
 	randomFills(r, &req)
+	for o := range req.CalOperators {
+		req.CalOperators[o].MaxMachines = uint8(1 + r.below(4))
+	}
 	return req
 }
 
@@ -410,8 +413,7 @@ func randomCards(r *splitMix, frame *model.Frame) []cardCase {
 	for k := range all {
 		all[k] = uint32(k)
 	}
-	_, _, bad := frame.FillIssues(all)
-	if feasible := frame.ReleaseFills(all, bad); len(feasible) > 0 {
+	if feasible := frame.AssessFills(all).Retained; len(feasible) > 0 {
 		cases = append(cases, cardCase{spec: model.CardSpec{Fills: feasible}})
 		cut := req.SolveFills[feasible[r.below(len(feasible))]].StartUs
 		var roots []uint32
@@ -596,10 +598,33 @@ func checkOutcome(t *testing.T, req *wire.SolveRequest, c *model.CardEnv, dec *D
 		if r.StartUs < c.ReleaseUs(i) || c.DurationVerdict(operator, urgent, r.StartUs, r.EndUs, op.WorkUs) != wire.DurMatches {
 			fail("结果 %+v 不是从放行下界后按日历推 %d 工时", r, op.WorkUs)
 		}
-		for _, b := range occupied {
-			// 零工时结果是点事件，不避让占用。
-			if r.StartUs < r.EndUs && (b.resource == machine || b.resource == operator) && b.startUs < r.EndUs && r.StartUs < b.endUs {
-				fail("结果 %+v 与%s %+v 重叠", r, b.what, b)
+		if r.StartUs < r.EndUs {
+			for _, b := range occupied {
+				if b.resource == machine && b.startUs < r.EndUs && r.StartUs < b.endUs {
+					fail("结果 %+v 与机台%s %+v 重叠", r, b.what, b)
+				}
+			}
+			type ev struct {
+				at    int64
+				delta int
+			}
+			var evs []ev
+			for _, b := range occupied {
+				if b.resource == operator && b.startUs < r.EndUs && r.StartUs < b.endUs {
+					evs = append(evs, ev{max(b.startUs, r.StartUs), 1}, ev{min(b.endUs, r.EndUs), -1})
+				}
+			}
+			slices.SortFunc(evs, func(a, b ev) int { return cmp.Compare(a.at, b.at) })
+			cur, cap := 0, int(c.Capacity(operator))
+			for idx := 0; idx < len(evs); {
+				t0 := evs[idx].at
+				for idx < len(evs) && evs[idx].at == t0 {
+					cur += evs[idx].delta
+					idx++
+				}
+				if idx < len(evs) && cur >= cap {
+					fail("结果 %+v 在人员 %d（K=%d）上超容：并发 %d", r, operator, cap, cur+1)
+				}
 			}
 		}
 		addBusy(machine, operator, r.StartUs, r.EndUs, "结果")

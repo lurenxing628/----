@@ -467,7 +467,15 @@ def _resources(projection: _ConditionProjection, operations):
             ref, label, path = _reference(source, kind, saved_id), row["name"], "tables." + ("Machines" if kind == "machine" else "Operators") + "[" + str(index) + "]"
             entity = _ref_key(ref, kind + ":" + saved_id)
             projection.add(category, entity, label, "resource_ref", ref, path + "." + kind + "_id", "resources")
-            projection.fields(category, entity, label, row, ("status",), path, "resources")
+            projection.fields(
+                category,
+                entity,
+                label,
+                row,
+                ("status", "max_concurrent_machines") if kind == "operator" else ("status",),
+                path,
+                "resources",
+            )
             if ref is not _MISSING:
                 result.append({"kind": kind, "ref": ref, "label": label, "saved_id": saved_id})
             if kind == "machine":

@@ -44,6 +44,9 @@ func (c Calendar) State(s Subject) wire.CalResourceState {
 	return state
 }
 
+// OperatorCapacity 是人员 idx（< OperatorCount）的最大同时看机数：在岗/停用为 1..16，缺失为 0。
+func (c Calendar) OperatorCapacity(idx uint32) uint8 { return c.operators[idx].maxMachines }
+
 // Bucket 是主体所在的桶：人员按其桶，全局与机台共用全局桶。同桶主体的班段与工作轴相同，按日历推算的结果也相同。
 func (c Calendar) Bucket(s Subject) int {
 	if s.Kind == wire.CalSubjectOperator {

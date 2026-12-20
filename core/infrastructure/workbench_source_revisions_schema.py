@@ -26,7 +26,7 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("machine_op_types", "MachineOpTypes", ("machine_id", "op_type_id")),
     ("machine_downtimes", "MachineDowntimes", ("id", "machine_id", "scope_type", "scope_value", "start_time",
         "end_time", "start_us", "end_us", "reason_code", "reason_detail", "status", "created_at", "updated_at")),
-    ("operators", "Operators", ("operator_id", "name", "status", "remark", "created_at", "updated_at")),
+    ("operators", "Operators", ("operator_id", "name", "status", "max_concurrent_machines", "remark", "created_at", "updated_at")),
     ("operator_skills", "OperatorSkill", ("id", "operator_id", "op_type_id", "skill_level", "is_primary",
         "created_at")),
     ("operator_machines", "OperatorMachine", ("id", "operator_id", "machine_id", "skill_level", "is_primary",

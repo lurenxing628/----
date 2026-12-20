@@ -20,6 +20,7 @@ from core.models.workbench_piece_adoption import PieceAdoptionBlocked
 from core.shared.local_datetime import datetime_to_us
 
 from .arrangement_segments import arrangement_segments, frozen_history_segments
+from .calendar_inputs import static_operator_row
 from .piece_scope import build_piece_operation_work
 
 _EDGE_TYPES = {GANTT_EDGE_PROCESS: "process", GANTT_EDGE_MACHINE: "machine", GANTT_EDGE_OPERATOR: "operator"}
@@ -81,7 +82,7 @@ def _resource_slot(indexes, resource):
     return True, indexes.setdefault(resource, len(indexes))
 
 
-def _critical_chain(tasks, relations, task_intervals):
+def _critical_chain(tasks, relations, task_intervals, operators_by_key):
     """The kernel's critical chain over non-empty ``tasks``: chain task refs and edge DTOs. Every resource segment of a
     task goes in, in order (segment numbers and the multi-segment flag count them all); equal-time ties break by the
     permanent ``(operation_ref, task_ref)`` rank so adoption renaming task refs keeps the chain."""
@@ -110,6 +111,7 @@ def _critical_chain(tasks, relations, task_intervals):
             segments.append(GanttSegmentInputRow(
                 datetime_to_us(seg_start), datetime_to_us(seg_end), has_machine, machine_idx, has_operator, operator_idx,
             ))
+    cal_operators = [static_operator_row(operators_by_key.get(key)) for key in operators]
     response = default_kernel_session().project(ProjectRequest(
         output_mask=BIT_GANTT_GRAPH,
         mode=PROJECT_MODE_GANTT_CRITICAL_CHAIN,
@@ -119,6 +121,7 @@ def _critical_chain(tasks, relations, task_intervals):
         operator_count=len(operators),
         window_start_us=0,
         window_end_excl_us=0,
+        cal_operators=cal_operators,
         downtimes=[],
         tasks=[],
         gantt_tasks=gantt_tasks,
@@ -129,9 +132,12 @@ def _critical_chain(tasks, relations, task_intervals):
             [_critical_edge_dto(tasks, edge) for edge in response.gantt_critical_edges])
 
 
-def build_gantt_graph(tasks, relations, *, scope, task_intervals):
-    """The available graph over ``tasks``; an empty schedule has no chain and sends no kernel frame."""
-    critical_task_refs, critical_edges = _critical_chain(tasks, relations, task_intervals) if tasks else ([], [])
+def build_gantt_graph(tasks, relations, *, scope, task_intervals, operators):
+    """The available graph over ``tasks``; an empty schedule has no chain and sends no kernel frame.
+    ``operators`` maps each segment operator key to its static operator record (status + max_concurrent_machines)."""
+    critical_task_refs, critical_edges = (
+        _critical_chain(tasks, relations, task_intervals, operators) if tasks else ([], [])
+    )
     return {"state": "available", "reason": None, "scope": scope,
             "nodes": [_node_dto(task, relations[task["operation_ref"]]) for task in tasks],
             "critical_task_refs": critical_task_refs,
@@ -254,7 +260,9 @@ def candidate_gantt_graph(tasks, facts, resource_keys, *, task_intervals):
         else:
             resource_segments = () if start_dt == end_dt else ((start_dt, end_dt, *resource_keys[row_ref]),)
         nodes.append(_graph_node(task, operation["batch_id"], operation["piece_id"], resource_segments))
-    return build_gantt_graph(nodes, relations, scope=scope, task_intervals=task_intervals)
+    return build_gantt_graph(
+        nodes, relations, scope=scope, task_intervals=task_intervals, operators=facts.tables["Operators"]
+    )
 
 
 def _resource_ref(resource):
@@ -290,4 +298,12 @@ def official_gantt_graph(tasks, facts, *, task_intervals):
                 else ((start_dt, end_dt, _resource_ref(task["machine"]), _resource_ref(task["operator"])),)
             )
         nodes.append(_graph_node(task, task["batch_label"], task["piece_id"], resource_segments))
-    return build_gantt_graph(nodes, facts.baseline_relations, scope="admission_official", task_intervals=task_intervals)
+    operators_by_ref = {
+        ref: facts.tables["Operators"][key]
+        for (kind, key), ref in facts.entity_refs.items()
+        if kind == "operator" and key in facts.tables["Operators"]
+    }
+    return build_gantt_graph(
+        nodes, facts.baseline_relations, scope="admission_official",
+        task_intervals=task_intervals, operators=operators_by_ref,
+    )

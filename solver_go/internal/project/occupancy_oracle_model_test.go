@@ -8,8 +8,8 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// 占用暴力对照的逐分钟主体模型：主体的行、各分钟的层数 c 与 c'、许可班段 A、可证覆盖 K、实绩与零容量，以及区间上的
-// 17 列测度、计数与覆盖标志。输出表（详情、桶、段）由 occupancy_oracle_test.go 在这份模型上按定义重算。
+// 占用暴力对照的逐分钟主体模型：主体的容量 cap、行、各分钟的层数 c 与涉计划超容 q、许可班段 A、可证覆盖 K、实绩与零容量，
+// 以及区间上的 15 列测度、计数与覆盖标志。输出表（详情、桶、段）由 occupancy_oracle_test.go 在这份模型上按定义重算。
 
 // occOracleRow 是一条裁到窗口的行，按分钟下标记区间。
 type occOracleRow struct {
@@ -24,14 +24,16 @@ type occOracleRow struct {
 // occOracleSubject 是逐分钟展开的主体：第 i 分钟是 [ws+i·分, ws+(i+1)·分)。
 type occOracleSubject struct {
 	ws, we               int64
+	cap                  uint8
 	proj                 calendar.Projection
 	rows                 []occOracleRow
 	allowed, known       []bool
 	group                []int32
-	layers, conflict     []int64
+	layers, excess       []int64
 	actual, zeroT, zeroU []bool
 	opsAt                [][]uint32
 	pieces               []occOraclePiece
+	allOps               []uint32
 }
 
 // occOraclePiece 是一道工序逐分钟连成的一段占用。
@@ -53,8 +55,10 @@ func newOccOracleSubject(f *occTestFrame, cal calendar.Calendar, subject wire.Oc
 	source := f.req.OccSources[subject.SourceIdx]
 	w := f.req.Windows[source.WindowIdx]
 	kind := wire.CalSubjectMachine
+	cap := uint8(1)
 	if subject.IsOperator {
 		kind = wire.CalSubjectOperator
+		cap = cal.OperatorCapacity(subject.ResourceIdx)
 	}
 	cs := calendar.Subject{Kind: kind, Idx: subject.ResourceIdx}
 	switch cal.State(cs) {
@@ -68,8 +72,15 @@ func newOccOracleSubject(f *occTestFrame, cal calendar.Calendar, subject wire.Oc
 	}
 	if cal.Unread() {
 		hits.add("日历未读", true)
+		if subject.IsOperator {
+			if cap > 0 {
+				hits.add("日历未读带静态人员目录", true)
+			} else {
+				hits.add("日历未读缺失人员", true)
+			}
+		}
 	}
-	o := occOracleSubject{ws: w.StartUs, we: w.EndExclUs, proj: cal.Project(cs, w.StartUs, w.EndExclUs)}
+	o := occOracleSubject{ws: w.StartUs, we: w.EndExclUs, cap: cap, proj: cal.Project(cs, w.StartUs, w.EndExclUs)}
 	for r, row := range f.req.OccRows {
 		a := f.req.Arrangements[row.ArrangementIdx]
 		mine := row.SourceIdx == subject.SourceIdx &&
@@ -85,9 +96,14 @@ func newOccOracleSubject(f *occTestFrame, cal calendar.Calendar, subject wire.Oc
 	slices.SortStableFunc(o.rows, func(a, b occOracleRow) int {
 		return cmp.Or(cmp.Compare(a.lo, b.lo), cmp.Compare(a.hi, b.hi), cmp.Compare(a.rank, b.rank), cmp.Compare(a.seg, b.seg))
 	})
+	for _, r := range o.rows {
+		o.allOps = append(o.allOps, r.op)
+	}
+	slices.Sort(o.allOps)
+	o.allOps = slices.Compact(o.allOps)
 	n := occMinutes(o.ws, o.we)
 	o.allowed, o.known, o.group = occCalendarMinutes(o.proj, o.ws, n)
-	o.layers, o.conflict = make([]int64, n), make([]int64, n)
+	o.layers, o.excess = make([]int64, n), make([]int64, n)
 	o.actual, o.zeroT, o.zeroU = make([]bool, n), make([]bool, n), make([]bool, n)
 	o.opsAt = make([][]uint32, n)
 	actualOps, plannedOps := map[uint32]bool{}, false
@@ -107,13 +123,11 @@ func newOccOracleSubject(f *occTestFrame, cal calendar.Calendar, subject wire.Oc
 	for i := 0; i < n; i++ {
 		t := o.ws + int64(i)*occTestMinute
 		var ops, plannedAt []uint32
-		actualOnly := map[uint32]bool{}
 		for _, r := range o.rows {
 			if r.lo <= t && t < r.hi {
 				ops = append(ops, r.op)
 				if r.actual {
 					o.actual[i] = true
-					actualOnly[r.op] = true
 				} else {
 					plannedAt = append(plannedAt, r.op)
 				}
@@ -121,25 +135,27 @@ func newOccOracleSubject(f *occTestFrame, cal calendar.Calendar, subject wire.Oc
 		}
 		slices.Sort(ops)
 		ops = slices.Compact(ops)
+		slices.Sort(plannedAt)
+		plannedAt = slices.Compact(plannedAt)
 		o.opsAt[i] = ops
-		o.layers[i] = int64(len(ops))
-		switch {
-		case len(actualOps) <= 1:
-			o.conflict[i] = o.layers[i]
-		case !plannedOps:
-			o.conflict[i] = occFlagOf(o.actual[i])
-		default:
-			slices.Sort(plannedAt)
-			plannedAt = slices.Compact(plannedAt)
-			envelope := false
-			for op := range actualOnly {
-				envelope = envelope || !slices.Contains(plannedAt, op)
-			}
-			o.conflict[i] = int64(len(plannedAt)) + occFlagOf(envelope)
+		c := int64(len(ops))
+		p := int64(len(plannedAt))
+		o.layers[i] = c
+		if o.cap > 0 {
+			o.excess[i] = min(p, max(c-int64(o.cap), 0))
+		}
+		if o.cap > 1 && p > 0 && c > 1 && c <= int64(o.cap) {
+			hits.add("多人机位合法并行", true)
+		}
+		if o.cap > 1 && o.excess[i] > 0 {
+			hits.add("多人机位超容冲突", true)
+		}
+		if o.cap == 0 && p > 0 && c > 1 {
+			hits.add("缺失人员有并发但不报冲突", true)
 		}
 	}
 	o.zeroCapacity(cal, cs, source.CrossWindow, hits)
-	for op := uint32(0); op < 4; op++ {
+	for _, op := range o.allOps {
 		inside := false
 		for i := 0; i <= n; i++ {
 			now := i < n && slices.Contains(o.opsAt[i], op)
@@ -271,21 +287,25 @@ func (o *occOracleSubject) zeroCapacity(cal calendar.Calendar, s calendar.Subjec
 	}
 }
 
-// measure 是 [lo, hi) 上 17 列测度的逐分钟和。
-func (o *occOracleSubject) measure(lo, hi int64) [17]int64 {
-	var v [17]int64
+// measure 是 [lo, hi) 上 15 列测度的逐分钟和。
+func (o *occOracleSubject) measure(lo, hi int64) [15]int64 {
+	var v [15]int64
+	capEff := int64(o.cap)
+	uCap := max(capEff, 1)
 	for t := lo; t < hi; t += occTestMinute {
 		i := occMinutes(o.ws, t)
-		c, cp := o.layers[i], o.conflict[i]
+		c, q := o.layers[i], o.excess[i]
+		u := min(c, uCap)
 		a, k, act := o.allowed[i], o.known[i], o.actual[i]
-		col := [17]int64{
-			occFlagOf(c > 0), c, occFlagOf(a), occFlagOf(c > 0 && a), c * occFlagOf(a),
-			cp, occFlagOf(cp > 0), occFlagOf(cp > 1), cp * occFlagOf(a), occFlagOf(cp > 0 && a), occFlagOf(cp > 1 && a),
-			occFlagOf(c > 0 && k), occFlagOf(act), occFlagOf(act && k && !a), occFlagOf(act && !k),
+		af, kf := occFlagOf(a), occFlagOf(k)
+		col := [15]int64{
+			u, c, capEff * af, u * af, c * af,
+			q, occFlagOf(q > 0), q * af, occFlagOf(q > 0 && a),
+			u * kf, occFlagOf(act), occFlagOf(act && k && !a), occFlagOf(act && !k),
 			occFlagOf(o.zeroT[i]), occFlagOf(o.zeroU[i]),
 		}
-		for c := range v {
-			v[c] += col[c] * occTestMinute
+		for colIdx := range v {
+			v[colIdx] += col[colIdx] * occTestMinute
 		}
 	}
 	return v
@@ -303,7 +323,7 @@ func (o *occOracleSubject) counts(lo, hi int64, whole bool, hits *coverage) (uin
 	}
 	slices.Sort(ops)
 	if !whole {
-		for op := uint32(0); op < 4; op++ {
+		for _, op := range o.allOps {
 			pieces := 0
 			for _, p := range o.pieces {
 				if p.op == op && p.lo < hi && p.hi > lo {
@@ -337,12 +357,12 @@ func (o *occOracleSubject) knownCoverage(lo, hi int64, hits *coverage) bool {
 	return covered
 }
 
-func occOracleCell(v [17]int64, tasks, ops uint32, covered bool) wire.OccCellRow {
+func occOracleCell(v [15]int64, tasks, ops uint32, covered bool) wire.OccCellRow {
 	return wire.OccCellRow{
 		SpanOccupiedUs: v[0], SpanSummedUs: v[1], CapUs: v[2], OccupiedUs: v[3], LoadUs: v[4],
-		ConflictSummedUs: v[5], ConflictOccupiedUs: v[6], ConflictOverlapSpanUs: v[7], ConflictLoadUs: v[8],
-		ConflictAvailOccupiedUs: v[9], ConflictAvailOverlapUs: v[10], KnownSpanUs: v[11], ActualUs: v[12],
-		ActualOutsideUs: v[13], ActualUnknownUs: v[14], ZeroCapTrueUs: v[15], ZeroCapUnknownUs: v[16],
+		SpanExcessUs: v[5], ConflictOverlapSpanUs: v[6], AvailExcessUs: v[7], ConflictAvailOverlapUs: v[8],
+		KnownSpanUs: v[9], ActualUs: v[10], ActualOutsideUs: v[11], ActualUnknownUs: v[12],
+		ZeroCapTrueUs: v[13], ZeroCapUnknownUs: v[14],
 		TaskCount: tasks, OperationCount: ops, HasKnownCoverage: covered,
 	}
 }

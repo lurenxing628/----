@@ -37,6 +37,7 @@ from core.services.workbench.facts.calendar_facts import (
     calendar_read_limit,
     calendar_read_span,
 )
+from data.repositories.calendar_facts_repo import CalendarFactsRepository
 
 from .calendar_context import SelectedPlanContext, public_resource
 from .occupancy import VersionOccupancy, merge_occupancy_resources, occupancy_resource_ids
@@ -45,31 +46,41 @@ from .occupancy_constraints import recorded_op_type_refs
 
 @dataclass(frozen=True)
 class PlanCalendarRead:
-    """The calendar facts one selection read: the resources it covers, and either the raw fact rows or the limit
-    code that made the calendar unavailable."""
+    """The calendar facts one selection read: the resources it covers, either the raw fact rows or the limit
+    code that made the calendar unavailable, and the static machine/operator directory read under the same snapshot."""
 
     ids: Dict[str, List[str]]
     limit: Optional[str]
     rows: Optional[Dict[str, List[Dict[str, Any]]]]
+    machines: Dict[str, Dict[str, Any]]
+    operators: Dict[str, Dict[str, Any]]
 
 
 def read_plan_calendar(conn, *, selected: SelectedPlanContext, occupancy: VersionOccupancy) -> PlanCalendarRead:
     """``occupancy`` is this version's frozen occupancy segments of ``selected.rows``
-    (``PlanReadContext.version_occupancy``); reads nothing past a range, cell or fact limit."""
+    (``PlanReadContext.version_occupancy``); reads the static resource directory first so unread projections still
+    carry real operator capacities, and reuses those rows via ``captured()`` on the full calendar path."""
     rows = selected.rows
     start, end = selected.window.start, selected.window.end
     span = calendar_read_span(selected.window)
     ids = occupancy_resource_ids(rows, selected.window, occupancy)
+    repo = CalendarFactsRepository(conn)
+    machine_rows = repo.machines(ids["machine"], limit=len(ids["machine"])) if ids["machine"] else []
+    operator_rows = repo.operators(ids["operator"], limit=len(ids["operator"])) if ids["operator"] else []
+    machines = {row["machine_id"]: row for row in machine_rows}
+    operators = {row["operator_id"]: row for row in operator_rows}
     limit = calendar_read_limit(span.natural_days, span.policy_days, ids)
     if limit is not None:
-        return PlanCalendarRead(ids, limit, None)
+        return PlanCalendarRead(ids, limit, None, machines, operators)
     reader = CalendarFacts(conn)
     try:
         reader.calendar(span.first_policy_date.isoformat(), span.last_policy_date.isoformat(), ids["operator"])
+        reader.captured("machines", machine_rows)
+        reader.captured("operators", operator_rows)
         reader.resources(ids["machine"], ids["operator"], recorded_op_type_refs(rows), start, end)
     except ProjectionLimit as exc:
-        return PlanCalendarRead(ids, str(exc), None)
-    return PlanCalendarRead(ids, None, reader.rows)
+        return PlanCalendarRead(ids, str(exc), None, machines, operators)
+    return PlanCalendarRead(ids, None, reader.rows, machines, operators)
 
 
 @dataclass(frozen=True)
@@ -90,8 +101,7 @@ def plan_calendar_queries(days: CalendarDayQueries, read: PlanCalendarRead, *,
     bounds = selected.window.bounds_us
     global_handle = days.projection("global", None, *bounds)
     resources = []
-    for kind in ("machine", "operator"):
-        records = {row[kind + "_id"]: row for row in read.rows[kind + "s"]}
+    for kind, records in (("machine", read.machines), ("operator", read.operators)):
         for key in read.ids[kind]:
             raw = records.get(key)
             resources.append((kind, key, None if raw is None else (raw, days.projection(kind, key, *bounds))))

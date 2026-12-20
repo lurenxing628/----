@@ -83,7 +83,7 @@ def _state_values(before, after):
         values.extend(side[field] for side in (before, after))
     values += [STATE_LABELS[side["calendar_state"]] for side in (before, after)]
     values += [ACTUAL_WORK_STATE_LABELS[side["actual_work_state"]] for side in (before, after)]
-    return values + ["安排跨度与非工作时段的交集（含计划保留与已保存班外实绩）", "归档可排窗口内存在排程冲突的不同永久工序重叠（不含现场合法历史并行）"]
+    return values + ["安排跨度与非工作时段的交集（含计划保留与已保存班外实绩）", "归档可排时段内超出资源同时看机上限的计划工序冲突（不含纯历史并行）"]
 
 
 def resource_rows(documents):

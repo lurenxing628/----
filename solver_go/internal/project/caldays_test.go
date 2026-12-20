@@ -10,7 +10,7 @@ import (
 )
 
 // 日历日位的测试经 Run 走组合帧的完整准入与计算，日历内核用真实实现；本文件只核本位自己的职责：查询准入、按查询顺序首尾相接的
-// 输出、两个计数与明细开关、投影交给报表利用率复用。
+// 输出、两个计数与明细开关、投影交给计划占用复用。
 
 const (
 	calDayWed = int32(20705) // 2026-09-09 周三，即 dayBase 那天
@@ -36,7 +36,7 @@ func calDayRequest() wire.ProjectRequest {
 		CalPersonalDays: []wire.CalPersonalDayRow{{OperatorIdx: 1, Day: calDayWed, AllowNormal: true, AllowUrgent: true, EffBp: 12000, PeriodSet: 3}},
 		CalMachines:     []wire.CalMachineRow{{State: wire.CalResourceActive}, {State: wire.CalResourceInactive}},
 		CalOperators: []wire.CalOperatorRow{
-			{State: wire.CalResourceActive}, {State: wire.CalResourceActive}, {State: wire.CalResourceActive, Shift: wire.CalShiftInvalid},
+			{State: wire.CalResourceActive, MaxMachines: 1}, {State: wire.CalResourceActive, MaxMachines: 1}, {State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1},
 		},
 		Downtimes: []wire.DowntimeInputRow{
 			{MachineIdx: 0, StartUs: hm(11, 0), EndUs: hm(13, 45)}, {MachineIdx: 0, StartUs: hm(10, 0), EndUs: hm(11, 0)},
@@ -197,7 +197,13 @@ tables policies=0 windows=0 owned=0 days=7 pieces=5 downtimes=2
 
 // TestCalendarDaysUnreadProjection：日历未读时投影查询照常应答，全部自然日未知；策略查询没有日策略可查。
 func TestCalendarDaysUnreadProjection(t *testing.T) {
-	req := wire.ProjectRequest{OutputMask: wire.BitCalendarDays, MachineCount: 1, CalUnread: true, CalDayNeedPieces: true}
+	req := wire.ProjectRequest{
+		OutputMask:       wire.BitCalendarDays,
+		MachineCount:     1,
+		CalUnread:        true,
+		CalMachines:      []wire.CalMachineRow{{State: wire.CalResourceMissing}},
+		CalDayNeedPieces: true,
+	}
 	calDayProject(&req, wire.CalSubjectMachine, 0, hm(20, 0), hm(28, 0))
 	want := `day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
 day known=false pieces=0 downtimes=0 avail=0/0 normal=0/0 urgent=0/0 dt=0/0
@@ -260,29 +266,57 @@ func TestCalendarDaysAdmission(t *testing.T) {
 	}
 }
 
-// TestCalendarDaysFeedUtilization：同一帧置日历日与报表利用率，利用率用的是日历日对那个投影查询算出的已扣停机班段；
-// 利用率在组合帧里照常走自己的准入，资源引用的投影查询越界即拒绝。
-func TestCalendarDaysFeedUtilization(t *testing.T) {
+// TestCalendarDaysFeedOccupancy：同一帧置日历日与计划占用，占用用的是日历日对同一主体与窗口算出的已扣停机班段；
+// 占用在组合帧里照常走自己的准入，资源主体越界即拒绝。
+func TestCalendarDaysFeedOccupancy(t *testing.T) {
 	req := calDayRequest()
-	req.OutputMask |= wire.BitReportUtilization
+	req.OutputMask |= wire.BitPlanOccupancy
 	calDayProject(&req, wire.CalSubjectGlobal, 0, hm(0, 0), hm(24, 0))
 	calDayProject(&req, wire.CalSubjectMachine, 0, hm(0, 0), hm(24, 0))
-	req.UtilResources = []wire.UtilResourceRow{{ProjectionIdx: 1, TaskCount: 2}}
-	req.UtilTasks = []wire.UtilTaskRow{utilOp(0, hm(9, 0), hm(11, 0)), utilOp(1, hm(9, 30), hm(14, 0))}
+	req.Arrangements = []wire.ArrangementInputRow{
+		{StartUs: hm(9, 0), EndUs: hm(11, 0), OpIdx: 0, HasMachine: true, MachineIdx: 0},
+		{StartUs: hm(9, 30), EndUs: hm(14, 0), OpIdx: 1, HasMachine: true, MachineIdx: 0},
+	}
+	req.OccSources = []wire.OccSourceInputRow{{WindowIdx: 1}}
+	req.OccRows = []wire.OccRowInputRow{
+		{ArrangementIdx: 0, SourceIdx: 0, RowRank: 0},
+		{ArrangementIdx: 1, SourceIdx: 0, RowRank: 1},
+	}
+	req.OccSubjects = []wire.OccSubjectInputRow{{SourceIdx: 0, ResourceIdx: 0}}
+	req.OccQueries = []wire.OccQueryInputRow{{SubjectIdx: 0, LowUs: hm(0, 0), HighUs: hm(24, 0), Whole: true}}
 	resp, rejection, ok := Run(req)
 	if !ok {
 		t.Fatalf("合法请求被拒绝 %s subject=%d", rejectNames[rejection.Code], rejection.SubjectIdx)
 	}
-	got := fmt.Sprintf("%+v", resp.UtilResults)
-	// 许可班段 08:30-10:00、13:45-17:30：占用并集 09:00-14:00 里在班内的是 09:00-10:00 与 13:45-14:00，09:30-10:00 叠两层。
-	want := fmt.Sprintf("%+v", []wire.UtilResultRow{{OccupiedUs: hourUs + 15*minuteUs, LoadUs: hourUs + 45*minuteUs, SpanUs: 5 * hourUs}})
-	if got != want {
-		t.Errorf("得到 %s，期望 %s", got, want)
+	cell := resp.OccCells[0]
+	// 许可班段 08:30-10:00、13:45-17:30（共 5h15m）：占用并集 09:00-14:00 里在班内的是 09:00-10:00 与 13:45-14:00，09:30-10:00 叠两层。
+	if cell.CapUs != 5*hourUs+15*minuteUs || cell.OccupiedUs != hourUs+15*minuteUs ||
+		cell.LoadUs != hourUs+45*minuteUs || cell.SpanOccupiedUs != 5*hourUs || cell.AvailExcessUs != 30*minuteUs {
+		t.Errorf("得到 %+v，期望 cap=5h15m occ=1h15m load=1h45m span=5h availExcess=30m", cell)
+	}
+	if resp.CalDayNaturalDays[1].AvailableUs != cell.CapUs {
+		t.Errorf("日历日可用时长 %d 与占用容量 %d 不一致", resp.CalDayNaturalDays[1].AvailableUs, cell.CapUs)
+	}
+	// 自然班表与机位容量隔离：人员 MaxMachines=3 时，日历日 AvailableUs 保持自然班时（4h），占用 CapUs 为 3*4h=12h。
+	opReq := calDayRequest()
+	opReq.OutputMask |= wire.BitPlanOccupancy
+	opReq.CalOperators[1].MaxMachines = 3
+	calDayProject(&opReq, wire.CalSubjectOperator, 1, hm(0, 0), hm(24, 0))
+	opReq.OccSources = []wire.OccSourceInputRow{{WindowIdx: 0}}
+	opReq.OccSubjects = []wire.OccSubjectInputRow{{SourceIdx: 0, IsOperator: true, ResourceIdx: 1}}
+	opReq.OccQueries = []wire.OccQueryInputRow{{SubjectIdx: 0, LowUs: hm(0, 0), HighUs: hm(24, 0), Whole: true}}
+	opResp, rejection, ok := Run(opReq)
+	if !ok {
+		t.Fatalf("多人机位人员组合帧被拒绝 %s subject=%d", rejectNames[rejection.Code], rejection.SubjectIdx)
+	}
+	if opResp.CalDayNaturalDays[0].AvailableUs != 4*hourUs || opResp.OccCells[0].CapUs != 12*hourUs {
+		t.Errorf("自然日可用时长=%d（期望 4h），占用容量=%d（期望 12h）",
+			opResp.CalDayNaturalDays[0].AvailableUs, opResp.OccCells[0].CapUs)
 	}
 	bad := req
-	bad.UtilResources = []wire.UtilResourceRow{{ProjectionIdx: uint32(len(req.CalDayProjectionQueries)), TaskCount: 2}}
-	if _, rejection, ok := Run(bad); ok || rejection.Code != wire.RejectInvalidUtilResource || rejection.SubjectIdx != 0 {
-		t.Errorf("投影查询越界的利用率资源应报 invalid_util_resource subject=0，得到 ok=%v %s subject=%d",
+	bad.OccSubjects = []wire.OccSubjectInputRow{{SourceIdx: 0, ResourceIdx: req.MachineCount}}
+	if _, rejection, ok := Run(bad); ok || rejection.Code != wire.RejectInvalidOccSubject || rejection.SubjectIdx != 0 {
+		t.Errorf("主体下标越界应报 invalid_occ_subject subject=0，得到 ok=%v %s subject=%d",
 			ok, rejectNames[rejection.Code], rejection.SubjectIdx)
 	}
 }

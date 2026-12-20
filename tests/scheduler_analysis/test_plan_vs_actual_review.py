@@ -315,7 +315,7 @@ def test_workbench_report_restores_second_page_once_and_keeps_export_binding(led
     scope = direct_catalog['data']['scope']
     assert {row['筛选范围'] for row in csv.DictReader(StringIO(exported.data.decode('utf-8-sig')))} == {
         '统计对象：与统计起止日相交的安排 · 计划编号：' + scope['plan_ref'] + ' · 统计起日：' + scope['window_date_from']
-        + ' · 统计止日：' + scope['window_date_to'] + ' · 占用来源：正式计划安排 · 计算方式版本：available_occupancy_v1'}
+        + ' · 统计止日：' + scope['window_date_to'] + ' · 占用来源：正式计划安排 · 计算方式版本：available_occupancy_v2'}
     assert case.conn.total_changes == before
 
 def _all_workbook_values(wb) -> str:

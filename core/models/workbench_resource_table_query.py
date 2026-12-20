@@ -11,7 +11,7 @@ _BASE = ("business_code", "label")
 _COLUMNS = {
     "material": _BASE + ("spec", "stock_qty", "status"),
     "machine": _BASE + ("op_type_ref", "group_ref", "status"),
-    "operator": _BASE + ("skill_refs", "shift_profile_ref", "status"),
+    "operator": _BASE + ("skill_refs", "shift_profile_ref", "max_concurrent_machines", "status"),
     "supplier": _BASE + ("op_type_refs", "default_days", "status"),
 }
 

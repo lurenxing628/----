@@ -420,6 +420,12 @@ func TestProjectRoundTrip(t *testing.T) {
 func ganttRequest() wire.ProjectRequest {
 	return wire.ProjectRequest{
 		OutputMask: wire.BitGanttGraph, Mode: wire.ProjectModeGanttCriticalChain, MachineCount: 3, OperatorCount: 4,
+		CalOperators: []wire.CalOperatorRow{
+			{State: wire.CalResourceActive, MaxMachines: 1},
+			{State: wire.CalResourceActive, MaxMachines: 1},
+			{State: wire.CalResourceActive, MaxMachines: 1},
+			{State: wire.CalResourceActive, MaxMachines: 1},
+		},
 		GanttTasks: []wire.GanttTaskInputRow{
 			{StartUs: hm(8, 0), EndUs: hm(9, 0), SortRank: 2, SegOffset: 0, SegCount: 1},
 			{StartUs: hm(9, 0), EndUs: hm(12, 0), SortRank: 0, SegOffset: 1, SegCount: 3},
@@ -477,14 +483,14 @@ func TestGanttCriticalChainRoundTrip(t *testing.T) {
 	s.expectExit(0)
 }
 
-// combinedRequest 是置满六个组合位的一帧：日历视界 09-08 至 09-11，默认时段 08:00-17:00，机台 0 停机 10:00-11:00；
+// combinedRequest 是置满五个组合位的一帧：日历视界 09-08 至 09-11，默认时段 08:00-17:00，机台 0 停机 10:00-11:00；
 // 窗口 0 为 09-09 全天，行约束按末端含点核对。安排 0、2 在机台 0 上 08:00-10:00 与 09:00-10:30 重叠，安排 1 在机台 1 上 09:00-12:00；换型来源里
 // 机台 0 的第 2、3 条重叠、第 4 条缺型号。样例让每张新输出表都至少有一行，于是新输入表都经子进程解码、新输出表都经子进程编码。
 func combinedRequest() wire.ProjectRequest {
 	const day = int32(20705) // 2026-09-09
 	return wire.ProjectRequest{
 		OutputMask: wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy |
-			wire.BitReportUtilization | wire.BitChangeovers | wire.BitDeliveryVerdict,
+			wire.BitChangeovers | wire.BitDeliveryVerdict,
 		MachineCount: 2, OperatorCount: 2,
 		CalFirstDay: day - 1, CalLastDay: day + 2,
 		CalPeriodSets: []wire.CalPeriodSetRow{{Count: 1}},
@@ -493,7 +499,7 @@ func combinedRequest() wire.ProjectRequest {
 			{OperatorIdx: 1, Day: day, AllowNormal: true, AllowUrgent: true, EffBp: 12000, PeriodSet: 0},
 		},
 		CalMachines:  []wire.CalMachineRow{{State: wire.CalResourceActive}, {State: wire.CalResourceInactive}},
-		CalOperators: []wire.CalOperatorRow{{State: wire.CalResourceActive}, {State: wire.CalResourceActive}},
+		CalOperators: []wire.CalOperatorRow{{State: wire.CalResourceActive, MaxMachines: 1}, {State: wire.CalResourceActive, MaxMachines: 1}},
 		Downtimes:    []wire.DowntimeInputRow{{MachineIdx: 0, StartUs: hm(10, 0), EndUs: hm(11, 0)}},
 		Windows:      []wire.WindowInputRow{{StartUs: hm(0, 0), EndExclUs: hm(24, 0)}},
 		Arrangements: []wire.ArrangementInputRow{
@@ -504,8 +510,6 @@ func combinedRequest() wire.ProjectRequest {
 		CalDayNeedPieces: true, CalDayNeedOwned: true,
 		CalDayPolicyQueries:     []wire.CalDayPolicyQueryRow{{Kind: wire.CalSubjectOperator, Idx: 1, FirstDay: day, DayCount: 2}},
 		CalDayProjectionQueries: []wire.CalDayProjectionQueryRow{{Kind: wire.CalSubjectMachine, Idx: 0, WindowIdx: 0}},
-		UtilResources:           []wire.UtilResourceRow{{ProjectionIdx: 0, TaskCount: 1}},
-		UtilTasks:               []wire.UtilTaskRow{{OpRank: 0, StartUs: hm(8, 0), EndUs: hm(10, 0)}},
 		RcEndIncludesPoint:      true,
 		RcRows: []wire.RcRowInputRow{
 			{ArrangementIdx: 0, HasWorkType: true, WorkTypeIdx: 0},
@@ -557,7 +561,7 @@ func combinedRequest() wire.ProjectRequest {
 }
 
 // TestCombinedFrameRoundTrip：组合帧经真实子进程往返，结果体与进程内计算逐字节相同，且每一位的输出表都非空；
-// 利用率缺日历日的组合被拒绝后，同一进程照常服务下一帧。
+// 停机位与日历日位混用被拒绝后，同一进程照常服务下一帧。
 func TestCombinedFrameRoundTrip(t *testing.T) {
 	t.Parallel()
 	req := combinedRequest()
@@ -571,7 +575,7 @@ func TestCombinedFrameRoundTrip(t *testing.T) {
 	}{
 		{"日历日策略", len(want.CalDayPolicies)}, {"日历日策略班段", len(want.CalDayPolicyWindows)}, {"日历日归属", len(want.CalDayOwned)},
 		{"日历日自然日", len(want.CalDayNaturalDays)}, {"日历日班段", len(want.CalDayPieces)}, {"日历日停机", len(want.CalDayDowntimes)},
-		{"利用率", len(want.UtilResults)}, {"行约束", len(want.RcIssueCounts)},
+		{"行约束", len(want.RcIssueCounts)},
 		{"占用主体", len(want.OccSubjectFacts)}, {"占用查询", len(want.OccQueryFacts)}, {"占用桶", len(want.OccBuckets)},
 		{"占用格", len(want.OccCells)}, {"占用日格", len(want.OccDayCells)}, {"占用明细", len(want.OccDetails)},
 		{"占用跨段", len(want.OccSpans)}, {"占用跨段工序", len(want.OccSpanOps)}, {"占用跨段行", len(want.OccSpanRowRanks)},
@@ -590,7 +594,7 @@ func TestCombinedFrameRoundTrip(t *testing.T) {
 	if got := s.response(wire.CommandProject, wire.FrameOK, 1); !slices.Equal(got, wire.EncodeProjectResponse(want)) {
 		t.Fatalf("子进程结果体与进程内计算不同")
 	}
-	s.project(2, wire.ProjectRequest{OutputMask: wire.BitReportUtilization})
+	s.project(2, wire.ProjectRequest{OutputMask: wire.BitDowntimeOverlap | wire.BitCalendarDays})
 	s.rejection(wire.CommandProject, 2, wire.RejectInvalidOutputMask, 0)
 	s.project(3, req)
 	if _, ok := mirrorDecodeProjectResponse(s.response(wire.CommandProject, wire.FrameOK, 3)); !ok {
@@ -639,6 +643,7 @@ func evalCalendar(req wire.EvalRequest) wire.EvalRequest {
 	req.CalOperators = make([]wire.CalOperatorRow, req.OperatorCount)
 	for i := range req.CalOperators {
 		req.CalOperators[i].State = wire.CalResourceActive
+		req.CalOperators[i].MaxMachines = 1
 	}
 	return req
 }
@@ -807,7 +812,7 @@ func preflightBase(mode wire.PreflightMode) wire.PreflightRequest {
 		Mode: mode, MachineCount: 1, OperatorCount: 2, CalFirstDay: day - 1, CalLastDay: day + 2,
 		CalPeriodSets: []wire.CalPeriodSetRow{{Count: 1}}, CalPeriods: []wire.CalPeriodRow{{LowMin: 480, HighMin: 1020}},
 		CalMachines:        []wire.CalMachineRow{{State: wire.CalResourceActive}},
-		CalOperators:       []wire.CalOperatorRow{{State: wire.CalResourceActive}, {State: wire.CalResourceActive}},
+		CalOperators:       []wire.CalOperatorRow{{State: wire.CalResourceActive, MaxMachines: 1}, {State: wire.CalResourceActive, MaxMachines: 1}},
 		QualMachineTypes:   []wire.RcMachineTypeInputRow{{}},
 		QualAuthorizations: []wire.RcAuthorizationInputRow{{}, {OperatorIdx: 1}},
 		QualOperators:      make([]wire.RcOperatorInputRow, 2),
@@ -948,7 +953,7 @@ func TestPreflightRoundTrip(t *testing.T) {
 // 批次 1（急件）是一道双固定自制接一道 9 小时的自动派工自制。
 func solveRequest() wire.SolveRequest {
 	const day = int32(20705) // 2026-09-09
-	active := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone}
+	active := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1}
 	return wire.SolveRequest{
 		AlgoMode: wire.SolveAlgoGreedy, SearchDepthTier: wire.SolveDepthFast, Objective: wire.SolveObjMinOverdue,
 		DispatchMode: wire.SolveDispatchSgs, SortStrategy: wire.SolveSortPriority, DispatchRule: wire.SolveRuleSlack,

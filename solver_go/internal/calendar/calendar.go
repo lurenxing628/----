@@ -32,6 +32,8 @@ const (
 	maxEffBp             = 20000
 	// FullEffBp 是满效率的万分比：缩放工时 / 产能（µs·万分比）除以它折回微秒。
 	FullEffBp = 10000
+	// MaxOperatorMachines 是单名人员允许配置的最大同时看机数上限。
+	MaxOperatorMachines = 16
 
 	// 桶：全局（全局主体、设备与未绑班次的人员共用）、失效班次（没有个人行的日一律 Invalid）、各班次档，最后是逐个有个人行的人员。
 	globalBucket     = 0
@@ -39,7 +41,7 @@ const (
 	firstShiftBucket = 2
 )
 
-// Tables 是一次请求携带的日历上下文，由 project 从 ProjectRequest 字段组装。Unread 为真时其余表与日历标量全为零值。
+// Tables 是一次请求携带的日历上下文，由 project 从 ProjectRequest 字段组装。Unread 为真时动态日历表全空、静态机台与人员目录与计数等长。
 type Tables struct {
 	Unread                      bool
 	FirstDay, LastDay           int32
@@ -169,8 +171,9 @@ type dayRec struct {
 }
 
 type operatorRef struct {
-	state  wire.CalResourceState
-	bucket int
+	state       wire.CalResourceState
+	maxMachines uint8
+	bucket      int
 }
 
 func dayStart(day int32) int64 { return int64(day) * dayUs }

@@ -79,7 +79,7 @@ from .resource_values import (
     window_statistics,
 )
 
-RESOURCE_METRIC_VERSION = "decision-resource-v5"
+RESOURCE_METRIC_VERSION = "decision-resource-v6"
 _HORIZON_DAYS = MAX_CALENDAR_DATES + 1
 
 _INSIDE_FIELDS = ("occupied_hours", "summed_load_hours", "outside_calendar_hours", "overlap_hours")

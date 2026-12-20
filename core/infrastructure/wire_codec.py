@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Iterable, Iterator, List, NamedTuple, Sequence, Tuple
 
-WIRE_SCHEMA_HASH = 0x0dad1394a8a449d6
+WIRE_SCHEMA_HASH = 0xf1b9eaad4138c12d
 REQUEST_HEADER_SIZE = 20
 RESPONSE_HEADER_SIZE = 24
 MAX_WIRE_BODY_BYTES = 67108864
@@ -44,61 +44,59 @@ REJECT_INVALID_CALENDAR_MACHINE = 17
 REJECT_INVALID_CALENDAR_OPERATOR = 18
 REJECT_INVALID_CAL_DAY_POLICY_QUERY = 19
 REJECT_INVALID_CAL_DAY_PROJECTION_QUERY = 20
-REJECT_INVALID_UTIL_RESOURCE = 21
-REJECT_INVALID_UTIL_TASK = 22
-REJECT_INVALID_ARRANGEMENT = 23
-REJECT_INVALID_RC_WINDOW = 24
-REJECT_INVALID_RC_ROW = 25
-REJECT_INVALID_RC_MACHINE_TYPE = 26
-REJECT_INVALID_RC_AUTHORIZATION = 27
-REJECT_INVALID_RC_SKILL = 28
-REJECT_INVALID_OCC_SOURCE = 29
-REJECT_INVALID_OCC_ROW = 30
-REJECT_INVALID_OCC_SUBJECT = 31
-REJECT_INVALID_OCC_QUERY = 32
-REJECT_INVALID_CHG_ARRANGEMENT = 33
-REJECT_INVALID_CHG_SCAN = 34
-REJECT_INVALID_CHG_SCOPE_OPERATION = 35
-REJECT_INVALID_DELIVERY_BATCH = 36
-REJECT_INVALID_DELIVERY_OPERATION = 37
-REJECT_INVALID_DELIVERY_MEMBER = 38
-REJECT_INVALID_DELIVERY_PAIR = 39
-REJECT_INVALID_OVERDUE_MEMBER = 40
-REJECT_INVALID_EVAL_QUAL_QUERY = 41
-REJECT_INVALID_EVAL_QUAL_OPERATORS = 42
-REJECT_INVALID_EVAL_DUR_QUERY = 43
-REJECT_INVALID_EVAL_DOWNTIME_QUERY = 44
-REJECT_INVALID_EVAL_PRED_EDGE = 45
-REJECT_INVALID_EVAL_SPLIT_GROUP = 46
-REJECT_INVALID_EVAL_OCC_INTERVAL = 47
-REJECT_INVALID_EVAL_OCC_HOLDER = 48
-REJECT_INVALID_EVAL_OCC_CHECK = 49
-REJECT_INVALID_EVAL_ADOPT_SEGMENT = 50
-REJECT_INVALID_EVAL_ADJUSTMENT = 51
-REJECT_INVALID_EVAL_CASCADE_ROW = 52
-REJECT_INVALID_EVAL_CASCADE_OP = 53
-REJECT_INVALID_EVAL_CASCADE_PRED = 54
-REJECT_INVALID_PF_OP = 55
-REJECT_INVALID_PF_PRED = 56
-REJECT_INVALID_PF_CHAIN = 57
-REJECT_INVALID_PF_LEDGER = 58
-REJECT_INVALID_PF_FROZEN_SEGMENT = 59
-REJECT_INVALID_PF_CYCLE = 60
-REJECT_INVALID_PF_SEED = 61
-REJECT_INVALID_PF_OUTSIDE = 62
-REJECT_INVALID_PF_UNPROVEN = 63
-REJECT_INVALID_SOLVE_BATCH = 64
-REJECT_INVALID_SOLVE_OP = 65
-REJECT_INVALID_SOLVE_PRED = 66
-REJECT_INVALID_SOLVE_EXT_GROUP = 67
-REJECT_INVALID_SOLVE_SEED = 68
-REJECT_INVALID_SOLVE_SEED_SEG = 69
-REJECT_INVALID_SOLVE_OUTSIDE = 70
-REJECT_INVALID_SOLVE_CHANGEOVER_BG = 71
-REJECT_SOLVE_RESOURCE_UNAVAILABLE = 72
-REJECT_INVALID_SOLVE_FILL = 73
-REJECT_INVALID_SOLVE_UNPROVEN = 74
-REJECT_INVALID_SOLVE_AUTHORIZATION = 75
+REJECT_INVALID_ARRANGEMENT = 21
+REJECT_INVALID_RC_WINDOW = 22
+REJECT_INVALID_RC_ROW = 23
+REJECT_INVALID_RC_MACHINE_TYPE = 24
+REJECT_INVALID_RC_AUTHORIZATION = 25
+REJECT_INVALID_RC_SKILL = 26
+REJECT_INVALID_OCC_SOURCE = 27
+REJECT_INVALID_OCC_ROW = 28
+REJECT_INVALID_OCC_SUBJECT = 29
+REJECT_INVALID_OCC_QUERY = 30
+REJECT_INVALID_CHG_ARRANGEMENT = 31
+REJECT_INVALID_CHG_SCAN = 32
+REJECT_INVALID_CHG_SCOPE_OPERATION = 33
+REJECT_INVALID_DELIVERY_BATCH = 34
+REJECT_INVALID_DELIVERY_OPERATION = 35
+REJECT_INVALID_DELIVERY_MEMBER = 36
+REJECT_INVALID_DELIVERY_PAIR = 37
+REJECT_INVALID_OVERDUE_MEMBER = 38
+REJECT_INVALID_EVAL_QUAL_QUERY = 39
+REJECT_INVALID_EVAL_QUAL_OPERATORS = 40
+REJECT_INVALID_EVAL_DUR_QUERY = 41
+REJECT_INVALID_EVAL_DOWNTIME_QUERY = 42
+REJECT_INVALID_EVAL_PRED_EDGE = 43
+REJECT_INVALID_EVAL_SPLIT_GROUP = 44
+REJECT_INVALID_EVAL_OCC_INTERVAL = 45
+REJECT_INVALID_EVAL_OCC_HOLDER = 46
+REJECT_INVALID_EVAL_OCC_CHECK = 47
+REJECT_INVALID_EVAL_ADOPT_SEGMENT = 48
+REJECT_INVALID_EVAL_ADJUSTMENT = 49
+REJECT_INVALID_EVAL_CASCADE_ROW = 50
+REJECT_INVALID_EVAL_CASCADE_OP = 51
+REJECT_INVALID_EVAL_CASCADE_PRED = 52
+REJECT_INVALID_PF_OP = 53
+REJECT_INVALID_PF_PRED = 54
+REJECT_INVALID_PF_CHAIN = 55
+REJECT_INVALID_PF_LEDGER = 56
+REJECT_INVALID_PF_FROZEN_SEGMENT = 57
+REJECT_INVALID_PF_CYCLE = 58
+REJECT_INVALID_PF_SEED = 59
+REJECT_INVALID_PF_OUTSIDE = 60
+REJECT_INVALID_PF_UNPROVEN = 61
+REJECT_INVALID_SOLVE_BATCH = 62
+REJECT_INVALID_SOLVE_OP = 63
+REJECT_INVALID_SOLVE_PRED = 64
+REJECT_INVALID_SOLVE_EXT_GROUP = 65
+REJECT_INVALID_SOLVE_SEED = 66
+REJECT_INVALID_SOLVE_SEED_SEG = 67
+REJECT_INVALID_SOLVE_OUTSIDE = 68
+REJECT_INVALID_SOLVE_CHANGEOVER_BG = 69
+REJECT_SOLVE_RESOURCE_UNAVAILABLE = 70
+REJECT_INVALID_SOLVE_FILL = 71
+REJECT_INVALID_SOLVE_UNPROVEN = 72
+REJECT_INVALID_SOLVE_AUTHORIZATION = 73
 
 PROJECT_MODE_MACHINE_WINDOW_SUMMARY = 0
 PROJECT_MODE_TASK_INTERSECTION_SCAN = 1
@@ -395,6 +393,7 @@ SOLVE_FILL_EXECUTION_OVERLAP = 1
 SOLVE_FILL_RESOURCE_INTERVAL_UNKNOWN = 2
 SOLVE_FILL_HARD_SEED_OVERLAP = 3
 SOLVE_FILL_PREDECESSOR_ORDER = 4
+SOLVE_FILL_CAPACITY_EXCEEDED = 5
 
 SOLVE_PRE_EXCLUDE_CALENDAR_NO_WORKING_TIME = 1
 SOLVE_PRE_EXCLUDE_FIXED_SUCCESSOR_DEADLINE = 2
@@ -418,10 +417,8 @@ BIT_GANTT_GRAPH = 2
 BIT_CALENDAR_DAYS = 4
 BIT_ROW_CONSTRAINTS = 8
 BIT_PLAN_OCCUPANCY = 16
-BIT_REPORT_UTILIZATION = 32
 BIT_CHANGEOVERS = 64
 BIT_DELIVERY_VERDICT = 128
-MAX_UTIL_RESOURCE_TASKS = 20000
 DLV_REASON_OPERATIONS_UNSCHEDULED = 1
 DLV_REASON_MATERIAL_DEFERRED = 2
 DLV_REASON_SAVED_PLAN_INCOMPLETE = 4
@@ -467,7 +464,7 @@ _CAL_PERSONAL_DAY_ROW = struct.Struct("<Ii???HI")
 _CAL_SHIFT_PROFILE_ROW = struct.Struct("<iI")
 _CAL_SHIFT_DAY_ROW = struct.Struct("<I")
 _CAL_MACHINE_ROW = struct.Struct("<B")
-_CAL_OPERATOR_ROW = struct.Struct("<BBI")
+_CAL_OPERATOR_ROW = struct.Struct("<BBIB")
 _DOWNTIME_INPUT_ROW = struct.Struct("<Iqqq")
 _RC_MACHINE_TYPE_INPUT_ROW = struct.Struct("<II")
 _RC_AUTHORIZATION_INPUT_ROW = struct.Struct("<II")
@@ -506,7 +503,7 @@ _SOLVE_UNPROVEN_ROW = struct.Struct("<?I")
 _SOLVE_OUTSIDE_ROW = struct.Struct("<qII?Iqq")
 _SOLVE_CHANGEOVER_BG_ROW = struct.Struct("<I?Iqqq")
 _SOLVE_FILL_ISSUE_ROW = struct.Struct("<IB?Iqq")
-_SOLVE_CARD_ROW = struct.Struct("<BB?BB?IBBBBBII?HBIIQQQQqIIIqIIqqIIIII?")
+_SOLVE_CARD_ROW = struct.Struct("<BB?BB?IBBBBBII?HBIIQQQQqIIIqIIIqqqIIIII?")
 _SOLVE_CARD_FILL_ROW = struct.Struct("<I")
 _SOLVE_CARD_RUSH_BATCH_ROW = struct.Struct("<I?")
 _SOLVE_RESULT_ROW = struct.Struct("<I?I?Iqq")
@@ -550,8 +547,6 @@ _WINDOW_INPUT_ROW = struct.Struct("<qq")
 _ARRANGEMENT_INPUT_ROW = struct.Struct("<qqI?I?I")
 _CAL_DAY_POLICY_QUERY_ROW = struct.Struct("<BIiI")
 _CAL_DAY_PROJECTION_QUERY_ROW = struct.Struct("<BII")
-_UTIL_RESOURCE_ROW = struct.Struct("<II")
-_UTIL_TASK_ROW = struct.Struct("<Iqq")
 _RC_ROW_INPUT_ROW = struct.Struct("<I???I")
 _RC_WORK_TYPE_INPUT_ROW = struct.Struct("<?")
 _RC_MACHINE_INPUT_ROW = struct.Struct("<?")
@@ -578,13 +573,12 @@ _CAL_DAY_SPAN_ROW = struct.Struct("<qq")
 _CAL_DAY_OWNED_ROW = struct.Struct("<q")
 _CAL_DAY_NATURAL_DAY_ROW = struct.Struct("<?IIqqqqqqqq")
 _CAL_DAY_PIECE_ROW = struct.Struct("<qqiH??B")
-_UTIL_RESULT_ROW = struct.Struct("<qqq")
 _RC_ISSUE_COUNT_ROW = struct.Struct("<BI")
 _OCC_SUBJECT_ROW = struct.Struct("<II?I")
 _OCC_QUERY_ROW = struct.Struct("<I")
 _OCC_BUCKET_ROW = struct.Struct("<qqiB")
-_OCC_CELL_ROW = struct.Struct("<qqqqqqqqqqqqqqqqqII?II")
-_OCC_DAY_CELL_ROW = struct.Struct("<qqqqqqqqqqqqqqqqqII?")
+_OCC_CELL_ROW = struct.Struct("<qqqqqqqqqqqqqqqII?II")
+_OCC_DAY_CELL_ROW = struct.Struct("<qqqqqqqqqqqqqqqII?")
 _OCC_DETAIL_ROW = struct.Struct("<Iqqq")
 _OCC_SPAN_ROW = struct.Struct("<BqqII")
 _OCC_OP_ROW = struct.Struct("<I")
@@ -660,6 +654,7 @@ class CalOperatorRow(NamedTuple):
     state: int
     shift: int
     shift_profile_idx: int
+    max_machines: int
 
 
 class DowntimeInputRow(NamedTuple):
@@ -1019,8 +1014,10 @@ class SolveCardRow(NamedTuple):
     makespan_internal_us: int
     machine_used_count: int
     operator_used_count: int
+    operator_used_capacity_total: int
     machine_busy_us_total: int
     operator_busy_us_total: int
+    operator_effective_busy_us_total: int
     fill_count: int
     rush_count: int
     result_count: int
@@ -1351,17 +1348,6 @@ class CalDayProjectionQueryRow(NamedTuple):
     window_idx: int
 
 
-class UtilResourceRow(NamedTuple):
-    projection_idx: int
-    task_count: int
-
-
-class UtilTaskRow(NamedTuple):
-    op_rank: int
-    start_us: int
-    end_us: int
-
-
 class RcRowInputRow(NamedTuple):
     arrangement_idx: int
     priority_urgent: bool
@@ -1549,12 +1535,6 @@ class CalDayPieceRow(NamedTuple):
     provenance: int
 
 
-class UtilResultRow(NamedTuple):
-    occupied_us: int
-    load_us: int
-    span_us: int
-
-
 class RcIssueCountRow(NamedTuple):
     code: int
     operation_count: int
@@ -1584,11 +1564,9 @@ class OccCellRow(NamedTuple):
     cap_us: int
     occupied_us: int
     load_us: int
-    conflict_summed_us: int
-    conflict_occupied_us: int
+    span_excess_us: int
     conflict_overlap_span_us: int
-    conflict_load_us: int
-    conflict_avail_occupied_us: int
+    avail_excess_us: int
     conflict_avail_overlap_us: int
     known_span_us: int
     actual_us: int
@@ -1609,11 +1587,9 @@ class OccDayCellRow(NamedTuple):
     cap_us: int
     occupied_us: int
     load_us: int
-    conflict_summed_us: int
-    conflict_occupied_us: int
+    span_excess_us: int
     conflict_overlap_span_us: int
-    conflict_load_us: int
-    conflict_avail_occupied_us: int
+    avail_excess_us: int
     conflict_avail_overlap_us: int
     known_span_us: int
     actual_us: int
@@ -1991,8 +1967,6 @@ class ProjectRequest(NamedTuple):
     arrangements: Sequence[ArrangementInputRow] = ()
     cal_day_policy_queries: Sequence[CalDayPolicyQueryRow] = ()
     cal_day_projection_queries: Sequence[CalDayProjectionQueryRow] = ()
-    util_resources: Sequence[UtilResourceRow] = ()
-    util_tasks: Sequence[UtilTaskRow] = ()
     rc_rows: Sequence[RcRowInputRow] = ()
     rc_work_types: Sequence[RcWorkTypeInputRow] = ()
     rc_machines: Sequence[RcMachineInputRow] = ()
@@ -2030,7 +2004,6 @@ class ProjectResponse(NamedTuple):
     cal_day_natural_days: List[CalDayNaturalDayRow]
     cal_day_pieces: List[CalDayPieceRow]
     cal_day_downtimes: List[CalDaySpanRow]
-    util_results: List[UtilResultRow]
     rc_issue_counts: List[RcIssueCountRow]
     occ_subject_facts: List[OccSubjectRow]
     occ_query_facts: List[OccQueryRow]
@@ -2246,7 +2219,7 @@ def decode_solve_response(buf: bytes) -> SolveResponse:
     _check_enum((row.code for row in held_issues), PF_SEED_CYCLE_CONFLICT, PF_SEED_OPERATION_EXCLUDED)
     _check_enum((row.pred_basis for row in held_issues), PF_FINISH_COMPLETED, PF_FINISH_HOLD_WINDOW)
     solve_fill_issues = [SolveFillIssueRow._make(values) for values in reader.rows(_SOLVE_FILL_ISSUE_ROW)]
-    _check_enum((row.code for row in solve_fill_issues), SOLVE_FILL_EXECUTION_OVERLAP, SOLVE_FILL_PREDECESSOR_ORDER)
+    _check_enum((row.code for row in solve_fill_issues), SOLVE_FILL_EXECUTION_OVERLAP, SOLVE_FILL_CAPACITY_EXCEEDED)
     solve_cards = [SolveCardRow._make(values) for values in reader.rows(_SOLVE_CARD_ROW)]
     _check_enum((row.role for row in solve_cards), SOLVE_CARD_BUSINESS_REPRESENTATIVE, SOLVE_CARD_GLOBAL_REOPTIMIZE)
     _check_enum((row.pub_status for row in solve_cards), SOLVE_PUB_VALID, SOLVE_PUB_REJECTED)
@@ -2414,10 +2387,6 @@ def encode_project_request(message: ProjectRequest) -> bytes:
     parts.extend(_CAL_DAY_POLICY_QUERY_ROW.pack(*row) for row in message.cal_day_policy_queries)
     parts.append(_LIST_COUNT.pack(len(message.cal_day_projection_queries)))
     parts.extend(_CAL_DAY_PROJECTION_QUERY_ROW.pack(*row) for row in message.cal_day_projection_queries)
-    parts.append(_LIST_COUNT.pack(len(message.util_resources)))
-    parts.extend(_UTIL_RESOURCE_ROW.pack(*row) for row in message.util_resources)
-    parts.append(_LIST_COUNT.pack(len(message.util_tasks)))
-    parts.extend(_UTIL_TASK_ROW.pack(*row) for row in message.util_tasks)
     parts.append(_LIST_COUNT.pack(len(message.rc_rows)))
     parts.extend(_RC_ROW_INPUT_ROW.pack(*row) for row in message.rc_rows)
     parts.append(_LIST_COUNT.pack(len(message.rc_work_types)))
@@ -2481,7 +2450,6 @@ def decode_project_response(buf: bytes) -> ProjectResponse:
     cal_day_pieces = [CalDayPieceRow._make(values) for values in reader.rows(_CAL_DAY_PIECE_ROW)]
     _check_enum((row.provenance for row in cal_day_pieces), CAL_PROV_WORK_CALENDAR, CAL_PROV_PERSONAL)
     cal_day_downtimes = [CalDaySpanRow._make(values) for values in reader.rows(_CAL_DAY_SPAN_ROW)]
-    util_results = [UtilResultRow._make(values) for values in reader.rows(_UTIL_RESULT_ROW)]
     rc_issue_counts = [RcIssueCountRow._make(values) for values in reader.rows(_RC_ISSUE_COUNT_ROW)]
     _check_enum((row.code for row in rc_issue_counts), RC_ISSUE_CALENDAR_UNAVAILABLE, RC_ISSUE_WORK_TYPE_UNKNOWN)
     occ_subject_facts = [OccSubjectRow._make(values) for values in reader.rows(_OCC_SUBJECT_ROW)]
@@ -2516,7 +2484,7 @@ def decode_project_response(buf: bytes) -> ProjectResponse:
     dlv_overdue_items = [DlvOverdueItemRow._make(values) for values in reader.rows(_DLV_OVERDUE_ITEM_ROW)]
     _check_enum((row.bucket for row in dlv_overdue_items), DLV_OVERDUE_ACTUAL, DLV_OVERDUE_UNSCHEDULED)
     reader.finish()
-    return ProjectResponse(limit_exceeded, overlapped_task_count, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, util_results, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items)
+    return ProjectResponse(limit_exceeded, overlapped_task_count, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items)
 
 
 def decode_admission_rejection(buf: bytes) -> AdmissionRejection:

@@ -77,13 +77,15 @@ class SolveMetrics(NamedTuple):
 
 
 class SolveResourceFacts(NamedTuple):
-    """5 项内部资源事实：只计本卡新排的正长自制结果、自制种子正长实际分段与本卡结果工序的范围外历史段。"""
+    """7 项内部资源事实：只计本卡新排的正长自制结果、自制种子正长实际分段与本卡结果工序的范围外历史段。"""
 
     makespan_internal_us: int
     machine_used_count: int
     operator_used_count: int
+    operator_used_capacity_total: int
     machine_busy_us_total: int
     operator_busy_us_total: int
+    operator_effective_busy_us_total: int
 
 
 class SolvePlan(NamedTuple):
@@ -176,9 +178,9 @@ class SolveSeedIssue(NamedTuple):
 
 
 class SolveHeldConflict(NamedTuple):
-    """A 卡一条 S1～S4 问题（执行实占重叠、资源可用时刻不明、硬底占用冲突与硬底端点冲突）：``code`` 是公开问题码；执行实占
-    重叠另带重叠的 ``resource``（是否人员, 永久键）与那段实占 [``at_us``, ``until_us``)（本地时刻微秒，写文案时才换成时刻），
-    其余问题这三项为 None。"""
+    """A 卡一条 S1～S5 问题（执行实占重叠、资源可用时刻不明、硬底占用冲突、硬底端点冲突与集合容量超限）：``code`` 是
+    公开问题码；执行实占重叠与集合容量超限另带冲突的 ``resource``（是否人员, 永久键）与区间 [``at_us``, ``until_us``)
+    （本地时刻微秒，写文案时才换成时刻），其余问题这三项为 None。"""
 
     op_id: int
     code: str
@@ -189,8 +191,8 @@ class SolveHeldConflict(NamedTuple):
 
 class SolveOutcome(NamedTuple):
     """一次求解的宿主定型结果：``selected_card_index`` 是推荐卡（``cards`` 的下标）；``fill_issues`` 是 A 卡底盘原安排可行性
-    问题，按协议先 S0、再 S1、最后 S2～S4；预算、消耗与复用都是逻辑解码数；``first_complete_seq`` 是首个完整解的解码序号；
-    ``elapsed_us`` 是终帧观测的整次用时。"""
+    问题，按协议先 S0、再 S1、最后 S2～S5（含集合容量超限 ``locked_capacity_exceeded``）；预算、消耗与复用都是逻辑解码数；
+    ``first_complete_seq`` 是首个完整解的解码序号；``elapsed_us`` 是终帧观测的整次用时。"""
 
     cards: Tuple[SolveCard, ...]
     selected_card_index: Optional[int]

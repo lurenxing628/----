@@ -18,7 +18,8 @@ const columns = {
   ],
   operator: [
     { key: 'skill_refs', title: '技能工种', render: entity => <Relation entity={entity} field="skill_refs" /> },
-    { key: 'shift_profile_ref', title: '班次', width: 130, render: entity => <Relation entity={entity} field="shift_profile_ref" /> }
+    { key: 'shift_profile_ref', title: '班次', width: 130, render: entity => <Relation entity={entity} field="shift_profile_ref" /> },
+    { key: 'max_concurrent_machines', title: '同时看机上限', width: 130, numeric: true, render: entity => cell(entity, 'max_concurrent_machines') }
   ],
   supplier: [
     { key: 'op_type_refs', title: '可做外协工种', render: entity => <Relation entity={entity} field="op_type_refs" /> },

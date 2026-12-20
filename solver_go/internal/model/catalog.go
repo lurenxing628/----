@@ -66,6 +66,29 @@ func (e *catalog) OperatorBucket(operator ResourceID) int {
 	return e.cal.Bucket(e.subject(operator))
 }
 
+// Capacity 是资源 r 的最大同时看机数：机台恒为 1，人员取日历目录里的 MaxMachines（在岗/停用为 1..16，缺失为 0）。
+func (e *catalog) Capacity(r ResourceID) uint8 {
+	if e.IsMachine(r) {
+		return 1
+	}
+	return e.cal.OperatorCapacity(uint32(r) - e.machineCount)
+}
+
+// CompareNormalizedBusy 用 U128 交叉相乘精确比较两对资源的归一化忙时 mA + oA/capA 与 mB + oB/capB（capA, capB ∈ [1, 16]）。
+func CompareNormalizedBusy(mA, oA int64, capA uint8, mB, oB int64, capB uint8) int {
+	ka, kb := uint64(capA), uint64(capB)
+	kab := ka * kb
+	lhs := num.Mul64(uint64(mA), kab).Add(num.Mul64(uint64(oA), kb))
+	rhs := num.Mul64(uint64(mB), kab).Add(num.Mul64(uint64(oB), ka))
+	switch {
+	case lhs.Less(rhs):
+		return -1
+	case rhs.Less(lhs):
+		return 1
+	}
+	return 0
+}
+
 // Days 是人员 operator 从自然日 fromDay 起的日游标，见 calendar.DayCursor。
 func (e *catalog) Days(operator ResourceID, fromDay int32) calendar.DayCursor {
 	return e.cal.Days(e.subject(operator), fromDay)

@@ -20,7 +20,7 @@ func withAnchorChain(req *wire.SolveRequest) (first, second uint32) {
 	}
 	req.MachineCount, req.OperatorCount = m+1, p+1
 	req.CalMachines = append(req.CalMachines, wire.CalMachineRow{State: wire.CalResourceActive})
-	req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone})
+	req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1})
 	req.QualOperators = append(req.QualOperators, wire.RcOperatorInputRow{})
 	req.QualMachineTypes = append(req.QualMachineTypes, wire.RcMachineTypeInputRow{MachineIdx: m, WorkTypeIdx: typ})
 	req.SolveAuthorizations = append(req.SolveAuthorizations, wire.SolveAuthorizationRow{

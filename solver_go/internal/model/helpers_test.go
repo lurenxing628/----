@@ -36,7 +36,11 @@ func calendarFrame(mode wire.EvalMode, machines, operators []wire.CalResourceSta
 		req.CalMachines = append(req.CalMachines, wire.CalMachineRow{State: s})
 	}
 	for _, s := range operators {
-		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: s, Shift: wire.CalShiftNone})
+		var maxMachines uint8
+		if s != missing {
+			maxMachines = 1
+		}
+		req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: s, Shift: wire.CalShiftNone, MaxMachines: maxMachines})
 	}
 	if mode == wire.EvalModeValidateOnly {
 		req.QualOperators = make([]wire.RcOperatorInputRow, len(operators))

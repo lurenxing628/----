@@ -410,7 +410,6 @@ html[data-density="compact"] .rd-workspace .rd-preparation-table,html[data-densi
 .rc-gantt .rc-legend{display:flex;gap:8px 12px;flex-wrap:wrap;align-items:center;padding:8px 10px;font-size:var(--font-size-1)}
 .rc-legend span{display:inline-flex;align-items:center;gap:var(--space-1)}
 .rc-legend i{display:inline-block;width:22px;height:9px;flex:none;background:var(--wb-gantt-primary-fill);border:1px solid var(--wb-gantt-primary-edge)}
-.rc-legend i.rc-overlap{background:var(--wb-gantt-overlap-stripe),var(--wb-gantt-overlap-fill);border-color:var(--wb-gantt-overlap-edge)}
 .rc-legend i.rc-risk{background:var(--wb-gantt-critical-fill);border-color:var(--wb-gantt-critical-edge)}
 .rc-legend i.rc-on-time,.rc-legend i.rc-fixed{width:5px;height:5px;border:0;background:var(--wb-gantt-success-edge)}
 .rc-legend i.rc-on-time{border-radius:50%}

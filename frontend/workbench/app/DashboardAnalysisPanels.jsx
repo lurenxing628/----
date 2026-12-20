@@ -197,7 +197,7 @@ function Pressure({ analysis, shownIssues, snapshotRef, disabled, navigate }) {
         <td>{number(w.overlap_span_hours)}</td><td>{number(w.outside_calendar_hours)}</td><td><PressureDetails resource={r} planRef={analysis.plan.plan_ref} snapshotRef={snapshotRef} shownIssues={shownIssues} disabled={disabled} /></td></tr>;
     })}</tbody></table></div>}
     <details className="dy-evidence"><summary>统计范围与计算说明</summary>{analysis.time_scope && <p>从 {WorkbenchFormat.dateTime(analysis.time_scope.range_start, { seconds: true, fractions: true })} 至 {WorkbenchFormat.dateTime(analysis.time_scope.range_end, { seconds: true, fractions: true })}，结束时刻不计入。</p>}
-      {common && <p>{common.calendar_state === 'unavailable' ? `本次未读取完整正式计划班表，包含 ${common.cohort.length} 项设备、人员。` : `使用本次读取的正式计划班表，包含 ${common.cohort.length} 项设备、人员。`}</p>}<p>班内已占时间按班表内有工序安排的时段计一次。排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外），班内排程冲突按班表内同时多占的计划份数累计额外冲突负荷；现场合法历史并行（如一人看多机）计入班内工序累计，但不计排程冲突。安排跨度跨非工作时段包含计划保留的休息和夜间等待，以及已保存的班外实绩。</p>
+      {common && <p>{common.calendar_state === 'unavailable' ? `本次未读取完整正式计划班表，包含 ${common.cohort.length} 项设备、人员。` : `使用本次读取的正式计划班表，包含 ${common.cohort.length} 项设备、人员。`}</p>}<p>设备按单台计算，人员的可排总时长与班内已占时间按所设同时看机上限计算机位容量，允许范围内的并行安排全部计入班内已占。排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外），班内排程冲突按班表内超出看机上限的计划份数累计额外冲突负荷；现场合法历史并行计入班内工序累计，但不计排程冲突。落在非工作时段的部分包含计划保留的休息和夜间等待，以及已保存的班外实绩。</p>
     </details>
   </section>;
 }

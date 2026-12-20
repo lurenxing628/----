@@ -4,7 +4,7 @@ re-scheduling v3 and the four-way reconciliation; every step goes through the pu
 from datetime import date, datetime
 from datetime import time as day_time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from tools.wufenchang_demo.builder import build_database
 from web.bootstrap.sample_constraint_checks import check_candidate, require
@@ -54,8 +54,16 @@ def check_stage(client: SampleClient, summary: Summary) -> Dict[str, Any]:
     return checked
 
 
+def _operator_capacities(seed: Dict[str, Any]) -> Dict[str, int]:
+    refs = seed["refs"]["operator"]
+    return {
+        refs[op["business_code"]]: op["fields"]["max_concurrent_machines"]
+        for op in seed["blueprint"]["resources"]["operators"]
+    }
+
+
 def first_adoption(client: SampleClient, summary: Summary, seed: Dict[str, Any],
-                   checked: Dict[str, Any]) -> Dict[str, Any]:
+                   checked: Dict[str, Any], operator_capacities: Mapping[str, int]) -> Dict[str, Any]:
     with summary.step("B", "首版排产运行 CMD_SOLVE") as facts:
         run = solve(client, checked["input_ref"])
         chosen = recommended(client, run["run_ref"])
@@ -67,9 +75,9 @@ def first_adoption(client: SampleClient, summary: Summary, seed: Dict[str, Any],
         plan = adopt_candidate(client, chosen["candidate_ref"], "动态现场闭环：首版正式采用")
         require(plan["version"] == 1, f"首版采用的正式版本不是 v1：{plan}")
         document = formal_plan(client, plan["plan_ref"], candidate["tasks"])
-        verdict = plan_invariants(document["data"]["tasks"])
+        verdict = plan_invariants(document["data"]["tasks"], operator_capacities=operator_capacities)
         facts.append("v1 工序{}".format(document["data"]["task_count"]))
-        facts.append("设备/人员重叠0（{}对）前后道倒挂0（{}对）合并外协同窗{}组".format(
+        facts.append("设备/人员超容0（{}对）前后道倒挂0（{}对）合并外协同窗{}组".format(
             checks["resource_nonoverlap_checks"], checks["precedence_checks"], checks["merged_external_cycles"]))
         facts.append("分段复核{}段".format(verdict["segments"]))
     return {"run": run, "candidate": chosen, "plan": plan, "document": document}
@@ -81,13 +89,14 @@ def run_probe(work_dir: Path, start: date, summary: Summary) -> None:
     database = work_dir / "db" / "aps.db"
     built = build_stage(summary, database, start, work_dir)
     seed = built["seed"]
+    operator_capacities = _operator_capacities(seed)
     effective_start = date.fromisoformat(seed["schedule_window"]["start_date"])
     clock = FactoryClock(datetime.combine(effective_start, FIRST_RUN_TIME))
     with served_site(database, work_dir, clock) as client:
         checked = check_stage(client, summary)
-        v1 = first_adoption(client, summary, seed, checked)
+        v1 = first_adoption(client, summary, seed, checked, operator_capacities)
         changes = apply_field_changes(client, summary, clock, effective_start, v1)
-        v2 = adopt_trial(client, summary, v1, changes)
-        v3 = replan_with_chassis(client, summary, v2, changes, FAST_TIER)
+        v2 = adopt_trial(client, summary, v1, changes, operator_capacities)
+        v3 = replan_with_chassis(client, summary, v2, changes, FAST_TIER, operator_capacities)
         reconcile_readouts(client, summary, [v1, v2, v3])
     reconcile_ledger(summary, database, built["counts"], seed["blueprint"], [v1, v2, v3], changes)

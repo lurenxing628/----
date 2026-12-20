@@ -234,7 +234,7 @@ func TestCardSettleCandidates(t *testing.T) {
 	if len(f.candidates[2]) != 2 || !slices.EqualFunc(c.Candidates(0), f.candidates[0], equalCandidate) {
 		t.Fatal("收紧不改 Frame 的候选与其他工序")
 	}
-	if demandMaskTable(&c, 2)[0][o1] != 1<<2 || demandMaskTable(&CardEnv{covers: f.covers}, 2)[0][o1] != 0 {
+	if demandMaskTable(&c, 2)[0][o1] != 1<<2 || demandMaskTable(&CardEnv{Frame: f, covers: f.covers}, 2)[0][o1] != 0 {
 		t.Fatal("收紧后覆盖描述按新候选，Frame 的不变")
 	}
 
@@ -292,7 +292,7 @@ func demandMaskTable(c *CardEnv, ops ...uint32) [3][7]uint64 {
 func TestPairCoverMatchesBruteForce(t *testing.T) {
 	var want [3][7]uint64
 	var ops []uint32
-	c := CardEnv{covers: make([]pairCover, 64)}
+	c := CardEnv{Frame: mustAdmitFrame(t, solveFrame()), covers: make([]pairCover, 64)}
 	for op := uint32(1); op < 64; op++ {
 		var cands []MachineCandidate
 		for m := range ResourceID(2) {

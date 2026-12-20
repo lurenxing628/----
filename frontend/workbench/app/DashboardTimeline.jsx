@@ -159,8 +159,8 @@ function Timeline({ data, mode = 'delivery', selectedBatch, unlocated, disabled,
         <div className="dy-timeline-axis"><div className="dy-timeline-corner">设备 / 工序</div><div className="dy-timeline-ticks" style={{ width }}>
           <GanttPresentationUI.Axis axis={axis} width={width} />
         </div></div>
-        {visible.map(({ row, items }) => <div key={row.key} className="dy-timeline-row" data-analysis-row-kind={row.point ? 'point' : row.overlap ? 'overlap' : 'task'} style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}>
-          <div className="dy-timeline-label"><b>{row.label}</b><small>{row.taskCount} 道{row.point ? '零工时工序' : '安排'}{!row.point && row.overlap > 0 ? ' · 时间重叠分行' : ''}</small></div>
+        {visible.map(({ row, items }) => <div key={row.key} className="dy-timeline-row" data-analysis-row-kind={row.point ? 'point' : row.trackCount > 1 ? 'overlap' : 'task'} style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}>
+          <div className="dy-timeline-label"><b>{row.label}</b><small>{row.taskCount} 道{row.point ? '零工时工序' : '安排'}{!row.point && row.trackCount > 1 ? ' · 时间重叠分行' : ''}</small></div>
           <div className="dy-timeline-track" style={{ width }} {...(row.point ? {} : trackPointer(items))}>{axis.ticks.map(tick => <i className="dy-timeline-grid" key={tick.at} style={{ left: tick.x }} />)}
             {mode === 'downtime' && model.windows.get(row.id).map(stop => {
               const low = Math.max(model.start, stop.startAt), high = Math.min(model.end, stop.endAt);

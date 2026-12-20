@@ -52,7 +52,7 @@ def saved_calendar(machine_days=None, operator_days=None):
         "WorkbenchEntityRefs": [{"kind": resource["kind"], "ref": resource["ref"], "entity_key": resource["saved_id"],
                                  "active": 1} for resource in (MACHINE, OPERATOR)],
         "Machines": [{"machine_id": MACHINE["saved_id"], "name": MACHINE["label"], "status": "active"}],
-        "Operators": [{"operator_id": OPERATOR["saved_id"], "name": OPERATOR["label"], "status": "active"}],
+        "Operators": [{"operator_id": OPERATOR["saved_id"], "name": OPERATOR["label"], "status": "active", "max_concurrent_machines": 1}],
         "WorkCalendar": [_day_row(date, periods) for date, periods in sorted((machine_days or {}).items())],
         "OperatorCalendar": [_day_row(date, periods, operator_id=OPERATOR["saved_id"])
                              for date, periods in sorted((operator_days or {}).items())],

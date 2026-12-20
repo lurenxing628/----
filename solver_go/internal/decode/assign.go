@@ -129,21 +129,25 @@ func (d *decoder) estimateInternal(op uint32, prevEndUs int64, m *opMemo) estima
 	return est
 }
 
-// pairScore 是候选配对的比较元组（越小越优）：(完工, 换型, 设备与人员忙时之和, 授权秩, 设备, 人员)。
+// pairScore 是候选配对的比较元组（越小越优）：(完工, 换型, 归一化忙时 busy(m)+busy(o)/K_o, 授权秩, 设备, 人员)。
 type pairScore struct {
-	endUs      int64
-	changeover int32
-	loadUs     int64
-	rank       int32
-	pair       resourcePair
+	endUs          int64
+	changeover     int32
+	machineBusyUs  int64
+	operatorBusyUs int64
+	operatorCap    uint8
+	rank           int32
+	pair           resourcePair
 }
 
-// prefers 是同完工候选配对 a 是否优于当前最优 b：先比换型，换型相同时看资源需求提示，仍平再按 (负荷, 授权秩, 设备, 人员) 破平。
+// prefers 是同完工候选配对 a 是否优于当前最优 b：先比换型，换型相同时看资源需求提示，仍平再按 (归一化负荷, 授权秩, 设备, 人员) 破平。
 func (d *decoder) prefers(op uint32, a, b pairScore) bool {
 	if c := cmp.Compare(a.changeover, b.changeover); c != 0 {
 		return c == -1
 	}
-	return cmp.Or(d.demandCompare(op, a.pair, b.pair), cmp.Compare(a.loadUs, b.loadUs), cmp.Compare(a.rank, b.rank),
+	return cmp.Or(d.demandCompare(op, a.pair, b.pair),
+		model.CompareNormalizedBusy(a.machineBusyUs, a.operatorBusyUs, a.operatorCap, b.machineBusyUs, b.operatorBusyUs, b.operatorCap),
+		cmp.Compare(a.rank, b.rank),
 		cmp.Compare(a.pair.machine, b.pair.machine), cmp.Compare(a.pair.operator, b.pair.operator)) == -1
 }
 
@@ -197,7 +201,8 @@ func (d *decoder) autoAssign(op uint32, prevEndUs int64, m *opMemo) (estimate, i
 		penalty, right := d.changeoverOf(op, c.Machine, s)
 		score := pairScore{
 			endUs: s.EndUs, changeover: penalty,
-			loadUs: d.busyUs[c.Machine] + d.busyUs[ro.Operator], rank: ro.Rank,
+			machineBusyUs: d.busyUs[c.Machine], operatorBusyUs: d.busyUs[ro.Operator],
+			operatorCap: d.c.Capacity(ro.Operator), rank: ro.Rank,
 			pair: resourcePair{machine: c.Machine, operator: ro.Operator},
 		}
 		if earlier || d.prefers(op, score, best) {

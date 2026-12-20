@@ -68,9 +68,8 @@ func appendEdgeIssues(out []wire.EvalPredIssueRow, edges []wire.EvalPredEdgeRow,
 	return out
 }
 
-// adoptOverlap 是采用段的资源重叠判定：采用段落到各自的设备、人员时间轴（同一段两侧各放一份），每条时间轴按 (StartUs, EndUs) 排序
-// 后依次记住此前计划段与历史段各自的最晚结束；任一段开始早于此前计划段的最晚结束，或计划段开始早于此前历史段的最晚结束，就是一处
-// 涉及计划的严格重叠。历史段彼此重叠与端点相接都合法。
+// adoptOverlap 是采用段的资源超容判定：采用段落到各自的设备、人员时间轴（同一段两侧各放一份），每条时间轴按资源容量 K
+// 做同刻批次事件扫描，存在正长小段满足计划段数 P > 0 且 P + H > K 即返回 true；纯历史重叠与端点相接都合法。
 func adoptOverlap(env *model.Env, segs []wire.EvalAdoptSegmentRow) bool {
 	lines := make([][]int, env.ResourceCount())
 	for i := range segs {
@@ -81,20 +80,39 @@ func adoptOverlap(env *model.Env, segs []wire.EvalAdoptSegmentRow) bool {
 			}
 		}
 	}
-	for _, line := range lines {
-		slices.SortFunc(line, func(a, b int) int {
-			return cmp.Or(cmp.Compare(segs[a].StartUs, segs[b].StartUs), cmp.Compare(segs[a].EndUs, segs[b].EndUs))
-		})
-		var planned, history instant
+	type ev struct {
+		at      int64
+		delta   int
+		history bool
+	}
+	var events []ev
+	for r, line := range lines {
+		if len(line) == 0 {
+			continue
+		}
+		cap := int(env.Capacity(model.ResourceID(r)))
+		if cap == 0 {
+			continue
+		}
+		events = events[:0]
 		for _, k := range line {
 			s := segs[k]
-			if planned.after(s.StartUs) || !s.IsHistory && history.after(s.StartUs) {
-				return true
+			events = append(events, ev{s.StartUs, 1, s.IsHistory}, ev{s.EndUs, -1, s.IsHistory})
+		}
+		slices.SortFunc(events, func(a, b ev) int { return cmp.Compare(a.at, b.at) })
+		planned, history := 0, 0
+		for i := 0; i < len(events); {
+			t := events[i].at
+			for i < len(events) && events[i].at == t {
+				if events[i].history {
+					history += events[i].delta
+				} else {
+					planned += events[i].delta
+				}
+				i++
 			}
-			if s.IsHistory {
-				history = later(history, instant{set: true, us: s.EndUs})
-			} else {
-				planned = later(planned, instant{set: true, us: s.EndUs})
+			if i < len(events) && planned > 0 && planned+history > cap {
+				return true
 			}
 		}
 	}

@@ -7,15 +7,15 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// issues 准入请求后对全部底盘候选做 A 卡可行性复核。
-func (c *fillCase) issues(t *testing.T) ([]wire.HeldIssueRow, []wire.SolveFillIssueRow, []uint32) {
+// issues 准入请求后对全部底盘候选做 S0～S5 可行性复核。
+func (c *fillCase) issues(t *testing.T) FillAssessment {
 	t.Helper()
 	f := c.frame(t)
 	all := make([]uint32, len(c.req.SolveFills))
 	for k := range all {
 		all[k] = uint32(k)
 	}
-	return f.FillIssues(all)
+	return f.AssessFills(all)
 }
 
 // external 追加一道批次 0 的待排单道外协工序（周期 workUs）。
@@ -28,26 +28,37 @@ func (c *fillCase) point(preds ...uint32) uint32 {
 	return c.add(wire.SolveOpRow{Role: wire.SolveOpPending, HasWorkType: true, PointEligible: true}, preds...)
 }
 
-// checkIssues 核 S0 保留原安排问题行与 S1～S4 问题行各自逐行相同，个体不可行候选是两表候选并集的升序。
+// checkIssues 核 S0 保留原安排问题行、S1～S5 问题行及安全保留集。
 func checkIssues(t *testing.T, name string, c *fillCase, wantHeld []wire.HeldIssueRow, wantFill []wire.SolveFillIssueRow) {
 	t.Helper()
-	held, fill, infeasible := c.issues(t)
-	if !slices.Equal(held, wantHeld) {
-		t.Errorf("%s：保留原安排问题行\n  得 %+v\n  期望 %+v", name, held, wantHeld)
+	res := c.issues(t)
+	if !slices.Equal(res.HeldIssues, wantHeld) {
+		t.Errorf("%s：保留原安排问题行\n  得 %+v\n  期望 %+v", name, res.HeldIssues, wantHeld)
 	}
-	if !slices.Equal(fill, wantFill) {
-		t.Errorf("%s：底盘问题行\n  得 %+v\n  期望 %+v", name, fill, wantFill)
+	if !slices.Equal(res.FillIssues, wantFill) {
+		t.Errorf("%s：底盘问题行\n  得 %+v\n  期望 %+v", name, res.FillIssues, wantFill)
 	}
-	var wantBad []uint32
+	bad := make([]bool, len(c.req.SolveFills))
 	for _, row := range wantHeld {
-		wantBad = append(wantBad, row.HeldIdx)
+		bad[row.HeldIdx] = true
 	}
 	for _, row := range wantFill {
-		wantBad = append(wantBad, row.FillIdx)
+		bad[row.FillIdx] = true
 	}
-	slices.Sort(wantBad)
-	if !slices.Equal(infeasible, wantBad) {
-		t.Errorf("%s：不可行候选 = %v，期望 %v", name, infeasible, wantBad)
+	var wantBad []uint32
+	for k, isBad := range bad {
+		if isBad {
+			wantBad = append(wantBad, uint32(k))
+		}
+	}
+	f := c.frame(t)
+	all := make([]uint32, len(c.req.SolveFills))
+	for k := range all {
+		all[k] = uint32(k)
+	}
+	wantRetained := f.ReleaseFills(all, wantBad)
+	if !slices.Equal(res.Retained, wantRetained) {
+		t.Errorf("%s：安全保留集 = %v，期望 %v", name, res.Retained, wantRetained)
 	}
 }
 
@@ -280,4 +291,72 @@ func TestFillLateIssuesGolden(t *testing.T) {
 		{FillIdx: 10, Code: wire.SolveFillResourceIntervalUnknown},
 		{FillIdx: 11, Code: wire.SolveFillPredecessorOrder},
 	})
+}
+
+// TestAssessFillsMultiMachineCapacityAndS5Degradation：验证人员容量 K>1 下的 S1 纯历史满载、S3 历史+硬底联合满载，以及现场降容
+// K=3→2→1 时 S5 按 FillIdx 升序集合容量扫描、两侧全过才落占用与即时释放直接后道/合并外协组闭包。
+func TestAssessFillsMultiMachineCapacityAndS5Degradation(t *testing.T) {
+	// 1. S1 与 S3 联合满载：人员 0 容量为 2，08:00-10:00 有 1 段范围外实占 + 1 段钉死硬底种子（纯历史深度 1 < 2、联合深度 2 >= 2），
+	//    11:00-12:00 有 2 段范围外实占（纯历史深度 2 >= 2），13:00-14:00 仅 1 段范围外实占（合法并行）。
+	c := newFillCase()
+	c.req.CalOperators[0].MaxMachines = 2
+	c.seed(wire.SolveSeedPinned, 0, 0, at(monday, 8), at(monday, 10), nil)
+	c.req.SolveOutside = []wire.SolveOutsideRow{
+		{OpID: 900, MachineIdx: 1, OperatorIdx: 0, StartUs: at(monday, 8), EndUs: at(monday, 10)},
+		{OpID: 901, MachineIdx: 0, OperatorIdx: 0, StartUs: at(monday, 11), EndUs: at(monday, 12)},
+		{OpID: 902, MachineIdx: 1, OperatorIdx: 0, StartUs: at(monday, 11), EndUs: at(monday, 12)},
+		{OpID: 903, MachineIdx: 0, OperatorIdx: 0, StartUs: at(monday, 13), EndUs: at(monday, 14)},
+	}
+	jointHit, histHit, okPar := c.pending(), c.pending(), c.pending()
+	c.fill(jointHit, at(monday, 8), at(monday, 9), 2, 0) // S3：历史(1)+硬底(1)=2 >= K=2
+	c.fill(histHit, at(monday, 11), at(monday, 12), 2, 0) // S1：纯历史(2) >= K=2
+	c.fill(okPar, at(monday, 13), at(monday, 14), 2, 0)   // 深度 1 < K=2，保留
+	checkIssues(t, "S1+S3 联合满载", c, nil, []wire.SolveFillIssueRow{
+		{FillIdx: 1, Code: wire.SolveFillExecutionOverlap, IsOperator: true, ResourceIdx: 0, AtUs: at(monday, 11), UntilUs: at(monday, 12)},
+		{FillIdx: 0, Code: wire.SolveFillHardSeedOverlap},
+	})
+
+	// 2. S5 降容（原合法 3 机并行正式计划，现场把人员 0 降为 K=2 与 K=1）：超容候选被拒并当场释放其直接后道与合并外协组成员，
+	//    被连带释放的后道 succOf2 不再占用人员 0 在 10:00-11:00 的容量，避免挤掉同时段后续合法候选 peerA/peerB。
+	buildDegraded := func(cap uint8) FillAssessment {
+		d := newFillCase()
+		d.req.CalOperators[0].MaxMachines = cap
+		op0, op1, op2 := d.pending(), d.pending(), d.pending()
+		succOf2 := d.pending(op2)
+		g := d.group(hourUs)
+		gA := d.member(g, wire.SolveOpPending, 0, 0, 0, op2)
+		gB := d.member(g, wire.SolveOpPending, 0, 0, 0)
+		peerA, peerB := d.pending(), d.pending()
+		d.fill(op0, at(monday, 9), at(monday, 10), 0, 0)
+		d.fill(op1, at(monday, 9), at(monday, 10), 1, 0)
+		d.fill(op2, at(monday, 9), at(monday, 10), 2, 0)
+		d.fill(succOf2, at(monday, 10), at(monday, 11), 2, 0)
+		d.extFill(gA, at(monday, 10), at(monday, 11))
+		d.extFill(gB, at(monday, 10), at(monday, 11))
+		d.fill(peerA, at(monday, 10), at(monday, 11), 0, 0)
+		d.fill(peerB, at(monday, 10), at(monday, 11), 1, 0)
+		return d.issues(t)
+	}
+	res3 := buildDegraded(3)
+	// K=3 时原 3 机并行计划（9:00-10:00 与 10:00-11:00 各 3 机）全部合法保留。
+	if len(res3.FillIssues) != 0 || !slices.Equal(res3.Retained, []uint32{0, 1, 2, 3, 4, 5, 6, 7}) {
+		t.Fatalf("K=3 结果不符：issues=%+v retained=%v", res3.FillIssues, res3.Retained)
+	}
+	res2 := buildDegraded(2)
+	// K=2 时 op2 在人员 0 超容，当场释放 succOf2=3 与外协组 gA=4/gB=5；已释放的 succOf2 跳过容量写入，peerA=6 与 peerB=7 均保留。
+	if len(res2.FillIssues) != 1 || res2.FillIssues[0] != (wire.SolveFillIssueRow{
+		FillIdx: 2, Code: wire.SolveFillCapacityExceeded, IsOperator: true, ResourceIdx: 0, AtUs: at(monday, 9), UntilUs: at(monday, 10),
+	}) || !slices.Equal(res2.Retained, []uint32{0, 1, 6, 7}) {
+		t.Fatalf("K=2 降容结果不符：issues=%+v retained=%v", res2.FillIssues, res2.Retained)
+	}
+	res1 := buildDegraded(1)
+	// K=1 时 op1=1 与 op2=2 超容并释放 succOf2=3 与外协组；10:00-11:00 仅剩 peerA=6 保留、peerB=7 超容。
+	want1 := []wire.SolveFillIssueRow{
+		{FillIdx: 1, Code: wire.SolveFillCapacityExceeded, IsOperator: true, ResourceIdx: 0, AtUs: at(monday, 9), UntilUs: at(monday, 10)},
+		{FillIdx: 2, Code: wire.SolveFillCapacityExceeded, IsOperator: true, ResourceIdx: 0, AtUs: at(monday, 9), UntilUs: at(monday, 10)},
+		{FillIdx: 7, Code: wire.SolveFillCapacityExceeded, IsOperator: true, ResourceIdx: 0, AtUs: at(monday, 10), UntilUs: at(monday, 11)},
+	}
+	if !slices.Equal(res1.FillIssues, want1) || !slices.Equal(res1.Retained, []uint32{0, 6}) {
+		t.Fatalf("K=1 降容结果不符：issues=%+v retained=%v", res1.FillIssues, res1.Retained)
+	}
 }

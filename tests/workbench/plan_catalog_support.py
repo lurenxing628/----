@@ -41,7 +41,7 @@ def seed_operation(conn):
 
 
 def _empty_graph_json() -> str:
-    return canonical_json(build_gantt_graph([], {}, scope="full_plan", task_intervals={}))
+    return canonical_json(build_gantt_graph([], {}, scope="full_plan", task_intervals={}, operators={}))
 
 
 def _version_batch_refs(conn, version: int) -> Dict[str, str]:
@@ -257,7 +257,7 @@ def _reported_segments(
 
 def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
     if not s_rows:
-        return build_gantt_graph([], {}, scope="full_plan", task_intervals={})
+        return build_gantt_graph([], {}, scope="full_plan", task_intervals={}, operators={})
     batch_ids = sorted({r["batch_id"] for r in s_rows})
     batch_json = json.dumps(batch_ids)
     batches = {
@@ -328,7 +328,16 @@ def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
         else:
             task["resource_segments"] = ((interval[0], interval[1], r["machine_ref"], r["operator_ref"]),)
         tasks.append(task)
-    return build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=intervals)
+    operators_by_ref = {
+        row[0]: {"status": row[1], "max_concurrent_machines": row[2]}
+        for row in conn.execute(
+            """SELECT r.ref, o.status, o.max_concurrent_machines
+               FROM Operators o
+               JOIN WorkbenchEntityRefs r
+                 ON r.active = 1 AND r.kind = 'operator' AND r.entity_key = o.operator_id"""
+        )
+    }
+    return build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=intervals, operators=operators_by_ref)
 
 
 def sync_history_from_schedule(conn, version: int) -> None:

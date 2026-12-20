@@ -3,7 +3,8 @@ package model
 import "aps/solver_go/internal/wire"
 
 // 本文件是底盘保留集的唯一闭包实现。闭包沿准入的未裁剪工艺图（Frame.Succs）只向直接后道传播，不向前道传播；合并外协组
-// （Frame.Group）任一成员被释放时整组成员一起释放。A 卡保留集取 InsertOnlyFills，B 集与 B 卡切点取 ReleaseFills。
+// （Frame.Group）任一成员被释放时整组成员一起释放。A 卡保留集取 InsertOnlyFills，S0～S5 复核由 AssessFills.Retained 交出安全保留集，
+// B 卡切点释放闭包取 ReleaseFills。
 
 // InsertOnlyFills 是 A 卡保留集（FillIdx 升序）：全部底盘候选减去从暂停工序（SolveOps.HasExecRelease）出发的释放闭包。闭包遇执行
 // 锚点（确认完工、在制续占与合并外协组实绩派生成员，见 fillAnchor）截断。
@@ -26,8 +27,8 @@ func (f *Frame) InsertOnlyFills() []uint32 {
 	return f.fillRemaining(all, f.fillReleased(roots, stop))
 }
 
-// ReleaseFills 是保留集 retained（FillIdx 升序）释放其中的 roots（FillIdx）沿直接后道与合并外协组闭包后的剩余（FillIdx 升序）；
-// 不截断（B 集释放个体不可行候选、B 卡切点释放开工不早于切点的候选）。
+// ReleaseFills 是安全保留集 retained（消费 AssessFills.Retained，FillIdx 升序）释放其中的 roots（FillIdx）沿直接后道与合并外协组
+// 闭包后的剩余（FillIdx 升序）；不截断（供 B 卡切点释放开工不早于切点的候选）。
 func (f *Frame) ReleaseFills(retained, roots []uint32) []uint32 {
 	fills := f.Request().SolveFills
 	start := make([]int, len(roots))
@@ -54,10 +55,19 @@ func fillAnchor(kind wire.SolveSeedKind) bool {
 func (f *Frame) fillReleased(roots []int, stop []bool) []bool {
 	released := make([]bool, f.OpCount())
 	expanded := make([]bool, len(f.req.SolveExtGroups))
+	f.propagateRelease(released, expanded, roots, stop)
+	return released
+}
+
+// propagateRelease 把 roots 及其释放闭包增量并入 released（expanded 跨多轮复用以保整趟 O(V+E)）。
+func (f *Frame) propagateRelease(released, expanded []bool, roots []int, stop []bool) {
+	queue := roots[:0]
 	for _, r := range roots {
-		released[r] = true
+		if !released[r] {
+			released[r] = true
+			queue = append(queue, r)
+		}
 	}
-	queue := roots
 	release := func(i uint32) {
 		if !released[i] && (stop == nil || !stop[i]) {
 			released[i] = true
@@ -77,7 +87,6 @@ func (f *Frame) fillReleased(roots []int, stop []bool) []bool {
 			}
 		}
 	}
-	return released
 }
 
 // fillRemaining 是保留集 retained 里所在工序行未被释放的候选，保持原序。

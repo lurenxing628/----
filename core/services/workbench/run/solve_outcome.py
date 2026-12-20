@@ -4,7 +4,7 @@
 拖期等 Hi·2^64 + Lo 的宽整数还原成整数微秒，线上枚举按本模块的码表（线上枚举 ↔ 宿主码的唯一一份）换成宿主码；下游只读
 这些类型，不再碰线上下标、Hi/Lo 与线上枚举。各卡子表按卡头计数顺序连续切开（协议由 Go 侧与 wiregen 保证，这里不复核）。
 
-卡的形态：有效卡带安排（``SolvePlan``：首次发现序号、来源、评分范围与 6 项比较标量、5 项内部资源事实、底盘保留、急单与结果行）；
+卡的形态：有效卡带安排（``SolvePlan``：首次发现序号、来源、评分范围与 6 项比较标量、7 项内部资源事实、底盘保留、急单与结果行）；
 被拒卡没有安排（协议上它零底盘、零急单、零结果行、零资源事实），只带失败、预隔离与发布拒绝三类诊断。类型定义在
 ``solve_outcome_types``。
 """
@@ -105,12 +105,13 @@ _FIXED_BASES = {
     wire_codec.FIXED_BASIS_HOLD_WINDOW: "freeze_window",
     wire_codec.FIXED_BASIS_BASELINE_FILL: BASELINE_FILL_SEED_SOURCE,
 }
-#: A 卡 S1～S4 问题码 → 公开问题码；S4 的前后顺序冲突与 S0 的前道完工冲突同一个公开码。
+#: A 卡 S1～S5 问题码 → 公开问题码；S4 的前后顺序冲突与 S0 的前道完工冲突同一个公开码。
 _HELD_CONFLICT_CODES = {
     wire_codec.SOLVE_FILL_EXECUTION_OVERLAP: "locked_execution_resource_overlap",
     wire_codec.SOLVE_FILL_RESOURCE_INTERVAL_UNKNOWN: "execution_resource_interval_unknown",
     wire_codec.SOLVE_FILL_HARD_SEED_OVERLAP: "locked_resource_overlap",
     wire_codec.SOLVE_FILL_PREDECESSOR_ORDER: "locked_predecessor_finish_conflict",
+    wire_codec.SOLVE_FILL_CAPACITY_EXCEEDED: "locked_capacity_exceeded",
 }
 _WINNER_REASONS = {
     wire_codec.SOLVE_WINNER_CHOSEN: None,
@@ -186,7 +187,7 @@ def _held_issue(row: wire_codec.HeldIssueRow, directory: SolveDirectory) -> Solv
 
 def _fill_issue(row: wire_codec.SolveFillIssueRow, directory: SolveDirectory) -> SolveHeldConflict:
     code, op_id = row.code, directory.fill_op_ids[row.fill_idx]
-    if code == wire_codec.SOLVE_FILL_EXECUTION_OVERLAP:
+    if code in (wire_codec.SOLVE_FILL_EXECUTION_OVERLAP, wire_codec.SOLVE_FILL_CAPACITY_EXCEEDED):
         resources = directory.operators if row.is_operator else directory.machines
         return SolveHeldConflict(op_id, _HELD_CONFLICT_CODES[code], (row.is_operator, resources[row.resource_idx]),
                                  row.at_us, row.until_us)
@@ -210,8 +211,11 @@ def _cards(response: wire_codec.SolveResponse, directory: SolveDirectory) -> Tup
                     _wide(card.weighted_tardiness_hi, card.weighted_tardiness_lo), card.makespan_us,
                     card.changeover_count,
                 ),
-                SolveResourceFacts(card.makespan_internal_us, card.machine_used_count, card.operator_used_count,
-                                   card.machine_busy_us_total, card.operator_busy_us_total),
+                SolveResourceFacts(
+                    card.makespan_internal_us, card.machine_used_count, card.operator_used_count,
+                    card.operator_used_capacity_total, card.machine_busy_us_total, card.operator_busy_us_total,
+                    card.operator_effective_busy_us_total,
+                ),
                 tuple(directory.fill_op_ids[row.fill_idx] for row in islice(fills, card.fill_count)),
                 tuple(SolveRushBatch(directory.batch_ids[row.batch_idx], row.unknown)
                       for row in islice(rushes, card.rush_count)),

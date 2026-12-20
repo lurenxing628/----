@@ -223,7 +223,7 @@ class WorkbenchResourceFileService:
             row["changes"]["skills_declared"] = {"before": before["skills_declared"], "after": row["after"]["skills_declared"]}
         row["result"] = "update" if row["changes"] else "unchanged"
         row["requires_confirmation"] = bool(row["changes"] and (row["related"] or row["reference_count"]
-                                            or set(row["changes"]) & {"status", "default_days", "default_merge_mode", "category"}))
+                                            or set(row["changes"]) & {"status", "default_days", "default_merge_mode", "category", "max_concurrent_machines"}))
 
     def confirm_import(self, preview, *, now: datetime):
         if not self.conn.in_transaction:

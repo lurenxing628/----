@@ -33,7 +33,7 @@ from core.shared.local_datetime import us_to_datetime
 
 from .archived_calendar import ArchivedCalendar
 from .calendar_days import natural_day_bounds
-from .calendar_inputs import facts_calendar_encoder
+from .calendar_inputs import unread_calendar_encoder
 from .project_frame import ProjectFrame
 from .resource_intervals import KINDS, OccupancyBucket, OccupancyCell, OccupancyKey, OccupancyQueries, occupancy_key
 
@@ -68,13 +68,24 @@ ResourceKey = Tuple[str, str]
 class UnreadCalendar:
     """The calendar context of sources that were not read (over a read limit), and every resource's calendar in it:
     each natural day is unknown for ``issues`` and occupancy spans stay measured. The days are unknown alike, so a
-    fold over a span reads its one cell and counts its days (``natural_day_count``) without listing them."""
+    fold over a span reads its one cell and counts its days (``natural_day_count``) without listing them.
 
-    def __init__(self, issues: List[Dict[str, Any]]):
+    ``machines`` / ``operators`` carry the static resource directory indexed by permanent ref so unread occupancy
+    frames still evaluate operator capacity ``max_concurrent_machines`` accurately."""
+
+    def __init__(
+        self,
+        issues: List[Dict[str, Any]],
+        *,
+        machines: Mapping[str, Mapping[str, Any]],
+        operators: Mapping[str, Mapping[str, Any]],
+    ):
         self.issues = issues
+        self._machines = machines
+        self._operators = operators
 
     def calendar_encoder(self):
-        return facts_calendar_encoder(None)
+        return unread_calendar_encoder(self._machines, self._operators)
 
     def frame_keys(self, resources) -> Tuple[List[str], List[str]]:
         return [], []

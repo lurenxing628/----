@@ -269,7 +269,7 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
 
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.facts import decision_read_models
-    from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder
+    from core.services.workbench.facts.calendar_inputs import unread_calendar_encoder
     from core.services.workbench.facts.decision_read_model import _arrangements
     from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
     from core.services.workbench.facts.project_frame import ProjectFrame
@@ -367,7 +367,9 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
         """O1's occupancy over 08:00-12:00 in one kernel frame (calendar unread): its layered segments and the
         overlaps of its rows' whole reservation spans, named by row."""
         frame = ProjectFrame([], ["O1"])
-        frame.calendar(facts_calendar_encoder(None))
+        frame.calendar(
+            unread_calendar_encoder({}, {"O1": {"status": "active", "max_concurrent_machines": 1}})
+        )
         queries = OccupancyQueries(frame)
         low, high = datetime_to_us(datetime(2026, 10, 15, 8)), datetime_to_us(datetime(2026, 10, 15, 12))
         source = queries.source(low, high, cross_window=False)

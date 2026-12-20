@@ -58,9 +58,9 @@ def rejection_error(card: SolveCard, *, business) -> CandidateRunInputError:
 
 def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflict]], *, business,
                          plan_rows) -> List[Dict[str, Any]]:
-    """A 卡底盘原安排可行性问题按 S0、S1、S2～S4 原序写成公开冲突：S0 与预检种子判定同码同文（``held_problem``），S1～S4
-    与原可行性复核同码同文。底盘候选都是过了业务准备分类的待排工序（资料无缺口、齐套无阻断），S0 的物料到齐日取本次处置
-    行，齐套日取批次。"""
+    """A 卡底盘原安排可行性问题按 S0、S1、S2～S5 原序写成公开冲突：S0 与预检种子判定同码同文（``held_problem``），S1～S5
+    （含集合容量超限 ``locked_capacity_exceeded``）与底盘可行性复核同码同文。底盘候选都是过了业务准备分类的待排工序（资料无缺口、
+    齐套无阻断），S0 的物料到齐日取本次处置行，齐套日取批次。"""
     if not issues:
         return []
     facts = business.facts
@@ -70,6 +70,7 @@ def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflic
     seed_issue_ids = {item.op_id for item in issues if isinstance(item, SolveSeedIssue)}
     material_days = {row["op_id"]: row["material_ready_date"] for row in business.dispositions
                      if row["op_id"] in seed_issue_ids}
+    operators = facts.capture.resource_facts().operators
     conflicts = []
     for item in issues:
         op = raw_ops[item.op_id]
@@ -83,19 +84,32 @@ def fill_issue_conflicts(issues: Sequence[Union[SolveSeedIssue, SolveHeldConflic
         elif item.code == "execution_resource_interval_unknown":
             problem = issue(item.code, UNPROVEN_RESOURCE_MESSAGE)
         else:
-            problem = issue(item.code, _held_conflict_message(item, HeldSeedLabel(seeds[item.op_id], None).text))
+            problem = issue(
+                item.code,
+                _held_conflict_message(item, HeldSeedLabel(seeds[item.op_id], None).text, operators=operators),
+            )
         conflicts.append(facts.public_issue(problem, op))
     return conflicts
 
 
-def _held_conflict_message(item: SolveHeldConflict, held: str) -> str:
-    """S1 执行实占重叠、S3 硬底占用冲突与 S4 硬底端点冲突（同批前后顺序冲突）的原文案。"""
+def _held_conflict_message(
+    item: SolveHeldConflict, held: str, *, operators: Mapping[str, Mapping[str, Any]]
+) -> str:
+    """S1 执行实占重叠、S3 硬底占用冲突、S4 硬底端点冲突与 S5 集合容量超限的原文案。"""
     if item.code == "locked_execution_resource_overlap":
         assert item.resource is not None and item.at_us is not None and item.until_us is not None
         is_operator, key = item.resource
         label = f"人员 {key}" if is_operator else f"设备 {key}"
         span = f"{format_held_time(us_to_datetime(item.at_us))} 至 {format_held_time(us_to_datetime(item.until_us))}"
         return f"{held}，与{label}在 {span} 的实际占用重叠。"
+    if item.code == "locked_capacity_exceeded":
+        assert item.resource is not None and item.at_us is not None and item.until_us is not None
+        is_operator, key = item.resource
+        span = f"{format_held_time(us_to_datetime(item.at_us))} 至 {format_held_time(us_to_datetime(item.until_us))}"
+        if is_operator:
+            cap = operators[key]["max_concurrent_machines"]
+            return f"{held}，但人员 {key} 在 {span} 超出同时看管 {cap} 台设备的上限。"
+        return f"{held}，但设备 {key} 在 {span} 已有其他保留安排冲突。"
     if item.code == "locked_resource_overlap":
         return f"{held}，与硬底保留工序占用冲突。"
     assert item.code == "locked_predecessor_finish_conflict", item.code

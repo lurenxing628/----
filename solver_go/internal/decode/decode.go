@@ -72,6 +72,9 @@ func newDecoder(c *model.CardEnv) decoder {
 		remainingPred: make([]uint32, n), nextIdx: make([]int, nb), readyPos: make([]int, n),
 		demand: newDemandState(n, nb, nr), tally: newTally(nb),
 	}
+	for r := range d.timelines {
+		d.timelines[r].Init(c.Capacity(model.ResourceID(r)))
+	}
 	for i, batch := range req.SolveBatches {
 		d.dueExclUs[i], d.dueKnown[i] = model.DueExclusive(batch.HasDueDay, batch.DueDay)
 	}

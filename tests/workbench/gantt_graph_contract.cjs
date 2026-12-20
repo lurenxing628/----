@@ -449,11 +449,14 @@ assert.deepEqual(G.locations({ ...candidate, rows: [...candidate.rows, baselineR
     const group = C.selectPrepared(C.groupPrepared(batchFacts, 'batch', focus), '', null).groups.get(onA.batch_ref);
     return C.groupRows(group, batchFacts.span.start, batchFacts.span.end, 1000);
   };
-  assert.deepEqual(clone(batchRows(null).map(row => [row.normalLaneCount, C.laneLabel(row)])), [[2, '重叠子行 1/2'], [2, '重叠子行 2/2']],
+  const unfocusedBatch = batchRows(null);
+  assert.deepEqual(clone(unfocusedBatch.map(row => [row.normalLaneCount, C.laneLabel(row)])), [[2, '重叠子行 1/2'], [2, '重叠子行 2/2']],
     'Without focus the two overlapping operations of one batch split into two overlap sub-rows');
+  assert(unfocusedBatch.every(row => row.items.length > 0 && row.items.every(item => !('overlap' in item))),
+    'Visual lane splitting must not attach fake overlap conflict flags to candidate bars');
   const focusedBatch = batchRows({ kind: 'machine', ref: A });
-  assert.deepEqual(clone(focusedBatch.map(row => [row.normalLaneCount, C.laneLabel(row), row.items.map(item => [item.task.row_ref, !!item.overlap])])),
-    [[1, '新安排', [[onM1.row_ref, false]]]], 'Focusing M1 leaves the operation on M2 out of lane packing: one lane, no false overlap');
+  assert.deepEqual(clone(focusedBatch.map(row => [row.normalLaneCount, C.laneLabel(row), row.items.map(item => [item.task.row_ref, 'overlap' in item])])),
+    [[1, '新安排', [[onM1.row_ref, false]]]], 'Focusing M1 leaves the operation on M2 out of lane packing: one lane without overlap flags');
 }
 // 现场报工允许重叠：08-12 包裹 09-10 时，related 工艺路线入边落在最早开工、出边起于最晚完工的同一条 08-12（ActualGanttModel.anchorKeys）。
 // 视口只露出 09-10 所在的泳道，或单资源只看 M2 时，这道工序仍计为可见，但端点条不在画面里，不画连向屏外的悬空边。
@@ -781,8 +784,11 @@ assert.deepEqual([context.__normalSorts, context.__baselineSorts, context.__poin
 assert.equal(pointCalls.length, 4, 'Each final width lays out current and baseline points once');
 assert(pointCalls.every(call => call.start === prepared.start && call.end === prepared.end));
 assert(compact.rows.filter(row => row.point).length > wide.rows.filter(row => row.point).length);
-assert.deepEqual(clone(compact.rows.filter(row => !row.point && !row.baseline).map(row => row.items.map(item => [item.task.row_ref, item.start, item.end, item.overlap]))),
-  clone(wide.rows.filter(row => !row.point && !row.baseline).map(row => row.items.map(item => [item.task.row_ref, item.start, item.end, item.overlap]))));
+const compactNormal = compact.rows.filter(row => !row.point && !row.baseline);
+const wideNormal = wide.rows.filter(row => !row.point && !row.baseline);
+assert(compactNormal.length > 0 && compactNormal.every(row => row.items.every(item => !('overlap' in item))));
+assert.deepEqual(clone(compactNormal.map(row => [row.normalLaneCount, row.lane, row.items.map(item => [item.task.row_ref, item.start, item.end])])),
+  clone(wideNormal.map(row => [row.normalLaneCount, row.lane, row.items.map(item => [item.task.row_ref, item.start, item.end])])));
 const planFacts = preparePlan(data);
 const preparedPlan = PlanGanttModel.selectPrepared(PlanGanttModel.groupPrepared(planFacts, 'machine'), 'piece-b', false, true, planFacts, PlanGanttModel.groupBaseline(planFacts, 'machine')), planSorts = [context.__normalSorts, context.__pointSorts];
 const hiddenLanes = PlanGanttModel.layoutPrepared(preparedPlan, 640), hiddenWide = PlanGanttModel.layoutPrepared(preparedPlan, 10000);

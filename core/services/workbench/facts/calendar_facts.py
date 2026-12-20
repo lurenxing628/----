@@ -74,10 +74,9 @@ class CalendarFacts:
         self.keyed("patterns", self.repo.shift_patterns, shift_profiles)
 
     def assignments(self, machine_ids, operator_ids, op_type_refs):
-        """Work types, personnel and authorizations that task feasibility checks against; ``op_type_refs`` are the
-        work-type refs the plan rows recorded."""
+        """Work types and authorizations that task feasibility checks against (callers already captured ``operators``);
+        ``op_type_refs`` are the work-type refs the plan rows recorded."""
         self.keyed("machine_capabilities", self.repo.machine_capabilities, machine_ids)
-        self.keyed("operators", self.repo.operators, operator_ids)
         self.keyed("operation_types", self.repo.operation_types, op_type_refs)
         # 设备能做的工种只在 MachineOpTypes；外协工序可以不带工种。
         types = {row["op_type_id"] for name in ("operation_types", "machine_capabilities") for row in self.rows[name]}
@@ -87,7 +86,7 @@ class CalendarFacts:
         self.keyed("skills", self.repo.skills, operator_ids)
 
     def resources(self, machine_ids, operator_ids, op_type_refs, start, end):
-        self.keyed("machines", self.repo.machines, machine_ids)
+        """Task feasibility sources plus overlapping downtimes (callers already captured ``machines``/``operators``)."""
         self.assignments(machine_ids, operator_ids, op_type_refs)
         self.keyed("downtimes", self.repo.downtimes, machine_ids, (end, start))
 

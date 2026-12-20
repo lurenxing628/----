@@ -42,6 +42,8 @@ def add_resources(graph: MasterOverviewGraph):
                 _op_type(graph, entity, row)
             else:
                 _status(graph, entity, row, domain, table)
+            if domain == "personnel":
+                graph.field(entity, "同时看机上限（台）", row["max_concurrent_machines"], "Operators.max_concurrent_machines")
             if domain == "material":
                 _material(graph, entity, row)
             if domain == "supplier":

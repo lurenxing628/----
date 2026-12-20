@@ -8,7 +8,7 @@ import (
 // 日历日（BitCalendarDays）有两张查询表。策略查询逐日给出主体的日期键配置口径（calendar.Day），CalDayNeedOwned 时再逐日附上
 // 归属工时（calendar.Owned）；投影查询给出主体在一个窗口上逐自然日的投影（calendar.Project）。输出按查询顺序首尾相接：
 // 策略行按日升序、截断窗按 WindowCount 铺满 CalDayPolicyWindows；自然日行的两个计数恒为真实值，班段与停机明细只在
-// CalDayNeedPieces 时输出。投影取自帧级缓存，报表利用率读到的是同一份投影。
+// CalDayNeedPieces 时输出。投影取自帧级缓存，行约束与占用读到的是同一份投影。
 
 // admitCalendarDays 核对两张查询表：主体在目录内，策略查询的日落在日历视界内（要归属工时时末日还须早于视界末日，Owned 要读次日），
 // 投影查询引用的窗口存在。日历未读时没有策略可查。窗口本身由组合帧准入核过。

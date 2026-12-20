@@ -164,7 +164,8 @@ def test_preflight_overlap_reasons_blame_the_held_arrangement_and_point_at_the_c
             wire.PfScanConflictRow(1, False, 0, us(0), us(4), machine),
             wire.PfScanConflictRow(2, False, 0, us(0), us(4), operator),
         ],
-        held_by_op=held_by_op, ledger_changes_by_op={10: continuation}, hold_window=None,
+        held_by_op=held_by_op, ledger_changes_by_op={10: continuation},
+        operators={"O1": {"status": "active", "max_concurrent_machines": 1}}, hold_window=None,
     )
     tail = "这道工序正在连续占机（2026-09-09 08:00:00 至 2026-09-09 12:00:00"
     pinned = "这道工序在正式计划里排在 2026-09-09 {} 至 2026-09-09 {}，因所在批次已钉死保持原安排，但"

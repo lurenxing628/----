@@ -26,7 +26,7 @@ func solveFrame() wire.SolveRequest {
 		CalPeriods:    []wire.CalPeriodRow{{LowMin: 8 * 60, HighMin: 16 * 60}},
 		CalMachines:   []wire.CalMachineRow{{State: active}, {State: active}, {State: inactive}},
 		CalOperators: []wire.CalOperatorRow{
-			{State: active, Shift: wire.CalShiftNone}, {State: active, Shift: wire.CalShiftNone}, {State: active, Shift: wire.CalShiftNone},
+			{State: active, Shift: wire.CalShiftNone, MaxMachines: 1}, {State: active, Shift: wire.CalShiftNone, MaxMachines: 1}, {State: active, Shift: wire.CalShiftNone, MaxMachines: 1},
 		},
 		Downtimes: []wire.DowntimeInputRow{{MachineIdx: 1, StartUs: at(monday, 10), EndUs: at(monday, 11), RowID: 1}},
 		QualMachineTypes: []wire.RcMachineTypeInputRow{

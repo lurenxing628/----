@@ -301,7 +301,8 @@ def resources_projection(live, *, option_rows):
         ],
         "operators": [
             {"ref": refs["operator", row["operator_id"]], "business_code": row["operator_id"],
-             "label": row["name"], "status": row["status"]}
+             "label": row["name"], "status": row["status"],
+             "max_concurrent_machines": row["max_concurrent_machines"]}
             for row in capture.table("Operators")
         ],
         "authorizations": [

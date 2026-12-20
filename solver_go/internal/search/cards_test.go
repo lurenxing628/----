@@ -402,7 +402,7 @@ func TestNarrowBProtectsOldBatch(t *testing.T) {
 			t.Fatal("全局与定向切点的救急、挪动或老单交付不符合对照条件")
 		}
 		fills := s.frame.InsertOnlyFills()
-		b, st := s.cardB(&r, s.cardA(&r, fills, false), fills, nil)
+		b, st := s.cardB(&r, s.cardA(&r, fills, false), fills)
 		moved, _ := s.disruption(&r.cards[b.dc.card], b.dc.found.a.out.Results)
 		if !b.ok || len(st.unmet) != 0 || b.dc.found.a.out.Metrics.OverdueCount != 0 || moved != c.want {
 			t.Errorf("交期 +%d 天，B 卡挪动 %d，未达 %v，指标 %+v", c.due, moved, st.unmet, b.dc.found.a.out.Metrics)
@@ -429,7 +429,7 @@ func TestNonMonotoneCut(t *testing.T) {
 	if !a.ok || all.found.a.rejected || len(r.assess(a.dc).st.unmet) != 1 || len(r.assess(all).st.unmet) != 1 {
 		t.Fatalf("全保留、全释放两端都应有一批急单未达，得到 %v / %v", r.assess(a.dc).st.unmet, r.assess(all).st.unmet)
 	}
-	b, st := s.cardB(&r, a, fills, nil)
+	b, st := s.cardB(&r, a, fills)
 	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, []uint32{0}) {
 		t.Fatalf("应命中中间切点，保留 %v，未达 %v", b.out.fills, st.unmet)
 	}
@@ -452,7 +452,7 @@ func TestNarrowBPointDoesNotCompete(t *testing.T) {
 	if !a.ok || len(rows) != 2 || rows[1].StartUs != rows[1].EndUs || len(r.assess(a.dc).st.unmet) != 1 {
 		t.Fatalf("A 卡应排出点事件且急单逾期，实际 %v", rows)
 	}
-	b, st := s.cardB(&r, a, fills, nil)
+	b, st := s.cardB(&r, a, fills)
 	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, []uint32{1}) {
 		t.Fatalf("B 卡应只释放机台 0 的老单，保留 %v，未达 %v", b.out.fills, st.unmet)
 	}
@@ -537,7 +537,7 @@ func TestNarrowBN1EarlyHalfCutWins(t *testing.T) {
 	if !a.ok || len(aTrial.st.unmet) != 1 || aTrial.st.unmet[0].BatchIdx != r2Op {
 		t.Fatalf("夹具期望 A 卡仅急单 R2(%d) 未达，实际 ok=%v unmet=%v", r2Op, a.ok, aTrial.st.unmet)
 	}
-	b, st := s.cardB(&r, a, allFills, nil)
+	b, st := s.cardB(&r, a, allFills)
 	if !b.ok || len(st.unmet) != 0 {
 		t.Fatalf("B 卡应救回全部急单，实际 ok=%v unmet=%v", b.ok, st.unmet)
 	}
@@ -565,7 +565,7 @@ func TestSearchBZeroMovedShortCircuit(t *testing.T) {
 	if !a.ok || len(aTrial.st.unmet) != 1 || aTrial.st.unmet[0].BatchIdx != 2 {
 		t.Fatalf("夹具期望 A 卡仅急单批 2 未达，实际 ok=%v unmet=%v", a.ok, aTrial.st.unmet)
 	}
-	b, st := s.cardB(&r, a, fills, nil)
+	b, st := s.cardB(&r, a, fills)
 	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, fills) {
 		t.Fatalf("B 卡应全保留底盘并救回急单，实际 ok=%v fills=%v unmet=%v", b.ok, b.out.fills, st.unmet)
 	}

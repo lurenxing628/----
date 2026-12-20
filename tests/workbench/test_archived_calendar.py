@@ -47,7 +47,7 @@ def archive(version=50):
         "WorkbenchEntityRefs": [{"kind": kind, "ref": ref, "entity_key": key, "active": 1}
                                 for kind, ref, key in (("machine", MACHINE, "M1"), ("operator", OPERATOR, "O1"))],
         "Machines": [{"machine_id": "M1", "name": "保存的设备", "status": "active"}],
-        "Operators": [{"operator_id": "O1", "name": "保存的人员", "status": "active"}],
+        "Operators": [{"operator_id": "O1", "name": "保存的人员", "status": "active", "max_concurrent_machines": 1}],
         "WorkCalendar": [], "OperatorCalendar": [], "MachineDowntimes": [],
         "WorkbenchOperatorProfiles": [], "WorkbenchShiftProfiles": [], "WorkbenchShiftPatternDays": [],
         "WorkbenchCalendarDefaults": []}
@@ -410,7 +410,7 @@ def test_one_archive_encodes_every_frame_from_rows_read_once(monkeypatch):
     extra = (("c" * 48, "O2"), ("d" * 48, "O3"))
     for ref, key in extra:
         saved["WorkbenchEntityRefs"].append({"kind": "operator", "ref": ref, "entity_key": key, "active": 1})
-        saved["Operators"].append({"operator_id": key, "name": key, "status": "active"})
+        saved["Operators"].append({"operator_id": key, "name": key, "status": "active", "max_concurrent_machines": 1})
     saved["WorkbenchCalendarDefaults"] = [{"singleton": 1, "periods_json":
         '[{"start":"08:00","end":"16:00","day_offset":0}]'}]
     unused = day("2027-01-05", "10:00", "12:00")["periods_json"]
@@ -464,7 +464,7 @@ def test_an_inactive_shared_shift_leaves_every_bound_operator_unknown():
     operators = [RESOURCES[1], {"kind": "operator", "ref": second_ref, "saved_id": "O2"}]
     saved = archive()
     saved["WorkbenchEntityRefs"].append({"kind": "operator", "ref": second_ref, "entity_key": "O2", "active": 1})
-    saved["Operators"].append({"operator_id": "O2", "name": "乙", "status": "active"})
+    saved["Operators"].append({"operator_id": "O2", "name": "乙", "status": "active", "max_concurrent_machines": 1})
     saved["WorkbenchOperatorProfiles"] = [{"operator_id": who, "shift_profile_id": "S"} for who in ("O1", "O2")]
     saved["WorkbenchShiftProfiles"] = [{"profile_id": "S", "anchor_date": "2026-10-12", "cycle_days": 1,
                                         "status": "inactive"}]

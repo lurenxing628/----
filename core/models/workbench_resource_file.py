@@ -6,6 +6,7 @@ from core.models.enums import (
     MERGE_MODE_VALUES,
     OP_TYPE_CATEGORY_LABELS,
     OP_TYPE_CATEGORY_VALUES,
+    OPERATOR_MAX_CONCURRENT_MACHINES_MAX,
     RESOURCE_ACTIVE_LABELS,
     RESOURCE_STATUS_LABELS,
 )
@@ -23,7 +24,7 @@ IMPORT_ROW_LIMIT = 2000
 WRITABLE = {
     "op_type": ("business_code", "label", "category", "default_merge_mode", "remark"),
     "machine": ("business_code", "label", "status", "group_code", "op_type_codes", "remark"),
-    "operator": ("business_code", "label", "status", "skill_codes", "shift_profile_code", "remark"),
+    "operator": ("business_code", "label", "status", "max_concurrent_machines", "skill_codes", "shift_profile_code", "remark"),
     "supplier": ("business_code", "label", "status", "default_days", "op_type_codes", "remark"),
 }
 READONLY = {
@@ -39,7 +40,7 @@ READONLY = {
 _RETIRED_HEADERS = {"op_type": {"原默认工时（只读）": None},
                     **{kind: {"备注（只读）": None} for kind in ("machine", "operator", "supplier")}}
 LABELS = {
-    "business_code": "编号", "label": "名称", "status": "状态", "category": "归属或设备类别",
+    "business_code": "编号", "label": "名称", "status": "状态", "max_concurrent_machines": "同时看机上限", "category": "归属或设备类别",
     "default_merge_mode": "外协周期策略", "remark": "备注",
     "group_code": "设备组编号", "skill_codes": "技能工种编号", "shift_profile_code": "班次编号",
     "default_days": "默认周期", "op_type_codes": "外协工种编号",
@@ -50,7 +51,7 @@ LABELS = {
 MULTI_CODES = {"skill_codes", "op_type_codes"}
 #: 可写的数字列：导入按数字读、按数比较。只读列导出时由 resource/file_projection 写成页面同一格的写法，导入时不读值；
 #: 例外是人员“技能已声明（只读）”这一列，在“技能工种编号”填“清除”且该列存在时参与解释（resource/file_input.ResourceFileInput._field_changed）。
-NUMERIC_FIELDS = {"default_days"}
+NUMERIC_FIELDS = {"default_days", "max_concurrent_machines"}
 NULLABLE = {"remark", "default_merge_mode", "group_code", "shift_profile_code"}
 RELATIONS = {
     "machine": {"op_type_codes": ("op_type_refs", "op_type", "internal"), "group_code": ("group_ref", "machine_group", None)},
@@ -91,6 +92,7 @@ _VALUE_HINTS = {
     "business_code": "这一类资料的编号，例如 M001；不填就不知道改哪一条",
     "label": "名称；新增时必须填，已有的留空保持原样",
     "status": "只填固定状态值；新增时必须填，已有的留空保持原样",
+    "max_concurrent_machines": f"同一时间最多同时操作几台设备，填 1 至 {OPERATOR_MAX_CONCURRENT_MACHINES_MAX} 的整数；新增留空默认 1，已有的留空保持原样",
     "category": "填写自制、外协或自制和外协都可，与页面上的适用归属相同",
     "default_merge_mode": "填写分别设置或合并设置；要清除请填 \\N（大写）；归属改为自制时这一项随之清除",
     "remark": "随便写；要清除请填 \\N（大写）",
@@ -124,6 +126,7 @@ _ERROR_HINTS = {
     "business_code": "留空、有首尾空格、填了小数或日期、或同一份文件里出现了两次",
     "label": "新增时留空，或填了系统不接受的字符",
     "status": "新增时留空，或填了固定状态值以外的文字",
+    "max_concurrent_machines": f"不是 1 至 {OPERATOR_MAX_CONCURRENT_MACHINES_MAX} 的整数、填了小数或带单位和千分位逗号，或者填了 \\N",
     "category": "填了" + "、".join(ENUM_LABELS["category"].values()) + "这三种以外的词",
     "default_merge_mode": "填了分别设置、合并设置以外的词",
     "remark": "填了 \\N 以外的清除写法",
@@ -246,8 +249,8 @@ _SAMPLE_ROWS = {
                 ("OT9", "热处理", "外协", "合并设置", "外协")),
     "machine": (("M001", "车床 1 号", "可用", "G1", "OT1、OT2", "主轴刚换过"),
                 ("M002", "车床 2 号", "停机", "", "OT1", "")),
-    "operator": (("OP001", "张三", "可用", "OT1", "SHIFT1", "带新人"),
-                 ("OP002", "李四", "请假", "OT1、OT2", "", "")),
+    "operator": (("OP001", "张三", "可用", "2", "OT1", "SHIFT1", "带新人"),
+                 ("OP002", "李四", "请假", "1", "OT1、OT2", "", "")),
     "supplier": (("S001", "某热处理厂", "可用", "2.5", "OT9", "长期合作"),
                  ("S002", "某表面处理厂", "待复核", "3", "清除", "")),
 }

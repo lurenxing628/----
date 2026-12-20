@@ -47,8 +47,8 @@ def exact_components(metrics: SolveMetrics) -> Dict[str, int]:
 
 
 def resource_metrics(resources: SolveResourceFacts) -> Dict[str, Any]:
-    """5 项内部资源事实的展示指标：利用率只在自制实际跨度为正时有定义，平均利用率 = 总忙时 / (用到的资源数 × 自制实际
-    跨度)，没有用到资源或未定义时是 0.0。"""
+    """7 项内部资源事实的展示指标：利用率只在自制实际跨度为正时有定义，设备平均利用率 = 设备总忙时 / (用到设备数 × 自制
+    实际跨度)，人员平均利用率 = 人员有效占用忙时 / (用到人员看机容量总和 × 自制实际跨度)，没有用到资源或未定义时是 0.0。"""
     span = resources.makespan_internal_us
     defined = span > 0
 
@@ -59,7 +59,7 @@ def resource_metrics(resources: SolveResourceFacts) -> Dict[str, Any]:
             "machine_busy_hours_total": resources.machine_busy_us_total / HOUR_US,
             "operator_busy_hours_total": resources.operator_busy_us_total / HOUR_US,
             "machine_util_avg": average(resources.machine_busy_us_total, resources.machine_used_count),
-            "operator_util_avg": average(resources.operator_busy_us_total, resources.operator_used_count),
+            "operator_util_avg": average(resources.operator_effective_busy_us_total, resources.operator_used_capacity_total),
             "util_defined": defined}
 
 

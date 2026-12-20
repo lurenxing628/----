@@ -28,7 +28,7 @@ const (
 // 机台 1 两种都做。batches 个批次、每批 ops 道串行自制，工种按批次交替，工时 1-5 小时、交期 09-09 起 4 天轮转、优先级三档轮转，
 // 都由下标确定地铺开。
 func scenarioRequest(batches, ops int) wire.SolveRequest {
-	active := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone}
+	active := wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 1}
 	machine := wire.CalMachineRow{State: wire.CalResourceActive}
 	req := wire.SolveRequest{
 		AlgoMode: wire.SolveAlgoGreedy, SearchDepthTier: wire.SolveDepthFast, Objective: wire.SolveObjMinOverdue,

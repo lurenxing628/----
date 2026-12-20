@@ -598,7 +598,7 @@ def test_hour_pressure_tracks_display_page_and_exports_its_exact_filter_window(c
     assert exported[0]["范围终点（不含）"] == local_time_text(data["scope"]["range_end"])
     assert exported[0]["筛选时段高负荷区间"] == "；".join(f"{local_time_text(period['start'])} / {local_time_text(period['end'])}"
                                                     for period in row["filter_summary"]["high_pressure_periods"])
-    assert exported[0]["资源指标版本"] == "decision-resource-v5"
+    assert exported[0]["资源指标版本"] == "decision-resource-v6"
     assert float(exported[0]["筛选时段峰占用比例（%）"]) == 75
     assert int(exported[0]["筛选时段高负荷数"]) == 1
 

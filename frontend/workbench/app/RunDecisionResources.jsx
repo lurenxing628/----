@@ -69,7 +69,7 @@ function Summary({ data, definitions }) {
 function Calculation({ data }) {
   const fields = ['summed_load_hours', 'demand_ratio', 'balance_cv'];
   return <details className="rres-basis"><summary>详细占用统计与计算说明</summary><div className="wb-table-frame" data-sticky-head><table className="wb-table"><thead><tr><th scope="col">方案</th>{fields.map(field => <th scope="col" key={field}>{T.resource_metric_labels[field]}{field.endsWith('_hours') && <small>小时</small>}</th>)}<th scope="col">班表资料</th></tr></thead><tbody>{[['before', '比较基准'], ['after', '当前方案']].map(([side, label]) => { const value = data.summary[side], absent = side === 'before' && data.baseline.state !== 'available'; return <tr key={side}><th scope="row">{label}</th>{fields.map(field => <td key={field}>{absent ? '比较基准缺失' : <Metric value={value} field={field} />}{side === 'after' && <small>{differenceText(data.summary, field)}</small>}</td>)}<td>已保存 {scalar(value.known_capacity_count)} · 待确认 {scalar(value.unknown_capacity_count)} 个</td></tr>; })}</tbody></table></div>
-    <p>可排总时长来自保存的资源班表，未乘效率。班表内已占时间将同时占用的时段计一次；逐工序占用合计分别计算各道工序，重叠时会重复计入。两项除以可排总时长得到占用比例和需求比例，需求比例可超过 100%。高负荷用于关注资源使用情况，需求超载与资源冲突分别核对。</p>
+    <p>可排总时长来自保存的资源班表（人员按所设同时看机上限折算机位总时长），未乘效率。班表内已占时间在同时看机上限内按实际并行机位计入，超过上限且含计划安排的部分另计排程冲突（纯历史实绩并行不计排程冲突）；逐工序占用合计分别计算各道工序。两项除以可排总时长得到占用比例和需求比例，需求比例可超过 100%。高负荷用于关注资源使用情况，需求超载与资源冲突分别核对。</p>
     <p>本明细的高负荷关注线为 ≥{F.percent(data.filters.pressure_threshold)}。统计范围详细统计按单日班表内占用达到关注线的资源计一次；热力图按当前时间粒度展开，周保留高负荷天数。资源均衡度（CV）使用固定集合全部正容量资源，并按可排总时长加权，正容量空闲资源以 0 参与。</p>
     <p>安排跨度跨非工作时段的部分单列在详情：既有计划安排的保留跨度（可包含正常跨夜暂停），也有已保存的班外现场实绩。非工作时段不计班表内加工占用，实际班外加工以保存的现场工作片段为依据。统计范围占用比例按占用工时之和除以可排工时之和计算，热力图分页只改变当前显示时段。</p></details>;
 }

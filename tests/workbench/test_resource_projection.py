@@ -368,7 +368,7 @@ def test_resource_grains_keep_actual_work_windows_weekly_weights_and_rest_span_e
     assert rest["off_shift_actual_work"] is False and rest["zero_capacity_reservation"] is True
     assert len(rest_details["reservation_overlaps"]) == 1 and len(rest_details["reservations"]) == 2
     assert rest["outside_calendar_hours"] == 1 and rest["outside_calendar_basis"] == "reservation_span_outside_work_calendar"
-    assert all(row["metric_version"] == "decision-resource-v5" for row in hours)
+    assert all(row["metric_version"] == "decision-resource-v6" for row in hours)
     measured = len(frames)
     default_window = index.window(MACHINE, saved)
     assert default_window == {**window, "pressure_threshold": DEFAULT_PRESSURE_THRESHOLD}

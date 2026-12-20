@@ -1,7 +1,7 @@
 """Stage C2: re-check and re-schedule on the v2 chassis with every field change and the urgent batch, then adopt v3."""
 
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from web.bootstrap.sample_constraint_checks import require
 from web.bootstrap.sample_http import BASE, SampleClient
@@ -44,7 +44,7 @@ def _check_field_facts(checked: Dict[str, Any], changes: FieldChanges) -> None:
 
 
 def replan_with_chassis(client: SampleClient, summary: Summary, v2: Dict[str, Any], changes: FieldChanges,
-                        tier: str) -> Dict[str, Any]:
+                        tier: str, operator_capacities: Mapping[str, int]) -> Dict[str, Any]:
     urgent = changes.urgent
     with summary.step("C2", "带在用底盘再预检 + 二次排产 CMD_SOLVE") as facts:
         remembered = client.get(BASE + "/scheduling/preferences")["input"]
@@ -71,9 +71,9 @@ def replan_with_chassis(client: SampleClient, summary: Summary, v2: Dict[str, An
                 f"v3 的工序不是 v2 全部工序加急件工序：{len(by_operation)} / {len(expected)}")
         cleared = _downtime_clear(tasks, changes.downtime)
         protected = protected_facts(tasks, changes)
-        verdict = plan_invariants(tasks)
+        verdict = plan_invariants(tasks, operator_capacities=operator_capacities)
         urgent_end = max(datetime.fromisoformat(by_operation[ref]["end"]) for ref in urgent["operation_refs"])
         facts.append("v3 工序{} 急件{}道完工 {:%m-%d %H:%M}".format(len(tasks), len(urgent["operation_refs"]), urgent_end))
-        facts.append(f"停机段内自制安排0（{cleared}段）实绩保护{protected}道 重叠0")
+        facts.append(f"停机段内自制安排0（{cleared}段）实绩保护{protected}道 资源超容0")
         facts.append("前后道{}对".format(verdict["precedence_pairs"]))
     return {"run": run, "candidate": chosen, "plan": plan, "document": document}

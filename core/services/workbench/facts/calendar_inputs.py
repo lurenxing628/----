@@ -73,6 +73,18 @@ def _resource_state(record: Optional[Mapping[str, Any]]) -> int:
     return CAL_RESOURCE_ACTIVE if record["status"] == "active" else CAL_RESOURCE_INACTIVE
 
 
+def _operator_row(record: Optional[Mapping[str, Any]], binding: int, profile_index: int) -> CalOperatorRow:
+    if record is None:
+        return CalOperatorRow(CAL_RESOURCE_MISSING, binding, profile_index, 0)
+    state = CAL_RESOURCE_ACTIVE if record["status"] == "active" else CAL_RESOURCE_INACTIVE
+    return CalOperatorRow(state, binding, profile_index, record["max_concurrent_machines"])
+
+
+def static_operator_row(record: Optional[Mapping[str, Any]]) -> CalOperatorRow:
+    """静态人员目录行（不绑班次）：存在时带状态与同时看机上限，缺失为 Missing/0。"""
+    return _operator_row(record, CAL_SHIFT_NONE, 0)
+
+
 def _day_flags(row: Mapping[str, Any]) -> Tuple[bool, bool, bool, int]:
     return (row["day_type"] == CalendarDayType.HOLIDAY.value, row["allow_normal"] == YesNo.YES.value,
             row["allow_urgent"] == YesNo.YES.value, row["efficiency_bp"])
@@ -160,7 +172,7 @@ class CalendarContextEncoder:
                         shift_profiles.append(header)
                         shift_days.extend(CalShiftDayRow(stored(row)) for row in pattern)
                     binding, profile_index = CAL_SHIFT_PROFILE, profiles[profile_id]
-            calendar_operators.append(CalOperatorRow(_resource_state(rows.operators.get(key)), binding, profile_index))
+            calendar_operators.append(_operator_row(rows.operators.get(key), binding, profile_index))
         return {
             "cal_first_day": first_day,
             "cal_last_day": last_day,
@@ -214,16 +226,31 @@ def _shift_anchor(profile: Mapping[str, Any], days: Mapping[int, Mapping[str, An
     return stored_day(profile["anchor_date"])
 
 
-def _unread_calendar(first_day: int, last_day: int, machine_keys: Sequence[str],
-                     operator_keys: Sequence[str]) -> Dict[str, Any]:
-    return {"cal_unread": True}
+def unread_calendar_encoder(
+    machines: Mapping[str, Mapping[str, Any]],
+    operators: Mapping[str, Mapping[str, Any]],
+) -> CalendarEncoder:
+    """未读日历上下文编码器：动态日历字段留空，按静态设备/人员目录顺序带出状态与人员最大同时看机数。"""
+
+    def encode(_first_day: int, _last_day: int, machine_keys: Sequence[str],
+               operator_keys: Sequence[str]) -> Dict[str, Any]:
+        return {
+            "cal_unread": True,
+            "cal_machines": [CalMachineRow(_resource_state(machines.get(key))) for key in machine_keys],
+            "cal_operators": [static_operator_row(operators.get(key)) for key in operator_keys],
+        }
+
+    return encode
 
 
-def facts_calendar_encoder(sources: Optional[Mapping[str, Any]]) -> CalendarEncoder:
-    """The calendar context of ``CalendarFacts`` rows (``calendar`` plus ``resources`` or ``resource_states``), or the
-    unread context when they were not read (``sources`` None, over a read limit)."""
-    if sources is None:
-        return _unread_calendar
+def facts_calendar_encoder(
+    sources: Mapping[str, Any],
+    *,
+    machines: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    operators: Optional[Mapping[str, Mapping[str, Any]]] = None,
+) -> CalendarContextEncoder:
+    """The calendar context of read ``CalendarFacts`` rows (``calendar`` plus ``resources`` or ``resource_states``);
+    callers that already indexed ``machines``/``operators`` by id pass them to avoid rebuilding the dicts."""
     return CalendarContextEncoder(CalendarRows(
         defaults=sources["defaults"],
         global_days=sources["global"],
@@ -231,7 +258,7 @@ def facts_calendar_encoder(sources: Optional[Mapping[str, Any]]) -> CalendarEnco
         operator_shifts={row["operator_id"]: row["shift_profile_id"] for row in sources["profiles"]},
         shift_profiles={row["profile_id"]: row for row in sources["shift_profiles"]},
         shift_patterns=sources["patterns"],
-        machines={row["machine_id"]: row for row in sources["machines"]},
-        operators={row["operator_id"]: row for row in sources["operators"]},
+        machines=machines if machines is not None else {row["machine_id"]: row for row in sources["machines"]},
+        operators=operators if operators is not None else {row["operator_id"]: row for row in sources["operators"]},
         downtimes=sources["downtimes"],
     ), PeriodFactsCache())

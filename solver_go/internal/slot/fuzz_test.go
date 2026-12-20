@@ -63,6 +63,9 @@ func checkPlaceSequence(t *testing.T, seed uint64) placeSequenceHits {
 	r := splitMix{state: seed}
 	var hits placeSequenceHits
 	var timelines [5]Timeline
+	for i := range timelines {
+		timelines[i].Init(1)
+	}
 	var logs [5][]calendar.Span
 	occupy := func(machine, operator model.ResourceID, g calendar.Span) bool {
 		if g.EndUs >= at(monday+4, 16) {

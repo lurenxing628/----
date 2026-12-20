@@ -1,6 +1,7 @@
 package slot
 
 import (
+	"slices"
 	"testing"
 
 	"aps/solver_go/internal/calendar"
@@ -120,6 +121,7 @@ func randomSegs(r *splitMix, n int) []calendar.Span {
 
 func timelineOf(segs []calendar.Span) Timeline {
 	var t Timeline
+	t.Init(1)
 	for _, g := range segs {
 		t.Occupy(g.StartUs, g.EndUs, -1)
 	}
@@ -221,6 +223,9 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 	multi := 0         // 放下的原结局之后新增了不止一段
 	for range 150 {
 		var timelines [5]Timeline
+		for i := range timelines {
+			timelines[i].Init(1)
+		}
 		var logs [5][]calendar.Span // 每条时间线按写入顺序的段
 		write := func(res int, g calendar.Span) {
 			timelines[res].Occupy(g.StartUs, g.EndUs, -1)
@@ -316,6 +321,8 @@ func TestPairMemoDeadlineTrap(t *testing.T) {
 	unproven := Slot{StartUs: u(0), EndUs: u(0), Outcome: DeadlineExceeded}
 	var memo PairMemo
 	var machine, operator Timeline
+	machine.Init(1)
+	operator.Init(1)
 	machine.Occupy(u(0), u(4), -1)
 	if got, _ := memo.Place(&env, p, Bound{}, &machine, &operator); got != first {
 		t.Fatalf("首查 %+v，应为 %+v", got, first)
@@ -338,6 +345,8 @@ func TestPairMemoResumesWithoutDeadline(t *testing.T) {
 	p := Probe{Machine: m1, Operator: o0, WorkUs: 10 * gridUs, ReleaseUs: u(0)}
 	var memo PairMemo
 	var machine, operator Timeline
+	machine.Init(1)
+	operator.Init(1)
 	machine.Occupy(u(0), u(4), -1)
 	placed := func(startUs, endUs int64) Slot {
 		return Slot{StartUs: startUs, EndUs: endUs, Outcome: Placed, EndProven: true}
@@ -378,6 +387,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		p := Probe{Machine: m1, Operator: o0, WorkUs: hourUs, ReleaseUs: at(monday, 8)}
 		var memo PairMemo
 		var machine, operator Timeline
+		machine.Init(1)
+		operator.Init(1)
 		machine.Occupy(at(monday, 8), at(monday, 10), -1)
 		if _, pruned := memo.Place(&env, p, Bound{Active: true, EndUs: at(monday, 9)}, &machine, &operator); !pruned {
 			t.Fatalf("首次应被早停界剪掉")
@@ -414,6 +425,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		p := Probe{Machine: m1, Operator: o0, WorkUs: hourUs, ReleaseUs: at(monday, 8)}
 		var memo PairMemo
 		var machine, operator Timeline
+		machine.Init(1)
+		operator.Init(1)
 		first := Slot{StartUs: at(monday, 8), EndUs: at(monday, 9), Outcome: Placed, EndProven: true}
 		if got, pruned := memo.Place(&env, p, Bound{}, &machine, &operator); pruned || got != first {
 			t.Fatalf("首查 %+v/%v，应为 %+v", got, pruned, first)
@@ -439,13 +452,17 @@ func TestPairMemoTransitions(t *testing.T) {
 		want := Slot{StartUs: at(monday+1, 13), EndUs: at(monday+1, 13), Outcome: Placed, EndProven: true}
 		var memo PairMemo
 		var machine, operator Timeline
+		machine.Init(1)
+		operator.Init(1)
 		if got, pruned := memo.Place(&env, p, Bound{}, &machine, &operator); pruned || got != want {
 			t.Fatalf("首查 %+v/%v，应为 %+v", got, pruned, want)
 		}
 		machine.Occupy(at(monday+1, 12), at(monday+1, 14), -1)
 		operator.Occupy(at(monday+1, 12), at(monday+1, 14), -1)
 		// o0 同期零工时落点在 12:30，作为自动派工真实早停界剪掉 o1 的 13:00。
-		other, _, _ := Place(&env, Probe{Machine: m1, Operator: o0, WorkUs: 0, ReleaseUs: release}, Bound{}, release, &machine, &Timeline{})
+		var emptyOp Timeline
+		emptyOp.Init(1)
+		other, _, _ := Place(&env, Probe{Machine: m1, Operator: o0, WorkUs: 0, ReleaseUs: release}, Bound{}, release, &machine, &emptyOp)
 		if other.Outcome != Placed || other.EndUs != release {
 			t.Fatalf("对照人员 o0 应在 12:30 放下，实际 %+v", other)
 		}
@@ -469,6 +486,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		unprovenA := Slot{StartUs: pA.ReleaseUs, EndUs: pA.ReleaseUs, Outcome: DeadlineExceeded}
 		var memoA PairMemo
 		var mA, oA Timeline
+		mA.Init(1)
+		oA.Init(1)
 		if got, pruned := memoA.Place(&env, pA, Bound{}, &mA, &oA); pruned || got != provenA {
 			t.Fatalf("(a) 首查 %+v/%v，应为 %+v", got, pruned, provenA)
 		}
@@ -485,6 +504,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		unprovenB := Slot{StartUs: pB.ReleaseUs, EndUs: pB.ReleaseUs, Outcome: DeadlineExceeded}
 		var memoB PairMemo
 		var mB, oB Timeline
+		mB.Init(1)
+		oB.Init(1)
 		mB.Occupy(at(fri, 8), at(fri, 9), -1)
 		mB.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16), -1)
 		if got, pruned := memoB.Place(&env, pB, Bound{}, &mB, &oB); pruned || got != exhaustedB {
@@ -502,6 +523,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		exhaustedC := Slot{StartUs: pC.ReleaseUs, EndUs: pC.ReleaseUs, Outcome: CalendarExhausted}
 		var memoC PairMemo
 		var mC, oC Timeline
+		mC.Init(1)
+		oC.Init(1)
 		mC.Occupy(at(fri, 8), at(fri, 9), -1)
 		mC.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16), -1)
 		if got, pruned := memoC.Place(&env, pC, Bound{}, &mC, &oC); pruned || got != unprovenC {
@@ -519,13 +542,15 @@ func TestPairMemoTransitions(t *testing.T) {
 // 并核对 downtimeShiftEnd 的相同边界。
 func TestTimelineShiftEnd(t *testing.T) {
 	var empty Timeline
-	if to, _, hit := empty.shiftEnd(0, 10); to != 0 || hit {
+	empty.Init(1)
+	if to, hit := empty.shiftEnd(0, 10); to != 0 || hit {
 		t.Fatalf("空时间线 shiftEnd=(%d,%v)，应为 (0,false)", to, hit)
 	}
 	if to, hit := downtimeShiftEnd(nil, 0, 10); to != 0 || hit {
 		t.Fatalf("空停机 downtimeShiftEnd=(%d,%v)，应为 (0,false)", to, hit)
 	}
 	var tl Timeline
+	tl.Init(1)
 	for _, g := range [][2]int64{{30, 40}, {10, 50}, {20, 25}, {10, 12}, {60, 61}, {2, 5}} {
 		tl.Occupy(g[0], g[1], -1)
 	}
@@ -543,8 +568,21 @@ func TestTimelineShiftEnd(t *testing.T) {
 		{26, 29, 50, true}, // 落在 [10,50) 里
 		{3, 4, 5, true},
 	} {
-		if to, _, hit := tl.shiftEnd(c.s, c.e); to != c.to || hit != c.hit {
+		if to, hit := tl.shiftEnd(c.s, c.e); to != c.to || hit != c.hit {
 			t.Fatalf("shiftEnd(%d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
+		}
+	}
+	tl.Occupy(62, 71, -1)
+	tl.Occupy(63, 71, -1)
+	if to, hit := tl.shiftEnd(61, 62); to != 0 || hit {
+		t.Fatalf("shiftEnd(61,62)=(%d,%v)，应为 (0,false)", to, hit)
+	}
+	if to, hit := tl.shiftEnd(61, 63); to != 71 || !hit {
+		t.Fatalf("shiftEnd(61,63)=(%d,%v)，应为 (71,true)", to, hit)
+	}
+	for i := 1; i < len(tl.steps); i++ {
+		if tl.steps[i].StartUs <= tl.steps[i-1].StartUs || tl.steps[i].EndUs <= tl.steps[i-1].EndUs {
+			t.Fatalf("K=1 饱和推进记录应严格递增：%+v", tl.steps)
 		}
 	}
 	spans := []calendar.Span{{StartUs: 10, EndUs: 20}, {StartUs: 30, EndUs: 40}, {StartUs: 60, EndUs: 70}}
@@ -563,5 +601,134 @@ func TestTimelineShiftEnd(t *testing.T) {
 		if to, hit := downtimeShiftEnd(spans, c.s, c.e); to != c.to || hit != c.hit {
 			t.Fatalf("downtimeShiftEnd(%d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
 		}
+	}
+}
+
+// TestTimelineSaturationStepsAndMultiBlockers：在 cap ∈ [1..16] 上随机乱序写入并核对饱和推进记录与暴力定义逐点等价
+// （含 K=1 逐位等价、乱序写入、同起点合批），并核对 PlaceWithBlockers 收集 K>1 多阻塞工序集合与过滤硬底/停机覆盖。
+func TestTimelineSaturationStepsAndMultiBlockers(t *testing.T) {
+	r := splitMix{state: 20261220}
+	hits, misses := 0, 0
+	for cap := uint8(1); cap <= calendar.MaxOperatorMachines; cap++ {
+		capHits, capMisses := 0, 0
+		for trial := range 40 {
+			var tl Timeline
+			tl.Init(cap)
+			type rawSeg struct {
+				s, e int64
+			}
+			mid := int64(15 + r.below(15))
+			dense := int(cap)
+			extra := int(r.below(8))
+			if cap > 1 && trial < 8 {
+				// 前 8 趟只放 cap-1 段覆盖共同时间点，直接检验未饱和（cap-1）放行边界。
+				dense = int(cap) - 1
+				extra = 0
+			}
+			segs := make([]rawSeg, 0, dense+extra)
+			for range dense {
+				s := mid - int64(r.below(10))
+				e := mid + 1 + int64(r.below(10))
+				tl.Occupy(s, e, -1)
+				segs = append(segs, rawSeg{s, e})
+			}
+			for range extra {
+				s := int64(r.below(40))
+				e := s + 1 + int64(r.below(20))
+				tl.Occupy(s, e, -1)
+				segs = append(segs, rawSeg{s, e})
+			}
+			for i := 1; i < len(tl.steps); i++ {
+				if tl.steps[i].StartUs <= tl.steps[i-1].StartUs || tl.steps[i].EndUs <= tl.steps[i-1].EndUs {
+					t.Fatalf("cap=%d steps 非严格递增：%+v", cap, tl.steps)
+				}
+			}
+			// 暴力计算每个时刻起点 t 处已开始段的第 cap 大终点，验证与 shiftEnd 完全等价。
+			for range 25 {
+				qs := int64(r.below(50))
+				qe := qs + 1 + int64(r.below(15))
+				gotTo, gotHit := tl.shiftEnd(qs, qe)
+				var wantTo int64
+				wantHit := false
+				for _, seg := range segs {
+					if seg.s >= qe {
+						continue
+					}
+					var ends []int64
+					for _, other := range segs {
+						if other.s <= seg.s {
+							ends = append(ends, other.e)
+						}
+					}
+					if len(ends) < int(cap) {
+						continue
+					}
+					slices.Sort(ends)
+					kth := ends[len(ends)-int(cap)]
+					if kth > seg.s && kth > qs && (!wantHit || kth > wantTo) {
+						wantTo, wantHit = kth, true
+					}
+				}
+				if gotHit != wantHit || gotTo != wantTo {
+					t.Fatalf("cap=%d query=[%d,%d)：got=(%d,%v) want=(%d,%v)", cap, qs, qe, gotTo, gotHit, wantTo, wantHit)
+				}
+				if gotHit {
+					capHits++
+					hits++
+				} else {
+					capMisses++
+					misses++
+				}
+			}
+		}
+		if capHits == 0 || capMisses == 0 {
+			t.Fatalf("cap=%d 饱和推进覆盖不足：hits=%d misses=%d", cap, capHits, capMisses)
+		}
+	}
+	if hits < 500 || misses < 500 {
+		t.Fatalf("饱和推进差分命中不足：hits=%d misses=%d", hits, misses)
+	}
+
+	// K=2 多阻塞者收集：08:00-11:00(op 5) 与 09:00-10:00(op 6) 满载 [09:00, 10:00)，
+	// 1) 08:00 起 1h 槽位不触发满载直接放下；
+	// 2) 08:00 起 2h 槽位推至 10:00，返回双阻塞 {5, 6}；
+	// 3) 若其中一段是固定占用 (-1)，仅返回可移动阻塞者；
+	// 4) 若被停机同终点/更晚终点覆盖，阻塞集合清空。
+	env := slotEnv(t)
+	var emptyM, opTL Timeline
+	emptyM.Init(1)
+	opTL.Init(2)
+	opTL.Occupy(at(monday, 8), at(monday, 11), 5)
+	opTL.Occupy(at(monday, 9), at(monday, 10), 6)
+	pShort := Probe{Machine: m1, Operator: o0, ReleaseUs: at(monday, 8), WorkUs: hourUs}
+	if s, bm, bp := PlaceWithBlockers(&env, pShort, &emptyM, &opTL); s.Outcome != Placed || s.StartUs != at(monday, 8) || bm != -1 || bp.N != 0 {
+		t.Fatalf("K=2 未满载应直接放下且无阻塞：s=%+v bm=%d bp=%+v", s, bm, bp)
+	}
+	pLong := Probe{Machine: m1, Operator: o0, ReleaseUs: at(monday, 8), WorkUs: 2 * hourUs}
+	s, bm, bp := PlaceWithBlockers(&env, pLong, &emptyM, &opTL)
+	if s.Outcome != Placed || s.StartUs != at(monday, 10) || bm != -1 || bp.N != 2 || bp.Ops[0] != 5 || bp.Ops[1] != 6 {
+		t.Fatalf("K=2 应推至 10:00 并收双阻塞 {5,6}：s=%+v bm=%d bp=%+v", s, bm, bp)
+	}
+	opTL.Init(2)
+	opTL.Occupy(at(monday, 8), at(monday, 11), -1)
+	opTL.Occupy(at(monday, 9), at(monday, 10), 7)
+	s, bm, bp = PlaceWithBlockers(&env, pLong, &emptyM, &opTL)
+	if s.Outcome != Placed || s.StartUs != at(monday, 10) || bm != -1 || bp.N != 1 || bp.Ops[0] != 7 {
+		t.Fatalf("K=2 应过滤硬底 -1 仅保留 {7}：s=%+v bm=%d bp=%+v", s, bm, bp)
+	}
+	// 机台 0 在 10:00-11:00 有停机：停机终点 11:00 > 人员饱和终点 10:00，阻塞集合清空。
+	pDT := Probe{Machine: m0, Operator: o0, ReleaseUs: at(monday, 9), WorkUs: 2 * hourUs}
+	s, bm, bp = PlaceWithBlockers(&env, pDT, &emptyM, &opTL)
+	if s.Outcome != Placed || s.StartUs != at(monday, 11) || bm != -1 || bp.N != 0 {
+		t.Fatalf("停机胜出时阻塞集合应清空：s=%+v bm=%d bp=%+v", s, bm, bp)
+	}
+	// 同起点写入保持插入序（含合法 owner=0），且 to < endUs 时不误收恰在 to 时刻开工的并行工序。
+	opTL.Init(2)
+	opTL.Occupy(at(monday, 8), at(monday, 9), 0)
+	opTL.Occupy(at(monday, 8), at(monday, 9), 1)
+	opTL.Occupy(at(monday, 9), at(monday, 10), 2)
+	s, bm, bp = PlaceWithBlockers(&env, pLong, &emptyM, &opTL)
+	if s.Outcome != Placed || s.StartUs != at(monday, 9) || bm != -1 || bp.N != 2 || bp.Ops[0] != 0 || bp.Ops[1] != 1 {
+		t.Fatalf("同起点插入序与 cutoff 边界不符：s=%+v bm=%d bp=%+v", s, bm, bp)
 	}
 }

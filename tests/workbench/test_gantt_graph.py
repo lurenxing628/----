@@ -252,7 +252,7 @@ def test_shared_graph_keeps_20k_nodes_all_predecessors_and_complete_critical_fac
         task_intervals[task_ref] = (start_dt, end_dt)
         relations[operation_ref] = [format(20000 + index, "048x")] if sequence else []
     relations[tasks[0]["operation_ref"]] = [missing]
-    graph = build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=task_intervals)
+    graph = build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=task_intervals, operators={})
     assert set(graph) == {"state", "reason", "scope", "nodes", "critical_task_refs", "critical_edges"}
     assert graph["state"] == "available" and len(graph["nodes"]) == 20000
     assert {node["operation_ref"]: node["predecessor_operation_refs"] for node in graph["nodes"]} == relations
@@ -557,8 +557,9 @@ def test_critical_chain_preserves_multi_segment_operation_reentry():
          "end": intervals[ref][1].isoformat(), "resource_segments": segments[ref]}
         for sequence, ref in enumerate(("X", "A", "B"), start=1)
     ]
+    operators = {op: {"status": "active", "max_concurrent_machines": 1} for op in ("O1", "O2", "O3", "O4")}
     graph = build_gantt_graph(
-        tasks, {"op-x": [], "op-a": [], "op-b": []}, scope="full_plan", task_intervals=intervals
+        tasks, {"op-x": [], "op-a": [], "op-b": []}, scope="full_plan", task_intervals=intervals, operators=operators
     )
     assert graph["critical_task_refs"] == ["X", "A", "B"]
     assert graph["critical_edges"] == [

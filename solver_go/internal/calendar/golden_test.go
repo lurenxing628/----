@@ -483,7 +483,13 @@ G cover [12-14 00:00..12-16 00:00]`,
 		{
 			name: "日历未读：全部主体日未知但照算术切自然日；目录计数照旧，机台与人员状态 Missing、全局恒在场",
 			run: func(t *testing.T) string {
-				c, rejection, ok := Admit(Tables{Unread: true, MachineCount: 2, OperatorCount: 1})
+				c, rejection, ok := Admit(Tables{
+					Unread:        true,
+					MachineCount:  2,
+					OperatorCount: 1,
+					Machines:      []wire.CalMachineRow{{State: wire.CalResourceMissing}, {State: wire.CalResourceMissing}},
+					Operators:     []wire.CalOperatorRow{{State: wire.CalResourceMissing, MaxMachines: 0}},
+				})
 				if !ok {
 					t.Fatalf("未读上下文被拒：%s", renderRejection(rejection))
 				}

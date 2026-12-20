@@ -19,6 +19,7 @@ from .preparation_projection import (
 from .resource_projection import RESOURCE_METRIC_VERSION
 
 METRIC_VERSION = PREPARATION_METRIC_VERSION
+OPERATOR_UTIL_METRIC_VERSION = "decision-operator-util-v1"
 COVERAGE_MEMBER_FIELDS = (
     "covered_batch_refs",
     "covered_operation_refs",
@@ -84,6 +85,8 @@ def _build_metric_definitions() -> Tuple[Dict[str, Any], ...]:
                 if row[7] == "archived_resource_calendar"
                 else CHANGEOVER_METRIC_VERSION
                 if row[7] == "archived_changeover_events"
+                else OPERATOR_UTIL_METRIC_VERSION
+                if row[0] == "operator_util_avg"
                 else METRIC_VERSION
             ),
         }
@@ -206,7 +209,8 @@ def candidate_metrics(candidate, tasks, facts, batch_refs, *, saved, delivery_it
                 )
             continue
         values[key] = metric_value(value, unknown=int(value is None), scope=definition["scope"],
-                                   reason=item["reason"] if value is None else None, member_unit="record")
+                                   reason=item["reason"] if value is None else None,
+                                   metric_version=definition["metric_version"], member_unit="record")
     for key, value in (("expected_operation_count", len(expected)), ("scheduled_operation_count", len(scheduled)),
                        ("unplanned_operation_count", len(missing)), ("deferred_operation_count", len(deferred_active))):
         values[key] = metric_value(value, total=len(active_refs), unknown=0, state="complete", member_unit="operation")

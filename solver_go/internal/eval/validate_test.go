@@ -186,3 +186,34 @@ func TestEvalAdmissionRejections(t *testing.T) {
 		})
 	}
 }
+
+// TestAdoptOverlapMultiMachineCapacity：验证 adoptOverlap 在人员容量 K=2 下的 P > 0 && P + H > K 判据：
+// 2 计划不冲突、1 计划+1 历史不冲突、3 纯历史不冲突、首尾相接不冲突；2 计划+1 历史、1 计划+2 历史、3 计划均报重叠。
+func TestAdoptOverlapMultiMachineCapacity(t *testing.T) {
+	opSeg := func(start, end int64, hist bool) wire.EvalAdoptSegmentRow {
+		return wire.EvalAdoptSegmentRow{StartUs: start, EndUs: end, IsHistory: hist, HasOperator: true, OperatorIdx: 0}
+	}
+	cases := []struct {
+		name string
+		segs []wire.EvalAdoptSegmentRow
+		want bool
+	}{
+		{"双计划并行合法", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), false), opSeg(hm(9, 0), hm(11, 0), false)}, false},
+		{"一计划一历史合法", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), false), opSeg(hm(9, 0), hm(11, 0), true)}, false},
+		{"三纯历史豁免", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), true), opSeg(hm(8, 0), hm(10, 0), true), opSeg(hm(8, 0), hm(10, 0), true)}, false},
+		{"首尾相接合法", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(9, 0), false), opSeg(hm(8, 0), hm(9, 0), false), opSeg(hm(9, 0), hm(10, 0), false)}, false},
+		{"三计划超容", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), false), opSeg(hm(8, 30), hm(10, 30), false), opSeg(hm(9, 0), hm(10, 0), false)}, true},
+		{"双计划加一历史超容", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), false), opSeg(hm(8, 0), hm(10, 0), false), opSeg(hm(9, 0), hm(9, 30), true)}, true},
+		{"一计划加双历史超容", []wire.EvalAdoptSegmentRow{opSeg(hm(8, 0), hm(10, 0), true), opSeg(hm(8, 0), hm(10, 0), true), opSeg(hm(9, 0), hm(9, 30), false)}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := frame(wire.EvalModeValidateOnly, 0, 1)
+			req.CalOperators[0].MaxMachines = 2
+			req.AdoptSegments = tc.segs
+			if got := run(t, req).AdoptOverlap; got != tc.want {
+				t.Fatalf("%s：AdoptOverlap=%v，want %v", tc.name, got, tc.want)
+			}
+		})
+	}
+}

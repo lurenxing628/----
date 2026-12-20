@@ -51,7 +51,7 @@ const common = { selected_candidate_ref: chosen, reference_candidate_ref: baseli
 function scope(q) { return { run_ref: run, selected_candidate_ref: chosen, comparison_mode: q.comparison_mode || 'candidates', resource_view: q.resource_view || 'selected_batches', range_start: start, range_end: end, batch_count: 1, operation_count: 2,
   resource_refs: { machine: q.resource_view === 'full_candidate' ? [...machines, outside] : machines, operator: operators }, reference_state: 'available',
   reference: q.comparison_mode === 'admission_official' ? { kind: 'admission_official', baseline_ref: official } : { kind: 'candidate', candidate_ref: baseline } }; }
-function metricWindow(extra = {}) { return { state: 'complete', calendar_state: 'complete', actual_work_state: 'not_recorded', work_available: true, source: 'archived_resource_calendar', metric_version: 'decision-resource-v5', issues: [], reservation_overlaps: [], reservations: [], contribution_operation_count: 2, known_contribution_operation_count: 2,
+function metricWindow(extra = {}) { return { state: 'complete', calendar_state: 'complete', actual_work_state: 'not_recorded', work_available: true, source: 'archived_resource_calendar', metric_version: 'decision-resource-v6', issues: [], reservation_overlaps: [], reservations: [], contribution_operation_count: 2, known_contribution_operation_count: 2,
   available_hours: 8, occupied_hours: 4, summed_load_hours: 6, outside_calendar_hours: 1, overlap_hours: 2,
   span_occupied_hours: 5, span_summed_hours: 7, span_overlap_hours: 2, overlap_span_hours: 2,
   utilization_ratio: 0.5, demand_ratio: 0.75, peak_utilization: 0.9, high_pressure: true, off_shift_actual_work: false, zero_capacity_reservation: false, conflict: true, demand_overload: false, daily_peak_utilization: 0.9, high_pressure_period_count: 1, high_pressure_periods: [],
@@ -74,7 +74,7 @@ const missingRatios = selected => Object.fromEntries(ratioFields.map(field => [f
 const resourceCounts = [['high_pressure_count', '高负荷资源', 'lower', true], ['off_shift_actual_work_count', '非工作时段实绩', 'neutral', false], ['zero_capacity_reservation_count', '零容量时段预约', 'lower', false], ['conflict_resource_count', '班表内安排冲突', 'lower', false], ['unknown_day_resource_count', '班表未知资源', 'lower', false], ['used_resource_count', '范围内使用资源', 'neutral', false]];
 const resourceDefinitions = [['machine', '设备', '台'], ['operator', '人员', '人']].flatMap(([kind, prefix, unit]) => resourceCounts.map(([key, label, improvement, common]) => ({
   key: kind + '_' + key, label: key === 'high_pressure_count' ? '高负荷' + prefix : prefix + label, group: 'resources', unit, precision: 0, improvement,
-  scope: 'fixed_resource_window', source: 'archived_resource_calendar', common, metric_version: 'decision-resource-v5' })));
+  scope: 'fixed_resource_window', source: 'archived_resource_calendar', common, metric_version: 'decision-resource-v6' })));
 const coverage = { formal_state: 'available', formal_operation_count: 2, covered_formal_operation_count: 2, missing_formal_operation_count: 0, formal_coverage_complete: true, unplanned_operation_count: 0, deferred_operation_count: 0, missing_formal_arrangements: [] };
 function drill(q, resource, side = 'selected') { const formal = side === 'reference' && q.comparison_mode === 'admission_official'; return { run_ref: run, candidate_ref: side === 'reference' && !formal ? baseline : chosen,
   comparison_mode: q.comparison_mode || 'candidates', resource_view: q.resource_view || 'selected_batches', resource_kind: q.resource_kind || 'machine', resource_ref: resource, range_start: start, range_end: end,
@@ -87,7 +87,7 @@ function payload(q = {}, section = 'resources') {
   q = { ...common, ...q }; if (q.comparison_mode === 'admission_official') delete q.reference_candidate_ref; q = API.resourceScope(run, q, section); const s = scope(q), refs = s.resource_refs[q.resource_kind].filter(value => !q.resource_ref || value === q.resource_ref);
   const envelope = { ok: true, schema_version: 1, warnings: [], meta: { request_ref: '1'.repeat(32), source: 'production', time_basis: 'factory_local', snapshot_ref: token, as_of: end } };
   const base = { run_ref: run, scope: s, candidate: { candidate_ref: chosen, label: '所选候选' }, baseline: q.comparison_mode === 'admission_official' ? { kind: 'admission_official', baseline_ref: official, label: '受理时正式计划 v1', state: 'available' } : { kind: 'candidate', candidate_ref: baseline, label: '候选基准', state: 'available' },
-    filters: { section, resource_kind: q.resource_kind, resource_ref: q.resource_ref || null, grain: q.grain, pressure_threshold: q.pressure_threshold, display_start: q.display_start || null, display_end: q.display_end || null, bucket_start: q.bucket_start || null, bucket_end: q.bucket_end || null }, coverage: { before: clone(coverage), after: clone(coverage) }, metric_version: 'decision-resource-v5', resource_business_codes: {} };
+    filters: { section, resource_kind: q.resource_kind, resource_ref: q.resource_ref || null, grain: q.grain, pressure_threshold: q.pressure_threshold, display_start: q.display_start || null, display_end: q.display_end || null, bucket_start: q.bucket_start || null, bucket_end: q.bucket_end || null }, coverage: { before: clone(coverage), after: clone(coverage) }, metric_version: 'decision-resource-v6', resource_business_codes: {} };
   if (section === 'resource-days') {
     const values = q.bucket_start ? [{ ...day(q, q.resource_ref, q.bucket_start.slice(0, 10)), start: q.bucket_start, end: q.bucket_end }] : dates.slice((q.page - 1) * q.size, q.page * q.size).map(date => day(q, q.resource_ref, date));
     const totalDays = q.bucket_start ? 1 : dates.length;
@@ -114,7 +114,6 @@ async function paneStatistics(data) {
 }
 async function identityContracts() {
   const value = payload(); assert.deepEqual(await readResource(value, common), value.data);
-  assert.equal(value.data.items[0].after.metric_version, 'decision-resource-v5', '时段资源明细采用同一v5资源投影');
   const officialQuery = { ...common, comparison_mode: 'admission_official' }; delete officialQuery.reference_candidate_ref;
   const formal = payload(officialQuery); assert.equal((await readResource(formal, officialQuery)).items[0].drill.reference.reference_view, true);
   for (const kind of ['machine', 'operator']) { const q = { ...common, resource_kind: kind, resource_ref: scope(common).resource_refs[kind][0] }, days = payload(q, 'resource-days');

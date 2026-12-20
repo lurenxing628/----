@@ -15,6 +15,7 @@ from core.models.enums import (
     MATERIAL_STATUS_VALUES,
     MERGE_MODE_VALUES,
     OP_TYPE_CATEGORY_VALUES,
+    OPERATOR_MAX_CONCURRENT_MACHINES_MAX,
     OPERATOR_STATUS_VALUES,
     PART_OPERATION_STATUS_VALUES,
     READY_STATUS_VALUES,
@@ -31,6 +32,7 @@ from core.models.enums import (
     enum_check,
     external_cycle_us_check,
     flag_check,
+    integer_range_check,
     material_review_state_check,
     nonblank_text_check,
     nonnegative_amount_check,
@@ -49,6 +51,7 @@ _CORE_OBJECTS: Dict[str, str] = {
     operator_id     TEXT PRIMARY KEY NOT NULL {business_code_check('operator_id')},
     name            TEXT NOT NULL,
     status          TEXT NOT NULL DEFAULT 'active' {enum_check('status', OPERATOR_STATUS_VALUES)},
+    max_concurrent_machines INTEGER NOT NULL DEFAULT 1 {integer_range_check('max_concurrent_machines', 1, OPERATOR_MAX_CONCURRENT_MACHINES_MAX)},
     remark          TEXT,
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
     updated_at      DATETIME DEFAULT CURRENT_TIMESTAMP

@@ -30,8 +30,13 @@ type gseg struct {
 }
 
 // ganttRequest 按宿主 gantt_graph._critical_chain 的组帧口径把任务表组成甘特请求：SortRank 按 (永久身份, 名字) 排名，设备与人员按
-// 任务、段的先后首次出现编号，资源名按原值区分。返回请求与按下标的任务名。
+// 任务、段的先后首次出现编号，资源名按原值区分。人员默认在岗且 MaxMachines=1；返回请求与按下标的任务名。
 func ganttRequest(tasks []gtask) (wire.ProjectRequest, []string) {
+	return ganttRequestWithOps(tasks, nil)
+}
+
+// ganttRequestWithOps 同 ganttRequest，额外允许按人员名覆盖静态目录行（用于测试 K>1 或 Missing 人员）。
+func ganttRequestWithOps(tasks []gtask, opRows map[string]wire.CalOperatorRow) (wire.ProjectRequest, []string) {
 	req := wire.ProjectRequest{OutputMask: wire.BitGanttGraph, Mode: wire.ProjectModeGanttCriticalChain}
 	names := make([]string, len(tasks))
 	index := map[string]uint32{}
@@ -57,12 +62,16 @@ func ganttRequest(tasks []gtask) (wire.ProjectRequest, []string) {
 		ranks[i] = uint32(rank)
 	}
 	machines, operators := map[string]uint32{}, map[string]uint32{}
-	slot := func(ids map[string]uint32, name string) (bool, uint32) {
+	var opNames []string
+	slot := func(ids map[string]uint32, name string, record *[]string) (bool, uint32) {
 		if name == "" {
 			return false, 0
 		}
 		if _, ok := ids[name]; !ok {
 			ids[name] = uint32(len(ids))
+			if record != nil {
+				*record = append(*record, name)
+			}
 		}
 		return true, ids[name]
 	}
@@ -77,12 +86,22 @@ func ganttRequest(tasks []gtask) (wire.ProjectRequest, []string) {
 		}
 		for _, s := range t.segs {
 			row := wire.GanttSegmentInputRow{StartUs: s.start, EndUs: s.end}
-			row.HasMachine, row.MachineIdx = slot(machines, s.machine)
-			row.HasOperator, row.OperatorIdx = slot(operators, s.operator)
+			row.HasMachine, row.MachineIdx = slot(machines, s.machine, nil)
+			row.HasOperator, row.OperatorIdx = slot(operators, s.operator, &opNames)
 			req.GanttSegments = append(req.GanttSegments, row)
 		}
 	}
 	req.MachineCount, req.OperatorCount = uint32(len(machines)), uint32(len(operators))
+	if len(opNames) > 0 {
+		req.CalOperators = make([]wire.CalOperatorRow, len(opNames))
+		for i, name := range opNames {
+			if row, ok := opRows[name]; ok {
+				req.CalOperators[i] = row
+			} else {
+				req.CalOperators[i] = wire.CalOperatorRow{State: wire.CalResourceActive, MaxMachines: 1}
+			}
+		}
+	}
 	return req, names
 }
 
@@ -127,12 +146,16 @@ func ganttOutcome(req wire.ProjectRequest, names []string) string {
 
 // ganttStats 是对拍器在算的同时记下的形态计数，供属性测试证明没有空跑。
 type ganttStats struct {
-	selfLatestFallback int // 同资源最晚释放的是本任务自己的前段，改取别的任务里最晚释放的
-	tiedCandidates     int // 候选表里 (EndUs, 拓扑序号) 并列、要靠收集先后定次序
-	visitedSkips       int // 回溯跳过已访问状态的候选
-	segmentSkips       int // 回溯跳过接在当前段之后一段上的候选
-	sameSpanProcess    int // 与本任务起止都相同的工艺前驱成为候选
-	rawChain           int // 去重前的链长
+	selfLatestFallback     int // 同资源最晚释放的是本任务自己的前段，改取别的任务里最晚释放的
+	tiedCandidates         int // 候选表里 (EndUs, 拓扑序号) 并列、要靠收集先后定次序
+	visitedSkips           int // 回溯跳过已访问状态的候选
+	segmentSkips           int // 回溯跳过接在当前段之后一段上的候选
+	sameSpanProcess        int // 与本任务起止都相同的工艺前驱成为候选
+	rawChain               int // 去重前的链长
+	missingOperatorSkips   int // Missing (K=0) 人员跳过不生成人员边
+	underCapSkips          int // K>1 人员在 fin.endUs 未达饱和深度而跳过
+	multiCapWitness        int // K>1 人员达饱和深度成为真实前驱候选
+	selfExcludedDepthSkips int // K>1 人员含本任务达 K、排除本任务后不足 K 而跳过
 }
 
 // oracleCand 是对拍器的一条候选；段号为 -1 表示该端不带段号。
@@ -237,17 +260,42 @@ func expectGantt(req wire.ProjectRequest, order []int, st *ganttStats) wire.Proj
 			}
 		}
 		multi := func(i int) bool { return tasks[i].SegCount > 1 }
+		activeTasksAt := func(r int, t int64, excludeTask int) (int, bool) {
+			seen := map[int]bool{}
+			hasExcluded := false
+			for _, s := range segs {
+				if s.operator != r || s.start >= t || s.end < t {
+					continue
+				}
+				if s.task == excludeTask {
+					hasExcluded = true
+					continue
+				}
+				seen[s.task] = true
+			}
+			return len(seen), hasExcluded
+		}
 		for _, kind := range []wire.GanttEdgeKind{wire.GanttEdgeMachine, wire.GanttEdgeOperator} {
 			count := int(req.MachineCount)
 			if kind == wire.GanttEdgeOperator {
 				count = int(req.OperatorCount)
 			}
 			for r := 0; r < count; r++ {
+				cap := 1
+				if kind == wire.GanttEdgeOperator {
+					cap = int(req.CalOperators[r].MaxMachines)
+				}
 				var mine []oracleSeg
 				for _, s := range segs {
 					if s.task == task && resourceOf(s, kind) == r {
 						mine = append(mine, s)
 					}
+				}
+				if cap == 0 {
+					if len(mine) > 0 {
+						st.missingOperatorSkips++
+					}
+					continue
 				}
 				slices.SortFunc(mine, func(a, b oracleSeg) int {
 					return slices.Compare([]int64{a.start, a.end, int64(a.local)}, []int64{b.start, b.end, int64(b.local)})
@@ -257,6 +305,24 @@ func expectGantt(req wire.ProjectRequest, order []int, st *ganttStats) wire.Proj
 					hasBest, hasOverall := false, false
 					for _, s := range segs {
 						if resourceOf(s, kind) != r || s.end > cur.start {
+							continue
+						}
+						if kind == wire.GanttEdgeOperator && cap > 1 {
+							if s.task == task {
+								continue
+							}
+							depth, hasSelf := activeTasksAt(r, s.end, task)
+							if depth < cap {
+								st.underCapSkips++
+								if hasSelf && depth+1 == cap {
+									st.selfExcludedDepthSkips++
+								}
+								continue
+							}
+							st.multiCapWitness++
+							if !hasBest || later(s, best) {
+								best, hasBest = s, true
+							}
 							continue
 						}
 						if !hasOverall || later(s, overall) {
@@ -269,7 +335,7 @@ func expectGantt(req wire.ProjectRequest, order []int, st *ganttStats) wire.Proj
 					if !hasBest {
 						continue
 					}
-					if overall.task == task {
+					if hasOverall && overall.task == task {
 						st.selfLatestFallback++
 					}
 					c := oracleCand{end: best.end, order: order[best.task], from: best.task, to: task, kind: kind, fromSeg: -1, toSeg: -1}
@@ -403,6 +469,26 @@ func checkGanttInvariants(t *testing.T, label string, req wire.ProjectRequest, o
 		}
 		if !shared || fs.EndUs > ts.StartUs || e.FromTaskIdx == e.ToTaskIdx {
 			t.Fatalf("%s: 资源边 %d->%d 同占资源=%t 前段释放 %d 晚于后段开始 %d", label, e.FromTaskIdx, e.ToTaskIdx, shared, fs.EndUs, ts.StartUs)
+		}
+		if e.EdgeKind == wire.GanttEdgeOperator {
+			cap := int(req.CalOperators[fs.OperatorIdx].MaxMachines)
+			if cap == 0 {
+				t.Fatalf("%s: 人员边 %d->%d 落在缺失人员 %d (cap=0) 上", label, e.FromTaskIdx, e.ToTaskIdx, fs.OperatorIdx)
+			}
+			active := map[uint32]bool{}
+			for ti, tk := range tasks {
+				if uint32(ti) == e.ToTaskIdx {
+					continue
+				}
+				for _, seg := range req.GanttSegments[tk.SegOffset : tk.SegOffset+tk.SegCount] {
+					if seg.HasOperator && seg.OperatorIdx == fs.OperatorIdx && seg.StartUs < fs.EndUs && seg.EndUs >= fs.EndUs {
+						active[uint32(ti)] = true
+					}
+				}
+			}
+			if len(active) < cap {
+				t.Fatalf("%s: 人员边 %d->%d 释放时刻 %d 排除目标任务后活跃深度 %d < 容量 %d", label, e.FromTaskIdx, e.ToTaskIdx, fs.EndUs, len(active), cap)
+			}
 		}
 	}
 	var want []wire.GanttCriticalTaskRow

@@ -36,9 +36,16 @@ def task(key, start, end, *, machine=None, operator=None, segments=None, **value
 
 
 def critical_chain(tasks, relations):
+    operators = {
+        op: {"status": "active", "max_concurrent_machines": 1}
+        for item, _ in tasks
+        for _s, _e, _m, op in item["resource_segments"]
+        if op is not None and op != ""
+    }
     graph = build_gantt_graph(
         [item for item, _ in tasks], relations, scope="full_plan",
         task_intervals={item["task_ref"]: interval for item, interval in tasks},
+        operators=operators,
     )
     return graph["critical_task_refs"], graph["critical_edges"]
 

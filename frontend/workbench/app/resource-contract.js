@@ -21,6 +21,46 @@ const textFields = {
   material: ['spec', 'unit', 'remark'], op_type: ['category', 'default_merge_mode', 'remark'],
   machine: ['remark'], operator: ['remark'], supplier: ['remark']
 };
+function sameIntText(a, b) {
+  const ta = a == null ? '' : String(a).trim();
+  const tb = b == null ? '' : String(b).trim();
+  if (/^\d+$/.test(ta) && /^\d+$/.test(tb)) return Number(ta) === Number(tb);
+  return ta === tb;
+}
+function parseConcurrentMachines(value) {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return num >= 1 && num <= 16 ? num : null;
+}
+// 各类资料的数值项统一收口：新建默认值、空白处理、等价比对与解析规则共用一张表。
+const numericFields = {
+  material: {
+    key: 'stock_qty',
+    createDefault: '',
+    empty: create => (create ? null : '库存不能清除；原值未知时可以不改。'),
+    same: sameNumText,
+    parse: parseDecimalText,
+    invalid: '请填写有效的库存数量。'
+  },
+  operator: {
+    key: 'max_concurrent_machines',
+    createDefault: '1',
+    empty: () => '请填写同时看机上限（1 到 16 之间的整数）。',
+    same: sameIntText,
+    parse: parseConcurrentMachines,
+    invalid: '同时看机上限必须是 1 到 16 之间的整数。'
+  },
+  supplier: {
+    key: 'default_days',
+    createDefault: '',
+    empty: () => '请填写默认周期。',
+    same: sameNumText,
+    parse: parseDecimalText,
+    invalid: '请填写有效的周期天数。'
+  }
+};
+const numericByKey = new Map(Object.values(numericFields).map(spec => [spec.key, spec]));
 // 每种可编辑资料都登记关系表；空表表示这类资料没有关系字段。
 const relations = {
   material: [], op_type: [],
@@ -84,7 +124,8 @@ function codeLabel(kind) {
 function nameLabel(kind) { return kind === 'operator' ? '姓名' : kind === 'supplier' ? '供应商' : '名称'; }
 function fieldLabels(kind, category) {
   const labels = { spec: '规格', unit: '单位', stock_qty: '库存数量', remark: '备注', category: '归属',
-    status: '原状态', inactive_reason: '停用原因', default_days: '默认周期（天）' };
+    status: '原状态', inactive_reason: '停用原因', default_days: '默认周期（天）',
+    max_concurrent_machines: '同时看机上限（台）' };
   if (kind === 'op_type' && category === 'internal') labels.remark = '产能备注';
   if (kind === 'op_type' && ['external', 'both'].includes(category)) labels.default_merge_mode = '默认周期规则';
   if (kind === 'machine') labels.category = '设备分类（只读）';
@@ -113,8 +154,8 @@ function draft(kind, current, category = '') {
   textFields[kind].forEach(key => { result.fields[key] = fields[key] == null ? '' : fields[key]; });
   if (kind === 'op_type' && !current) result.fields.category = category;
   if (statuses[kind]) result.fields.status = current ? current.status : '';
-  if (kind === 'material') result.fields.stock_qty = fields.stock_qty == null ? '' : String(fields.stock_qty);
-  if (kind === 'supplier') result.fields.default_days = fields.default_days == null ? '' : String(fields.default_days);
+  const numField = numericFields[kind];
+  if (numField) result.fields[numField.key] = current ? (fields[numField.key] == null ? '' : String(fields[numField.key])) : numField.createDefault;
   // 已有记录的多选关系恒为编号数组、单选关系为编号或 null（core/services/workbench/resource/projection.py）。
   relations[kind].forEach(item => {
     const value = current ? current.relationships[item.key] : null;
@@ -135,7 +176,8 @@ function relationSemantic(kind, value, item) {
   return raw;
 }
 function sameFieldKey(key, a, b) {
-  if (key === 'stock_qty' || key === 'default_days') return sameNumText(a, b);
+  const numSpec = numericByKey.get(key);
+  if (numSpec) return numSpec.same(a, b);
   if (key === 'status' || key === 'category' || key === 'default_merge_mode') return a === b;
   return sameTrimText(a, b);
 }
@@ -165,10 +207,11 @@ function rebaseDraft(kind, value, original, after, category) {
     : kind === 'op_type' ? new Set(['category', 'default_merge_mode']) : new Set();
   const extraSpecs = [];
   if (kind === 'material') {
+    const stockSame = numericByKey.get('stock_qty').same;
     extraSpecs.push({
       keys: ['f:unit', 'f:stock_qty'],
       label: '计量单位与当前库存',
-      same: (a, b) => sameTrimText(a['f:unit'], b['f:unit']) && sameNumText(a['f:stock_qty'], b['f:stock_qty'])
+      same: (a, b) => sameTrimText(a['f:unit'], b['f:unit']) && stockSame(a['f:stock_qty'], b['f:stock_qty'])
     });
   } else if (kind === 'op_type') {
     if (fresh.fields.category === 'internal' && value.fields.category === original.fields.category) {
@@ -189,12 +232,14 @@ function rebaseDraft(kind, value, original, after, category) {
     { key: 'label', label: nameLabel(kind), kind: 'trim' },
     ...Object.keys(fresh.fields)
       .filter(k => !groupedFieldKeys.has(k))
-      .map(k => ({
-        key: 'f:' + k,
-        label: labels[k] || (k === 'status' ? '状态' : k),
-        kind: (k === 'stock_qty' || k === 'default_days') ? 'number'
-          : k === 'status' ? 'exact' : 'trim'
-      })),
+      .map(k => {
+        const numSpec = numericByKey.get(k);
+        return {
+          key: 'f:' + k,
+          label: labels[k] || (k === 'status' ? '状态' : k),
+          ...(numSpec ? { same: numSpec.same } : { kind: k === 'status' ? 'exact' : 'trim' })
+        };
+      }),
     ...extraSpecs,
     ...relations[kind].map(item => ({
       key: 'r:' + item.key, label: item.label, kind: item.multiple ? 'refSet' : 'exact'
@@ -239,19 +284,19 @@ function input(kind, value, original, category) {
     result.label = value.label.trim();
     if (!result.label) bad('label', '请填写名称。');
   }
-  const writable = textFields[kind].concat(statuses[kind] ? ['status'] : [],
-    kind === 'material' ? ['stock_qty'] : kind === 'supplier' ? ['default_days'] : []);
+  const numField = numericFields[kind];
+  const writable = textFields[kind].concat(statuses[kind] ? ['status'] : [], numField ? [numField.key] : []);
   writable.filter(key => own(value.fields, key) && (key !== 'default_merge_mode' || ['external', 'both'].includes(value.fields.category))).forEach(key => {
     const v = value.fields[key];
     if (!create && sameFieldKey(key, v, base.fields[key])) return;
-    if (key === 'stock_qty' || key === 'default_days') {
+    if (numField && key === numField.key) {
       if (v == null || (typeof v === 'string' && v.trim() === '')) {
-        if (key === 'default_days' || !create) bad('fields.' + key, key === 'stock_qty' ? '库存不能清除；原值未知时可以不改。' : '请填写默认周期。');
+        const emptyMessage = numField.empty(create);
+        if (emptyMessage) bad('fields.' + key, emptyMessage);
         return;
       }
-      // 只把十进制输入转成数；值域由后端校验，422 带字段路径标红。
-      const n = parseDecimalText(v);
-      if (n === null) bad('fields.' + key, key === 'stock_qty' ? '请填写有效的库存数量。' : '请填写有效的周期天数。');
+      const n = numField.parse(v);
+      if (n === null) bad('fields.' + key, numField.invalid);
       else fields[key] = n;
     } else if (key === 'status') {
       if (v === '') bad('fields.status', '请明确选择状态。');

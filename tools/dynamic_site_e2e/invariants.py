@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-from web.bootstrap.sample_constraint_checks import require
+from web.bootstrap.sample_constraint_checks import check_positive_interval_capacity, require
 
 from .facts import FieldChanges
 
@@ -39,7 +39,10 @@ def _label(row: Mapping[str, Any]) -> str:
     return "{}#{}({})".format(row["batch_id"], row["sequence"], row["task_ref"][:8])
 
 
-def _occupancy(tasks: Sequence[Mapping[str, Any]]) -> Tuple[int, int]:
+def _occupancy(
+    tasks: Sequence[Mapping[str, Any]],
+    operator_capacities: Mapping[str, int],
+) -> Tuple[int, int]:
     held: Dict[Tuple[str, str], List[Tuple[datetime, datetime, str]]] = defaultdict(list)
     segments = 0
     for row in tasks:
@@ -50,12 +53,14 @@ def _occupancy(tasks: Sequence[Mapping[str, Any]]) -> Tuple[int, int]:
             for kind, ref in (("设备", span.machine_ref), ("人员", span.operator_ref)):
                 if ref is not None:
                     held[kind, ref].append((span.start, span.end, _label(row)))
-    pairs = 0
-    for (kind, ref), spans in held.items():
-        spans.sort()
-        for first, second in zip(spans, spans[1:]):
-            require(first[1] <= second[0], f"{kind}{ref[:8]} 正长占用重叠：{first[2]} {first[0]}~{first[1]} / {second[2]} {second[0]}~{second[1]}")
-            pairs += 1
+    pairs = sum(
+        check_positive_interval_capacity(
+            spans,
+            1 if kind == "设备" else operator_capacities[ref],
+            resource_label=f"{kind}{ref[:8]}",
+        )
+        for (kind, ref), spans in held.items()
+    )
     return segments, pairs
 
 
@@ -78,9 +83,13 @@ def batch_precedence(rows: Sequence[Mapping[str, Any]]) -> int:
     return pairs
 
 
-def plan_invariants(tasks: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
-    """Zero positive-length overlap per machine and per operator, and zero precedence inversion within a batch."""
-    segments, pairs = _occupancy(tasks)
+def plan_invariants(
+    tasks: Sequence[Mapping[str, Any]],
+    *,
+    operator_capacities: Mapping[str, int],
+) -> Dict[str, int]:
+    """Zero capacity violation per machine (cap 1) and per operator (cap K), and zero precedence inversion within a batch."""
+    segments, pairs = _occupancy(tasks, operator_capacities=operator_capacities)
     return {"segments": segments, "resource_pairs": pairs, "precedence_pairs": batch_precedence(tasks)}
 
 

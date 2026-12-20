@@ -99,15 +99,53 @@ func admissionCases() []admissionCase {
 		{"班次档下标越界", func(t *Tables) { t.Operators[1].ShiftProfileIdx = uint32(len(t.ShiftProfiles)) }, "reject invalid_calendar_operator 1"},
 		{"未绑班次却带下标", func(t *Tables) { t.Operators[0].ShiftProfileIdx = 1 }, "reject invalid_calendar_operator 0"},
 		{"失效绑定却带下标", func(t *Tables) { t.Operators[2].ShiftProfileIdx = 1 }, "reject invalid_calendar_operator 2"},
+		{"在岗人员同时看机数为 0", func(t *Tables) { t.Operators[0].MaxMachines = 0 }, "reject invalid_calendar_operator 0"},
+		{"在岗人员同时看机数越界 17", func(t *Tables) { t.Operators[0].MaxMachines = MaxOperatorMachines + 1 }, "reject invalid_calendar_operator 0"},
+		{"在岗人员同时看机数恰为 16", func(t *Tables) { t.Operators[0].MaxMachines = MaxOperatorMachines }, "ok"},
+		{"停用人员同时看机数为 0", func(t *Tables) { t.Operators[1].MaxMachines = 0 }, "reject invalid_calendar_operator 1"},
+		{"缺失人员同时看机数非 0", func(t *Tables) { t.Operators[2].MaxMachines = 1 }, "reject invalid_calendar_operator 2"},
 
 		{"停机机台越界", func(t *Tables) { t.Downtimes[0].MachineIdx = t.MachineCount }, "reject invalid_downtime_row 0"},
 		{"零长停机", func(t *Tables) { t.Downtimes[0].EndUs = t.Downtimes[0].StartUs }, "reject invalid_downtime_row 0"},
 
-		{"未读的零值上下文", func(t *Tables) { *t = Tables{Unread: true, MachineCount: 3, OperatorCount: 2} }, "ok"},
-		{"未读却带视界", func(t *Tables) { *t = Tables{Unread: true, LastDay: dec14} }, "reject malformed_body 0"},
-		{"未读却带机台状态", func(t *Tables) {
-			*t = Tables{Unread: true, MachineCount: 1, Machines: []wire.CalMachineRow{{State: wire.CalResourceActive}}}
+		{"未读的零值空目录", func(t *Tables) { *t = Tables{Unread: true} }, "ok"},
+		{"未读计数非零而目录为空", func(t *Tables) { *t = Tables{Unread: true, MachineCount: 3, OperatorCount: 2} }, "reject malformed_body 0"},
+		{"未读仅省略人员目录", func(t *Tables) {
+			*t = Tables{Unread: true, MachineCount: 1, OperatorCount: 1, Machines: []wire.CalMachineRow{{State: wire.CalResourceActive}}}
 		}, "reject malformed_body 0"},
+		{"未读携带静态目录", func(t *Tables) {
+			*t = Tables{
+				Unread:        true,
+				MachineCount:  2,
+				OperatorCount: 2,
+				Machines:      []wire.CalMachineRow{{State: wire.CalResourceActive}, {State: wire.CalResourceInactive}},
+				Operators: []wire.CalOperatorRow{
+					{State: wire.CalResourceActive, MaxMachines: 3},
+					{State: wire.CalResourceMissing, MaxMachines: 0},
+				},
+			}
+		}, "ok"},
+		{"未读静态机台状态越界", func(t *Tables) {
+			*t = Tables{Unread: true, MachineCount: 1, Machines: []wire.CalMachineRow{{State: wire.CalResourceInactive + 1}}}
+		}, "reject invalid_calendar_machine 0"},
+		{"未读静态机台行数不符", func(t *Tables) {
+			*t = Tables{Unread: true, MachineCount: 2, Machines: []wire.CalMachineRow{{State: wire.CalResourceActive}}}
+		}, "reject malformed_body 0"},
+		{"未读静态人员带班次绑定", func(t *Tables) {
+			*t = Tables{
+				Unread:        true,
+				OperatorCount: 1,
+				Operators:     []wire.CalOperatorRow{{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1}},
+			}
+		}, "reject invalid_calendar_operator 0"},
+		{"未读静态人员在岗容量为 0", func(t *Tables) {
+			*t = Tables{
+				Unread:        true,
+				OperatorCount: 1,
+				Operators:     []wire.CalOperatorRow{{State: wire.CalResourceActive, MaxMachines: 0}},
+			}
+		}, "reject invalid_calendar_operator 0"},
+		{"未读却带视界", func(t *Tables) { *t = Tables{Unread: true, LastDay: dec14} }, "reject malformed_body 0"},
 		{"未读却带停机", func(t *Tables) { t.Unread = true }, "reject malformed_body 0"},
 	}
 }
@@ -243,3 +281,54 @@ func (t *Tables) periodStart(set int) int {
 }
 
 func (t *Tables) periodEnd(set int) int { return t.periodStart(set) + int(t.PeriodSets[set].Count) }
+
+// TestOperatorCapacityIsolationAndNaturalCalendar：同班次不同人员配置不同 MaxMachines 时共享日历桶、容量严格按人下标隔离，
+// 自然日投影六项班时绝不乘以 MaxMachines；日历未读但携带静态目录时保留状态与容量，投影日仍全未知。
+func TestOperatorCapacityIsolationAndNaturalCalendar(t *testing.T) {
+	f := newFixture(dec13, dec16)
+	dayShift := f.set(period(8, 0, 16, 0))
+	f.global(dec14, workday(dayShift))
+	prof := f.profile(dec13, dayShift)
+	opA := f.operator(wire.CalResourceActive, wire.CalShiftProfile, prof)
+	opB := f.operator(wire.CalResourceActive, wire.CalShiftProfile, prof)
+	tables := f.tables()
+	tables.Operators[opA.Idx].MaxMachines = 1
+	tables.Operators[opB.Idx].MaxMachines = 4
+	cal, rej, ok := Admit(tables)
+	if !ok {
+		t.Fatalf("准入失败：%s", renderRejection(rej))
+	}
+	if cal.Bucket(opA) != cal.Bucket(opB) {
+		t.Fatalf("同班次人员应共享日历桶：%d vs %d", cal.Bucket(opA), cal.Bucket(opB))
+	}
+	if gotA, gotB := cal.OperatorCapacity(opA.Idx), cal.OperatorCapacity(opB.Idx); gotA != 1 || gotB != 4 {
+		t.Fatalf("容量串台：opA=%d opB=%d，期望 1, 4", gotA, gotB)
+	}
+	projA := cal.Project(opA, dayStart(dec14), dayStart(dec15))
+	projB := cal.Project(opB, dayStart(dec14), dayStart(dec15))
+	if projA.Days[0].Capacity != projB.Days[0].Capacity || projB.Days[0].Capacity.AvailableUs != 8*3600_000_000 {
+		t.Fatalf("自然班时不应乘容量：A=%+v B=%+v", projA.Days[0].Capacity, projB.Days[0].Capacity)
+	}
+
+	unreadTables := Tables{
+		Unread:        true,
+		MachineCount:  1,
+		OperatorCount: 2,
+		Machines:      []wire.CalMachineRow{{State: wire.CalResourceActive}},
+		Operators: []wire.CalOperatorRow{
+			{State: wire.CalResourceActive, MaxMachines: 3},
+			{State: wire.CalResourceMissing, MaxMachines: 0},
+		},
+	}
+	ucal, rej, ok := Admit(unreadTables)
+	if !ok {
+		t.Fatalf("未读静态目录准入失败：%s", renderRejection(rej))
+	}
+	if !ucal.Unread() || ucal.OperatorCapacity(0) != 3 || ucal.OperatorCapacity(1) != 0 ||
+		ucal.State(Subject{Kind: wire.CalSubjectOperator, Idx: 0}) != wire.CalResourceActive {
+		t.Fatalf("未读静态目录状态异常：unread=%v cap0=%d cap1=%d", ucal.Unread(), ucal.OperatorCapacity(0), ucal.OperatorCapacity(1))
+	}
+	if up := ucal.Project(Subject{Kind: wire.CalSubjectOperator, Idx: 0}, dayStart(dec14), dayStart(dec15)); up.Days[0].Known {
+		t.Fatalf("未读日历投影日应仍未知：%+v", up.Days[0])
+	}
+}

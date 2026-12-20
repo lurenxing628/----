@@ -332,12 +332,15 @@ def test_operator_export_reference_columns_read_like_the_preview_page_and_reimpo
     raw_csv = list(csv.reader(StringIO(files["csv"].decode("utf-8-sig"))))
     headers = raw_csv[0]
     skill_col = headers.index("技能工种编号")
+    max_machines_col = headers.index("同时看机上限")
     book = openpyxl.load_workbook(BytesIO(files["xlsx"]))
     sheet = book.worksheets[0]
     assert [cell.value for cell in sheet[1]] == headers
-    # 未声明人员 OP-RF-1 的“技能工种编号”是真正空格子（不加撇、不为 \N）；其余每个格子均带防公式前缀 / 文本类型。
+    # 未声明人员 OP-RF-1 的“技能工种编号”是真正空格子（不加撇、不为 \N）；数值列“同时看机上限”在 CSV 中写纯数字不加撇；其余文本格均带防公式前缀 / 文本类型。
     assert all(
-        value == "" if row[0] == "'OP-RF-1" and idx == skill_col else value.startswith("'")
+        value == "" if row[0] == "'OP-RF-1" and idx == skill_col
+        else value == "1" if idx == max_machines_col
+        else value.startswith("'")
         for row in raw_csv[1:]
         for idx, value in enumerate(row)
     )
@@ -1196,5 +1199,234 @@ def test_op_type_category_descriptor_template_instructions_and_workbench_terms_c
     assert ACTUAL_GANTT_FEEDBACK_FILTER_LABELS == {"all": "全部工序", "reported": "有报工", "unreported": "待报工"}
 
 
+def test_operator_max_concurrent_machines_import_export_and_strict_admission(client):
+    """人员同时看机上限导入导出全链：新增显式值/缺列与留空默认 1、更新触发确认、旧表缺列保原值、拒布尔/小数/超界/\\N。"""
+    import openpyxl
+
+    # 1. 新增：显式值 3、留空默认 1、旧资料表缺列默认 1
+    first_preview = upload(
+        client,
+        "operator",
+        [("OP-MCM-1", "甲", "可用", "3"), ("OP-MCM-2", "乙", "可用", "")],
+        headers=("business_code", "label", "status", "max_concurrent_machines"),
+    )
+    assert first_preview.status_code == 200, first_preview.get_data(as_text=True)
+    first_data = first_preview.get_json()["data"]
+    assert first_data["can_confirm"] is True
+    assert [(r["business_code"], r["result"], r["after"]["max_concurrent_machines"]) for r in first_data["rows"]] == [
+        ("OP-MCM-1", "new", 3),
+        ("OP-MCM-2", "new", 1),
+    ]
+    assert command(client, "operator", first_data, key="op-mcm-create-0001").status_code == 200
+
+    legacy_create = upload(
+        client,
+        "operator",
+        [("OP-MCM-3", "丙", "可用")],
+        headers=("business_code", "label", "status"),
+    )
+    assert legacy_create.status_code == 200, legacy_create.get_data(as_text=True)
+    legacy_data = legacy_create.get_json()["data"]
+    assert legacy_data["can_confirm"] is True
+    assert legacy_data["rows"][0]["after"]["max_concurrent_machines"] == 1
+    assert command(client, "operator", legacy_data, key="op-mcm-create-0002").status_code == 200
+
+    with database(client) as conn:
+        stored = dict(
+            conn.execute(
+                "SELECT operator_id, max_concurrent_machines FROM Operators WHERE operator_id LIKE 'OP-MCM-%' ORDER BY operator_id"
+            ).fetchall()
+        )
+        assert stored == {"OP-MCM-1": 3, "OP-MCM-2": 1, "OP-MCM-3": 1}
+        csv_export = exported(conn, "operator", "csv").content
+        xlsx_export = exported(conn, "operator", "xlsx").content
+
+    # 2. CSV 与 XLSX 导出精确写出各人员「同时看机上限」列值，且原样回导均判 unchanged
+    raw_csv = list(csv.reader(StringIO(csv_export.decode("utf-8-sig"))))
+    csv_headers = raw_csv[0]
+    csv_cap_col = csv_headers.index("同时看机上限")
+    csv_caps = {row[0].lstrip("'"): row[csv_cap_col] for row in raw_csv[1:]}
+    assert csv_caps == {"OP-MCM-1": "3", "OP-MCM-2": "1", "OP-MCM-3": "1"}
+    book = openpyxl.load_workbook(BytesIO(xlsx_export))
+    sheet = book.worksheets[0]
+    xlsx_headers = [cell.value for cell in sheet[1]]
+    xlsx_cap_col = xlsx_headers.index("同时看机上限")
+    xlsx_caps = {row[0].value: row[xlsx_cap_col].value for row in sheet.iter_rows(min_row=2)}
+    book.close()
+    assert xlsx_caps == {"OP-MCM-1": "3", "OP-MCM-2": "1", "OP-MCM-3": "1"}
+
+    for fmt, payload in (("csv", csv_export), ("xlsx", xlsx_export)):
+        rt = client.post(
+            BASE + "/imports/operator/preview",
+            data={"file": (BytesIO(payload), "op." + fmt), "format": fmt, "mode": "upsert"},
+            content_type="multipart/form-data",
+        )
+        assert rt.status_code == 200, rt.get_data(as_text=True)
+        rows = rt.get_json()["data"]["rows"]
+        assert len(rows) == 3
+        assert all(r["result"] == "unchanged" and r["errors"] == [] for r in rows), (fmt, rows)
+
+    # 3. 更新已有人员：3 -> 4 触发 requires_confirmation；旧表缺列与留空保持原值 4
+    upd_preview = upload(
+        client,
+        "operator",
+        [("OP-MCM-1", "4")],
+        headers=("business_code", "max_concurrent_machines"),
+    )
+    assert upd_preview.status_code == 200, upd_preview.get_data(as_text=True)
+    upd_data = upd_preview.get_json()["data"]
+    upd_row = upd_data["rows"][0]
+    assert upd_row["result"] == "update"
+    assert upd_row["changes"] == {"max_concurrent_machines": {"before": 3, "after": 4}}
+    assert upd_row["requires_confirmation"] is True
+    assert command(client, "operator", upd_data, key="op-mcm-update-0001").status_code == 200
+
+    keep_legacy = upload(
+        client,
+        "operator",
+        [("OP-MCM-1", "甲")],
+        headers=("business_code", "label"),
+    )
+    keep_blank = upload(
+        client,
+        "operator",
+        [("OP-MCM-1", "")],
+        headers=("business_code", "max_concurrent_machines"),
+    )
+    for resp in (keep_legacy, keep_blank):
+        assert resp.status_code == 200
+        row = resp.get_json()["data"]["rows"][0]
+        assert row["result"] == "unchanged" and row["after"]["max_concurrent_machines"] == 4
+
+    # 4. 非法值拒绝：0、-1、17、2.5、非数字、\N（新增与更新均拒）
+    invalid_cases = [
+        ("OP-MCM-1", "0"),
+        ("OP-MCM-1", "-1"),
+        ("OP-MCM-1", "17"),
+        ("OP-MCM-1", "2.5"),
+        ("OP-MCM-1", "2台"),
+        ("OP-MCM-1", "abc"),
+        ("OP-MCM-1", r"\N"),
+        ("OP-MCM-NEW-BAD", r"\N"),
+    ]
+    bad_resp = upload(
+        client,
+        "operator",
+        [(code, "测试", "可用", val) for code, val in invalid_cases],
+        headers=("business_code", "label", "status", "max_concurrent_machines"),
+    )
+    assert bad_resp.status_code == 200, bad_resp.get_data(as_text=True)
+    bad_data = bad_resp.get_json()["data"]
+    assert bad_data["can_confirm"] is False
+    assert len(bad_data["rows"]) == len(invalid_cases)
+    for row in bad_data["rows"]:
+        assert row["result"] == "rejected"
+        assert any(err["field"] == "max_concurrent_machines" for err in row["errors"]), row
+
+    # 5. XLSX 布尔格（TRUE / FALSE）严格拒绝：即使已有人员上限为 1，TRUE 也不得因 True == 1 绕过校验
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["编号", "同时看机上限"])
+    ws.append(["OP-MCM-2", True])
+    ws.append(["OP-MCM-2", False])
+    buf = BytesIO()
+    wb.save(buf)
+    wb.close()
+    bool_resp = client.post(
+        BASE + "/imports/operator/preview",
+        data={"file": (BytesIO(buf.getvalue()), "bool.xlsx"), "format": "xlsx", "mode": "upsert"},
+        content_type="multipart/form-data",
+    )
+    assert bool_resp.status_code == 200, bool_resp.get_data(as_text=True)
+    bool_data = bool_resp.get_json()["data"]
+    assert bool_data["can_confirm"] is False
+    assert len(bool_data["rows"]) == 2
+    for row in bool_data["rows"]:
+        assert row["result"] == "rejected"
+        assert any(err["field"] == "max_concurrent_machines" for err in row["errors"]), row
 
 
+def test_operator_max_concurrent_machines_crud_sort_filter_and_overview(client):
+    """人员同时看机上限 CRUD 严格整型准入（拒 bool/小数/超界）、列表排序筛选、工种关联与资料总览贯通。"""
+    from core.services.workbench.master.overview import MasterOverviewService
+
+    def _create_op(code, fields, key):
+        read = client.get(BASE + "/entities/operator", query_string={"size": 200})
+        assert read.status_code == 200
+        token = read.get_json()["data"]["create_context"]["write_token"]
+        return client.post(
+            BASE + "/entities/operator/create",
+            json={"request_key": key, "write_token": token, "input": {"business_code": code, "label": code, "fields": fields}},
+        )
+
+    # 1. 创建：默认 1、显式 16、显式 3
+    r_def = _create_op("OP-CRUD-1", {"status": "active"}, "op-crud-create-0001")
+    r_max = _create_op("OP-CRUD-2", {"status": "active", "max_concurrent_machines": 16}, "op-crud-create-0002")
+    r_mid = _create_op("OP-CRUD-3", {"status": "active", "max_concurrent_machines": 3}, "op-crud-create-0003")
+    for resp in (r_def, r_max, r_mid):
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+
+    ref1 = r_def.get_json()["data"]["entity_ref"]
+    detail1 = client.get(BASE + "/entities/operator/" + ref1).get_json()["data"]
+    assert detail1["fields"]["max_concurrent_machines"] == 1
+
+    # 2. 严格拒绝 bool / 0 / 17 / float / str / None
+    for idx, bad_val in enumerate((True, False, 0, -1, 17, 1.5, "2", None), 1):
+        rejected = _create_op(
+            f"OP-CRUD-BAD-{idx}",
+            {"status": "active", "max_concurrent_machines": bad_val},
+            f"op-crud-bad-000{idx}",
+        )
+        assert rejected.status_code == 422, (bad_val, rejected.get_data(as_text=True))
+        assert rejected.get_json()["error"]["fields"][0]["path"] == "fields.max_concurrent_machines"
+
+    # 3. 更新为 5
+    upd = client.post(
+        BASE + "/entities/operator/" + ref1 + "/update",
+        json={
+            "request_key": "op-crud-update-0001",
+            "write_token": detail1["write_context"]["write_token"],
+            "input": {"fields": {"max_concurrent_machines": 5}},
+        },
+    )
+    assert upd.status_code == 200, upd.get_data(as_text=True)
+    assert client.get(BASE + "/entities/operator/" + ref1).get_json()["data"]["fields"]["max_concurrent_machines"] == 5
+
+    # 4. 列表按 max_concurrent_machines 数值排序 + 列分面筛选
+    asc = client.get(BASE + "/entities/operator", query_string={"sort": "max_concurrent_machines", "direction": "asc", "size": 50})
+    desc = client.get(BASE + "/entities/operator", query_string={"sort": "max_concurrent_machines", "direction": "desc", "size": 50})
+    assert asc.status_code == 200 and desc.status_code == 200
+    assert [e["fields"]["max_concurrent_machines"] for e in asc.get_json()["data"]["entities"]] == [3, 5, 16]
+    assert [e["fields"]["max_concurrent_machines"] for e in desc.get_json()["data"]["entities"]] == [16, 5, 3]
+
+    facets = client.post(
+        BASE + "/entities/operator/facets",
+        json={"scope": {}, "column": "max_concurrent_machines", "query": "5"},
+    )
+    assert facets.status_code == 200, facets.get_data(as_text=True)
+    opts = facets.get_json()["data"]["options"]
+    assert [(o["label"], o["count"]) for o in opts] == [("5 台", 1)]
+    filtered = client.post(
+        BASE + "/entities/operator/query",
+        json={"column_filters": {"max_concurrent_machines": {"mode": "include", "values": [opts[0]["key"]]}}},
+    )
+    assert filtered.status_code == 200, filtered.get_data(as_text=True)
+    assert [e["business_code"] for e in filtered.get_json()["data"]["entities"]] == ["OP-CRUD-1"]
+
+    # 5. 资料总览包含同时看机上限
+    with database(client) as conn:
+        scope, _ = MasterOverviewService(conn).read(as_of=WRITE_NOW, bind_snapshot=lambda state, as_of: None)
+    op_entities = {item["business_code"]: item for item in scope.entities if item["domain"] == "personnel"}
+    fields_map = {f["label"]: f["value"] for f in op_entities["OP-CRUD-1"]["fields"]}
+    assert fields_map["同时看机上限（台）"] == 5
+
+    # 6. 工种关联查询带出人员同时看机上限
+    with database(client) as conn:
+        conn.execute("INSERT INTO OpTypes(op_type_id,name,category) VALUES ('OT-CRUD-1','车削','internal')")
+        conn.execute("INSERT INTO OperatorSkill(operator_id,op_type_id) VALUES ('OP-CRUD-1','OT-CRUD-1')")
+        conn.commit()
+        ot_ref = identity_for(conn, "op_type", "OT-CRUD-1").ref
+    rel = client.get(BASE + f"/entities/op_type/{ot_ref}/relations", query_string={"relation": "operators"})
+    assert rel.status_code == 200, rel.get_data(as_text=True)
+    rel_ops = {e["business_code"]: e for e in rel.get_json()["data"]["entities"]}
+    assert rel_ops["OP-CRUD-1"]["fields"]["max_concurrent_machines"] == 5

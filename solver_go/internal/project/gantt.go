@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"slices"
 
+	"aps/solver_go/internal/calendar"
 	"aps/solver_go/internal/wire"
 )
 
@@ -19,25 +20,30 @@ import (
 
 // runGantt 准入并定出拓扑序后求关键链；没有任务时返回空表。
 func runGantt(req wire.ProjectRequest) (wire.ProjectResponse, wire.AdmissionRejection, bool) {
-	order, rejection, ok := admitAndOrderGantt(req)
+	order, opCaps, rejection, ok := admitAndOrderGantt(req)
 	if !ok {
 		return wire.ProjectResponse{}, rejection, false
 	}
 	if len(req.GanttTasks) == 0 {
 		return wire.ProjectResponse{}, wire.AdmissionRejection{}, true
 	}
-	return projectGantt(req, order), wire.AdmissionRejection{}, true
+	return projectGantt(req, order, opCaps), wire.AdmissionRejection{}, true
 }
 
-// admitAndOrderGantt 一趟核对甘特请求的整张表，通过后交出拓扑序号。不属本位的字段必须为空；任务的前驱与段按任务顺序
-// 首尾相接、恰好铺满两张表；SortRank 是 0..N-1 的一个排列；前驱下标、段上的资源下标都在范围内，段是正时长，
-// 不占资源的段下标为 0。下游直接按下标切片与索引，不再重复校验。
-func admitAndOrderGantt(req wire.ProjectRequest) ([]uint32, wire.AdmissionRejection, bool) {
+// admitAndOrderGantt 一趟核对甘特请求的整张表，通过后交出拓扑序号与静态人员容量目录。不属本位的字段必须为空；
+// 静态人员目录与 OperatorCount 等长且过 calendar.AdmitOperators 核对；任务的前驱与段按任务顺序首尾相接、恰好铺满两张表；
+// SortRank 是 0..N-1 的一个排列；前驱下标、段上的资源下标都在范围内，段是正时长，不占资源的段下标为 0。
+// 下游直接按下标切片与索引，不再重复校验。
+func admitAndOrderGantt(req wire.ProjectRequest) ([]uint32, []uint8, wire.AdmissionRejection, bool) {
 	switch {
 	case req.Mode != wire.ProjectModeGanttCriticalChain:
-		return nil, wire.AdmissionRejection{Code: wire.RejectInvalidMode}, false
+		return nil, nil, wire.AdmissionRejection{Code: wire.RejectInvalidMode}, false
 	case !unclaimedInputsEmpty(&req):
-		return nil, wire.AdmissionRejection{Code: wire.RejectMalformedBody}, false
+		return nil, nil, wire.AdmissionRejection{Code: wire.RejectMalformedBody}, false
+	}
+	opCaps, rejection, ok := calendar.AdmitOperators(req.CalOperators, req.OperatorCount)
+	if !ok {
+		return nil, nil, rejection, false
 	}
 	n := uint32(len(req.GanttTasks))
 	seenRank := make([]bool, n)
@@ -46,27 +52,31 @@ func admitAndOrderGantt(req wire.ProjectRequest) ([]uint32, wire.AdmissionReject
 		if t.EndUs < t.StartUs || t.SortRank >= n || seenRank[t.SortRank] ||
 			t.PredOffset != nextPred || uint64(t.PredOffset)+uint64(t.PredCount) > uint64(len(req.GanttPredecessors)) ||
 			t.SegOffset != nextSeg || uint64(t.SegOffset)+uint64(t.SegCount) > uint64(len(req.GanttSegments)) {
-			return nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttTask, SubjectIdx: uint32(i)}, false
+			return nil, nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttTask, SubjectIdx: uint32(i)}, false
 		}
 		seenRank[t.SortRank] = true
 		nextPred += t.PredCount
 		nextSeg += t.SegCount
 	}
 	if nextPred != uint32(len(req.GanttPredecessors)) || nextSeg != uint32(len(req.GanttSegments)) {
-		return nil, wire.AdmissionRejection{Code: wire.RejectMalformedBody}, false
+		return nil, nil, wire.AdmissionRejection{Code: wire.RejectMalformedBody}, false
 	}
 	for j, p := range req.GanttPredecessors {
 		if p.PredTaskIdx >= n {
-			return nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttPredecessor, SubjectIdx: uint32(j)}, false
+			return nil, nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttPredecessor, SubjectIdx: uint32(j)}, false
 		}
 	}
 	for k, s := range req.GanttSegments {
 		if s.EndUs <= s.StartUs || invalidSlot(s.HasMachine, s.MachineIdx, req.MachineCount) ||
 			invalidSlot(s.HasOperator, s.OperatorIdx, req.OperatorCount) {
-			return nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttSegment, SubjectIdx: uint32(k)}, false
+			return nil, nil, wire.AdmissionRejection{Code: wire.RejectInvalidGanttSegment, SubjectIdx: uint32(k)}, false
 		}
 	}
-	return topologicalOrder(req)
+	order, rejection, ok := topologicalOrder(req)
+	if !ok {
+		return nil, nil, rejection, false
+	}
+	return order, opCaps, wire.AdmissionRejection{}, true
 }
 
 // invalidSlot 判断段上一类资源的下标是否不合格：不占资源时下标必须为 0，占资源时必须小于该类资源数。
@@ -179,7 +189,7 @@ type visit struct {
 }
 
 // projectGantt 按资源分桶求设备与人员前驱，再从汇点逆序回溯出关键链。
-func projectGantt(req wire.ProjectRequest, order []uint32) wire.ProjectResponse {
+func projectGantt(req wire.ProjectRequest, order []uint32, opCaps []uint8) wire.ProjectResponse {
 	tasks := req.GanttTasks
 	machines := make([][]resourceSeg, req.MachineCount)
 	operators := make([][]resourceSeg, req.OperatorCount)
@@ -195,8 +205,8 @@ func projectGantt(req wire.ProjectRequest, order []uint32) wire.ProjectResponse 
 		}
 	}
 	resourcePrev := make([][]control, len(tasks))
-	appendResourcePrev(resourcePrev, machines, wire.GanttEdgeMachine)
-	appendResourcePrev(resourcePrev, operators, wire.GanttEdgeOperator)
+	appendResourcePrev(resourcePrev, machines, nil, wire.GanttEdgeMachine)
+	appendResourcePrev(resourcePrev, operators, opCaps, wire.GanttEdgeOperator)
 
 	var chainRev []uint32
 	var edgesRev []wire.GanttCriticalEdgeRow
@@ -230,15 +240,101 @@ func projectGantt(req wire.ProjectRequest, order []uint32) wire.ProjectResponse 
 	return resp
 }
 
+// ganttCandidate 是已释放且满足饱和解除条件的前驱段及其禁止任务集（长度 1..K）：
+// 仅当目标段所属任务不在 forbid[:forbidN] 中时，seg 才满足“排除目标任务自身后并发活跃深度 >= K”的饱和解除条件。
+type ganttCandidate struct {
+	seg     resourceSeg
+	forbid  [calendar.MaxOperatorMachines]uint32
+	forbidN uint8
+}
+
+func (c *ganttCandidate) forbids(task uint32) bool {
+	for i := range c.forbidN {
+		if c.forbid[i] == task {
+			return true
+		}
+	}
+	return false
+}
+
+// pushGanttCandidate 把更晚的合格候选 next 放到降序候选池首部，并裁掉被更晚候选完全遮蔽的旧项：
+// 设 blocked 为前面全部候选都禁止的任务集（初值为 next.forbid，至多 K 个）；仅保留能严格缩小 blocked 的旧项，
+// blocked 归空即止，因此池长恒不超过 K+1（K=1 时即为最晚段与异任务最晚段两项）。
+func pushGanttCandidate(pool []ganttCandidate, next ganttCandidate) []ganttCandidate {
+	blocked := next.forbid
+	blockedN := next.forbidN
+	out := [calendar.MaxOperatorMachines + 1]ganttCandidate{next}
+	outN := 1
+	for i := range pool {
+		if blockedN == 0 {
+			break
+		}
+		var remain [calendar.MaxOperatorMachines]uint32
+		var remainN uint8
+		for j := range blockedN {
+			if pool[i].forbids(blocked[j]) {
+				remain[remainN] = blocked[j]
+				remainN++
+			}
+		}
+		if remainN < blockedN {
+			out[outN] = pool[i]
+			outN++
+			blocked, blockedN = remain, remainN
+		}
+	}
+	return append(pool[:0], out[:outN]...)
+}
+
+// ganttActiveSet 按确定性切片维护当前在 t⁻ 时刻活跃的不同任务及其段数，供 K > 1 饱和判定使用（绝不遍历 map）。
+type ganttActiveSet struct {
+	tasks  []uint32
+	counts []int
+	pos    map[uint32]int
+}
+
+func (a *ganttActiveSet) add(task uint32) {
+	if p, ok := a.pos[task]; ok {
+		a.counts[p]++
+		return
+	}
+	a.pos[task] = len(a.tasks)
+	a.tasks = append(a.tasks, task)
+	a.counts = append(a.counts, 1)
+}
+
+func (a *ganttActiveSet) remove(task uint32) {
+	p := a.pos[task]
+	if a.counts[p] > 1 {
+		a.counts[p]--
+		return
+	}
+	last := len(a.tasks) - 1
+	moved := a.tasks[last]
+	a.tasks[p] = moved
+	a.counts[p] = a.counts[last]
+	a.pos[moved] = p
+	a.tasks = a.tasks[:last]
+	a.counts = a.counts[:last]
+	delete(a.pos, task)
+}
+
 // appendResourcePrev 为一类资源的每个桶里的每一段找资源前驱，追加到所属任务的候选表里：同一资源上、在本段开始时或之前
-// 已释放、属于别的任务的段中 (EndUs, 拓扑序号, 段号) 最大的那段。各桶按资源下标升序处理，桶内按
-// (StartUs, EndUs, 拓扑序号, 段号) 升序处理，候选表里的先后即由此而来。
+// 已释放、属于别的任务且在前驱段结束瞬间（排除本任务自身）并发活跃不同任务数达 >= cap 的段中 (EndUs, 拓扑序号, 段号)
+// 最大的那段。设备恒 cap=1（caps 为 nil）；人员取静态目录容量，Missing（cap=0）不生成未证饱和边。
 //
-// 段都是正时长，在本段开始时已释放的段起点更早，于是“已释放”的段恰是按 (EndUs, 拓扑序号, 段号) 排序的 byEnd 的一个前缀，
-// 随本段起点单调推进；本段自己终点晚于起点，总在这个前缀之外，扫描不会越过 byEnd 的末尾。只记最晚释放的那段 latest 和
-// 与它不同任务的最晚释放段 other：latest 属于本任务时取 other。
-func appendResourcePrev(prev [][]control, buckets [][]resourceSeg, kind wire.GanttEdgeKind) {
-	for _, byStart := range buckets {
+// 各桶按资源下标升序处理，桶内按 (StartUs, EndUs, 拓扑序号, 段号) 升序处理，候选表里的先后即由此而来。
+// 段都是正时长：本段终点晚于起点，released 不会越过 byEnd 末尾；对已释放段 t = fin.endUs <= cur.startUs，
+// 故 entered 必停在当前段下标之前、exited 必停在 released 之前，均不会越界。
+func appendResourcePrev(prev [][]control, buckets [][]resourceSeg, caps []uint8, kind wire.GanttEdgeKind) {
+	for idx, byStart := range buckets {
+		cap := uint8(1)
+		if caps != nil {
+			cap = caps[idx]
+		}
+		if cap == 0 {
+			continue
+		}
 		slices.SortFunc(byStart, func(a, b resourceSeg) int {
 			return cmp.Or(cmp.Compare(a.startUs, b.startUs), cmp.Compare(a.endUs, b.endUs), cmp.Compare(a.order, b.order), cmp.Compare(a.local, b.local))
 		})
@@ -246,22 +342,39 @@ func appendResourcePrev(prev [][]control, buckets [][]resourceSeg, kind wire.Gan
 		slices.SortFunc(byEnd, func(a, b resourceSeg) int {
 			return cmp.Or(cmp.Compare(a.endUs, b.endUs), cmp.Compare(a.order, b.order), cmp.Compare(a.local, b.local))
 		})
-		var latest, other resourceSeg
-		var hasLatest, hasOther bool
-		released := 0
+		pool := make([]ganttCandidate, 0, int(cap)+1)
+		var active ganttActiveSet
+		if cap > 1 {
+			active.pos = map[uint32]int{}
+		}
+		released, entered, exited := 0, 0, 0
 		for _, cur := range byStart {
 			for ; byEnd[released].endUs <= cur.startUs; released++ {
 				fin := byEnd[released]
-				if hasLatest && latest.task != fin.task {
-					other, hasOther = latest, true
+				cand := ganttCandidate{seg: fin, forbid: [calendar.MaxOperatorMachines]uint32{fin.task}, forbidN: 1}
+				if cap > 1 {
+					t := fin.endUs
+					for ; byStart[entered].startUs < t; entered++ {
+						active.add(byStart[entered].task)
+					}
+					for ; byEnd[exited].endUs < t; exited++ {
+						active.remove(byEnd[exited].task)
+					}
+					if len(active.tasks) < int(cap) {
+						continue
+					}
+					if len(active.tasks) == int(cap) {
+						copy(cand.forbid[:], active.tasks)
+						cand.forbidN = uint8(len(active.tasks))
+					}
 				}
-				latest, hasLatest = fin, true
+				pool = pushGanttCandidate(pool, cand)
 			}
-			switch {
-			case hasLatest && latest.task != cur.task:
-				prev[cur.task] = append(prev[cur.task], resourceControl(latest, cur, kind))
-			case hasOther:
-				prev[cur.task] = append(prev[cur.task], resourceControl(other, cur, kind))
+			for i := range pool {
+				if !pool[i].forbids(cur.task) {
+					prev[cur.task] = append(prev[cur.task], resourceControl(pool[i].seg, cur, kind))
+					break
+				}
 			}
 		}
 	}

@@ -538,9 +538,10 @@
         continue;
       }
       const key4 = spec.key;
-      const localChanged = !sameFieldValue(spec.kind, local[key4], base5[key4]);
-      const remoteChanged = !sameFieldValue(spec.kind, fresh[key4], base5[key4]);
-      const sameAsFresh = sameFieldValue(spec.kind, local[key4], fresh[key4]);
+      const same4 = spec.same ?? ((a, b) => sameFieldValue(spec.kind, a, b));
+      const localChanged = !same4(local[key4], base5[key4]);
+      const remoteChanged = !same4(fresh[key4], base5[key4]);
+      const sameAsFresh = same4(local[key4], fresh[key4]);
       if (!writable) {
         if (localChanged && !sameAsFresh) locked.push(spec.label);
       } else if (localChanged && !remoteChanged) {
@@ -1606,13 +1607,13 @@
       available_hours: "可排总时长",
       occupied_hours: "班表内已占时间",
       summed_load_hours: "班表内逐工序占用合计",
-      overlap_hours: "班表内重复计入时长",
+      overlap_hours: "班表内排程冲突额外负荷",
       outside_calendar_hours: "安排跨度跨非工作时段",
       utilization_ratio: "班表内占用比例",
       demand_ratio: "工序合计占用比例",
       span_occupied_hours: "全部已占时间",
       span_summed_hours: "逐工序占用合计",
-      span_overlap_hours: "重复计入时长",
+      span_overlap_hours: "排程冲突额外负荷",
       peak_utilization: "单日最高占用比例",
       balance_cv: "资源占用差异",
       unknown_days: "班表待确认天数"
@@ -1825,6 +1826,45 @@
     operator: ["remark"],
     supplier: ["remark"]
   };
+  function sameIntText(a, b) {
+    const ta = a == null ? "" : String(a).trim();
+    const tb = b == null ? "" : String(b).trim();
+    if (/^\d+$/.test(ta) && /^\d+$/.test(tb)) return Number(ta) === Number(tb);
+    return ta === tb;
+  }
+  function parseConcurrentMachines(value6) {
+    const trimmed = value6.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const num = Number(trimmed);
+    return num >= 1 && num <= 16 ? num : null;
+  }
+  var numericFields = {
+    material: {
+      key: "stock_qty",
+      createDefault: "",
+      empty: (create7) => create7 ? null : "库存不能清除；原值未知时可以不改。",
+      same: sameNumText,
+      parse: parseDecimalText,
+      invalid: "请填写有效的库存数量。"
+    },
+    operator: {
+      key: "max_concurrent_machines",
+      createDefault: "1",
+      empty: () => "请填写同时看机上限（1 到 16 之间的整数）。",
+      same: sameIntText,
+      parse: parseConcurrentMachines,
+      invalid: "同时看机上限必须是 1 到 16 之间的整数。"
+    },
+    supplier: {
+      key: "default_days",
+      createDefault: "",
+      empty: () => "请填写默认周期。",
+      same: sameNumText,
+      parse: parseDecimalText,
+      invalid: "请填写有效的周期天数。"
+    }
+  };
+  var numericByKey = new Map(Object.values(numericFields).map((spec) => [spec.key, spec]));
   var relations = {
     material: [],
     op_type: [],
@@ -1886,7 +1926,8 @@
       category: "归属",
       status: "原状态",
       inactive_reason: "停用原因",
-      default_days: "默认周期（天）"
+      default_days: "默认周期（天）",
+      max_concurrent_machines: "同时看机上限（台）"
     };
     if (kind2 === "op_type" && category === "internal") labels13.remark = "产能备注";
     if (kind2 === "op_type" && ["external", "both"].includes(category)) labels13.default_merge_mode = "默认周期规则";
@@ -1915,8 +1956,8 @@
     });
     if (kind2 === "op_type" && !current3) result.fields.category = category;
     if (statuses[kind2]) result.fields.status = current3 ? current3.status : "";
-    if (kind2 === "material") result.fields.stock_qty = fields13.stock_qty == null ? "" : String(fields13.stock_qty);
-    if (kind2 === "supplier") result.fields.default_days = fields13.default_days == null ? "" : String(fields13.default_days);
+    const numField = numericFields[kind2];
+    if (numField) result.fields[numField.key] = current3 ? fields13[numField.key] == null ? "" : String(fields13[numField.key]) : numField.createDefault;
     relations[kind2].forEach((item) => {
       const value6 = current3 ? current3.relationships[item.key] : null;
       result.relationships[item.key] = value6 === null ? item.multiple ? [] : "" : value6;
@@ -1934,7 +1975,8 @@
     return raw2;
   }
   function sameFieldKey(key4, a, b) {
-    if (key4 === "stock_qty" || key4 === "default_days") return sameNumText(a, b);
+    const numSpec = numericByKey.get(key4);
+    if (numSpec) return numSpec.same(a, b);
     if (key4 === "status" || key4 === "category" || key4 === "default_merge_mode") return a === b;
     return sameTrimText(a, b);
   }
@@ -1967,10 +2009,11 @@
     const groupedFieldKeys = kind2 === "material" ? /* @__PURE__ */ new Set(["unit", "stock_qty"]) : kind2 === "op_type" ? /* @__PURE__ */ new Set(["category", "default_merge_mode"]) : /* @__PURE__ */ new Set();
     const extraSpecs = [];
     if (kind2 === "material") {
+      const stockSame = numericByKey.get("stock_qty").same;
       extraSpecs.push({
         keys: ["f:unit", "f:stock_qty"],
         label: "计量单位与当前库存",
-        same: (a, b) => sameTrimText(a["f:unit"], b["f:unit"]) && sameNumText(a["f:stock_qty"], b["f:stock_qty"])
+        same: (a, b) => sameTrimText(a["f:unit"], b["f:unit"]) && stockSame(a["f:stock_qty"], b["f:stock_qty"])
       });
     } else if (kind2 === "op_type") {
       if (fresh.fields.category === "internal" && value6.fields.category === original2.fields.category) {
@@ -1989,11 +2032,14 @@
     const specs = [
       { key: "business_code", label: codeLabel(kind2), kind: "exact", writable: !after },
       { key: "label", label: nameLabel(kind2), kind: "trim" },
-      ...Object.keys(fresh.fields).filter((k) => !groupedFieldKeys.has(k)).map((k) => ({
-        key: "f:" + k,
-        label: labels13[k] || (k === "status" ? "状态" : k),
-        kind: k === "stock_qty" || k === "default_days" ? "number" : k === "status" ? "exact" : "trim"
-      })),
+      ...Object.keys(fresh.fields).filter((k) => !groupedFieldKeys.has(k)).map((k) => {
+        const numSpec = numericByKey.get(k);
+        return {
+          key: "f:" + k,
+          label: labels13[k] || (k === "status" ? "状态" : k),
+          ...numSpec ? { same: numSpec.same } : { kind: k === "status" ? "exact" : "trim" }
+        };
+      }),
       ...extraSpecs,
       ...relations[kind2].map((item) => ({
         key: "r:" + item.key,
@@ -2040,20 +2086,19 @@
       result.label = value6.label.trim();
       if (!result.label) bad("label", "请填写名称。");
     }
-    const writable = textFields[kind2].concat(
-      statuses[kind2] ? ["status"] : [],
-      kind2 === "material" ? ["stock_qty"] : kind2 === "supplier" ? ["default_days"] : []
-    );
+    const numField = numericFields[kind2];
+    const writable = textFields[kind2].concat(statuses[kind2] ? ["status"] : [], numField ? [numField.key] : []);
     writable.filter((key4) => own3(value6.fields, key4) && (key4 !== "default_merge_mode" || ["external", "both"].includes(value6.fields.category))).forEach((key4) => {
       const v = value6.fields[key4];
       if (!create7 && sameFieldKey(key4, v, base5.fields[key4])) return;
-      if (key4 === "stock_qty" || key4 === "default_days") {
+      if (numField && key4 === numField.key) {
         if (v == null || typeof v === "string" && v.trim() === "") {
-          if (key4 === "default_days" || !create7) bad("fields." + key4, key4 === "stock_qty" ? "库存不能清除；原值未知时可以不改。" : "请填写默认周期。");
+          const emptyMessage = numField.empty(create7);
+          if (emptyMessage) bad("fields." + key4, emptyMessage);
           return;
         }
-        const n = parseDecimalText(v);
-        if (n === null) bad("fields." + key4, key4 === "stock_qty" ? "请填写有效的库存数量。" : "请填写有效的周期天数。");
+        const n = numField.parse(v);
+        if (n === null) bad("fields." + key4, numField.invalid);
         else fields13[key4] = n;
       } else if (key4 === "status") {
         if (v === "") bad("fields.status", "请明确选择状态。");
@@ -7064,7 +7109,7 @@
     heap[index] = last;
     return first;
   }
-  function packLanes(items, { tieBreak, onOverlap = null, partitionKey = null } = {}) {
+  function packLanes(items, { tieBreak, partitionKey = null }) {
     const sorted = items.sort((a, b) => a.start - b.start || a.end - b.end || tieBreak(a, b));
     const result = [];
     if (partitionKey) {
@@ -7085,12 +7130,7 @@
       return result;
     }
     const heap = [];
-    let furthest = null;
     for (const item of sorted) {
-      if (onOverlap) {
-        if (furthest && item.start < furthest.end) onOverlap(furthest, item);
-        if (!furthest || item.end > furthest.end) furthest = item;
-      }
       const lane = heap.length && heap[0].end <= item.start ? heapPop(heap).lane : result.length;
       if (!result[lane]) result[lane] = [];
       result[lane].push(item);
@@ -7204,13 +7244,9 @@
       ...task.occupied_segments.flatMap((seg) => [segTerm(seg, "machine"), segTerm(seg, "operator")])
     ].filter((value6) => value6 != null).join(" ").toLocaleLowerCase();
   }
-  function tracks(items, conflicts = null) {
+  function tracks(items) {
     return SegmentLaneModel_default.packLanes(items, {
-      tieBreak: (a, b) => a.task.task_ref.localeCompare(b.task.task_ref),
-      onOverlap: conflicts ? (a, b) => {
-        conflicts.add(a.task.task_ref);
-        conflicts.add(b.task.task_ref);
-      } : null
+      tieBreak: (a, b) => a.task.task_ref.localeCompare(b.task.task_ref)
     });
   }
   function taskFact(task, baseline2, searchLabels, labels13, directory) {
@@ -7335,8 +7371,8 @@
     const conflicts = /* @__PURE__ */ new Set(), barConflicts = /* @__PURE__ */ new Set(), G = PointGanttModel_default, bounds2 = range || G.bounds(start, end, items.some((item) => item.point));
     const facts = [];
     for (const group of groupBars(items, mode, labels13, directory, range).values()) {
-      const overlap = /* @__PURE__ */ new Set(), resource3 = occupancy.get(group.id);
-      const currentNormal = tracks(group.items.filter((item) => !item.point), overlap);
+      const resource3 = occupancy.get(group.id);
+      const currentNormal = tracks(group.items.filter((item) => !item.point));
       if (resource3 && resource3.conflictSegments.length) {
         const intervalsByTask = resourceConflictIntervals(resource3);
         for (const item of group.items) {
@@ -7351,7 +7387,6 @@
         group,
         currentNormal,
         currentPoints: G.prepareTracks(group.items.filter((item) => item.point)),
-        overlap: overlap.size,
         occupancy: resource3 && resource3.resource
       });
     }
@@ -7402,7 +7437,6 @@
         taskCount: SegmentLaneModel_default.taskCount(bars2, (item) => item.task),
         currentNormal: fact.currentNormal.map((lane) => lane.filter((item) => shown.has(item.task))),
         currentPoints: fact.currentPoints,
-        overlap: fact.overlap,
         occupancy: fact.occupancy
       };
     };
@@ -7433,7 +7467,6 @@
           currentPoints: [],
           oldNormal: bFact.oldNormal.map((lane) => lane.filter((item) => shown.has(item.task))),
           oldPoints: bFact.oldPoints,
-          overlap: 0,
           occupancy: null
         });
       }
@@ -7471,7 +7504,6 @@
           track,
           trackCount,
           subrow,
-          overlap: point ? 0 : fact.overlap,
           key: group.id + ":" + index,
           groupFirst,
           collapsibleGroup: !printing && groupFirst && group.id === "external" && canCollapseExternal
@@ -7508,7 +7540,6 @@
           track: 0,
           trackCount: 1,
           subrow: 1,
-          overlap: 0,
           key: group.id + ":collapsed",
           collapsedGroup: true
         });
@@ -8491,7 +8522,7 @@
       setFocusTask(event.target.value);
       setFocusSegment(null);
       if (task) onSelect(task.batch_ref);
-    } }, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "选择需要查看的工序"), picker.options)), unlocated && /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "dy-context" }, "所选批次在当前正式计划中没有可显示的设备安排。"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-board", ref: board, onScroll: measure, tabIndex: 0, style: { "--dy-label-width": labelWidth + "px", height: Math.max(120, Math.min(330, model.height + 52)) } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-inner", style: { width: labelWidth + width, height: Math.max(110, model.height + 52) } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-axis" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-corner" }, "设备 / 工序"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-ticks", style: { width } }, /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.Axis, { axis: axis2, width }))), visible2.map(({ row, items }) => /* @__PURE__ */ react_default.createElement("div", { key: row.key, className: "dy-timeline-row", "data-analysis-row-kind": row.point ? "point" : row.overlap ? "overlap" : "task", style: { top: row.top + 52, height: row.height, width: labelWidth + width } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-label" }, /* @__PURE__ */ react_default.createElement("b", null, row.label), /* @__PURE__ */ react_default.createElement("small", null, row.taskCount, " 道", row.point ? "零工时工序" : "安排", !row.point && row.overlap > 0 ? " · 时间重叠分行" : "")), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-track", style: { width }, ...row.point ? {} : trackPointer(items) }, axis2.ticks.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { className: "dy-timeline-grid", key: tick3.at, style: { left: tick3.x } })), mode === "downtime" && model.windows.get(row.id).map((stop) => {
+    } }, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "选择需要查看的工序"), picker.options)), unlocated && /* @__PURE__ */ react_default.createElement("p", { role: "status", className: "dy-context" }, "所选批次在当前正式计划中没有可显示的设备安排。"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-board", ref: board, onScroll: measure, tabIndex: 0, style: { "--dy-label-width": labelWidth + "px", height: Math.max(120, Math.min(330, model.height + 52)) } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-inner", style: { width: labelWidth + width, height: Math.max(110, model.height + 52) } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-axis" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-corner" }, "设备 / 工序"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-ticks", style: { width } }, /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.Axis, { axis: axis2, width }))), visible2.map(({ row, items }) => /* @__PURE__ */ react_default.createElement("div", { key: row.key, className: "dy-timeline-row", "data-analysis-row-kind": row.point ? "point" : row.trackCount > 1 ? "overlap" : "task", style: { top: row.top + 52, height: row.height, width: labelWidth + width } }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-label" }, /* @__PURE__ */ react_default.createElement("b", null, row.label), /* @__PURE__ */ react_default.createElement("small", null, row.taskCount, " 道", row.point ? "零工时工序" : "安排", !row.point && row.trackCount > 1 ? " · 时间重叠分行" : "")), /* @__PURE__ */ react_default.createElement("div", { className: "dy-timeline-track", style: { width }, ...row.point ? {} : trackPointer(items) }, axis2.ticks.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { className: "dy-timeline-grid", key: tick3.at, style: { left: tick3.x } })), mode === "downtime" && model.windows.get(row.id).map((stop) => {
       const low = Math.max(model.start, stop.startAt), high = Math.min(model.end, stop.endAt);
       const text7 = ["停机：" + WorkbenchTerms_default.downtime_reasons[stop.reason_code] + (stop.reason ? " · " + stop.reason : ""), WorkbenchFormat_default.dateTime(stop.start, { seconds: true, fractions: true }) + " 至 " + WorkbenchFormat_default.dateTime(stop.end, { seconds: true, fractions: true }), "登记时间：" + DashboardTimelineModel_default.timeLabel(stop.recorded_at)].join("\n");
       return /* @__PURE__ */ react_default.createElement(
@@ -8740,7 +8771,7 @@
     return /* @__PURE__ */ react_default.createElement("section", { "aria-label": "资源压力" }, /* @__PURE__ */ react_default.createElement("div", { className: "dy-heading" }, /* @__PURE__ */ react_default.createElement("h3", null, "正式计划资源压力"), analysis2.plan && /* @__PURE__ */ react_default.createElement(Button, { reasonDisplay: "inline", icon: "arrow-right", disabled, onClick: () => navigate2({ view: "gantt", context: { plan_ref: analysis2.plan.plan_ref }, enabled: true }) }, "计划甘特")), !rows2.length ? /* @__PURE__ */ react_default.createElement(EmptyState, { kind: "empty", title: analysis2.pressure.state === "unavailable" ? "资源压力暂时无法计算。" : "当前正式计划没有资源占用数据。" }) : /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame dy-scroll", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table dy-resource" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-sr-only" }, "正式计划资源压力"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "资源"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "可排总时长（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "班内已占（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "占用比例"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "排程冲突时长（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, WorkbenchTerms_default.resource_metric_labels.outside_calendar_hours + "（小时）"), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "详情"))), /* @__PURE__ */ react_default.createElement("tbody", null, rows2.map((r) => {
       const w = r.window_metrics;
       return /* @__PURE__ */ react_default.createElement("tr", { key: r.kind + r.resource_ref, "data-resource-ref": r.resource_ref }, /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("b", null, r.label || "名称未填写"), /* @__PURE__ */ react_default.createElement("div", { className: "dy-muted" }, WorkbenchTerms_default.resource_kinds[r.kind], " · ", DashboardPanels_default.value(w.operation_count), " 道工序")), /* @__PURE__ */ react_default.createElement("td", null, number3(w.available_hours)), /* @__PURE__ */ react_default.createElement("td", null, number3(w.occupied_hours), w.occupied_hours === null && w.span_occupied_hours !== null && /* @__PURE__ */ react_default.createElement("div", { className: "dy-muted" }, "全时段 ", number3(w.span_occupied_hours))), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchFormat_default.percent(w.utilization_ratio)), /* @__PURE__ */ react_default.createElement("td", null, number3(w.overlap_span_hours)), /* @__PURE__ */ react_default.createElement("td", null, number3(w.outside_calendar_hours)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(PressureDetails, { resource: r, planRef: analysis2.plan.plan_ref, snapshotRef, shownIssues, disabled })));
-    })))), /* @__PURE__ */ react_default.createElement("details", { className: "dy-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "统计范围与计算说明"), analysis2.time_scope && /* @__PURE__ */ react_default.createElement("p", null, "从 ", WorkbenchFormat_default.dateTime(analysis2.time_scope.range_start, { seconds: true, fractions: true }), " 至 ", WorkbenchFormat_default.dateTime(analysis2.time_scope.range_end, { seconds: true, fractions: true }), "，结束时刻不计入。"), common2 && /* @__PURE__ */ react_default.createElement("p", null, common2.calendar_state === "unavailable" ? `本次未读取完整正式计划班表，包含 ${common2.cohort.length} 项设备、人员。` : `使用本次读取的正式计划班表，包含 ${common2.cohort.length} 项设备、人员。`), /* @__PURE__ */ react_default.createElement("p", null, "班内已占时间按班表内有工序安排的时段计一次。排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外），班内排程冲突按班表内同时多占的计划份数累计额外冲突负荷；现场合法历史并行（如一人看多机）计入班内工序累计，但不计排程冲突。安排跨度跨非工作时段包含计划保留的休息和夜间等待，以及已保存的班外实绩。")));
+    })))), /* @__PURE__ */ react_default.createElement("details", { className: "dy-evidence" }, /* @__PURE__ */ react_default.createElement("summary", null, "统计范围与计算说明"), analysis2.time_scope && /* @__PURE__ */ react_default.createElement("p", null, "从 ", WorkbenchFormat_default.dateTime(analysis2.time_scope.range_start, { seconds: true, fractions: true }), " 至 ", WorkbenchFormat_default.dateTime(analysis2.time_scope.range_end, { seconds: true, fractions: true }), "，结束时刻不计入。"), common2 && /* @__PURE__ */ react_default.createElement("p", null, common2.calendar_state === "unavailable" ? `本次未读取完整正式计划班表，包含 ${common2.cohort.length} 项设备、人员。` : `使用本次读取的正式计划班表，包含 ${common2.cohort.length} 项设备、人员。`), /* @__PURE__ */ react_default.createElement("p", null, "设备按单台计算，人员的可排总时长与班内已占时间按所设同时看机上限计算机位容量，允许范围内的并行安排全部计入班内已占。排程冲突时长按全时段存在排程冲突的时段覆盖计时（含班外），班内排程冲突按班表内超出看机上限的计划份数累计额外冲突负荷；现场合法历史并行计入班内工序累计，但不计排程冲突。落在非工作时段的部分包含计划保留的休息和夜间等待，以及已保存的班外实绩。")));
   }
   function Workspace({ data, snapshotRef, category, selected, disabled, onSelect, onCompare, navigate: navigate2, ownedIssues }) {
     const planRef = data.plan && data.plan.plan_ref, section = ["actual", "downtime", "material"].includes(category) ? category : "delivery";
@@ -11305,6 +11336,7 @@
         "fields.category",
         ...["external", "both"].includes(opCategory) ? ["fields.default_merge_mode"] : []
       ] : [],
+      ...kind2 === "operator" ? ["fields.max_concurrent_machines"] : [],
       ...kind2 === "supplier" ? ["fields.default_days"] : [],
       ...resource_contract_default.statuses[kind2] ? ["fields.status"] : [],
       ...resource_contract_default.relations[kind2].flatMap((field) => [field.key, "relationships." + field.key])
@@ -11386,8 +11418,9 @@
         disabled: editLocked || options2.disabled,
         readOnly: options2.readOnly,
         type: options2.number ? "number" : "text",
-        step: options2.number ? "any" : void 0,
-        min: options2.number ? 0 : void 0,
+        step: options2.number ? options2.step !== void 0 ? options2.step : "any" : void 0,
+        min: options2.number ? options2.min !== void 0 ? options2.min : 0 : void 0,
+        max: options2.number && options2.max !== void 0 ? options2.max : void 0,
         style: options2.number ? { textAlign: "right", fontVariantNumeric: "tabular-nums" } : void 0,
         onChange: (event) => change(options2.top ? null : "fields", key4, event.target.value)
       }
@@ -11420,7 +11453,14 @@
           onCatalog: catalog5,
           catalogBusy
         }
-      ), kind2 === "operator" && field.key === "skill_refs" && !baseline2.skillsDeclared && !draft6.relationships.skill_refs.length && /* @__PURE__ */ react_default.createElement(SkillDeclaration, { checked: draft6.skillsDeclared, disabled: editLocked, onChange: (value6) => change(null, "skillsDeclared", value6) }))), kind2 === "supplier" && text7("default_days", "默认周期（天）", { number: true, required: true }), resource_contract_default.statuses[kind2] && stateField(), text7("remark", kind2 === "op_type" && opCategory === "internal" ? "产能备注" : "备注", { full: true, multiline: true }), kind2 === "operator" && /* @__PURE__ */ react_default.createElement(MachinePermissionFacts, { entity: entity2 })), entity2 && /* @__PURE__ */ react_default.createElement(Issues, { issues: entity2.issues }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: error2, excludePaths: fieldPaths3 }), /* @__PURE__ */ react_default.createElement(Feedback, { command: command6, action, excludePaths: error2 ? [] : fieldPaths3, settlement }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: contextError || (creating && !done ? basisError : null) }), !done && !command6.busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: contextBusy, disabled: catalogBusy || lifecycle.retired, onClick: reloadContext }, WorkbenchTerms_default.refresh_latest), refreshed && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-review", role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "最新资料已刷新。已修改的内容保留，未修改的项已更新；下方显示当前已保存的资料。"), creating ? /* @__PURE__ */ react_default.createElement("p", null, "当前资料总数：", refreshed.data.page.total) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-review-identity" }, /* @__PURE__ */ react_default.createElement("strong", null, refreshed.data.business_code, " · ", refreshed.data.label), kind2 !== "op_type" && /* @__PURE__ */ react_default.createElement(Status, { kind: kind2, entity: refreshed.data })), /* @__PURE__ */ react_default.createElement(CurrentFields, { kind: kind2, entity: refreshed.data }), resource_contract_default.relations[kind2].map((field) => /* @__PURE__ */ react_default.createElement("p", { key: field.key }, field.label, "：", /* @__PURE__ */ react_default.createElement(Relation, { entity: refreshed.data, field: field.key }))))), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement }))
+      ), kind2 === "operator" && field.key === "skill_refs" && !baseline2.skillsDeclared && !draft6.relationships.skill_refs.length && /* @__PURE__ */ react_default.createElement(SkillDeclaration, { checked: draft6.skillsDeclared, disabled: editLocked, onChange: (value6) => change(null, "skillsDeclared", value6) }))), kind2 === "operator" && text7("max_concurrent_machines", "同时看机上限（台）", {
+        number: true,
+        required: true,
+        min: 1,
+        max: 16,
+        step: 1,
+        hint: "允许该人员在同一时间最多同时看管几台设备（1 到 16 的整数，默认 1）。"
+      }), kind2 === "supplier" && text7("default_days", "默认周期（天）", { number: true, required: true }), resource_contract_default.statuses[kind2] && stateField(), text7("remark", kind2 === "op_type" && opCategory === "internal" ? "产能备注" : "备注", { full: true, multiline: true }), kind2 === "operator" && /* @__PURE__ */ react_default.createElement(MachinePermissionFacts, { entity: entity2 })), entity2 && /* @__PURE__ */ react_default.createElement(Issues, { issues: entity2.issues }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: error2, excludePaths: fieldPaths3 }), /* @__PURE__ */ react_default.createElement(Feedback, { command: command6, action, excludePaths: error2 ? [] : fieldPaths3, settlement }), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: contextError || (creating && !done ? basisError : null) }), !done && !command6.busy && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", busy: contextBusy, disabled: catalogBusy || lifecycle.retired, onClick: reloadContext }, WorkbenchTerms_default.refresh_latest), refreshed && !done && !lifecycle.retired && /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-review", role: "status" }, /* @__PURE__ */ react_default.createElement("p", null, "最新资料已刷新。已修改的内容保留，未修改的项已更新；下方显示当前已保存的资料。"), creating ? /* @__PURE__ */ react_default.createElement("p", null, "当前资料总数：", refreshed.data.page.total) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "wb-resource-review-identity" }, /* @__PURE__ */ react_default.createElement("strong", null, refreshed.data.business_code, " · ", refreshed.data.label), kind2 !== "op_type" && /* @__PURE__ */ react_default.createElement(Status, { kind: kind2, entity: refreshed.data })), /* @__PURE__ */ react_default.createElement(CurrentFields, { kind: kind2, entity: refreshed.data }), resource_contract_default.relations[kind2].map((field) => /* @__PURE__ */ react_default.createElement("p", { key: field.key }, field.label, "：", /* @__PURE__ */ react_default.createElement(Relation, { entity: refreshed.data, field: field.key }))))), done && /* @__PURE__ */ react_default.createElement(SavedResult, { settlement }))
     );
   }
   function Detail3({ kind: kind2, result, onClose, onEdit, onDelete, onAdjustStock, onMachinePermissions, onOperatorPermissions, onOperatorCalendar, onDowntimes, onRelated, onBack, busy, error: error2, onRetry }) {
@@ -12196,7 +12236,8 @@
     ],
     operator: [
       { key: "skill_refs", title: "技能工种", render: (entity2) => /* @__PURE__ */ react_default.createElement(Relation, { entity: entity2, field: "skill_refs" }) },
-      { key: "shift_profile_ref", title: "班次", width: 130, render: (entity2) => /* @__PURE__ */ react_default.createElement(Relation, { entity: entity2, field: "shift_profile_ref" }) }
+      { key: "shift_profile_ref", title: "班次", width: 130, render: (entity2) => /* @__PURE__ */ react_default.createElement(Relation, { entity: entity2, field: "shift_profile_ref" }) },
+      { key: "max_concurrent_machines", title: "同时看机上限", width: 130, numeric: true, render: (entity2) => cell(entity2, "max_concurrent_machines") }
     ],
     supplier: [
       { key: "op_type_refs", title: "可做外协工种", render: (entity2) => /* @__PURE__ */ react_default.createElement(Relation, { entity: entity2, field: "op_type_refs" }) },
@@ -13932,7 +13973,7 @@
     const fields13 = config.kind === "op_type" ? config.category === "internal" ? ["available_machines", "available_operators", "remark"] : ["default_merge_mode", "remark"] : {
       material: ["spec", "stock_qty"],
       machine: ["op_type_ref", "group_ref"],
-      operator: ["skill_refs", "shift_profile_ref"],
+      operator: ["skill_refs", "shift_profile_ref", "max_concurrent_machines"],
       supplier: ["op_type_refs", "default_days"]
     }[config.kind];
     return ["business_code", "label", ...fields13, ...config.kind === "op_type" ? [] : ["status"]];
@@ -19103,7 +19144,7 @@
   var importHint = "按编号更新已有资料，新增尚未登记的编号。文件里没有的记录保持原样。更新已有资料时，可写项目留空会保留原值。";
   var codeListHint = "工种列表可填多个工种编号，用顿号分开。";
   var authorizationHint = "设备权限需在人员或设备详情设置。";
-  var operatorImportHint = "原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。";
+  var operatorImportHint = "同时看机上限可填 1 到 16 的整数，新增留空默认为 1，已有记录留空保持原值，不能清除。原来没登记技能的人，在‘技能工种编号’填‘清除’时，保留‘技能已声明’这一格原样，仍算没登记。清空这一格或删掉这一列再导入，就算明确登记为没有技能。详见 Excel 模板的「填写说明」，或在“帮助”里打开“阅读整本说明书”看“人员”一节。";
   var importHints = {
     machine: importHint + codeListHint + authorizationHint,
     operator: importHint + codeListHint + authorizationHint + operatorImportHint,
@@ -19122,6 +19163,7 @@
   };
   function displayValue2(key4, value6) {
     if (key4 === "default_days") return WorkbenchFormat_default.number(value6, { exact: true }) + " 天";
+    if (key4 === "max_concurrent_machines") return value6 + " 台";
     if (!resource_contract_default.own(detailFields, key4)) return void 0;
     if (!value6.length) return "未选";
     return value6.map((item) => Object.keys(detailFields[key4]).map((field) => {
@@ -21870,11 +21912,7 @@
   }
   function tracks2(items) {
     return SegmentLaneModel_default.packLanes(items, {
-      tieBreak: (a, b) => a.task.row_ref.localeCompare(b.task.row_ref),
-      onOverlap: (a, b) => {
-        a.overlap = true;
-        b.overlap = true;
-      }
+      tieBreak: (a, b) => a.task.row_ref.localeCompare(b.task.row_ref)
     });
   }
   function specialLaneLabel(id, mode) {
@@ -23232,7 +23270,7 @@
         "data-gantt-row-kind": rowKind,
         "data-gantt-subrow": row.subrow
       },
-      /* @__PURE__ */ react_default.createElement("div", { className: "plan-print-band plan-print-main-band", "data-print-band": 0 }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource", title: [row.label, meta, summary2, row.overlap ? "同一组存在同时进行的安排，已上下分行" : null].filter(Boolean).join(" · ") }, row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.label + " · 原安排") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, row.label, !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, meta), summary2 && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary" }, summary2))), /* @__PURE__ */ react_default.createElement("div", { className: "plan-track" }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-print-canvas" }, /* @__PURE__ */ react_default.createElement("svg", { className: "plan-print-svg", viewBox: "0 0 " + width + " " + layout.baseHeight, role: "img", "aria-label": row.label + "，" + row.taskCount + " 道" + (row.before ? "原安排" : "安排") }, renderGrid(layout.baseHeight), layout.marks.map((mark) => {
+      /* @__PURE__ */ react_default.createElement("div", { className: "plan-print-band plan-print-main-band", "data-print-band": 0 }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource", title: [row.label, meta, summary2, !row.before && !row.point && row.trackCount > 1 ? "同一组存在同时进行的安排，已上下分行" : null].filter(Boolean).join(" · ") }, row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.label + " · 原安排") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, row.label, !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, meta), summary2 && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary" }, summary2))), /* @__PURE__ */ react_default.createElement("div", { className: "plan-track" }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-print-canvas" }, /* @__PURE__ */ react_default.createElement("svg", { className: "plan-print-svg", viewBox: "0 0 " + width + " " + layout.baseHeight, role: "img", "aria-label": row.label + "，" + row.taskCount + " 道" + (row.before ? "原安排" : "安排") }, renderGrid(layout.baseHeight), layout.marks.map((mark) => {
         const task = mark.item.task, baseline2 = mark.item.baseline;
         const deliveryRow = baseline2 ? null : deliveryRisks2.get(task.batch_id);
         const tone2 = baseline2 ? "before" : PlanGanttModel_default.tone(deliveryRow);
@@ -23769,7 +23807,7 @@
       const meta = row.before ? "原安排" + (!row.point && row.trackCount > 1 ? " · 重叠子行 " + row.subrow + "/" + row.trackCount : "") : [row.code, row.groupTaskCount + " 道工序", row.point ? "零工时节点 · 不占资源" : row.trackCount > 1 ? "重叠子行 " + row.subrow + "/" + row.trackCount : null].filter(Boolean).join(" · ");
       const summary2 = row.occupancy ? "全时段已占 " + WorkbenchFormat_default.hours(row.occupancy.occupied_hours, { digits: 1, trim: true }) + (row.occupancy.utilization === null ? "" : " · 班内占用 " + WorkbenchFormat_default.percent(row.occupancy.utilization, { digits: 0 })) : "";
       if (printing) return /* @__PURE__ */ react_default.createElement(PrintLane, { key: row.key, row, layout: row.printLayout, model: effectiveModel, ticks: ticks5, active: active3, deliveryRisks: facts.deliveryRisks, geometry, bandPaths: printBandPaths.get(row.key), width, meta, summary: summary2 });
-      return /* @__PURE__ */ react_default.createElement("div", { key: row.key, className: "plan-lane" + (row.before ? " baseline" : ""), "data-gantt-row-kind": row.before ? "original" : row.point ? "point" : row.trackCount > 1 ? "overlap" : "current", "data-gantt-subrow": row.subrow, style: { top: row.top + 52, height: row.height, width: labelWidth + width } }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource", title: [row.label, meta, summary2, row.overlap ? "同一组存在同时进行的安排，已上下分行" : null].filter(Boolean).join(" · ") }, row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.collapsibleGroup ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn plan-group-toggle", icon: "chevron-down", "aria-label": "折叠 " + row.label, "aria-expanded": true, onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true })) }, row.label), " · " + meta) : (row.groupFirst ? row.label + " · " : "") + meta) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, row.collapsibleGroup && /* @__PURE__ */ react_default.createElement(Button, { className: "mini plan-group-toggle", icon: "chevron-down", "aria-label": "折叠 " + row.label, "aria-expanded": true, onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true })) }), row.label, !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, meta), summary2 && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary" }, summary2))), /* @__PURE__ */ react_default.createElement("div", { className: "plan-track", style: { width }, ...row.point || items.length > DENSE_ROW ? {} : trackPointer(row) }, ticks5.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { key: tick3.at, className: "plan-gridline", style: { left: tick3.x } })), items.length > DENSE_ROW ? /* @__PURE__ */ react_default.createElement(
+      return /* @__PURE__ */ react_default.createElement("div", { key: row.key, className: "plan-lane" + (row.before ? " baseline" : ""), "data-gantt-row-kind": row.before ? "original" : row.point ? "point" : row.trackCount > 1 ? "overlap" : "current", "data-gantt-subrow": row.subrow, style: { top: row.top + 52, height: row.height, width: labelWidth + width } }, /* @__PURE__ */ react_default.createElement("div", { className: "plan-resource", title: [row.label, meta, summary2, !row.before && !row.point && row.trackCount > 1 ? "同一组存在同时进行的安排，已上下分行" : null].filter(Boolean).join(" · ") }, row.before ? /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, row.collapsibleGroup ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn plan-group-toggle", icon: "chevron-down", "aria-label": "折叠 " + row.label, "aria-expanded": true, onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true })) }, row.label), " · " + meta) : (row.groupFirst ? row.label + " · " : "") + meta) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("strong", null, row.collapsibleGroup && /* @__PURE__ */ react_default.createElement(Button, { className: "mini plan-group-toggle", icon: "chevron-down", "aria-label": "折叠 " + row.label, "aria-expanded": true, onClick: () => setCollapsed((prev) => ({ ...prev, [row.id]: true })) }), row.label, !row.point && row.trackCount > 1 && /* @__PURE__ */ react_default.createElement("em", { className: "wb-gantt-subrow-badge" }, row.subrow, "/", row.trackCount)), /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-meta" }, meta), summary2 && /* @__PURE__ */ react_default.createElement("small", { className: "plan-resource-summary" }, summary2))), /* @__PURE__ */ react_default.createElement("div", { className: "plan-track", style: { width }, ...row.point || items.length > DENSE_ROW ? {} : trackPointer(row) }, ticks5.map((tick3) => /* @__PURE__ */ react_default.createElement("i", { key: tick3.at, className: "plan-gridline", style: { left: tick3.x } })), items.length > DENSE_ROW ? /* @__PURE__ */ react_default.createElement(
         DenseRow,
         {
           row,
@@ -23928,8 +23966,8 @@
           edge: chosen || isCursor || related || critical ? colors.gold : colorsForTask.edge,
           lineWidth: chosen || isCursor || critical ? 2 : related ? 1.5 : 1,
           dashed: external,
-          texture: external ? "external" : item.overlap ? "overlap" : null,
-          textureColor: external ? colors.plan.edge : colors.overlap.edge,
+          texture: external ? "external" : null,
+          textureColor: colors.plan.edge,
           textColor: colorsForTask.ink,
           font: colors.font,
           lines,
@@ -24489,7 +24527,7 @@
         } })),
         printing && /* @__PURE__ */ react_default.createElement(GanttGraphLayer_default.Lines, { geometry, paths: printRowPaths.get(row.key), width, height: row.height, labelWidth, rowTop: row.top })
       )), !printing && /* @__PURE__ */ react_default.createElement(GanttGraphLayer_default.Lines, { geometry, width, height: model.height, labelWidth }), !model.rows.length && /* @__PURE__ */ react_default.createElement("div", { className: "rc-empty" }, changedOnly ? "当前范围没有匹配的变更安排。" : "当前范围没有可绘制的安排。"))
-    ), zoom > 1 && /* @__PURE__ */ react_default.createElement("input", { type: "range", "aria-label": subject + "时间轴水平位置", style: { width: "100%" }, min: "0", max: Math.max(0, width - viewport), step: "any", value: Math.min(scroll.left, Math.max(0, width - viewport)), onChange: (e) => pan(Number(e.target.value)) }), /* @__PURE__ */ react_default.createElement("div", { className: "rc-legend rc-muted" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-risk" }), hasActualDelivery2 ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-on-time" }), hasActualDelivery2 ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-fixed" }), "保留原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-external" }), "外协工序"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-overlap" }), "同时段安排分子行显示"), /* @__PURE__ */ react_default.createElement("span", null, "◇ 零工时点独立行，不占资源"), /* @__PURE__ */ react_default.createElement("span", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-left", "aria-label": "上一匹配" + subject + "任务", disabled: busy || currentIndex <= 0, onClick: () => move(-1) }), currentIndex >= 0 && /* @__PURE__ */ react_default.createElement("span", null, "第 ", currentIndex + 1, " 道匹配"), /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-right", "aria-label": "下一匹配" + subject + "任务", disabled: busy || !model.tasks.length || currentIndex >= model.tasks.length - 1, onClick: () => move(1) }))), PointContract_default.isPoint(selected) && /* @__PURE__ */ react_default.createElement("dl", { className: "rc-meta", "data-candidate-point-facts": true }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "安排类型"), /* @__PURE__ */ react_default.createElement("dd", null, "零工时工序")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "发生时间"), /* @__PURE__ */ react_default.createElement("dd", { title: RunCandidateModel_default.timeLabel(selected.start) }, WorkbenchFormat_default.dateTime(selected.start))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "本工序占用"), /* @__PURE__ */ react_default.createElement("dd", null, "0 小时 · 不占设备人员"))), hover && /* @__PURE__ */ react_default.createElement("div", { role: "tooltip", className: "rc-tooltip", style: { left: Math.max(8, Math.min(innerWidth - 358, hover.x + 12)), top: Math.max(8, Math.min(innerHeight - 238, hover.y + 14)) } }, hover.text), overlap && /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.PickList, { pick: overlap, onClose: () => setOverlap(null), onChoose: overlap.choose }));
+    ), zoom > 1 && /* @__PURE__ */ react_default.createElement("input", { type: "range", "aria-label": subject + "时间轴水平位置", style: { width: "100%" }, min: "0", max: Math.max(0, width - viewport), step: "any", value: Math.min(scroll.left, Math.max(0, width - viewport)), onChange: (e) => pan(Number(e.target.value)) }), /* @__PURE__ */ react_default.createElement("div", { className: "rc-legend rc-muted" }, /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", null), "安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-risk" }), hasActualDelivery2 ? "超期（含实绩）" : "预计超期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-on-time" }), hasActualDelivery2 ? "按期（含实绩）" : "预计按期"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-fixed" }), "保留原安排"), /* @__PURE__ */ react_default.createElement("span", null, /* @__PURE__ */ react_default.createElement("i", { className: "rc-external" }), "外协工序"), /* @__PURE__ */ react_default.createElement("span", null, "◇ 零工时点独立行，不占资源"), /* @__PURE__ */ react_default.createElement("span", { className: "rc-tools" }, /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-left", "aria-label": "上一匹配" + subject + "任务", disabled: busy || currentIndex <= 0, onClick: () => move(-1) }), currentIndex >= 0 && /* @__PURE__ */ react_default.createElement("span", null, "第 ", currentIndex + 1, " 道匹配"), /* @__PURE__ */ react_default.createElement(Button, { icon: "chevron-right", "aria-label": "下一匹配" + subject + "任务", disabled: busy || !model.tasks.length || currentIndex >= model.tasks.length - 1, onClick: () => move(1) }))), PointContract_default.isPoint(selected) && /* @__PURE__ */ react_default.createElement("dl", { className: "rc-meta", "data-candidate-point-facts": true }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "安排类型"), /* @__PURE__ */ react_default.createElement("dd", null, "零工时工序")), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "发生时间"), /* @__PURE__ */ react_default.createElement("dd", { title: RunCandidateModel_default.timeLabel(selected.start) }, WorkbenchFormat_default.dateTime(selected.start))), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("dt", null, "本工序占用"), /* @__PURE__ */ react_default.createElement("dd", null, "0 小时 · 不占设备人员"))), hover && /* @__PURE__ */ react_default.createElement("div", { role: "tooltip", className: "rc-tooltip", style: { left: Math.max(8, Math.min(innerWidth - 358, hover.x + 12)), top: Math.max(8, Math.min(innerHeight - 238, hover.y + 14)) } }, hover.text), overlap && /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.PickList, { pick: overlap, onClose: () => setOverlap(null), onChoose: overlap.choose }));
   }
   RunCandidateGantt.TaskList = TaskList;
   var RunCandidateGantt_default = RunCandidateGantt;
@@ -25469,7 +25507,7 @@
     return /* @__PURE__ */ react_default.createElement("details", { className: "rres-basis" }, /* @__PURE__ */ react_default.createElement("summary", null, "详细占用统计与计算说明"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-table-frame", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table" }, /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "方案"), fields13.map((field) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", key: field }, WorkbenchTerms_default.resource_metric_labels[field], field.endsWith("_hours") && /* @__PURE__ */ react_default.createElement("small", null, "小时"))), /* @__PURE__ */ react_default.createElement("th", { scope: "col" }, "班表资料"))), /* @__PURE__ */ react_default.createElement("tbody", null, [["before", "比较基准"], ["after", "当前方案"]].map(([side, label3]) => {
       const value6 = data.summary[side], absent = side === "before" && data.baseline.state !== "available";
       return /* @__PURE__ */ react_default.createElement("tr", { key: side }, /* @__PURE__ */ react_default.createElement("th", { scope: "row" }, label3), fields13.map((field) => /* @__PURE__ */ react_default.createElement("td", { key: field }, absent ? "比较基准缺失" : /* @__PURE__ */ react_default.createElement(Metric4, { value: value6, field }), side === "after" && /* @__PURE__ */ react_default.createElement("small", null, differenceText(data.summary, field)))), /* @__PURE__ */ react_default.createElement("td", null, "已保存 ", scalar(value6.known_capacity_count), " · 待确认 ", scalar(value6.unknown_capacity_count), " 个"));
-    })))), /* @__PURE__ */ react_default.createElement("p", null, "可排总时长来自保存的资源班表，未乘效率。班表内已占时间将同时占用的时段计一次；逐工序占用合计分别计算各道工序，重叠时会重复计入。两项除以可排总时长得到占用比例和需求比例，需求比例可超过 100%。高负荷用于关注资源使用情况，需求超载与资源冲突分别核对。"), /* @__PURE__ */ react_default.createElement("p", null, "本明细的高负荷关注线为 ≥", WorkbenchFormat_default.percent(data.filters.pressure_threshold), "。统计范围详细统计按单日班表内占用达到关注线的资源计一次；热力图按当前时间粒度展开，周保留高负荷天数。资源均衡度（CV）使用固定集合全部正容量资源，并按可排总时长加权，正容量空闲资源以 0 参与。"), /* @__PURE__ */ react_default.createElement("p", null, "安排跨度跨非工作时段的部分单列在详情：既有计划安排的保留跨度（可包含正常跨夜暂停），也有已保存的班外现场实绩。非工作时段不计班表内加工占用，实际班外加工以保存的现场工作片段为依据。统计范围占用比例按占用工时之和除以可排工时之和计算，热力图分页只改变当前显示时段。"));
+    })))), /* @__PURE__ */ react_default.createElement("p", null, "可排总时长来自保存的资源班表（人员按所设同时看机上限折算机位总时长），未乘效率。班表内已占时间在同时看机上限内按实际并行机位计入，超过上限且含计划安排的部分另计排程冲突（纯历史实绩并行不计排程冲突）；逐工序占用合计分别计算各道工序。两项除以可排总时长得到占用比例和需求比例，需求比例可超过 100%。高负荷用于关注资源使用情况，需求超载与资源冲突分别核对。"), /* @__PURE__ */ react_default.createElement("p", null, "本明细的高负荷关注线为 ≥", WorkbenchFormat_default.percent(data.filters.pressure_threshold), "。统计范围详细统计按单日班表内占用达到关注线的资源计一次；热力图按当前时间粒度展开，周保留高负荷天数。资源均衡度（CV）使用固定集合全部正容量资源，并按可排总时长加权，正容量空闲资源以 0 参与。"), /* @__PURE__ */ react_default.createElement("p", null, "安排跨度跨非工作时段的部分单列在详情：既有计划安排的保留跨度（可包含正常跨夜暂停），也有已保存的班外现场实绩。非工作时段不计班表内加工占用，实际班外加工以保存的现场工作片段为依据。统计范围占用比例按占用工时之和除以可排工时之和计算，热力图分页只改变当前显示时段。"));
   }
   function Coverage2({ data }) {
     return /* @__PURE__ */ react_default.createElement("details", { className: "rres-coverage" }, /* @__PURE__ */ react_default.createElement("summary", null, "正式安排对照与未安排工序"), [["before", "基准"], ["after", "当前方案"]].map(([side, label3]) => {
@@ -29068,6 +29106,7 @@
     resource_ref: "资源标识",
     work_type_ref: "设备支持工种",
     work_type_eligible: "人员具备该工种资格",
+    max_concurrent_machines: "同时看机上限",
     authorization: "人员设备授权",
     is_primary: "主操设备",
     skill_rank: "技能等级序位",
@@ -29736,7 +29775,7 @@
       ["自然跨度已占", WorkbenchFormat_default.hours(row.occupied_hours, 2)],
       ["自然跨度重叠", WorkbenchFormat_default.hours(row.overlap_hours, 2)],
       ["安排跨度跨非工作时段", row.outside_available_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.outside_available_hours, 2)]
-    ] }), /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "工序区间累加重复计入重叠跨度，自然跨度已占只计一次；安排跨度跨非工作时段既含计划保留的休息和夜间等待，也含已保存的班外实绩。"));
+    ] }), /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "工序区间累加按各道工序分别计时；自然跨度已占按资源同时看机上限计算（设备上限为 1，人员按所设上限，允许范围内并行全部计入）；自然跨度重叠只统计涉及计划安排且超过上限的时段（同一时段只计一次，纯历史实绩并行不计排程冲突）；非工作时段部分既含计划保留的休息和夜间等待，也含已保存的班外实绩。"));
   }
   function TimeValue({ value: value6 }) {
     if (!value6) return "暂无数据";
@@ -29907,10 +29946,10 @@
     return /* @__PURE__ */ react_default.createElement("section", { className: "plan-projections", "aria-label": "计划分析" }, /* @__PURE__ */ react_default.createElement(PlanSegmentUI, { value: tab, options: [["risk", "交付风险"], ["load", "资源负荷"], ["calendar", "资源班表"]], label: "计划分析视图", onChange: (value6) => {
       onTab(value6);
       onPage(0);
-    } }), projection.state !== "available" && /* @__PURE__ */ react_default.createElement("div", { className: "plan-note" }, projection.state === "not_applicable" ? "当前范围未指定有效交期。" : projection.state === "partial" ? "部分资料缺失，查看下方原因。" : "资料缺失，暂无法判断。"), tab === "calendar" && !windowsComplete && (capacitySlice.error || capacitySlice.loading) && /* @__PURE__ */ react_default.createElement("div", { className: "wb-surface-body plan-read-state", "data-plan-capacity-state": capacitySlice.error ? "error" : "loading" }, capacitySlice.error && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, errorText(capacitySlice.error, "资源班表时段读取失败。")), capacitySlice.error && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: capacitySlice.request }, "重试加载班表时段"), !capacitySlice.error && capacitySlice.loading && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "正在加载可排时段明细…")), tab === "load" && /* @__PURE__ */ react_default.createElement("details", { className: "plan-table-help" }, /* @__PURE__ */ react_default.createElement("summary", null, "负荷怎么算"), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("p", null, "占用比例 = 班表内已占时间 ÷ 可排总时长。同一资源的重叠安排只计一次已占时间。"), /* @__PURE__ */ react_default.createElement("p", null, "班表内重叠表示同一资源在可排时段内同时安排多道工序的时间；安排跨度跨非工作时段（含计划保留与已保存班外实绩）单列在详情。"))), tab === "calendar" && /* @__PURE__ */ react_default.createElement("details", { className: "plan-table-help" }, /* @__PURE__ */ react_default.createElement("summary", null, "班表怎么算"), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("p", null, "可排总时长是允许排产的时段长度，已扣除停机和停用时间。"), /* @__PURE__ */ react_default.createElement("p", null, "折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。"))), tab !== "risk" && /* @__PURE__ */ react_default.createElement(Issues, { issues: projection.issues }), /* @__PURE__ */ react_default.createElement("div", { className: "plan-projection-table wb-table-frame", "data-wb-scroll-key": "plan-projection-table", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table", "aria-label": tab === "risk" ? "交付风险列表" : tab === "load" ? "资源负荷列表" : "资源班表列表" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, tab === "risk" ? "交付风险列表" : tab === "load" ? "资源负荷列表" : "资源班表列表"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, (tab === "risk" ? ["批次 / 零件", "交期", "工序安排 / " + WorkbenchTerms_default.finish_label(WorkbenchTerms_default.has_actual_delivery(projections.delivery_risks.summary)), "交付风险", "未安排", "原因"] : tab === "load" ? ["资源", "可排总时长（小时）", "班内已占（小时）", "占用比例", "异常", "详情"] : ["资源", "可排总时长（小时）", "可排时段", "详情"]).map((label3, index) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: index === 0 ? "wb-col-key" : void 0, key: label3 }, label3)))), /* @__PURE__ */ react_default.createElement("tbody", null, visible2.map((row) => tab === "risk" ? (() => {
+    } }), projection.state !== "available" && /* @__PURE__ */ react_default.createElement("div", { className: "plan-note" }, projection.state === "not_applicable" ? "当前范围未指定有效交期。" : projection.state === "partial" ? "部分资料缺失，查看下方原因。" : "资料缺失，暂无法判断。"), tab === "calendar" && !windowsComplete && (capacitySlice.error || capacitySlice.loading) && /* @__PURE__ */ react_default.createElement("div", { className: "wb-surface-body plan-read-state", "data-plan-capacity-state": capacitySlice.error ? "error" : "loading" }, capacitySlice.error && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, errorText(capacitySlice.error, "资源班表时段读取失败。")), capacitySlice.error && /* @__PURE__ */ react_default.createElement(Button, { icon: "refresh-cw", onClick: capacitySlice.request }, "重试加载班表时段"), !capacitySlice.error && capacitySlice.loading && /* @__PURE__ */ react_default.createElement("p", { className: "plan-muted" }, "正在加载可排时段明细…")), tab === "load" && /* @__PURE__ */ react_default.createElement("details", { className: "plan-table-help" }, /* @__PURE__ */ react_default.createElement("summary", null, "负荷怎么算"), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("p", null, "占用比例 = 班表内已占时间 ÷ 可排总时长。设备按单台计算，人员的可排总时长与班表内已占时间按所设“同时看机上限”的机位容量计算，允许范围内的并行安排均计入有效占用。"), /* @__PURE__ */ react_default.createElement("p", null, "班表内重叠表示同一资源在可排时段内同时安排超过看机上限的冲突时间；落在非工作时段的部分（含计划保留与已保存班外实绩）单列在详情。"))), tab === "calendar" && /* @__PURE__ */ react_default.createElement("details", { className: "plan-table-help" }, /* @__PURE__ */ react_default.createElement("summary", null, "班表怎么算"), /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("p", null, "可排总时长是允许排产的时段长度，已扣除停机和停用时间。"), /* @__PURE__ */ react_default.createElement("p", null, "折算标准工时按许可时段乘以效率计算。普通件和急件可共用同一时段，两项不能相加。"))), tab !== "risk" && /* @__PURE__ */ react_default.createElement(Issues, { issues: projection.issues }), /* @__PURE__ */ react_default.createElement("div", { className: "plan-projection-table wb-table-frame", "data-wb-scroll-key": "plan-projection-table", "data-sticky-head": true }, /* @__PURE__ */ react_default.createElement("table", { className: "wb-table", "aria-label": tab === "risk" ? "交付风险列表" : tab === "load" ? "资源负荷列表" : "资源班表列表" }, /* @__PURE__ */ react_default.createElement("caption", { className: "wb-visually-hidden" }, tab === "risk" ? "交付风险列表" : tab === "load" ? "资源负荷列表" : "资源班表列表"), /* @__PURE__ */ react_default.createElement("thead", null, /* @__PURE__ */ react_default.createElement("tr", null, (tab === "risk" ? ["批次 / 零件", "交期", "工序安排 / " + WorkbenchTerms_default.finish_label(WorkbenchTerms_default.has_actual_delivery(projections.delivery_risks.summary)), "交付风险", "未安排", "原因"] : tab === "load" ? ["资源", "可排总时长（小时）", "班内已占（小时）", "占用比例", "异常", "详情"] : ["资源", "可排总时长（小时）", "可排时段", "详情"]).map((label3, index) => /* @__PURE__ */ react_default.createElement("th", { scope: "col", className: index === 0 ? "wb-col-key" : void 0, key: label3 }, label3)))), /* @__PURE__ */ react_default.createElement("tbody", null, visible2.map((row) => tab === "risk" ? (() => {
       const actual = WorkbenchTerms_default.is_actual_delivery(row);
       return /* @__PURE__ */ react_default.createElement("tr", { key: row.batch_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn", disabled: !onBatch, onClick: () => onBatch(row.batch_ref) }, row.batch_id), /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, row.part_no || "图号未填写", " · ", row.part_label || "名称未填写")), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.due_date(row.due_date, row.due_state, row.due_issue)), /* @__PURE__ */ react_default.createElement("td", null, WorkbenchTerms_default.delivery_completion_label(row), row.planned_finish && /* @__PURE__ */ react_default.createElement("div", null, actual && "报工确认完工：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.planned_finish })), !actual && row.partial_planned_finish && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.partial_finish, "：", /* @__PURE__ */ react_default.createElement(TimeValue, { value: row.partial_planned_finish }))), /* @__PURE__ */ react_default.createElement("td", { className: row.risk === "overdue" ? "plan-danger" : "" }, WorkbenchTerms_default.delivery_risk_label(row.risk, row.delivery_source), row.delay_hours > 0 && /* @__PURE__ */ react_default.createElement("div", null, WorkbenchFormat_default.hours(row.delay_hours, 2))), /* @__PURE__ */ react_default.createElement("td", null, row.unscheduled_operation_count, " 道", row.ordinary_unscheduled_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.other_unplanned, " ", row.ordinary_unscheduled_operation_count, " 道"), row.deferred_operation_count > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, WorkbenchTerms_default.arrangement_labels.deferred, " ", row.deferred_operation_count, " 道")), /* @__PURE__ */ react_default.createElement("td", null, issueText2(row.issues.filter((issue) => !["operations_unscheduled", "material_deferred"].includes(issue)))));
-    })() : /* @__PURE__ */ react_default.createElement("tr", { key: row.resource_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn", disabled: !onResource, onClick: () => onResource(row) }, row.label || labels13.get(row.resource_ref) || "名称未填写"), /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, PlanGanttModel_default.kindLabels[row.kind])), tab === "load" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_hours)), /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_occupied_hours)), /* @__PURE__ */ react_default.createElement("td", null, row.utilization === null ? "待确认" : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, WorkbenchFormat_default.percent(row.utilization, 2), /* @__PURE__ */ react_default.createElement("span", { className: "plan-meter" }, /* @__PURE__ */ react_default.createElement("i", { style: { width: row.utilization * 100 + "%" } })))), /* @__PURE__ */ react_default.createElement("td", null, row.has_overlap === true && /* @__PURE__ */ react_default.createElement("div", { className: "plan-danger" }, "班表内重叠 ", WorkbenchFormat_default.hours(row.available_overlap_hours, 2)), row.issues.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, issueText2(row.issues))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(OccupancyDetails, { row }))) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_hours)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(CalendarWindows, { windows: row.windows, windowsComplete, loading: capacitySlice.loading, error: capacitySlice.error, onRetry: capacitySlice.request })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("details", { className: "plan-row-details" }, /* @__PURE__ */ react_default.createElement("summary", null, "折算标准工时"), /* @__PURE__ */ react_default.createElement(Facts6, { items: [
+    })() : /* @__PURE__ */ react_default.createElement("tr", { key: row.resource_ref }, /* @__PURE__ */ react_default.createElement("td", { className: "wb-col-key" }, /* @__PURE__ */ react_default.createElement(Button, { className: "linkbtn", disabled: !onResource, onClick: () => onResource(row) }, row.label || labels13.get(row.resource_ref) || "名称未填写"), /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, PlanGanttModel_default.kindLabels[row.kind])), tab === "load" ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_hours)), /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_occupied_hours)), /* @__PURE__ */ react_default.createElement("td", null, row.utilization === null ? "待确认" : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, WorkbenchFormat_default.percent(row.utilization, 2), /* @__PURE__ */ react_default.createElement("span", { className: "plan-meter" }, /* @__PURE__ */ react_default.createElement("i", { style: { width: Math.min(100, row.utilization * 100) + "%" } })))), /* @__PURE__ */ react_default.createElement("td", null, row.has_overlap === true && /* @__PURE__ */ react_default.createElement("div", { className: "plan-danger" }, "班表内重叠 ", WorkbenchFormat_default.hours(row.available_overlap_hours, 2)), row.issues.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, issueText2(row.issues))), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(OccupancyDetails, { row }))) : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("td", null, PlanGanttModel_default.number(row.available_hours)), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement(CalendarWindows, { windows: row.windows, windowsComplete, loading: capacitySlice.loading, error: capacitySlice.error, onRetry: capacitySlice.request })), /* @__PURE__ */ react_default.createElement("td", null, /* @__PURE__ */ react_default.createElement("details", { className: "plan-row-details" }, /* @__PURE__ */ react_default.createElement("summary", null, "折算标准工时"), /* @__PURE__ */ react_default.createElement(Facts6, { items: [
       ["普通件", row.normal_effective_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.normal_effective_hours, 2)],
       ["急件", row.urgent_effective_hours === null ? "暂无数据" : WorkbenchFormat_default.hours(row.urgent_effective_hours, 2)]
     ] })), row.issues.length > 0 && /* @__PURE__ */ react_default.createElement("div", { className: "plan-muted" }, issueText2(row.issues)))))), !visible2.length && /* @__PURE__ */ react_default.createElement("tr", null, /* @__PURE__ */ react_default.createElement("td", { colSpan: tab === "calendar" ? 4 : 6 }, /* @__PURE__ */ react_default.createElement(WorkbenchControls_default.EmptyState, { kind: "empty", title: projection.state === "available" ? "所选时间范围内没有记录。" : "资料未记录或读不到，暂无数据。" })))))), /* @__PURE__ */ react_default.createElement(WorkbenchControls_default.Pager, { label: "分析", page: current3 + 1, pages, total: rows2.length, size: 20, sizes: [20], onPage: (next) => onPage(next - 1) }));
@@ -39044,7 +39083,7 @@
   }
   function Calendar({ resource: resource3 }) {
     const w = resource3.window_metrics, calendar = resource3.calendar;
-    return /* @__PURE__ */ react_default.createElement("details", null, /* @__PURE__ */ react_default.createElement("summary", null, "时段与计算详情"), /* @__PURE__ */ react_default.createElement("div", { className: "tt-subtable" }, /* @__PURE__ */ react_default.createElement("dl", { className: "tt-facts" }, /* @__PURE__ */ react_default.createElement("dt", null, "工序跨度累计（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.arranged_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "保留跨度重叠（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.overlap_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "安排跨度跨非工作时段（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.outside_available_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内工序累计（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(w.summed_load_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内排程冲突（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(w.overlap_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内工序累计 / 可排时间"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.percent(w.demand_ratio)), /* @__PURE__ */ react_default.createElement("dt", null, "资料状态"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.resource_states[w.state], w.unknown_days > 0 && " · " + w.unknown_days + " 天班表未记录")), /* @__PURE__ */ react_default.createElement("p", { className: "tt-muted" }, "安排跨度跨非工作时段既含计划保留的休息和夜间等待，也含已保存的班外实绩；班内排程冲突按同时多占的计划份数累计额外冲突负荷（不含现场合法历史并行）。"), /* @__PURE__ */ react_default.createElement(
+    return /* @__PURE__ */ react_default.createElement("details", null, /* @__PURE__ */ react_default.createElement("summary", null, "时段与计算详情"), /* @__PURE__ */ react_default.createElement("div", { className: "tt-subtable" }, /* @__PURE__ */ react_default.createElement("dl", { className: "tt-facts" }, /* @__PURE__ */ react_default.createElement("dt", null, "工序跨度累计（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.arranged_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "保留跨度重叠（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.overlap_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "安排跨度跨非工作时段（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(resource3.outside_available_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内工序累计（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(w.summed_load_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内排程冲突（小时）"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.number(w.overlap_hours)), /* @__PURE__ */ react_default.createElement("dt", null, "班内工序累计 / 可排时间"), /* @__PURE__ */ react_default.createElement("dd", null, TrialControls_default.percent(w.demand_ratio)), /* @__PURE__ */ react_default.createElement("dt", null, "资料状态"), /* @__PURE__ */ react_default.createElement("dd", null, WorkbenchTerms_default.resource_states[w.state], w.unknown_days > 0 && " · " + w.unknown_days + " 天班表未记录")), /* @__PURE__ */ react_default.createElement("p", { className: "tt-muted" }, "人员的可排时长与班内已占时间按建稿时所设同时看机上限计算，允许范围内的并行计入有效占用；非工作时段部分既含计划保留的休息和夜间等待，也含已保存的班外实绩；班内排程冲突按超出看机上限的计划份数累计额外冲突负荷（不含纯历史并行）。"), /* @__PURE__ */ react_default.createElement(
       TrialControls_default.Table,
       {
         label: "占用时段",

@@ -172,8 +172,8 @@ const WorkbenchTerms = Object.freeze({
   resource_views: Object.freeze({ selected_batches: '本次选中批次', full_candidate: '整份候选方案' }),
   resource_metric_labels: Object.freeze({
     available_hours: '可排总时长', occupied_hours: '班表内已占时间', summed_load_hours: '班表内逐工序占用合计',
-    overlap_hours: '班表内重复计入时长', outside_calendar_hours: '安排跨度跨非工作时段', utilization_ratio: '班表内占用比例', demand_ratio: '工序合计占用比例',
-    span_occupied_hours: '全部已占时间', span_summed_hours: '逐工序占用合计', span_overlap_hours: '重复计入时长',
+    overlap_hours: '班表内排程冲突额外负荷', outside_calendar_hours: '安排跨度跨非工作时段', utilization_ratio: '班表内占用比例', demand_ratio: '工序合计占用比例',
+    span_occupied_hours: '全部已占时间', span_summed_hours: '逐工序占用合计', span_overlap_hours: '排程冲突额外负荷',
     peak_utilization: '单日最高占用比例', balance_cv: '资源占用差异', unknown_days: '班表待确认天数'
   }),
   resource_states: Object.freeze({ complete: '资料齐全', partial: '部分资料缺失', unavailable: '资料待确认', not_applicable: '不适用' }),

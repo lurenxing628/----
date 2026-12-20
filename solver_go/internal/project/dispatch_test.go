@@ -22,8 +22,8 @@ func TestOutputMaskCombinations(t *testing.T) {
 		mask uint16
 		want string
 	}{
-		{"利用率不带日历日", wire.BitReportUtilization, "invalid_output_mask"},
-		{"利用率带换型仍缺日历日", wire.BitReportUtilization | wire.BitChangeovers, "invalid_output_mask"},
+		{"已退役的利用率位", 32, "invalid_output_mask"},
+		{"已退役的利用率位配日历日", wire.BitCalendarDays | 32, "invalid_output_mask"},
 		{"旧位与新位混用", wire.BitDowntimeOverlap | wire.BitDeliveryVerdict, "invalid_output_mask"},
 		{"甘特与新位混用", wire.BitGanttGraph | wire.BitChangeovers, "invalid_output_mask"},
 		{"未知高位", wire.BitDeliveryVerdict | 256, "invalid_output_mask"},
@@ -63,8 +63,6 @@ func TestUnclaimedInputsMustBeEmpty(t *testing.T) {
 		{"日历日归属开关", func(r *wire.ProjectRequest) { r.CalDayNeedOwned = true }},
 		{"日历日策略查询", func(r *wire.ProjectRequest) { r.CalDayPolicyQueries = make([]wire.CalDayPolicyQueryRow, 1) }},
 		{"日历日投影查询", func(r *wire.ProjectRequest) { r.CalDayProjectionQueries = make([]wire.CalDayProjectionQueryRow, 1) }},
-		{"利用率资源", func(r *wire.ProjectRequest) { r.UtilResources = make([]wire.UtilResourceRow, 1) }},
-		{"利用率任务", func(r *wire.ProjectRequest) { r.UtilTasks = make([]wire.UtilTaskRow, 1) }},
 		{"行约束窗口", func(r *wire.ProjectRequest) { r.RcWindowIdx = 1 }},
 		{"行约束窗口末端含点", func(r *wire.ProjectRequest) { r.RcEndIncludesPoint = true }},
 		{"行约束行", func(r *wire.ProjectRequest) { r.RcRows = make([]wire.RcRowInputRow, 1) }},
@@ -123,7 +121,21 @@ func TestUnclaimedInputsMustBeEmpty(t *testing.T) {
 		{"交期帧带换型工序数", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) { r.ChgOperationCount = 1 }, "malformed_body"},
 		{"换型帧带交期批次", wire.BitChangeovers, func(r *wire.ProjectRequest) { r.DlvBatches = make([]wire.DlvBatchInputRow, 1) }, "malformed_body"},
 		{"换型帧带日历未读标记", wire.BitChangeovers, func(r *wire.ProjectRequest) { r.CalUnread = true }, "malformed_body"},
+		{"换型帧带日历人员", wire.BitChangeovers, func(r *wire.ProjectRequest) { r.CalOperators = make([]wire.CalOperatorRow, 1) }, "malformed_body"},
 		{"换型帧带安排", wire.BitChangeovers, func(r *wire.ProjectRequest) { r.Arrangements = make([]wire.ArrangementInputRow, 1) }, "malformed_body"},
+		{"甘特帧带静态人员目录", wire.BitGanttGraph, func(r *wire.ProjectRequest) {
+			r.Mode = wire.ProjectModeGanttCriticalChain
+			r.OperatorCount = 1
+			r.CalOperators = []wire.CalOperatorRow{{State: wire.CalResourceActive, MaxMachines: 2}}
+		}, "ok"},
+		{"甘特帧带日历机台", wire.BitGanttGraph, func(r *wire.ProjectRequest) {
+			r.Mode = wire.ProjectModeGanttCriticalChain
+			r.CalMachines = make([]wire.CalMachineRow, 1)
+		}, "malformed_body"},
+		{"甘特帧带日历未读标记", wire.BitGanttGraph, func(r *wire.ProjectRequest) {
+			r.Mode = wire.ProjectModeGanttCriticalChain
+			r.CalUnread = true
+		}, "malformed_body"},
 	}
 	for _, c := range combined {
 		req := wire.ProjectRequest{OutputMask: c.mask}

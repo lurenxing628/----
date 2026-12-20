@@ -144,15 +144,25 @@ func TestGoldenPlace(t *testing.T) {
 func TestLastBlockers(t *testing.T) {
 	env := slotEnv(t)
 	var m, p Timeline
+	m.Init(1)
+	p.Init(1)
 	atHour := func(h int64) int64 { return at(monday, h) }
 	m.Occupy(atHour(8), atHour(9), 0)
 	p.Occupy(atHour(9), atHour(10), 1)
+	oneBlocker := func(op int32) BlockerSet {
+		if op < 0 {
+			return BlockerSet{}
+		}
+		var s BlockerSet
+		s.Ops[0], s.N = op, 1
+		return s
+	}
 	check := func(machine model.ResourceID, work, start int64, wantM, wantP int32) {
 		t.Helper()
 		probe := Probe{Machine: machine, Operator: o0, ReleaseUs: atHour(8), WorkUs: work}
 		s, bm, bp := PlaceWithBlockers(&env, probe, &m, &p)
-		if s.Outcome != Placed || s.StartUs != atHour(start) || bm != wantM || bp != wantP {
-			t.Fatalf("期望 %d 时开工、阻塞 (%d,%d)，实际 %+v (%d,%d)", start, wantM, wantP, s, bm, bp)
+		if s.Outcome != Placed || s.StartUs != atHour(start) || bm != wantM || bp != oneBlocker(wantP) {
+			t.Fatalf("期望 %d 时开工、阻塞 (%d,%+v)，实际 %+v (%d,%+v)", start, wantM, oneBlocker(wantP), s, bm, bp)
 		}
 	}
 	check(m1, 0, 8, -1, -1)
@@ -167,6 +177,8 @@ func TestLastBlockers(t *testing.T) {
 	}, wantOutcome Outcome, wantStart int64, wantM, wantP int32) {
 		t.Helper()
 		var mt, pt Timeline
+		mt.Init(1)
+		pt.Init(1)
 		for _, g := range mSegs {
 			mt.Occupy(g.s, g.e, g.owner)
 		}
@@ -174,8 +186,8 @@ func TestLastBlockers(t *testing.T) {
 			pt.Occupy(g.s, g.e, g.owner)
 		}
 		s, bm, bp := PlaceWithBlockers(&env, probe, &mt, &pt)
-		if s.Outcome != wantOutcome || (wantOutcome == Placed && s.StartUs != wantStart) || bm != wantM || bp != wantP {
-			t.Fatalf("%s：期望结局 %v 开工 %d 阻塞 (%d,%d)，实际 %+v (%d,%d)", name, wantOutcome, wantStart, wantM, wantP, s, bm, bp)
+		if s.Outcome != wantOutcome || (wantOutcome == Placed && s.StartUs != wantStart) || bm != wantM || bp != oneBlocker(wantP) {
+			t.Fatalf("%s：期望结局 %v 开工 %d 阻塞 (%d,%+v)，实际 %+v (%d,%+v)", name, wantOutcome, wantStart, wantM, oneBlocker(wantP), s, bm, bp)
 		}
 	}
 	type seg = struct {
@@ -244,39 +256,49 @@ func TestBlockerTimeTranslation(t *testing.T) {
 			}
 			// 仅设备占用。
 			var mOnly, pEmpty Timeline
+			mOnly.Init(1)
+			pEmpty.Init(1)
 			mOnly.Occupy(start, start+wait, 0)
 			probe := Probe{Machine: m1, Operator: o0, ReleaseUs: start, WorkUs: hourUs}
 			s, bm, bp := PlaceWithBlockers(&env, probe, &mOnly, &pEmpty)
-			if s.Outcome != Placed || s.StartUs != start+wait || bm != 0 || bp != -1 {
-				t.Fatalf("设备避让 放行 %d 等待 %d，实际 %+v，归属 (%d,%d)", start, wait, s, bm, bp)
+			if s.Outcome != Placed || s.StartUs != start+wait || bm != 0 || bp != (BlockerSet{}) {
+				t.Fatalf("设备避让 放行 %d 等待 %d，实际 %+v，归属 (%d,%+v)", start, wait, s, bm, bp)
 			}
 			// 仅人员占用（覆盖负时间戳下 oTo >= cur）。
 			var mEmpty, pOnly Timeline
+			mEmpty.Init(1)
+			pOnly.Init(1)
 			pOnly.Occupy(start, start+wait, 1)
 			s, bm, bp = PlaceWithBlockers(&env, probe, &mEmpty, &pOnly)
-			if s.Outcome != Placed || s.StartUs != start+wait || bm != -1 || bp != 1 {
-				t.Fatalf("人员避让 放行 %d 等待 %d，实际 %+v，归属 (%d,%d)", start, wait, s, bm, bp)
+			var want1 BlockerSet
+			want1.Ops[0], want1.N = 1, 1
+			if s.Outcome != Placed || s.StartUs != start+wait || bm != -1 || bp != want1 {
+				t.Fatalf("人员避让 放行 %d 等待 %d，实际 %+v，归属 (%d,%+v)", start, wait, s, bm, bp)
 			}
 			// 仅设备停机（覆盖负时间戳下 dtTo >= cur）。
 			dtProbe := Probe{Machine: m0, Operator: o0, ReleaseUs: start, WorkUs: 3 * hourUs}
 			dtEnd := at(day, 11)
 			s, bm, bp = PlaceWithBlockers(&env, dtProbe, &mEmpty, &pEmpty)
-			if s.Outcome != Placed || s.StartUs != dtEnd || bm != -1 || bp != -1 {
-				t.Fatalf("停机避让 放行 %d，实际 %+v，归属 (%d,%d)", start, s, bm, bp)
+			if s.Outcome != Placed || s.StartUs != dtEnd || bm != -1 || bp != (BlockerSet{}) {
+				t.Fatalf("停机避让 放行 %d，实际 %+v，归属 (%d,%+v)", start, s, bm, bp)
 			}
 			// 人员占用与设备停机同终点（覆盖负时间戳下 dtTo == oTo）。
 			var pEq Timeline
+			pEq.Init(1)
 			pEq.Occupy(at(day, 9), dtEnd, 2)
 			s, bm, bp = PlaceWithBlockers(&env, dtProbe, &mEmpty, &pEq)
-			if s.Outcome != Placed || s.StartUs != dtEnd || bm != -1 || bp != -1 {
-				t.Fatalf("人员与停机同终点 放行 %d，实际 %+v，归属 (%d,%d)", start, s, bm, bp)
+			if s.Outcome != Placed || s.StartUs != dtEnd || bm != -1 || bp != (BlockerSet{}) {
+				t.Fatalf("人员与停机同终点 放行 %d，实际 %+v，归属 (%d,%+v)", start, s, bm, bp)
 			}
 			// 人员占用终点晚于设备停机终点（覆盖负时间戳下 oTo > dtTo）。
 			var pAfter Timeline
+			pAfter.Init(1)
 			pAfter.Occupy(at(day, 9), dtEnd+extra, 3)
 			s, bm, bp = PlaceWithBlockers(&env, dtProbe, &mEmpty, &pAfter)
-			if s.Outcome != Placed || s.StartUs != dtEnd+extra || bm != -1 || bp != 3 {
-				t.Fatalf("人员晚于停机 放行 %d extra=%d，实际 %+v，归属 (%d,%d)", start, extra, s, bm, bp)
+			var want3 BlockerSet
+			want3.Ops[0], want3.N = 3, 1
+			if s.Outcome != Placed || s.StartUs != dtEnd+extra || bm != -1 || bp != want3 {
+				t.Fatalf("人员晚于停机 放行 %d extra=%d，实际 %+v，归属 (%d,%+v)", start, extra, s, bm, bp)
 			}
 		}
 	}

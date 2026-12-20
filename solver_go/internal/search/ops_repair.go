@@ -478,9 +478,11 @@ func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt) []propos
 	}
 	offered := make([]bool, o.card.OpCount())
 	type alt struct {
-		pin      decode.Pin
-		released int
-		busy     int64
+		pin          decode.Pin
+		released     int
+		machineBusy  int64
+		operatorBusy int64
+		operatorCap  uint8
 	}
 	var alts []alt
 	for _, op := range c.anchors {
@@ -499,11 +501,12 @@ func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt) []propos
 				score++
 			}
 			if score > 0 {
-				alts = append(alts, alt{pin, score, c.busy[pin.Machine] + c.busy[pin.Operator]})
+				alts = append(alts, alt{pin, score, c.busy[pin.Machine], c.busy[pin.Operator], o.card.Capacity(pin.Operator)})
 			}
 		}
 		slices.SortStableFunc(alts, func(a, b alt) int {
-			return cmp.Or(cmp.Compare(b.released, a.released), cmp.Compare(a.busy, b.busy))
+			return cmp.Or(cmp.Compare(b.released, a.released),
+				model.CompareNormalizedBusy(a.machineBusy, a.operatorBusy, a.operatorCap, b.machineBusy, b.operatorBusy, b.operatorCap))
 		})
 		for _, a := range alts[:min(2, len(alts))] {
 			offered[op] = true
@@ -729,13 +732,17 @@ func (c *criticalChain) trace(card *model.CardEnv, dir wire.SolveObjective, out 
 		for stop := len(c.anchors); head < stop; head++ {
 			op := c.anchors[head]
 			b := c.blockers[op]
-			for i, u := range [2]int32{b.MachBlocker, b.OperBlocker} {
-				if u < 0 || !add(uint32(u)) {
-					continue
-				}
-				c.sides[u] |= 1 << i
-				if i == 0 || u != b.MachBlocker {
-					c.edges = append(c.edges, blockerEdge{uint32(u), op})
+			if u := b.MachBlocker; u >= 0 && add(uint32(u)) {
+				c.sides[u] |= machineSide
+				c.edges = append(c.edges, blockerEdge{uint32(u), op})
+			}
+			for i := range b.OperBlockers.N {
+				u := b.OperBlockers.Ops[i]
+				if add(uint32(u)) {
+					c.sides[u] |= operatorSide
+					if u != b.MachBlocker {
+						c.edges = append(c.edges, blockerEdge{uint32(u), op})
+					}
 				}
 			}
 			if !b.HasRelease {

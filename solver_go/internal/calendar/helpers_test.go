@@ -94,7 +94,11 @@ func (f *fixture) machine(state wire.CalResourceState) Subject {
 }
 
 func (f *fixture) operator(state wire.CalResourceState, shift wire.CalShiftBinding, profile uint32) Subject {
-	f.t.Operators = append(f.t.Operators, wire.CalOperatorRow{State: state, Shift: shift, ShiftProfileIdx: profile})
+	var maxMachines uint8
+	if state != wire.CalResourceMissing {
+		maxMachines = 1
+	}
+	f.t.Operators = append(f.t.Operators, wire.CalOperatorRow{State: state, Shift: shift, ShiftProfileIdx: profile, MaxMachines: maxMachines})
 	f.t.OperatorCount++
 	return Subject{Kind: wire.CalSubjectOperator, Idx: f.t.OperatorCount - 1}
 }

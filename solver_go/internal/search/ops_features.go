@@ -354,10 +354,47 @@ func (o *ops) newCapacityView() capacityView {
 		raw[p] = append(raw[p], span{lo: row.StartUs, hi: row.EndUs})
 	}
 	for r, xs := range raw {
-		slices.SortFunc(xs, func(a, b span) int { return cmp.Or(cmp.Compare(a.lo, b.lo), cmp.Compare(a.hi, b.hi)) })
-		raw[r] = unionSpans(xs, nil)
+		raw[r] = saturatedSpans(xs, int(c.Capacity(model.ResourceID(r))))
 	}
 	return capacityView{blocks: raw, pairs: map[[2]model.ResourceID][]span{}, windows: map[opWinKey]uint64{}}
+}
+
+// saturatedSpans 求区间集 xs 上并发深度 >= cap 的正长饱和段（升序、互不相交也不首尾相接）；cap == 0 返回空，cap == 1 等价于并集。
+func saturatedSpans(xs []span, cap int) []span {
+	if len(xs) == 0 || cap == 0 {
+		return nil
+	}
+	if cap == 1 {
+		slices.SortFunc(xs, func(a, b span) int { return cmp.Or(cmp.Compare(a.lo, b.lo), cmp.Compare(a.hi, b.hi)) })
+		return unionSpans(xs, nil)
+	}
+	type ev struct {
+		at    int64
+		delta int
+	}
+	events := make([]ev, 0, 2*len(xs))
+	for _, s := range xs {
+		events = append(events, ev{at: s.lo, delta: 1}, ev{at: s.hi, delta: -1})
+	}
+	slices.SortFunc(events, func(a, b ev) int { return cmp.Compare(a.at, b.at) })
+	var out []span
+	cur := 0
+	for i := 0; i < len(events); {
+		t := events[i].at
+		for i < len(events) && events[i].at == t {
+			cur += events[i].delta
+			i++
+		}
+		if i < len(events) && cur >= cap {
+			lo, hi := t, events[i].at
+			if n := len(out); n > 0 && out[n-1].hi == lo {
+				out[n-1].hi = hi
+			} else {
+				out = append(out, span{lo: lo, hi: hi})
+			}
+		}
+	}
+	return out
 }
 
 // unionSpans 是两张按起点升序的阻塞表的并集：双指针按起点归并，再沿覆盖前沿（已输出段的终点）切成互不相交的正长段（被前面覆盖掉的

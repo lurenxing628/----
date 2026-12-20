@@ -21,6 +21,8 @@ def _base_entity(kind, row):
               "issues": [], "write_context": None}
     if kind == "machine":
         entity["fields"]["category"] = row["category"]
+    if kind == "operator":
+        entity["fields"]["max_concurrent_machines"] = row["max_concurrent_machines"]
     if kind == "supplier":
         entity["fields"]["default_days"] = us_to_days(row["default_ext_us"])
     return entity

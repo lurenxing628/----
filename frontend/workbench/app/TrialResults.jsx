@@ -107,7 +107,7 @@ function Calendar({ resource }) {
     <dt>安排跨度跨非工作时段（小时）</dt><dd>{U.number(resource.outside_available_hours)}</dd><dt>班内工序累计（小时）</dt><dd>{U.number(w.summed_load_hours)}</dd>
     <dt>班内排程冲突（小时）</dt><dd>{U.number(w.overlap_hours)}</dd><dt>班内工序累计 / 可排时间</dt><dd>{U.percent(w.demand_ratio)}</dd>
     <dt>资料状态</dt><dd>{T.resource_states[w.state]}{w.unknown_days > 0 && ' · ' + w.unknown_days + ' 天班表未记录'}</dd>
-  </dl><p className="tt-muted">安排跨度跨非工作时段既含计划保留的休息和夜间等待，也含已保存的班外实绩；班内排程冲突按同时多占的计划份数累计额外冲突负荷（不含现场合法历史并行）。</p>
+  </dl><p className="tt-muted">人员的可排时长与班内已占时间按建稿时所设同时看机上限计算，允许范围内的并行计入有效占用；非工作时段部分既含计划保留的休息和夜间等待，也含已保存的班外实绩；班内排程冲突按超出看机上限的计划份数累计额外冲突负荷（不含纯历史并行）。</p>
     <U.Table label="占用时段" rows={resource.segments} rowKey={r => r.start + ':' + r.end} size={10}
     columns={[['开始', r => U.timeLabel(r.start), 'time'], ['结束', r => U.timeLabel(r.end), 'time'], ['同时安排工序', r => r.concurrent_operations, 'qty']]} />
     <h4>可排时段</h4>{calendar.windows === null ? <p>班表暂不可用</p> : <U.Table label="可排时段" rows={calendar.windows} rowKey={r => r.start + ':' + r.end} size={10}

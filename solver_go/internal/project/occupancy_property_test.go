@@ -11,12 +11,12 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// occMeasures 取出单元格的 17 列测度。
-func occMeasures(c wire.OccCellRow) [17]int64 {
-	return [17]int64{
-		c.SpanOccupiedUs, c.SpanSummedUs, c.CapUs, c.OccupiedUs, c.LoadUs, c.ConflictSummedUs, c.ConflictOccupiedUs,
-		c.ConflictOverlapSpanUs, c.ConflictLoadUs, c.ConflictAvailOccupiedUs, c.ConflictAvailOverlapUs, c.KnownSpanUs,
-		c.ActualUs, c.ActualOutsideUs, c.ActualUnknownUs, c.ZeroCapTrueUs, c.ZeroCapUnknownUs,
+// occMeasures 取出单元格的 15 列测度。
+func occMeasures(c wire.OccCellRow) [15]int64 {
+	return [15]int64{
+		c.SpanOccupiedUs, c.SpanSummedUs, c.CapUs, c.OccupiedUs, c.LoadUs,
+		c.SpanExcessUs, c.ConflictOverlapSpanUs, c.AvailExcessUs, c.ConflictAvailOverlapUs,
+		c.KnownSpanUs, c.ActualUs, c.ActualOutsideUs, c.ActualUnknownUs, c.ZeroCapTrueUs, c.ZeroCapUnknownUs,
 	}
 }
 
@@ -55,21 +55,40 @@ func TestOccupancyMeasureAdditive(t *testing.T) {
 				}
 			}
 			length := c.hi - c.lo
-			for _, col := range []int{0, 2, 3, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16} {
+			subject := f.req.OccSubjects[s]
+			cap := int64(1)
+			if subject.IsOperator {
+				cap = int64(cal.OperatorCapacity(subject.ResourceIdx))
+			}
+			uCap := max(cap, 1)
+			for _, col := range []int{6, 8, 10, 11, 12, 13, 14} {
 				if whole[col] > length {
 					t.Fatalf("第 %d 帧主体 %d 第 %d 列 %d 超过区间长度 %d", iter, s, col, whole[col], length)
 				}
 			}
-			for _, pair := range [][2]int{{3, 0}, {3, 2}, {0, 1}, {6, 0}, {5, 1}, {7, 6}, {9, 6}, {10, 7}, {11, 0}, {3, 11}, {13, 12}, {14, 12}, {4, 1}, {8, 5}} {
+			if whole[0] > uCap*length || whole[2] > cap*length || whole[3] > cap*length || whole[9] > cap*length {
+				t.Fatalf("第 %d 帧主体 %d 容量缩放列越界 cap=%d len=%d whole=%v", iter, s, cap, length, whole)
+			}
+			if cap == 0 && (whole[2] != 0 || whole[5] != 0 || whole[6] != 0 || whole[7] != 0 || whole[8] != 0) {
+				t.Fatalf("第 %d 帧主体 %d 缺失人员(cap=0)应退化为零容量与零冲突 whole=%v", iter, s, whole)
+			}
+			for _, pair := range [][2]int{
+				{3, 0}, {3, 2}, {0, 1}, {4, 1}, {3, 4},
+				{6, 0}, {6, 5}, {5, 1}, {7, 5}, {7, 4}, {8, 6}, {8, 7}, {8, 3},
+				{9, 0}, {3, 9}, {11, 10}, {12, 10},
+			} {
 				if whole[pair[0]] > whole[pair[1]] {
 					t.Fatalf("第 %d 帧主体 %d：第 %d 列 %d 大于第 %d 列 %d", iter, s, pair[0], whole[pair[0]], pair[1], whole[pair[1]])
 				}
 			}
-			inside := occActualInside(f, cal, f.req.OccSubjects[s], c.lo, c.hi)
-			if whole[12] != inside+whole[13]+whole[14] {
-				t.Fatalf("第 %d 帧主体 %d：实绩 %d 不等于班内 %d + 已证班外 %d + 未证 %d", iter, s, whole[12], inside, whole[13], whole[14])
+			if whole[5] > whole[1]-whole[0] || whole[7] > whole[4]-whole[3] {
+				t.Fatalf("第 %d 帧主体 %d：超容列超过总重叠余量 whole=%v", iter, s, whole)
 			}
-			if inside > 0 && whole[13]+whole[14] > 0 {
+			inside := occActualInside(f, cal, f.req.OccSubjects[s], c.lo, c.hi)
+			if whole[10] != inside+whole[11]+whole[12] {
+				t.Fatalf("第 %d 帧主体 %d：实绩 %d 不等于班内 %d + 已证班外 %d + 未证 %d", iter, s, whole[10], inside, whole[11], whole[12])
+			}
+			if inside > 0 && whole[11]+whole[12] > 0 {
 				partitioned++
 			}
 		}

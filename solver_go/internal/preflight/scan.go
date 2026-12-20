@@ -49,7 +49,9 @@ func (f *frame) scan(env *model.PreflightEnv, states []rowState) []wire.PfScanCo
 		for hi < len(segs) && segs[hi].resource == segs[lo].resource {
 			hi++
 		}
-		out = scanResource(segs[lo:hi], states, blamed, out)
+		if cap := int(env.Capacity(segs[lo].resource)); cap > 0 {
+			out = scanResource(segs[lo:hi], cap, states, blamed, out)
+		}
 		lo = hi
 	}
 	return out
@@ -92,11 +94,10 @@ func (f *frame) timelines(env *model.PreflightEnv, states []rowState) []scanSeg 
 	return segs
 }
 
-// scanResource 扫一个资源按起点非降的段，把冲突追加到 out。计划段都是正时长，止点不晚于当前段起点的只会是已扫过的段，且到期后一直
-// 到期，所以 firstAlive、firstCont 两个游标只前移，分别停在仍活跃的最早计划段与最早续占上。保留安排到达时与最早活跃计划段对照；
-// 续占到达时，自上一条续占以来到达、仍活跃未归责的保留安排归责到保留行、以这条续占作对照，续占自己只与最早活跃续占对照；历史段
-// 到达时，自上一条历史段以来到达、仍活跃未归责的计划段归责到计划行；计划段还与已到历史段里止点最晚的一条对照。
-func scanResource(segs []scanSeg, states []rowState, blamed []bool, out []wire.PfScanConflictRow) []wire.PfScanConflictRow {
+// scanResource 扫一个容量为 cap 的资源按起点非降的段，把超容冲突追加到 out：
+// 优先级为 历史(至多占 cap) > 在制续占(到达序) > 保留安排(到达序)，可用计划额度 L = max(0, cap - H)。
+// 已归责行保持活跃作后续见证，blamed 仅去重输出。
+func scanResource(segs []scanSeg, cap int, states []rowState, blamed []bool, out []wire.PfScanConflictRow) []wire.PfScanConflictRow {
 	resource := uint32(segs[0].resource)
 	conflict := func(blamedRow int, other scanSeg) {
 		blamed[blamedRow] = true
@@ -105,51 +106,69 @@ func scanResource(segs []scanSeg, states []rowState, blamed []bool, out []wire.P
 			OtherStartUs: other.startUs, OtherEndUs: other.endUs, ResourceIdx: resource,
 		})
 	}
-	blamePending := func(pending []int, by scanSeg) {
-		for _, k := range pending {
-			if p := segs[k]; !blamed[p.row] && p.endUs > by.startUs {
-				conflict(p.row, by)
+	expire := func(active []int, at int64) []int {
+		return slices.DeleteFunc(active, func(k int) bool { return segs[k].endUs <= at })
+	}
+	latestHistory := func(active []int) scanSeg {
+		best := segs[active[0]]
+		for _, k := range active[1:] {
+			if segs[k].endUs > best.endUs {
+				best = segs[k]
 			}
 		}
+		return best
 	}
-	var unblamedList, heldList []int
-	var latest scanSeg
-	hasLatest := false
-	firstAlive, firstCont := 0, 0
+	var activeHist, activeCont, activeHeld []int
 	for idx, s := range segs {
+		activeHist = expire(activeHist, s.startUs)
+		activeCont = expire(activeCont, s.startUs)
+		activeHeld = expire(activeHeld, s.startUs)
 		if s.history {
-			blamePending(unblamedList, s)
-			unblamedList = unblamedList[:0]
-			if !hasLatest || s.endUs > latest.endUs {
-				latest, hasLatest = s, true
+			activeHist = append(activeHist, idx)
+			limit := max(0, cap-len(activeHist))
+			for i := limit; i < len(activeCont); i++ {
+				if p := segs[activeCont[i]]; !blamed[p.row] {
+					conflict(p.row, s)
+				}
+			}
+			heldLimit := max(0, limit-len(activeCont))
+			for i := heldLimit; i < len(activeHeld); i++ {
+				if p := segs[activeHeld[i]]; !blamed[p.row] {
+					conflict(p.row, s)
+				}
 			}
 			continue
 		}
-		// 当前段自己是活跃计划段（续占到达时也是活跃续占），两个游标至多前移到 idx。
-		held := states[s.row].held
-		if held {
-			for segs[firstAlive].history || segs[firstAlive].endUs <= s.startUs {
-				firstAlive++
+		limit := max(0, cap-len(activeHist))
+		if !states[s.row].held {
+			heldLimit := max(0, limit-(len(activeCont)+1))
+			for i := heldLimit; i < len(activeHeld); i++ {
+				if p := segs[activeHeld[i]]; !blamed[p.row] {
+					conflict(p.row, s)
+				}
 			}
-			if firstAlive < idx && !blamed[s.row] {
-				conflict(s.row, segs[firstAlive])
+			if !blamed[s.row] && len(activeCont) >= limit {
+				if len(activeCont) > 0 {
+					conflict(s.row, segs[activeCont[0]])
+				} else {
+					conflict(s.row, latestHistory(activeHist))
+				}
 			}
+			activeCont = append(activeCont, idx)
 		} else {
-			blamePending(heldList, s)
-			heldList = heldList[:0]
-			for segs[firstCont].history || states[segs[firstCont].row].held || segs[firstCont].endUs <= s.startUs {
-				firstCont++
+			if !blamed[s.row] && len(activeCont)+len(activeHeld) >= limit {
+				switch {
+				case len(activeCont) > 0 && len(activeHeld) > 0:
+					conflict(s.row, segs[min(activeCont[0], activeHeld[0])])
+				case len(activeCont) > 0:
+					conflict(s.row, segs[activeCont[0]])
+				case len(activeHeld) > 0:
+					conflict(s.row, segs[activeHeld[0]])
+				default:
+					conflict(s.row, latestHistory(activeHist))
+				}
 			}
-			if firstCont < idx && !blamed[s.row] {
-				conflict(s.row, segs[firstCont])
-			}
-		}
-		if hasLatest && latest.endUs > s.startUs && !blamed[s.row] {
-			conflict(s.row, latest)
-		}
-		unblamedList = append(unblamedList, idx)
-		if held {
-			heldList = append(heldList, idx)
+			activeHeld = append(activeHeld, idx)
 		}
 	}
 	return out

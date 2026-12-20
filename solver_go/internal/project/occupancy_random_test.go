@@ -16,8 +16,24 @@ func occRandomFrame(rng *rand.Rand) *occTestFrame {
 		machines[i] = states[rng.Intn(len(states))]
 	}
 	operators := make([]wire.CalOperatorRow, 1+rng.Intn(2))
+	maxK := 1
 	for i := range operators {
 		operators[i].State = states[rng.Intn(len(states))]
+		if operators[i].State != wire.CalResourceMissing {
+			switch rng.Intn(8) {
+			case 0, 1:
+				operators[i].MaxMachines = 1
+			case 2, 3:
+				operators[i].MaxMachines = 2
+			case 4, 5:
+				operators[i].MaxMachines = 3
+			case 6:
+				operators[i].MaxMachines = 4
+			default:
+				operators[i].MaxMachines = uint8(5 + rng.Intn(12))
+			}
+			maxK = max(maxK, int(operators[i].MaxMachines))
+		}
 		if rng.Intn(4) == 0 {
 			operators[i].Shift = wire.CalShiftInvalid
 		}
@@ -58,8 +74,11 @@ func occRandomFrame(rng *rand.Rand) *occTestFrame {
 		hi := min(lo+length*occTestMinute, occAt(6, 0))
 		f.req.OccSources = append(f.req.OccSources, wire.OccSourceInputRow{WindowIdx: f.window(lo, hi), CrossWindow: rng.Intn(2) == 0})
 	}
-	nRows := 1 + rng.Intn(10)
-	nOps := min(4, nRows)
+	nRows := 1 + rng.Intn(14)
+	if maxK > 4 {
+		nRows = max(nRows, maxK+2)
+	}
+	nOps := min(max(6, maxK+2), nRows)
 	// 每两行同一行秩、段序各为 0 与 1，于是 (行秩, 段序) 两两不同，同行秩的两段仍可在同一主体上并列。
 	for r := 0; r < nRows; r++ {
 		source := uint32(rng.Intn(len(f.req.OccSources)))
@@ -117,11 +136,15 @@ func occRandomFrame(rng *rand.Rand) *occTestFrame {
 	return f
 }
 
-// unread 把帧的日历上下文换成未读：日历表与停机清空，资源目录计数照旧。
+// unread 把帧的日历上下文换成未读：动态日历表与停机清空，保留与计数等长的静态机台与人员目录（清班次）。
 func (f *occTestFrame) unread() {
 	r := &f.req
 	r.CalUnread = true
 	r.CalFirstDay, r.CalLastDay, r.CalDefaultPeriodSet = 0, 0, 0
 	r.CalPeriodSets, r.CalPeriods, r.CalGlobalDays, r.CalPersonalDays = nil, nil, nil, nil
-	r.CalShiftProfiles, r.CalShiftDays, r.CalMachines, r.CalOperators, r.Downtimes = nil, nil, nil, nil, nil
+	r.CalShiftProfiles, r.CalShiftDays, r.Downtimes = nil, nil, nil
+	for i := range r.CalOperators {
+		r.CalOperators[i].Shift = wire.CalShiftNone
+		r.CalOperators[i].ShiftProfileIdx = 0
+	}
 }

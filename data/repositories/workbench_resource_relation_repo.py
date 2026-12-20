@@ -38,7 +38,7 @@ _OPERATORS_PAGE_FROM = (
 """
 )
 _OPERATORS_SELECT = """
-    SELECT selected.operator_id AS business_code,o.name,o.status,o.remark,
+    SELECT selected.operator_id AS business_code,o.name,o.status,o.max_concurrent_machines,o.remark,
            p.skills_declared,p.inactive_reason,
            s.op_type_id AS skill_type,s.skill_level,s.is_primary AS skill_is_primary,
            r.ref

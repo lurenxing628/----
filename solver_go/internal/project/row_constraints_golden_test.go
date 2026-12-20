@@ -45,8 +45,8 @@ func rcFrame() *occTestFrame {
 		[]wire.CalResourceState{wire.CalResourceActive, wire.CalResourceInactive, wire.CalResourceActive},
 		[]wire.CalOperatorRow{
 			occActiveOperator(),
-			{State: wire.CalResourceInactive},
-			{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid},
+			{State: wire.CalResourceInactive, MaxMachines: 1},
+			{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1},
 			occActiveOperator(),
 		})
 	f.req.CalPersonalDays = []wire.CalPersonalDayRow{
@@ -139,7 +139,7 @@ func TestRowConstraintsGolden(t *testing.T) {
 // 工种 w0 可自制。窗口 [occTestDay0 00:00, occTestDay0+2 00:00) 包含这个 Invalid 日。
 func rcTailFrame(normal, urgent bool) *occTestFrame {
 	f := newOccTestFrame(wire.BitRowConstraints, []wire.CalResourceState{wire.CalResourceActive},
-		[]wire.CalOperatorRow{{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid}})
+		[]wire.CalOperatorRow{{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1}})
 	f.req.CalPersonalDays = []wire.CalPersonalDayRow{
 		{OperatorIdx: 0, Day: occTestDay0, AllowNormal: normal, AllowUrgent: urgent, EffBp: 10000, PeriodSet: 1},
 	}
@@ -227,7 +227,7 @@ func TestRowConstraintsBeforeEpoch(t *testing.T) {
 	}
 	for _, c := range cases {
 		f := newOccTestFrame(wire.BitRowConstraints, []wire.CalResourceState{wire.CalResourceActive},
-			[]wire.CalOperatorRow{{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid}})
+			[]wire.CalOperatorRow{{State: wire.CalResourceActive, Shift: wire.CalShiftInvalid, MaxMachines: 1}})
 		f.req.CalFirstDay, f.req.CalLastDay = -3, -1
 		f.req.CalPersonalDays = []wire.CalPersonalDayRow{{OperatorIdx: 0, Day: -1, Holiday: true, EffBp: 10000, PeriodSet: 0}}
 		f.req.RcWindowIdx = f.window(-2*occTestDay, 0)
