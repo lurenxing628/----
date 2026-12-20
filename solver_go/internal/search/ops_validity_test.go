@@ -56,11 +56,28 @@ func checkProposal(t *testing.T, card *model.CardEnv, p proposal, where string) 
 	}
 }
 
-// TestProposalsAreValid：三个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与方向、
+func checkDecodedOrder(t *testing.T, card *model.CardEnv, out *decode.Outcome, where string) {
+	t.Helper()
+	if len(out.Results) == 0 {
+		t.Fatalf("%s 未派出任何工序", where)
+	}
+	done := make([]bool, card.OpCount())
+	for _, row := range out.Results {
+		for _, pred := range card.DispatchPreds(int(row.OpIdx)) {
+			if !card.IsSeed(int(pred)) && !done[pred] {
+				t.Fatalf("%s 解码先派后道 %d，前道 %d 未排", where, row.OpIdx, pred)
+			}
+		}
+		done[row.OpIdx] = true
+	}
+}
+
+// TestProposalsAreValid：三个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与主目标的三个搜索方向、
 // 线性与带秩（及批次序）当前解上，连续三代收集的每个候选都合法、能解码，且一代不超过槽数。每个阶段都至少收到过候选。
 func TestProposalsAreValid(t *testing.T) {
-	for _, mk := range []func() wire.SolveRequest{fxFlowShop, fxPieceShop, fxCapShop, fxMixedFlowShop, fxMixedCapShop} {
-		req := mk()
+	mixed := fxMixedCapShop()
+	mixed.Objective = wire.SolveObjMinWeightedTardiness
+	for _, req := range []wire.SolveRequest{fxFlowShop(), fxPieceShop(), fxCapShop(), fxMixedFlowShop(), mixed} {
 		card := fxCard(t, &req)
 		base := fxConfigured(&card)
 		curs := []attempt{fxAttempt(&card, base, 1)}
@@ -86,7 +103,7 @@ func TestProposalsAreValid(t *testing.T) {
 		for ci := range curs {
 			cur := &curs[ci]
 			for _, stage := range o.stages() {
-				for dir := wire.SolveObjMinOverdue; dir <= wire.SolveObjMinChangeover; dir++ {
+				for _, dir := range specOf(req.Objective).targets {
 					for gen := range uint32(3) {
 						n := 5 + int(gen)*5
 						ps := fxPropose(&o, seen, &reused, stage, dir, cur, gen, n)
@@ -95,9 +112,16 @@ func TestProposalsAreValid(t *testing.T) {
 						}
 						got[stage] += len(ps)
 						for _, p := range ps {
-							checkProposal(t, &card, p, fmt.Sprintf("阶段 %d 方向 %d 当前解 %d", stage, dir, ci))
+							where := fmt.Sprintf("阶段 %d 方向 %d 当前解 %d", stage, dir, ci)
+							checkProposal(t, &card, p, where)
 							d := p.dec
-							decode.Decode(&card, &d, &ws)
+							out := decode.Decode(&card, &d, &ws)
+							if stage == improveIteratedGreedy && d.GraphRanks != nil {
+								checkWaveOrder(t, &o, d.GraphRanks, where)
+							}
+							if card.GraphMode() {
+								checkDecodedOrder(t, &card, &out, where)
+							}
 						}
 					}
 				}

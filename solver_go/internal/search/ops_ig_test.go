@@ -1,7 +1,6 @@
 package search
 
 import (
-	"cmp"
 	"fmt"
 	"slices"
 	"testing"
@@ -85,19 +84,16 @@ func TestBatchRuin(t *testing.T) {
 	}
 }
 
-// TestDecodedOrder：排出工序按 (开工, 完工, 下标)，没排出的按下标排在后面，再做稳定拓扑整理。分件车间构造解的排出（时刻是周一起的
-// 小时）：4 [8,9)、0 [8,10)、7 [9,10)、2 [10,11)、1 [10,13)、9 [10,16)、5 [11,15)、3 [13,15)、8 [15,16)、6 [15,次日15)、10 [16,22)、
-// 11 次日 [8,11)。窗口截在周二 08:00 时排出 4 [8,9)、7 [8,9)、0 [9,11)、5 [9,13)、9 [9,15)、1 [11,14)、2 [13,14)、8 [14,15)、
-// 3 [14,16)、10 [15,21)，两道末道 6（外协越出窗口）、11（自动派工越出窗口）没排出，按下标排在最后。
-func TestDecodedOrder(t *testing.T) {
+// TestDispatchOrder：分件车间中早派的工序可以晚开工，窗口截短后未排工序按拓扑序追加。
+func TestDispatchOrder(t *testing.T) {
 	for _, c := range []struct {
 		name   string
 		short  bool
 		failed []uint32
 		want   []int
 	}{
-		{"构造解", false, nil, []int{4, 0, 7, 2, 1, 9, 5, 3, 8, 6, 10, 11}},
-		{"末道越出窗口", true, []uint32{6, 11}, []int{4, 7, 0, 5, 9, 1, 2, 8, 3, 10, 6, 11}},
+		{"构造解", false, nil, []int{4, 5, 6, 0, 1, 2, 3, 7, 8, 10, 9, 11}},
+		{"末道越出窗口", true, []uint32{6, 11}, []int{4, 5, 0, 1, 2, 3, 7, 8, 10, 9, 6, 11}},
 	} {
 		req := fxPieceShop()
 		if c.short {
@@ -113,16 +109,55 @@ func TestDecodedOrder(t *testing.T) {
 		if !slices.Equal(failed, c.failed) {
 			t.Fatalf("%s：没排出的工序 %v，应为 %v", c.name, failed, c.failed)
 		}
-		if got := o.decodedOrder(&cur); !slices.Equal(got, c.want) {
-			t.Errorf("%s：解码次序 %v，应为 %v", c.name, got, c.want)
+		if got := o.dispatchOrder(&cur); !slices.Equal(got, c.want) {
+			t.Errorf("%s：派工次序 %v，应为 %v", c.name, got, c.want)
 		}
 	}
 }
 
-// TestTardyPick：一半（向上取整）取拖期批次的工序（拖期降序、同拖期按解码次序），其余从剩下的工序（解码次序）里随机抽不重复样本；
-// 拖期工序不足一半时只取拖期的那几道。分件车间只有批次 1（工序 4、5、6）拖期；剩余产能车间拖期的是批次 4（工序 6，拖期 33h）、批次 6
-// （工序 8，9.6h）、批次 5（工序 7，9h），待排下标是工序行减一，解码次序里它们按 8、7、6 出现。黄金值的拖期部分是确定的，其余钉住
-// 同一随机流的抽样。
+// TestDispatchOrderReplay：对完整 SGS 父解只按派工顺序赋秩，逐行复核工序、时间和机人配对。
+func TestDispatchOrderReplay(t *testing.T) {
+	var linear, piece, partial int
+	for seed := range uint64(128) {
+		req := searchFuzzRequest(seed)
+		req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+		card := fxCard(t, &req)
+		base := fxConfigured(&card)
+		o := newOps(&card, base)
+		cur := fxAttempt(&card, base, 1)
+		seq := o.dispatchOrder(&cur)
+		dec := o.withDispatchOrder(cur.dec, seq)
+		checkTopological(t, &o, dec.GraphRanks, fmt.Sprintf("seed=%d", seed))
+		for i, r := range cur.out.Results {
+			if o.pending[seq[i]] != r.OpIdx {
+				t.Fatalf("seed=%d 第%d道工序不是实际派出的 %d", seed, i, r.OpIdx)
+			}
+		}
+		if !cur.out.Scope.IsComplete {
+			if len(cur.out.Results) < len(seq) {
+				partial++
+			}
+			continue
+		}
+		if len(cur.out.Results) == 0 {
+			continue
+		}
+		if card.PieceGraph() {
+			piece++
+		} else {
+			linear++
+		}
+		replay := fxAttempt(&card, dec, 2)
+		if !slices.Equal(cur.out.Results, replay.out.Results) {
+			t.Fatalf("seed=%d 派工回放漂移：%v → %v", seed, cur.out.Results, replay.out.Results)
+		}
+	}
+	if linear == 0 || piece == 0 || partial == 0 {
+		t.Fatalf("覆盖不足：线性 %d，分件 %d，未排补序 %d", linear, piece, partial)
+	}
+}
+
+// TestTardyPick：拖期降序，同拖期按派工次序。一半取拖期工序，不足时随机补足。
 func TestTardyPick(t *testing.T) {
 	piece := fxPieceShop()
 	capacity := fxCapShop()
@@ -135,24 +170,17 @@ func TestTardyPick(t *testing.T) {
 		want []int
 	}{
 		{"分件车间 d=1", piece, 1, []int{4}}, {"分件车间 d=2", piece, 2, []int{4, 8}}, {"分件车间 d=3", piece, 3, []int{4, 5, 8}},
-		{"分件车间 d=6", piece, 6, []int{4, 5, 6, 8, 7, 1}}, {"剩余产能 d=5", capacity, 5, []int{5, 7, 6, 2, 3}},
-		{"剩余产能 d=4", capacity, 4, []int{5, 7, 2, 3}}, {"只有一道拖期 d=6", onlyOne, 6, []int{5, 7, 3, 0, 6, 1}},
+		{"分件车间 d=6", piece, 6, []int{4, 5, 6, 10, 1, 3}}, {"剩余产能 d=5", capacity, 5, []int{5, 7, 6, 8, 2}},
+		{"剩余产能 d=4", capacity, 4, []int{5, 7, 4, 1}}, {"只有一道拖期 d=6", onlyOne, 6, []int{5, 7, 2, 0, 3, 4}},
 	} {
 		card := fxCard(t, &c.req)
 		o := newOps(&card, fxConfigured(&card))
 		cur := fxAttempt(&card, fxConfigured(&card), 1)
 		r := igRng(wire.SolveObjMinTardiness, 9)
-		if got := o.tardyPick(o.decodedOrder(&cur), o.batchFacts(&cur), &r, c.d); !slices.Equal(got, c.want) {
+		if got := o.critical(wire.SolveObjMinTardiness, &cur).tardyPick(&r, c.d); !slices.Equal(got, c.want) {
 			t.Errorf("%s：取 %v，应为 %v", c.name, got, c.want)
 		}
 	}
-}
-
-// rankedOrder 是图优先秩 ranks 在待排工序上排出的次序（工序行）。
-func rankedOrder(o *ops, ranks []uint32) []uint32 {
-	out := slices.Clone(o.pending)
-	slices.SortFunc(out, func(a, b uint32) int { return cmp.Compare(ranks[a], ranks[b]) })
-	return out
 }
 
 // checkTopological 核 ranks 是待排工序上 0..P−1 的排列，且派工图的每条边都从小秩指向大秩。
@@ -165,111 +193,153 @@ func checkTopological(t *testing.T, o *ops, ranks []uint32, where string) {
 	if slices.Sort(got); !slices.Equal(got, seqTo(len(o.pending))) {
 		t.Fatalf("%s：秩不是待排工序上的排列：%v", where, ranks)
 	}
+	checkWaveOrder(t, o, ranks, where)
+}
+
+func checkWaveOrder(t *testing.T, o *ops, ranks []uint32, where string) {
+	t.Helper()
 	for k, ss := range o.flow.succ {
 		for _, s := range ss {
-			if ranks[o.pending[k]] >= ranks[o.pending[s]] {
-				t.Fatalf("%s：秩违反派工图 %d → %d：%v", where, o.pending[k], o.pending[s], rankedOrder(o, ranks))
+			if ranks[o.pending[k]] > ranks[o.pending[s]] {
+				t.Fatalf("%s：秩违反派工图 %d → %d：%v", where, o.pending[k], o.pending[s], ranks)
 			}
 		}
 	}
 }
 
-// TestOpRuin：真实经 ruins() 覆盖全部 8 条 opRuinPlan（含 size=8/10 连续窗口绑定 window=true 满足 probeWindow=6 不变量），
-// 精确核对每条候选的拓扑合法性、保留钉选集合（非空且恰去掉被拆工序的钉选）与未拆工序相对次序，以及末端窗位 at=n-d 可达性。
-func TestOpRuin(t *testing.T) {
-	o := pieceOps(t)
-	req := fxPieceShop()
-	card := fxCard(t, &req)
-	cur := fxAttempt(&card, fxConfigured(&card), 1)
-	cur.dec.Pins = o.inheritedPins(&cur)
-	seq := o.decodedOrder(&cur)
-	seqOps := make([]uint32, len(seq))
-	for i, k := range seq {
-		seqOps[i] = o.pending[k]
+// 批 0 的分件工序 0 汇合到同批外协工序 2（恰在交期排他点完工，缩短窗口则失败）；批 1 为独立 8h 特急竞争工序。
+// 槽 0（CR）：减逾期双波次把批 0 提前首派 0，减换型单波次由 CR 选特急批 1 首派 1；槽 1（SLACK）：单波次由 SLACK 选余量更紧的 0。
+func TestWaveCompetition(t *testing.T) {
+	shop := fxShop{
+		machines: 2, operators: 2,
+		types: [][2]uint32{{0, 1}, {1, 1}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}, {0, 1, 11}, {1, 0, 11}},
 	}
-	facts := o.batchFacts(&cur)
-	for _, sp := range opRuinPlan {
-		if !sp.window && sp.size > probeWindow {
-			t.Fatalf("非时间窗拆除规模 %d 超过 probeWindow=%d", sp.size, probeWindow)
+	for _, short := range []bool{false, true} {
+		req := shop.request()
+		req.DispatchMode = wire.SolveDispatchSgs
+		req.DispatchRule = wire.SolveRuleCr
+		req.SolveBatches = []wire.SolveBatchRow{
+			fxBatch(wire.SolvePriorityNormal, fxMonday),
+			fxBatch(wire.SolvePriorityCritical, fxMonday),
 		}
-	}
-
-	// 经真实 ruins() 收集全部 8 条 opRuinPlan，用独立同种子流重算每步期望拆除集合并精确比对保留钉选与未拆工序相对次序。
-	var reused uint32
-	ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, &cur, 5, len(opRuinPlan))
-	if len(ps)+int(reused) != len(opRuinPlan) || len(ps) < 6 {
-		t.Fatalf("一代收 %d 个、复用 %d 次，应合起来恰为 %d 次且大部分新鲜", len(ps), reused, len(opRuinPlan))
-	}
-	rRef := igRng(wire.SolveObjMinOverdue, 5)
-	seenRef := fxSeen(&card, cur.dec)
-	pi := 0
-	hitLargeWindow := 0
-	for j, sp := range opRuinPlan {
-		where := fmt.Sprintf("ruins[%d]（size=%d window=%t）", j, sp.size, sp.window)
-		// 复现本步被拆工序集合以精确核对保留钉选与相对次序（不清空全部钉选）。
-		rSnap := rRef
-		d := min(sp.size, len(seq)-1)
-		var removedIdx []int
-		if sp.window {
-			at := rSnap.below(len(seq) - d + 1)
-			removedIdx = seq[at : at+d]
-		} else {
-			removedIdx = o.tardyPick(seq, facts, &rSnap, d)
+		req.SolveOps = []wire.SolveOpRow{
+			fxPiece(fxInternal(0, 10, 1, 1, fxHour), 0),
+			fxInternal(1, 20, 1, 1, 8*fxHour),
+			fxExternal(0, 30, 2, 15*fxHour),
 		}
-		removedOps := make([]uint32, len(removedIdx))
-		for i, k := range removedIdx {
-			removedOps[i] = o.pending[k]
+		fxFinalize(&req, map[uint32][]uint32{2: {0}})
+		if short {
+			req.WindowEndExclUs = fxAt(fxMonday, 17)
 		}
-		refDec := o.opRuin(&cur, seq, facts, &rRef, sp.size, sp.window)
-		k := decisionKey(&card, &refDec)
-		if seenRef[k] {
-			continue
+		card := fxCard(t, &req)
+		o := newOps(&card, fxConfigured(&card))
+		cur := fxAttempt(&card, o.base, 1)
+		chain := o.critical(wire.SolveObjMinOverdue, &cur)
+		f := &chain.facts[0]
+		if f.failed != short || f.overdue() == short || f.tardinessUs() != 0 {
+			t.Fatalf("批 0 预期零拖期逾期或失败，short=%v，实际 %+v", short, f)
 		}
-		seenRef[k] = true
-		if pi >= len(ps) {
-			t.Fatalf("%s：ps 提前耗尽", where)
+		r := igRng(wire.SolveObjMinOverdue, 1)
+		if got := chain.tardyPick(&r, 1); !slices.Equal(got, []int{0}) {
+			t.Fatalf("应优先抽出批 0 首道工序 0，实际 %v", got)
 		}
-		dec := ps[pi].dec
-		pi++
-		if sp.size >= 8 && sp.window {
-			hitLargeWindow++
-		}
-		checkTopological(t, &o, dec.GraphRanks, where)
-		gone := func(row uint32) bool { return slices.Contains(removedOps, row) }
-		wantPins := slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool { return gone(p.Op) })
-		if len(wantPins) == 0 || len(wantPins) == len(cur.dec.Pins) {
-			t.Fatalf("%s：保留钉选数 %d 应严格落在 (0, %d)", where, len(wantPins), len(cur.dec.Pins))
-		}
-		if !slices.Equal(dec.Pins, wantPins) {
-			t.Fatalf("%s：钉选 %v，应为 %v", where, dec.Pins, wantPins)
-		}
-		got := rankedOrder(&o, dec.GraphRanks)
-		if kept := slices.DeleteFunc(slices.Clone(got), gone); !slices.Equal(kept, slices.DeleteFunc(slices.Clone(seqOps), gone)) {
-			t.Errorf("%s：未拆工序相对次序变了：got=%v removed=%v", where, got, removedOps)
-		}
-		if dec.Mode != cur.dec.Mode || dec.Rule != cur.dec.Rule || !slices.Equal(dec.BatchOrder, cur.dec.BatchOrder) {
-			t.Errorf("%s：改了秩与钉选之外的字段：%+v", where, dec)
-		}
-	}
-	if pi != len(ps) || hitLargeWindow < 2 {
-		t.Fatalf("应精确覆盖 8/10 两个大时间窗并核完全部候选：pi=%d/%d hitLargeWindow=%d", pi, len(ps), hitLargeWindow)
-	}
-
-	// 8 与 10 的时间窗拆除在 64 条随机流下均满足拓扑序且不越界，且末端位置 at = n - d（拆到末道工序）必须可达。
-	for _, d := range []int{8, 10} {
-		lastOp := o.pending[seq[len(seq)-1]]
-		hitTail := false
-		for gen := range uint32(64) {
-			rr := igRng(wire.SolveObjMinTardiness, gen)
-			dec := o.opRuin(&cur, seq, facts, &rr, d, true)
-			checkTopological(t, &o, dec.GraphRanks, fmt.Sprintf("window d=%d gen=%d", d, gen))
-			if !slices.ContainsFunc(dec.Pins, func(p decode.Pin) bool { return p.Op == lastOp }) {
-				hitTail = true
+		for _, dir := range []wire.SolveObjective{wire.SolveObjMinOverdue, wire.SolveObjMinChangeover} {
+			var reused uint32
+			ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, dir, &cur, 0, 2)
+			if len(ps) != 2 {
+				t.Fatalf("方向 %v 只取到 %d 个候选", dir, len(ps))
+			}
+			for i, p := range ps {
+				var wantRule wire.SolveDispatchRule
+				var wantRanks []uint32
+				var first uint32
+				switch i {
+				case 0:
+					wantRule = wire.SolveRuleCr
+					if dir == wire.SolveObjMinOverdue {
+						wantRanks, first = []uint32{0, 1, 0}, 0
+					} else {
+						wantRanks, first = []uint32{0, 0, 0}, 1
+					}
+				case 1:
+					wantRule, wantRanks, first = wire.SolveRuleSlack, []uint32{0, 0, 0}, 0
+				}
+				child := fxAttempt(&card, p.dec, uint32(2+i))
+				if p.dec.Rule != wantRule || !slices.Equal(p.dec.GraphRanks, wantRanks) || child.out.Results[0].OpIdx != first {
+					t.Fatalf("方向 %v 槽 %d 应为规则 %v 赋秩 %v 先派 %d，实际规则 %v 赋秩 %v 结果 %v",
+						dir, i, wantRule, wantRanks, first, p.dec.Rule, p.dec.GraphRanks, child.out.Results)
+				}
 			}
 		}
-		if !hitTail {
-			t.Fatalf("window d=%d 在 64 条随机流下从未覆盖末端窗位 at=n-d（末道工序 %d 始终未被拆）", d, lastOp)
+	}
+}
+
+// 全卡按期时每个连续窗内只有一波，窗外保留父解的顺序和资源。
+func TestLinearSgsWindows(t *testing.T) {
+	req := fxTrioShop()
+	req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	for b := uint32(3); b < 128; b++ {
+		req.SolveBatches = append(req.SolveBatches, fxBatch(wire.SolvePriorityNormal, fxMonday+8))
+		req.SolveOps = append(req.SolveOps, fxInternal(b, int64(b+1)*10, 1, 1, 5*fxMinute))
+	}
+	// 最后一道下周一才放行，单独决定跨度。
+	req.SolveOps[127].HasExecRelease, req.SolveOps[127].ExecReleaseUs = true, fxAt(fxMonday+7, 8)
+	fxFinalize(&req, nil)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	initial := fxAttempt(&card, o.base, 1)
+	d := o.base
+	d.Pins = o.inheritedPins(&initial)
+	cur := fxAttempt(&card, d, 2)
+	if len(d.Pins) != len(o.pending) || !cur.out.Scope.IsComplete || cur.out.Metrics.OverdueCount != 0 {
+		t.Fatal("父解应全部钉选且按期")
+	}
+	// 固定随机流的首窗应多数命中跨度链，同时仍有离链探索。
+	const dir = wire.SolveObjMinOverdue
+
+	hits := 0
+	for gen := range uint32(64) {
+		var reused uint32
+		first := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, dir, &cur, gen, 1)[0]
+		if !slices.Contains(first.dec.Pins, d.Pins[127]) {
+			hits++
 		}
+	}
+	if hits <= 32 || hits == 64 {
+		t.Fatalf("64 个首窗中 %d 个覆盖跨度链", hits)
+	}
+	var reused uint32
+	ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, &cur, 3, genSlots)
+	var widths []int
+	strict := 0
+	for _, p := range ps {
+		w := len(d.Pins) - len(p.dec.Pins)
+		if w <= 6 {
+			checkTopological(t, &o, p.dec.GraphRanks, "宽窗重插")
+			strict++
+			continue
+		}
+		widths = append(widths, w)
+		at := slices.IndexFunc(cur.out.Results, func(row wire.SolveResultRow) bool {
+			return !slices.Contains(p.dec.Pins, d.Pins[row.OpIdx])
+		})
+		for i, row := range cur.out.Results {
+			op := row.OpIdx
+			fixed := slices.Contains(p.dec.Pins, d.Pins[op])
+			want := at
+			if i < at {
+				want = i
+			} else if i >= at+w {
+				want = i - w + 2
+			}
+			if fixed != (i < at || i >= at+w) || p.dec.GraphRanks[op] != uint32(want) {
+				t.Fatalf("宽 %d 起点 %d 第 %d 步钉选 %t，秩 %d，期望秩 %d", w, at, i, fixed, p.dec.GraphRanks[op], want)
+			}
+		}
+	}
+	if strict == 0 || len(widths) < 8 || !slices.Equal(widths[:8], []int{24, 48, 80, 32, 64, 120, 16, 96}) {
+		t.Fatalf("窗口宽度 %v，严格重插 %d 次", widths, strict)
 	}
 }
 
@@ -299,7 +369,7 @@ func TestRuinsBatchModeUsesActualBatchOrder(t *testing.T) {
 	}
 	rGot := igRng(wire.SolveObjMinOverdue, 7)
 	g := gather{seen: map[string]bool{}, n: 4}
-	o.ruins(&cur, &rGot, &g)
+	o.ruins(wire.SolveObjMinOverdue, &cur, &rGot, &g)
 	rActual := igRng(wire.SolveObjMinOverdue, 7)
 	rStatic := igRng(wire.SolveObjMinOverdue, 7)
 	diffFromStatic := false
@@ -354,10 +424,14 @@ func TestReinsertKeepsTopology(t *testing.T) {
 		t.Fatalf("穷举了 %d 个拓扑序、%d 个拆除次序", len(seqs), len(removals))
 	}
 	for _, seq := range seqs {
+		anchor := make([]int, len(seq))
+		for i, k := range seq {
+			anchor[k] = i
+		}
 		for _, removed := range removals {
 			for gen := range uint32(64) {
 				r := igRng(wire.SolveObjMinOverdue, gen)
-				kept := o.reinsert(seq, removed, &r)
+				kept := o.reinsert(seq, anchor, removed, &r)
 				pos := make([]int, len(kept))
 				for i, k := range kept {
 					pos[k] = i
@@ -369,9 +443,10 @@ func TestReinsertKeepsTopology(t *testing.T) {
 		}
 	}
 	outcomes := map[string]bool{}
+	ordered := []int{0, 1, 2, 3, 4}
 	for gen := range uint32(64) {
 		r := igRng(wire.SolveObjMinOverdue, gen)
-		outcomes[fmt.Sprint(o.reinsert([]int{0, 1, 2, 3, 4}, []int{2, 1}, &r))] = true
+		outcomes[fmt.Sprint(o.reinsert(ordered, ordered, []int{2, 1}, &r))] = true
 	}
 	if len(outcomes) < 2 {
 		t.Fatalf("A B C D E 上先拆 C 再拆 B，64 条随机流只重插出 %d 种次序", len(outcomes))
@@ -393,7 +468,7 @@ func permutations(xs []int) [][]int {
 	return out
 }
 
-// TestRuins：分件卡或当前解带图优先秩时做工序级（带秩、模式照旧），否则做批次级（批次序、不带秩）；候选都不带来源档案。一代恰做 n
+// TestRuins：启用派工图的 SGS 父解做工序级（带秩），否则做批次级（批次序、不带秩）；候选都不带来源档案。一代恰做 n
 // 次尝试：收下的与撞去重表计复用的合起来是 n。工序或批次不足两个时没有尝试，恰两个时有。
 func TestRuins(t *testing.T) {
 	creq := fxCapShop()
@@ -401,6 +476,9 @@ func TestRuins(t *testing.T) {
 	cbase := fxConfigured(&ccard)
 	capacity := newOps(&ccard, cbase)
 	linear := fxAttempt(&ccard, cbase, 1)
+	batch := cbase
+	batch.Mode = wire.SolveDispatchBatchOrder
+	bo := fxAttempt(&ccard, batch, 2)
 	var none uint32
 	first := fxPropose(&capacity, fxSeen(&ccard, cbase), &none, improveGraphReady, wire.SolveObjMinOverdue, &linear, 0, 1)
 	if len(first) != 1 {
@@ -418,7 +496,7 @@ func TestRuins(t *testing.T) {
 		o      *ops
 		cur    *attempt
 		ranked bool
-	}{{"启用图搜索、线性当前解", &capacity, &linear, false}, {"启用图搜索、带秩当前解", &capacity, &ranked, true}, {"分件卡", &piece, &pcur, true}} {
+	}{{"启用图搜索、批次序", &capacity, &bo, false}, {"启用图搜索、线性无秩 SGS", &capacity, &linear, true}, {"启用图搜索、带秩当前解", &capacity, &ranked, true}, {"分件卡", &piece, &pcur, true}} {
 		var reused uint32
 		ps := fxPropose(c.o, fxSeen(&c.o.card, c.cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, c.cur, 3, 7)
 		if len(ps) < 4 || len(ps)+int(reused) != 7 {
@@ -427,6 +505,10 @@ func TestRuins(t *testing.T) {
 		for _, p := range ps {
 			if (p.dec.GraphRanks != nil) != c.ranked || p.hasProfile {
 				t.Fatalf("%s：候选 %+v 的秩与档案不对", c.name, p)
+			}
+			if c.ranked {
+				checkProposal(t, &c.o.card, p, c.name)
+				checkWaveOrder(t, c.o, p.dec.GraphRanks, c.name)
 			}
 			if !c.ranked && (p.dec.Mode != wire.SolveDispatchBatchOrder || p.dec.BatchOrder == nil) {
 				t.Fatalf("%s：批次级候选应是批次序：%+v", c.name, p.dec)
@@ -459,5 +541,84 @@ func TestRuins(t *testing.T) {
 		if got := len(ps)+int(reused) == 3; got != c.tries || !c.tries && len(ps)+int(reused) != 0 {
 			t.Errorf("%s：收 %d 个、复用 %d 次", c.name, len(ps), reused)
 		}
+	}
+}
+
+// 窗内无风险批时，双波次与单波次归一到完全相同的窗内秩并命中去重表；窗内含风险批时保持双波次分化。
+func TestWaveDecisionDualNormalizesWithoutRiskyOps(t *testing.T) {
+	req := fxTrioShop()
+	req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	req.SolveBatches[0].DueDay = fxMonday + 5
+	req.SolveBatches[1].DueDay = fxMonday + 5
+	req.SolveOps[2].HasExecRelease, req.SolveOps[2].ExecReleaseUs = true, fxAt(fxMonday+2, 8)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	cur := fxAttempt(&card, o.base, 1)
+	chain := o.critical(wire.SolveObjMinOverdue, &cur)
+	if !chain.risky || !slices.Equal(chain.order, []int{2, 0, 1}) {
+		t.Fatalf("夹具期望批 2 逾期且派工序为 [2 0 1]：risky=%v order=%v", chain.risky, chain.order)
+	}
+
+	single := o.waveDecision(cur.dec, chain, 1, 3, false)
+	dual := o.waveDecision(cur.dec, chain, 1, 3, true)
+	if !slices.Equal(single.GraphRanks, dual.GraphRanks) {
+		t.Fatalf("窗内无风险批时双波次应归一为单波次秩：single=%v dual=%v", single.GraphRanks, dual.GraphRanks)
+	}
+	g := gather{seen: map[string]bool{}, n: 2}
+	o.offer(&g, proposal{dec: single})
+	o.offer(&g, proposal{dec: dual})
+	if len(g.props) != 1 || g.reused != 1 {
+		t.Fatalf("归一后双波次应被去重命中：props=%d reused=%d", len(g.props), g.reused)
+	}
+
+	fullSingle := o.waveDecision(cur.dec, chain, 0, 3, false)
+	fullDual := o.waveDecision(cur.dec, chain, 0, 3, true)
+	if slices.Equal(fullSingle.GraphRanks, fullDual.GraphRanks) || fullDual.GraphRanks[2] != 0 || fullDual.GraphRanks[0] != 1 {
+		t.Fatalf("窗内含风险批 2 时双波次应保留两波分化：single=%v dual=%v", fullSingle.GraphRanks, fullDual.GraphRanks)
+	}
+}
+
+// 工序级迭代贪心宽窗重插的拆点数覆盖 1..6 全部奇偶值，同秩波次精确 1:1 交替单双波。
+func TestOpRuinsReinsertSizesAndWaveParity(t *testing.T) {
+	req := fxTrioShop()
+	req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	for b := range req.SolveBatches {
+		req.SolveBatches[b].DueDay = fxMonday + 5
+	}
+	for b := uint32(3); b < 16; b++ {
+		req.SolveBatches = append(req.SolveBatches, fxBatch(wire.SolvePriorityNormal, fxMonday+5))
+		req.SolveOps = append(req.SolveOps, fxInternal(b, int64(b+1)*10, 1, 1, 10*fxMinute))
+	}
+	req.SolveBatches[15].DueDay = fxMonday
+	req.SolveOps[15].HasExecRelease, req.SolveOps[15].ExecReleaseUs = true, fxAt(fxMonday+2, 8)
+	fxFinalize(&req, nil)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	initCur := fxAttempt(&card, o.base, 1)
+	dec := o.base
+	dec.Pins = o.inheritedPins(&initCur)
+	cur := fxAttempt(&card, dec, 2)
+	if len(dec.Pins) != 16 || !o.critical(wire.SolveObjMinOverdue, &cur).risky {
+		t.Fatalf("夹具期望 16 道全钉选且含风险批：pins=%d", len(dec.Pins))
+	}
+
+	var reused uint32
+	ps := fxPropose(&o, fxSeen(&card, cur.dec), &reused, improveIteratedGreedy, wire.SolveObjMinOverdue, &cur, 0, 24)
+	var reinsertSizes []int
+	var waveDual []bool
+	for _, p := range ps {
+		unpinned := len(dec.Pins) - len(p.dec.Pins)
+		if unpinned <= 6 {
+			reinsertSizes = append(reinsertSizes, unpinned)
+			continue
+		}
+		// n=16 <= min(waveSizes)=16，所有波次窗都覆盖全量 16 道（含按期与逾期批）：双波次最大秩为 1，单波次全 0。
+		waveDual = append(waveDual, slices.Max(p.dec.GraphRanks) == 1)
+	}
+	if !slices.Equal(reinsertSizes, []int{1, 2, 3, 4, 5, 6}) {
+		t.Fatalf("宽窗重插拆点数应覆盖全部奇偶 1..6，实际 %v", reinsertSizes)
+	}
+	if len(waveDual) < 6 || !slices.Equal(waveDual[:6], []bool{true, false, true, false, true, false}) {
+		t.Fatalf("同秩波次应精确 1:1 交替双波/单波，实际 %v", waveDual)
 	}
 }

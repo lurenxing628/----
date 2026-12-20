@@ -136,7 +136,8 @@ func TestRushCompetition(t *testing.T) {
 	ops[7].External, ops[7].HasWorkType, ops[7].WorkTypeIdx = true, false, 0
 	s, r := chassisSolver(t, req)
 	var used []string
-	for id, u := range s.rushResources(&r) {
+	resources := s.rushResources(&r, r.del.isRush)
+	for id, u := range resources {
 		if u {
 			used = append(used, resourceName(id))
 		}
@@ -146,7 +147,7 @@ func TestRushCompetition(t *testing.T) {
 	}
 	all := []uint32{0, 1, 2, 3, 4, 5, 6}
 	want := []int64{dayBase + 13*hourUs, dayBase + 12*hourUs, dayBase + 10*hourUs, dayBase + 9*hourUs}
-	if got := s.competingStarts(&r, all); !slices.Equal(got, want) {
+	if got := s.competingStarts(s.competingFills(all, r.del.isRush, resources)); !slices.Equal(got, want) {
 		t.Errorf("争用开工时刻 = %v，期望 %v", got, want)
 	}
 }
@@ -205,16 +206,17 @@ func TestRushCompetitionCrossWorkTypeSeed(t *testing.T) {
 		}}
 		s, r := chassisSolver(t, req)
 		var used []string
-		for id, u := range s.rushResources(&r) {
+		resources := s.rushResources(&r, r.del.isRush)
+		for id, u := range resources {
 			if u {
 				used = append(used, resourceName(id))
 			}
 		}
 		fills := []uint32{0, 1, 2, 3, 4}
-		starts := s.competingStarts(&r, fills)
+		starts := s.competingStarts(s.competingFills(fills, r.del.isRush, resources))
 		var cuts [][]uint32
-		for _, k := range cutIndices(len(starts) + 2) {
-			cuts = append(cuts, s.cutFills(fills, starts, k))
+		for _, k := range cutIndices(len(starts)+2, maxCutpoints) {
+			cuts = append(cuts, s.cutFills(fills, fills, starts, k))
 		}
 		if !slices.Equal(used, c.used) || !slices.Equal(starts, c.starts) || !slices.EqualFunc(cuts, c.cuts, slices.Equal) {
 			t.Errorf("%s：争用资源 %v、争用开工 %v、切点保留 %v，期望 %v、%v、%v", c.name, used, starts, cuts, c.used, c.starts, c.cuts)
@@ -238,7 +240,7 @@ func TestCutFills(t *testing.T) {
 	starts := []int64{dayBase + 12*hourUs, dayBase + 10*hourUs}
 	want := [][]uint32{{0, 1, 2, 3}, {0, 1, 2}, {0, 1}, nil}
 	for k, w := range want {
-		if got := s.cutFills(fills, starts, k); !slices.Equal(got, w) {
+		if got := s.cutFills(fills, fills, starts, k); !slices.Equal(got, w) {
 			t.Errorf("规格 %d：保留 %v，期望 %v", k, got, w)
 		}
 	}

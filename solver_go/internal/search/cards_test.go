@@ -23,8 +23,24 @@ func TestCutIndicesGolden(t *testing.T) {
 		{101, []int{0, 7, 13, 20, 27, 33, 40, 47, 53, 60, 67, 73, 80, 87, 93, 100}},
 	}
 	for _, c := range cases {
-		if got := cutIndices(c.count); !slices.Equal(got, c.want) {
+		if got := cutIndices(c.count, maxCutpoints); !slices.Equal(got, c.want) {
 			t.Errorf("cutIndices(%d) = %v，期望 %v", c.count, got, c.want)
+		}
+	}
+	// limit < maxCutpoints（含 limit=1 与 0 边界）：单名额取最晚切点 0，多名额覆盖首尾两端并严格递增。
+	for _, c := range []struct {
+		count, limit int
+		want         []int
+	}{
+		{0, 5, []int{}},
+		{5, 0, []int{}},
+		{10, 1, []int{0}},
+		{10, 2, []int{0, 9}},
+		{10, 3, []int{0, 5, 9}},
+		{15, 5, []int{0, 4, 7, 11, 14}},
+	} {
+		if got := cutIndices(c.count, c.limit); !slices.Equal(got, c.want) {
+			t.Errorf("cutIndices(%d, %d) = %v，期望 %v", c.count, c.limit, got, c.want)
 		}
 	}
 }
@@ -33,7 +49,7 @@ func TestCutIndicesGolden(t *testing.T) {
 // 端、严格递增与个数。
 func TestCutIndicesRoundHalfFree(t *testing.T) {
 	for count := 2; count <= 400; count++ {
-		got := cutIndices(count)
+		got := cutIndices(count, maxCutpoints)
 		last := count - 1
 		var want []int
 		for i := range maxCutpoints {
@@ -360,5 +376,206 @@ func TestGainsPairs(t *testing.T) {
 		if got := gainsPairs(&r.cards[0], &r.cards[k], []uint32{c.op}); got != c.want {
 			t.Errorf("工序 %d：gainsPairs = %t", c.op, got)
 		}
+	}
+}
+
+// 全局释放两道与只释放一道都能救回急单。把老批次 1 的交期提前后，窄释放会挤掉这批。
+func TestNarrowBProtectsOldBatch(t *testing.T) {
+	for _, c := range []struct {
+		due  int32
+		want int
+	}{{3, 1}, {0, 2}} {
+		req := chassisCaseRequest(t, "切点保留早开工候选")
+		req.SolveBatches[1].DueDay = day0 + c.due
+		s, r := chassisSolver(t, req)
+		dec := s.configured(wire.SolveSortPriority)
+		cut := func(kept ...uint32) trial {
+			dc := s.decodeOn(&r, r.derive(&s.frame, kept), dec, wire.SolveStageCutpoints)
+			if dc.found.a.rejected {
+				t.Fatal("对照切点被拒")
+			}
+			return r.assess(dc)
+		}
+		base, narrow := cut(0), cut(0, 2)
+		if len(base.st.unmet)+len(narrow.st.unmet) != 0 || s.bKeyOf(&r, &base).moved != 2 || s.bKeyOf(&r, &narrow).moved != 1 ||
+			r.del.verdict(&base.t, 1).overdue || r.del.verdict(&narrow.t, 1).overdue != (c.due == 0) {
+			t.Fatal("全局与定向切点的救急、挪动或老单交付不符合对照条件")
+		}
+		fills := s.frame.InsertOnlyFills()
+		b, st := s.cardB(&r, s.cardA(&r, fills, false), fills, nil)
+		moved, _ := s.disruption(&r.cards[b.dc.card], b.dc.found.a.out.Results)
+		if !b.ok || len(st.unmet) != 0 || b.dc.found.a.out.Metrics.OverdueCount != 0 || moved != c.want {
+			t.Errorf("交期 +%d 天，B 卡挪动 %d，未达 %v，指标 %+v", c.due, moved, st.unmet, b.dc.found.a.out.Metrics)
+		}
+	}
+}
+
+// 特急批保留在机台 1 时，释放 10:00 起的底盘即可救回急单。全释放会让特急批抢占急单唯一机台 0。
+func TestNonMonotoneCut(t *testing.T) {
+	req := chassisRequest([]chassisBatch{
+		{wire.SolvePriorityCritical, 0, true, []chassisOp{{0, 4}}},
+		{wire.SolvePriorityNormal, 3, true, []chassisOp{{0, 4}}},
+		{wire.SolvePriorityUrgent, 0, false, []chassisOp{{0, 7}}},
+		{wire.SolvePriorityNormal, 3, false, opsOf(1)},
+	}, chassisFill(0, 1, 1, 8, 12), chassisFill(1, 0, 0, 10, 14))
+	withResources(&req, [][]uint32{{0}, {0}}, 2, [][2]uint32{{0, 0}, {1, 1}})
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	req.SolveOps[2].HasMachine = true
+	req.SolveOps[3].HasMachine, req.SolveOps[3].MachineIdx = true, 1
+	s, r := chassisSolver(t, req)
+	fills := s.frame.InsertOnlyFills()
+	a := s.cardA(&r, fills, false)
+	all := s.decodeOn(&r, 0, s.configured(wire.SolveSortPriority), wire.SolveStageCutpoints)
+	if !a.ok || all.found.a.rejected || len(r.assess(a.dc).st.unmet) != 1 || len(r.assess(all).st.unmet) != 1 {
+		t.Fatalf("全保留、全释放两端都应有一批急单未达，得到 %v / %v", r.assess(a.dc).st.unmet, r.assess(all).st.unmet)
+	}
+	b, st := s.cardB(&r, a, fills, nil)
+	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, []uint32{0}) {
+		t.Fatalf("应命中中间切点，保留 %v，未达 %v", b.out.fills, st.unmet)
+	}
+}
+
+// 急单在机台 0 加工、机台 1 只报一个点。N0 应保留机台 1 的老单。
+func TestNarrowBPointDoesNotCompete(t *testing.T) {
+	req := chassisRequest([]chassisBatch{
+		{wire.SolvePriorityNormal, 3, true, []chassisOp{{0, 4}}},
+		{wire.SolvePriorityNormal, 3, true, []chassisOp{{0, 4}}},
+		{wire.SolvePriorityCritical, 0, false, []chassisOp{{0, 7}, {0, 0}}},
+	}, chassisFill(0, 0, 0, 10, 14), chassisFill(1, 1, 1, 10, 14))
+	withResources(&req, [][]uint32{{0}, {0}}, 2, [][2]uint32{{0, 0}, {1, 1}})
+	point := &req.SolveOps[3]
+	point.PointEligible, point.HasMachine, point.MachineIdx = true, true, 1
+	s, r := chassisSolver(t, req)
+	fills := s.frame.InsertOnlyFills()
+	a := s.cardA(&r, fills, false)
+	rows := a.dc.found.a.out.Results
+	if !a.ok || len(rows) != 2 || rows[1].StartUs != rows[1].EndUs || len(r.assess(a.dc).st.unmet) != 1 {
+		t.Fatalf("A 卡应排出点事件且急单逾期，实际 %v", rows)
+	}
+	b, st := s.cardB(&r, a, fills, nil)
+	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, []uint32{1}) {
+		t.Fatalf("B 卡应只释放机台 0 的老单，保留 %v，未达 %v", b.out.fills, st.unmet)
+	}
+}
+
+// N0 消耗剩余名额的一半后，N1 按剩余空位 maxCutpoints-len(seen) 等距采样，能命中早半区（全释放）切点并保留非争用机台老单胜出。
+func TestNarrowBN1EarlyHalfCutWins(t *testing.T) {
+	normal, urgent, critical := wire.SolvePriorityNormal, wire.SolvePriorityUrgent, wire.SolvePriorityCritical
+	var batches []chassisBatch
+	var fills []wire.SolveFillRow
+	addFill := func(work uint32, due int32, m, o uint32, day, startH, durH int64) uint32 {
+		op := uint32(len(batches))
+		batches = append(batches, chassisBatch{normal, due, true, []chassisOp{{work, durH}}})
+		fills = append(fills, wire.SolveFillRow{
+			OpIdx: op, StartUs: dayBase + day*dayUs + startH*hourUs, EndUs: dayBase + day*dayUs + (startH+durH)*hourUs,
+			HasMachine: true, MachineIdx: m, HasOperator: true, OperatorIdx: o,
+		})
+		return uint32(len(fills) - 1)
+	}
+	// day0=2026-09-09（周三），工作日为 0,1,2,5,6,7,8,9,12...
+	// 机台 2（工种 1）：30 条早于 day 6 的底盘（撑开全局 starts，使全局扫描在初期即跨过 day 6 08:00）。
+	for _, d := range []int64{0, 1, 2, 5} {
+		for h := int64(8); h < 17 && len(fills) < 30; h++ {
+			addFill(1, 18, 2, 2, d, h, 1)
+		}
+	}
+	// 机台 1（工种 0）：day 6 08:00..17:00（9h），N1 最末早半区切点释放它即可救回急单 R2。
+	addFill(0, 18, 1, 1, 6, 8, 9)
+	// 机台 0（工种 0）：day 7..8 共 14 条 1h 底盘，A 卡急单 R2 落机台 0 使其成为 N0 资源池。
+	for h := int64(8); h < 17; h++ {
+		addFill(0, 18, 0, 0, 7, h, 1)
+	}
+	for h := int64(8); h < 13; h++ {
+		addFill(0, 18, 0, 0, 8, h, 1)
+	}
+	// 机台 2（工种 1）：day 9 14:00..15:00，非 R2 争用资源，N1 切点应原样保留它。
+	lateM2Fill := addFill(1, 18, 2, 2, 9, 14, 1)
+
+	// 机台 0 硬底占满 day 0,1,2,5,6（无法在 day 6 内救回 R2）；机台 1 硬底占满 day 0,1,2,5 及 7,8,9（令 A 卡把 R2 派到机台 0）。
+	type seedSpec struct {
+		m, o uint32
+		day  int64
+	}
+	var seedSpecs []seedSpec
+	for _, d := range []int64{0, 1, 2, 5, 6} {
+		seedSpecs = append(seedSpecs, seedSpec{0, 0, d})
+	}
+	for _, d := range []int64{0, 1, 2, 5, 7, 8, 9} {
+		seedSpecs = append(seedSpecs, seedSpec{1, 1, d})
+	}
+	seedStartOp := uint32(len(batches))
+	for range seedSpecs {
+		batches = append(batches, chassisBatch{normal, 18, false, []chassisOp{{0, 9}}})
+	}
+	// R1：工种 1 急单，A 卡于 day 5 11:00 按期完成（只在全局争用资源中带入机台 2，不进 target）。
+	r1Op := uint32(len(batches))
+	batches = append(batches, chassisBatch{urgent, 5, false, []chassisOp{{1, 1}}})
+	// R2：工种 0 急单（9h，交期 day 6），A 卡落机台 0 day 8 逾期，释放机台 1 day 6 底盘即可按期。
+	r2Op := uint32(len(batches))
+	batches = append(batches, chassisBatch{critical, 6, false, []chassisOp{{0, 9}}})
+	// 竞争新单：工种 1 普通批（交期 day 9，放行 day 9 14:00），全局释放 lateM2Fill 时抢占其原槽位产生挪动。
+	pushOp := uint32(len(batches))
+	batches = append(batches, chassisBatch{normal, 9, false, []chassisOp{{1, 1}}})
+
+	req := chassisRequest(batches, fills...)
+	withResources(&req, [][]uint32{{0}, {0}, {1}}, 3, [][2]uint32{{0, 0}, {1, 1}, {2, 2}})
+	for i, sp := range seedSpecs {
+		op := seedStartOp + uint32(i)
+		req.SolveOps[op].Role = wire.SolveOpHardSeed
+		req.SolveSeeds = append(req.SolveSeeds, wire.SolveSeedRow{
+			OpIdx: op, Kind: wire.SolveSeedPinned, HasMachine: true, MachineIdx: sp.m, HasOperator: true, OperatorIdx: sp.o,
+			StartUs: dayBase + sp.day*dayUs + 8*hourUs, EndUs: dayBase + sp.day*dayUs + 17*hourUs,
+		})
+	}
+	req.SolveOps[r1Op].HasExecRelease, req.SolveOps[r1Op].ExecReleaseUs = true, dayBase+5*dayUs+11*hourUs
+	req.SolveOps[pushOp].HasExecRelease, req.SolveOps[pushOp].ExecReleaseUs = true, dayBase+9*dayUs+14*hourUs
+
+	s, r := chassisSolver(t, req)
+	allFills := s.frame.InsertOnlyFills()
+	a := s.cardA(&r, allFills, false)
+	aTrial := r.assess(a.dc)
+	if !a.ok || len(aTrial.st.unmet) != 1 || aTrial.st.unmet[0].BatchIdx != r2Op {
+		t.Fatalf("夹具期望 A 卡仅急单 R2(%d) 未达，实际 ok=%v unmet=%v", r2Op, a.ok, aTrial.st.unmet)
+	}
+	b, st := s.cardB(&r, a, allFills, nil)
+	if !b.ok || len(st.unmet) != 0 {
+		t.Fatalf("B 卡应救回全部急单，实际 ok=%v unmet=%v", b.ok, st.unmet)
+	}
+	if !slices.Contains(b.out.fills, lateM2Fill) {
+		t.Fatalf("N1 早半区切点应保留非争用机台 2 底盘 %d，实际保留集 %v", lateM2Fill, b.out.fills)
+	}
+}
+
+// A 卡按 FIFO 排序让普通新批排在急单前导致急单逾期；B 卡在首切点 k=0 切到优先级排序即全保留底盘并救回急单，
+// 零挪动直接短路，不再继续 narrowCuts 试算。
+func TestSearchBZeroMovedShortCircuit(t *testing.T) {
+	req := chassisRequest([]chassisBatch{
+		{wire.SolvePriorityNormal, 3, true, []chassisOp{{0, 2}}},
+		{wire.SolvePriorityNormal, 3, false, []chassisOp{{0, 6}}},
+		{wire.SolvePriorityCritical, 0, false, []chassisOp{{0, 6}}},
+	}, chassisFill(0, 0, 0, 8, 10))
+	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	req.SortStrategy = wire.SolveSortFifo
+
+	s, r := chassisSolver(t, req)
+	fills := s.frame.InsertOnlyFills()
+	a := s.cardA(&r, fills, false)
+	aTrial := r.assess(a.dc)
+	if !a.ok || len(aTrial.st.unmet) != 1 || aTrial.st.unmet[0].BatchIdx != 2 {
+		t.Fatalf("夹具期望 A 卡仅急单批 2 未达，实际 ok=%v unmet=%v", a.ok, aTrial.st.unmet)
+	}
+	b, st := s.cardB(&r, a, fills, nil)
+	if !b.ok || len(st.unmet) != 0 || !slices.Equal(b.out.fills, fills) {
+		t.Fatalf("B 卡应全保留底盘并救回急单，实际 ok=%v fills=%v unmet=%v", b.ok, b.out.fills, st.unmet)
+	}
+	var cutDecodes uint32
+	for _, row := range s.led.dirs[0].stages {
+		if row.Stage == wire.SolveStageCutpoints {
+			cutDecodes = row.Decodes
+		}
+	}
+	if cutDecodes != 1 {
+		t.Fatalf("零挪动首切点命中后应短路，期望切点阶段解码 1 次，实际 %d 次", cutDecodes)
 	}
 }

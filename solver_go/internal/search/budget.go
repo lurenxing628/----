@@ -5,7 +5,7 @@ import "aps/solver_go/internal/wire"
 // genSlots 是一代并发解码的槽数上限：一代的作业表只由搜索状态决定，与 GOMAXPROCS 无关（GOMAXPROCS 只决定同时跑几个槽）。
 const genSlots = 16
 
-// depth 是一档搜索深度：budget 是 improve 的逻辑解码预算 B（含构造），patience 是一个方向连续多少次本方向解码没有严格改进就停。
+// depth 是一档搜索深度：budget 是 improve 的逻辑解码预算 B（含构造），patience 是一个方向连续多少次本方向解码未换解（档案停滞阈值）就停。
 type depth struct {
 	budget, patience uint32
 }

@@ -107,7 +107,7 @@ func viewShop(t *testing.T, extraBg []wire.SolveChangeoverBgRow) (ops, model.Car
 
 // TestMachineViewWithChangeoverBg：机台视图仅对本趟结果、固定安排与范围外占用三类正长段累计忙时，再按 (开工, 完工, OpID)
 // 线性归并纯换型背景 ChangeoverBg：独立纯背景仅入邻接序列不增忙时；同键背景保留已有段（不重复插段、不增忙时、不丢 result/anchored），
-// 且不挤掉有效换型资源修补候选；独立纯背景紧邻结果段时触发换型资源修补。
+// 且不挤掉有效换型资源修补候选；从背景切入结果段时触发换型资源修补。
 func TestMachineViewWithChangeoverBg(t *testing.T) {
 	render := func(v machineView) string {
 		var b strings.Builder
@@ -169,7 +169,7 @@ func TestMachineViewWithChangeoverBg(t *testing.T) {
 		t.Fatalf("换型资源修补应按忙时降序优先选 op4(m0 4h) 再选 op3(m1 3h)：%+v", rmBg)
 	}
 
-	// 仅有独立纯换型背景紧邻结果段时，背景与结果段的工种切换触发换型资源修补。
+	// 左邻是纯背景，进入结果段的换型仍需修补。
 	shop := fxShop{machines: 2, operators: 2, types: [][2]uint32{{0, 1}, {0, 2}, {1, 1}, {1, 2}},
 		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}}}
 	req := shop.request()
@@ -192,6 +192,54 @@ func TestMachineViewWithChangeoverBg(t *testing.T) {
 	rm := o2.changeoverResourceMoves(&cur2, &v2)
 	if len(rm) != 1 || len(rm[0].dec.Pins) != 1 || rm[0].dec.Pins[0].Machine != 1 {
 		t.Fatalf("纯换型背景触发的换型资源修补应把工序 0 切到已跑同工种 1 的机台 1：%+v", rm)
+	}
+}
+
+// 机台 0 的结果段后接异工种段，只有右邻属于已排工序时才计费和修补。
+func TestChangeoverRepairRightOwner(t *testing.T) {
+	shop := fxShop{machines: 2, operators: 2, types: [][2]uint32{{0, 1}, {0, 2}, {1, 1}, {1, 2}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}}}
+	for _, tc := range []struct {
+		name             string
+		background, seed bool
+		end, want        int
+	}{
+		{"纯背景", true, false, 12, 0},
+		{"暂停后未排", false, false, 11, 0},
+		{"暂停后续排", false, false, 12, 1},
+		{"暂停后固定", false, true, 12, 1},
+	} {
+		req := shop.request()
+		req.WindowEndExclUs = fxAt(fxMonday, int64(tc.end))
+		req.SolveBatches = []wire.SolveBatchRow{fxNoDue(wire.SolvePriorityNormal)}
+		req.SolveOps = []wire.SolveOpRow{fxInternal(0, 10, 1, 1, fxHour)}
+		start, end := fxAt(fxMonday, 10), fxAt(fxMonday, 11)
+		if tc.background {
+			req.SolveChangeoverBg = []wire.SolveChangeoverBgRow{{OpID: 20, HasWorkType: true, WorkTypeIdx: 2, StartUs: start, EndUs: end}}
+		} else {
+			req.SolveOutside = []wire.SolveOutsideRow{{OpID: 20, HasWorkType: true, WorkTypeIdx: 2, StartUs: start, EndUs: end}}
+			req.SolveBatches = append(req.SolveBatches, fxNoDue(wire.SolvePriorityNormal))
+			op := fxInternal(1, 20, 1, 2, fxHour)
+			op.HasExecRelease, op.ExecReleaseUs = true, end
+			req.SolveOps = append(req.SolveOps, op)
+			if tc.seed {
+				fxSeedBatch(&req, 1, 1, 1, end)
+			}
+		}
+		fxFinalize(&req, nil)
+		card := fxCard(t, &req)
+		base := fxConfigured(&card)
+		o := newOps(&card, base)
+		base.Pins = []decode.Pin{{Op: 0, Machine: 0, Operator: 2}}
+		if !tc.background && !tc.seed {
+			base.Pins = append(base.Pins, decode.Pin{Op: 1, Machine: 1, Operator: 3})
+		}
+		cur := fxAttempt(&card, base, 1)
+		v := o.machineView(&cur)
+		moves := o.changeoverResourceMoves(&cur, &v)
+		if len(v.segs[0]) != 2 || int(cur.out.Metrics.ChangeoverCount) != tc.want || len(moves) != tc.want {
+			t.Fatalf("%s：机台段 %v，换型 %d，修补 %d，应为 %d", tc.name, v.segs[0], cur.out.Metrics.ChangeoverCount, len(moves), tc.want)
+		}
 	}
 }
 
@@ -248,7 +296,7 @@ func TestResourceMovesTimeShiftInvariant(t *testing.T) {
 	cardA, cardB := fxCard(t, &reqA), fxCard(t, &reqB)
 	oA, oB := newOps(&cardA, fxConfigured(&cardA)), newOps(&cardB, fxConfigured(&cardB))
 	curA, curB := fxAttempt(&cardA, fxConfigured(&cardA), 1), fxAttempt(&cardB, fxConfigured(&cardB), 1)
-	fA, fB := oA.batchFacts(&curA), oB.batchFacts(&curB)
+	fA := oA.parent(&curA).facts
 
 	tardyOps, onTimeOps := 0, 0
 	for _, r := range curA.out.Results {
@@ -266,8 +314,8 @@ func TestResourceMovesTimeShiftInvariant(t *testing.T) {
 	}
 
 	for _, dir := range []wire.SolveObjective{wire.SolveObjMinOverdue, wire.SolveObjMinTardiness, wire.SolveObjMinWeightedTardiness} {
-		mA := oA.tardyResourceMoves(dir, &curA, fA)
-		mB := oB.tardyResourceMoves(dir, &curB, fB)
+		mA := oA.tardyResourceMoves(dir, &curA)
+		mB := oB.tardyResourceMoves(dir, &curB)
 		if len(mA) == 0 || len(mA) != len(mB) {
 			t.Fatalf("方向 %d：平移前后资源修补数 %d vs %d", dir, len(mA), len(mB))
 		}
@@ -303,14 +351,49 @@ func TestResourceMovesTimeShiftInvariant(t *testing.T) {
 		row(&ccard, 0, 0, 2, 24, 29), // 拖期 5h（普通权重 1）
 		row(&ccard, 1, 1, 3, 24, 26), // 拖期 2h（特急权重 3 -> 加权 6h）
 	}}}
-	cf := co.batchFacts(&ccur)
-	tdMoves := co.tardyResourceMoves(wire.SolveObjMinTardiness, &ccur, cf)
-	wtMoves := co.tardyResourceMoves(wire.SolveObjMinWeightedTardiness, &ccur, cf)
+
+	tdMoves := co.tardyResourceMoves(wire.SolveObjMinTardiness, &ccur)
+	wtMoves := co.tardyResourceMoves(wire.SolveObjMinWeightedTardiness, &ccur)
 	if len(tdMoves) != 2 || tdMoves[0].dec.Pins[0].Op != 0 || tdMoves[1].dec.Pins[0].Op != 1 {
 		t.Fatalf("MinTardiness 应排 op0(5h) 在 op1(2h) 前：%+v", tdMoves)
 	}
 	if len(wtMoves) != 2 || wtMoves[0].dec.Pins[0].Op != 1 || wtMoves[1].dec.Pins[0].Op != 0 {
 		t.Fatalf("MinWeightedTardiness 应排 op1(加权6h) 在 op0(加权5h) 前：%+v", wtMoves)
+	}
+
+	// 因果阻塞夹具：op0（按期，8h）在 (m0,o0) 上挡住 op1（3h，导致批 1 逾期），整体平移 +364 天后阻塞边与候选钉选完全一致。
+	causalA := fxTrioShop()
+	causalA.DispatchMode, causalA.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	causalA.SolveBatches[0].DueDay = fxMonday + 5
+	causalA.SolveBatches[2].DueDay = fxMonday + 5
+	causalA.SolveOps[0].WorkUs = 8 * fxHour
+	causalA.SolveOps[1].WorkUs = 3 * fxHour
+	causalB := shiftReq(causalA)
+	cCardA, cCardB := fxCard(t, &causalA), fxCard(t, &causalB)
+	coA, coB := newOps(&cCardA, fxConfigured(&cCardA)), newOps(&cCardB, fxConfigured(&cCardB))
+	decA, decB := fxConfigured(&cCardA), fxConfigured(&cCardB)
+	decA.GraphRanks, decB.GraphRanks = []uint32{0, 1, 2}, []uint32{0, 1, 2}
+	pins := []decode.Pin{{Op: 0, Machine: 0, Operator: 2}, {Op: 1, Machine: 0, Operator: 2}}
+	decA.Pins, decB.Pins = pins, pins
+	cCurA, cCurB := fxAttempt(&cCardA, decA, 1), fxAttempt(&cCardB, decB, 1)
+	for _, dir := range []wire.SolveObjective{wire.SolveObjMinOverdue, wire.SolveObjMinTardiness, wire.SolveObjMinWeightedTardiness} {
+		chA, chB := coA.critical(dir, &cCurA), coB.critical(dir, &cCurB)
+		if !slices.Equal(chA.edges, []blockerEdge{{0, 1}}) || !slices.Equal(chA.edges, chB.edges) {
+			t.Fatalf("方向 %d：应命中真实因果阻塞边 {0->1} 且平移不变，实际 %v vs %v", dir, chA.edges, chB.edges)
+		}
+		mA := coA.tardyResourceMoves(dir, &cCurA)
+		mB := coB.tardyResourceMoves(dir, &cCurB)
+		if len(mA) < 2 || len(mA) != len(mB) {
+			t.Fatalf("方向 %d：因果资源修补数 %d vs %d", dir, len(mA), len(mB))
+		}
+		for i := range mA {
+			if !slices.Equal(mA[i].dec.Pins, mB[i].dec.Pins) {
+				t.Fatalf("方向 %d 第 %d 条：因果资源修补平移后钉选漂移 %v vs %v", dir, i, mA[i].dec.Pins, mB[i].dec.Pins)
+			}
+		}
+		if mA[0].dec.Pins[0].Op != 0 || mA[0].dec.Pins[0].Machine == 0 || mA[0].dec.Pins[0].Operator == 2 {
+			t.Fatalf("方向 %d：首条因果卸载应释放阻塞者 op0 的机台与人员，实际 %+v", dir, mA[0].dec.Pins)
+		}
 	}
 }
 
@@ -356,6 +439,11 @@ func TestRepairSourceProfilePreservation(t *testing.T) {
 	base := fxConfigured(&card)
 	o := newOps(&card, base)
 	linear := fxAttempt(&card, base, 1)
+	if !slices.ContainsFunc(o.repairMoves(wire.SolveObjMinOverdue, &linear), func(m proposal) bool {
+		return m.dec.Mode == wire.SolveDispatchSgs && m.dec.GraphRanks != nil
+	}) {
+		t.Fatal("图搜索启用时，无秩线性 SGS 父解也应产出拓扑前移候选")
+	}
 	var none uint32
 	gp := fxPropose(&o, fxSeen(&card, base), &none, improveGraphReady, wire.SolveObjMinOverdue, &linear, 0, 1)[0]
 	ranked := fxAttempt(&card, gp.dec, 2)
@@ -403,10 +491,8 @@ func TestRepairSourceProfilePreservation(t *testing.T) {
 	}
 }
 
-// TestPieceGraphMinChangeoverRepairProtectsClustering：PieceGraph + MinChangeover 存在超过 6 个换型目标工序时，
-// 继承父解全量钉选（inheritedPins）保护聚类、上限达到 genSlots（严格大于普通换型上限 6），且绝不切 BatchOrder 或产图级前移。
+// 分件卡换型修补继承全部钉选，候选数以一代槽数为上限。
 func TestPieceGraphMinChangeoverRepairProtectsClustering(t *testing.T) {
-	// 2 台设备 2 名人员均支持工种 1、2；单分件批含 8 道交替工种 1/2 的可改自制工序，全部排在设备 0 上产生 7 次换型、8 道换型目标工序。
 	shop := fxShop{
 		machines: 2, operators: 2,
 		types: [][2]uint32{{0, 1}, {0, 2}, {1, 1}, {1, 2}},
@@ -414,31 +500,25 @@ func TestPieceGraphMinChangeoverRepairProtectsClustering(t *testing.T) {
 	}
 	req := shop.request()
 	req.SolveBatches = []wire.SolveBatchRow{fxBatch(wire.SolvePriorityNormal, fxMonday+2)}
-	for i := range 8 {
-		wt := uint32(1 + i%2)
-		req.SolveOps = append(req.SolveOps, fxPiece(fxInternal(0, int64(10*(i+1)), int64(i+1), wt, fxHour), uint32(i%2)))
+	const n = genSlots + 2
+	for i := range n {
+		req.SolveOps = append(req.SolveOps, fxPiece(fxInternal(0, int64(10*(i+1)), int64(i+1), uint32(1+i%2), 20*fxMinute), uint32(i%2)))
 	}
-	fxFinalize(&req, map[uint32][]uint32{2: {0}, 4: {2}, 6: {4}, 3: {1}, 5: {3}, 7: {5}})
+	fxFinalize(&req, fxChain(&req))
 	card := fxCard(t, &req)
-	if !card.PieceGraph() {
-		t.Fatal("夹具应为 PieceGraph")
-	}
 	base := fxConfigured(&card)
 	o := newOps(&card, base)
-	// 手工构造 8 道交替工种全部落在设备 0 上的当前解（8 个换型目标 > 普通换型上限 resourceRepairChangeover=6）。
-	var rows []wire.SolveResultRow
-	for i := range 8 {
-		rows = append(rows, row(&card, uint32(i), 0, 2, int64(8+i), int64(9+i)))
+	for i := range uint32(n) {
+		base.Pins = append(base.Pins, decode.Pin{Op: i, Machine: 0, Operator: 2})
 	}
-	cur := attempt{seq: 1, dec: base, out: decode.Outcome{Results: rows}}
-	inherited := o.inheritedPins(&cur)
-	if len(inherited) != 8 {
-		t.Fatalf("应有 8 道可改工序，实际 %d", len(inherited))
+	cur := fxAttempt(&card, base, 1)
+	if cur.out.Metrics.ChangeoverCount != n-1 {
+		t.Fatalf("单机交替工种应换型 %d 次，实际 %+v", n-1, cur.out.Metrics)
 	}
-
+	inherited := base.Pins
 	moves := o.repairMoves(wire.SolveObjMinChangeover, &cur)
-	if len(moves) != 8 || len(moves) <= resourceRepairChangeover {
-		t.Fatalf("PieceGraph + MinChangeover 在 8 个换型目标下应产出 8 条（突破普通上限 %d），实际 %d", resourceRepairChangeover, len(moves))
+	if len(moves) != genSlots {
+		t.Fatalf("%d 道可换机工序应只取 %d 条，实际 %d", n, genSlots, len(moves))
 	}
 	for i, m := range moves {
 		if m.dec.Mode != wire.SolveDispatchSgs {
@@ -474,7 +554,7 @@ func TestResourceMovesFallbackSameMachineDifferentOperator(t *testing.T) {
 	o := newOps(&card, base)
 	cur := fxAttempt(&card, base, 1)
 	curM, curP := card.ResultResources(cur.out.Results[0])
-	rm := o.tardyResourceMoves(wire.SolveObjMinOverdue, &cur, o.batchFacts(&cur))
+	rm := o.tardyResourceMoves(wire.SolveObjMinOverdue, &cur)
 	if len(rm) != 1 || len(rm[0].dec.Pins) != 1 {
 		t.Fatalf("单机双人应产出 1 条同机换人修补：%+v", rm)
 	}
@@ -638,88 +718,78 @@ func TestAdjacentSwapProposals(t *testing.T) {
 		!slices.Equal(all[len(all)-1].dec.BatchOrder[8:], []uint32{9, 8}) {
 		t.Fatalf("相邻交换顺序不对：首=%v 末=%v", all[0].dec.BatchOrder, all[len(all)-1].dec.BatchOrder)
 	}
-	// 生产可达剩余额度：换型方向 8 聚类 + 3 拖期后剩 batchRepairCap-11=7；非换型方向 10 拖期后剩 batchRepairCap-10=8。
-	chgCap := batchRepairCap - changeoverClusterLimit - changeoverTardyPullLimit
-	if got := adjacentSwapProposals(order, facts, base, chgCap); len(got) != chgCap {
-		t.Fatalf("剩余额度 %d 应截断为 %d，实际 %d", chgCap, chgCap, len(got))
-	}
-	nonChgCap := batchRepairCap - tardyPullLimit
-	if got := adjacentSwapProposals(order, facts, base, nonChgCap); len(got) != nonChgCap {
-		t.Fatalf("剩余额度 %d 应截断为 %d，实际 %d", nonChgCap, nonChgCap, len(got))
+	// 批次前移、聚类和相邻交换共用批次候选额度，资源修补另计。
+	req := scenarioRequest(24, 1)
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	card := fxCard(t, &req)
+	base = fxConfigured(&card)
+	o := newOps(&card, base)
+	cur := fxAttempt(&card, base, 1)
+	for _, dir := range []wire.SolveObjective{wire.SolveObjMinTardiness, wire.SolveObjMinChangeover} {
+		count := 0
+		for _, move := range o.repairMoves(dir, &cur) {
+			if move.dec.BatchOrder != nil {
+				count++
+			}
+		}
+		if count != batchRepairCap {
+			t.Fatalf("方向 %d 批次修补候选共 %d，应为 %d", dir, count, batchRepairCap)
+		}
 	}
 }
 
-// TestGraphPromoteMoves：逾期与失败批次的待排工序均精确前移到最晚前道之后 lo（lo < p），保持拓扑合法、清空来源档案，
-// 且仅解钉被前移工序、其余钉选原样保留。
-func TestGraphPromoteMoves(t *testing.T) {
-	req := fxPieceShop()
+// TestLinearUnrankedSgsGraphPromote：带非空 Pins 与 SolveRuleAtc（含 AtcKNum/AtcKDen）的线性无秩 SGS 父解经 useOpSpace
+// 升入 graphPromoteMoves 后，保留 Mode == SolveDispatchSgs 与 Rule/AtcK，hasProfile == false，解钉参与拓扑前移的工序，
+// 且满足拓扑序。
+func TestLinearUnrankedSgsGraphPromote(t *testing.T) {
+	req := fxCapShop()
 	card := fxCard(t, &req)
+	if card.PieceGraph() || !card.GraphMode() {
+		t.Fatal("夹具应为启用图搜索的线性工艺卡")
+	}
 	base := fxConfigured(&card)
 	o := newOps(&card, base)
-	cur := fxAttempt(&card, base, 1)
-	cur.dec.Pins = o.inheritedPins(&cur)
-	facts := o.batchFacts(&cur)
-	seq := o.decodedOrder(&cur)
-
-	moves := o.graphPromoteMoves(&cur, facts)
-	if len(moves) == 0 || len(moves) > graphPromoteLimit {
-		t.Fatalf("图级拓扑前移候选数 %d，应在 [1, %d]", len(moves), graphPromoteLimit)
+	parentDec := base
+	parentDec.Mode = wire.SolveDispatchSgs
+	parentDec.Rule, parentDec.AtcKNum, parentDec.AtcKDen = wire.SolveRuleAtc, 3, 2
+	parentDec.GraphRanks = nil
+	initCur := fxAttempt(&card, parentDec, 1)
+	parentDec.Pins = o.inheritedPins(&initCur)
+	if len(parentDec.Pins) < 2 {
+		t.Fatalf("夹具需含至少 2 条钉选，实际 %d", len(parentDec.Pins))
 	}
-	// 计算期望的前移工序列表（按逾期拖期降序，且 lo < p）。
-	var expectedOps []struct {
-		op uint32
-		lo int
-	}
-	var picks []int
-	for _, k := range seq {
-		b := req.SolveOps[o.pending[k]].BatchIdx
-		if facts[b].overdue() || facts[b].failed {
-			picks = append(picks, k)
-		}
-	}
-	for _, k := range picks {
-		p := slices.Index(seq, k)
-		lo := 0
-		for i := range p {
-			if slices.Contains(o.flow.pred[k], seq[i]) {
-				lo = i + 1
-			}
-		}
-		if lo < p {
-			expectedOps = append(expectedOps, struct {
-				op uint32
-				lo int
-			}{op: o.pending[k], lo: lo})
-		}
-	}
-	if len(moves) != len(expectedOps) {
-		t.Fatalf("前移条数 %d != 期望 %d", len(moves), len(expectedOps))
-	}
-	for i, m := range moves {
-		exp := expectedOps[i]
-		if m.dec.Mode != wire.SolveDispatchSgs || m.dec.GraphRanks == nil || m.hasProfile {
-			t.Fatalf("第 %d 条图级前移形态不对：%+v", i, m)
-		}
-		checkTopological(t, &o, m.dec.GraphRanks, fmt.Sprintf("graphPromote[%d]", i))
-		order := rankedOrder(&o, m.dec.GraphRanks)
-		if gotIdx := slices.Index(order, exp.op); gotIdx != exp.lo {
-			t.Fatalf("第 %d 条：工序 %d 应精确移到最晚前道之后 lo=%d，实际在 %d", i, exp.op, exp.lo, gotIdx)
-		}
-		wantPins := slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(pin decode.Pin) bool { return pin.Op == exp.op })
-		if !slices.Equal(m.dec.Pins, wantPins) {
-			t.Fatalf("第 %d 条：应仅解钉被前移工序 %d 并保留其余钉选", i, exp.op)
-		}
+	cur := fxAttempt(&card, parentDec, 2)
+	if cur.dec.GraphRanks != nil || !o.useOpSpace(&cur) {
+		t.Fatalf("线性无秩 SGS 父解应命中 useOpSpace：ranks=%v", cur.dec.GraphRanks)
 	}
 
-	// 失败批次（非逾期但 failed=true）同样触发图级拓扑前移。
-	failFacts := make([]batchFact, len(facts))
-	failFacts[2].failed = true
-	failMoves := o.graphPromoteMoves(&cur, failFacts)
-	if len(failMoves) == 0 {
-		t.Fatal("仅有失败批次 2 时也应产出图级拓扑前移候选")
+	direct := o.graphPromoteMoves(&cur, o.critical(wire.SolveObjMinOverdue, &cur))
+	var fromRepair []proposal
+	for _, m := range o.repairMoves(wire.SolveObjMinOverdue, &cur) {
+		if m.dec.GraphRanks != nil {
+			fromRepair = append(fromRepair, m)
+		}
 	}
-	for _, m := range failMoves {
-		checkTopological(t, &o, m.dec.GraphRanks, "graphPromote(failed)")
+	if len(fromRepair) == 0 || !slices.EqualFunc(fromRepair, direct, sameProposal) {
+		t.Fatalf("repairMoves 经 useOpSpace 产出的图级前移（%d 条）应非空且与 graphPromoteMoves（%d 条）一致", len(fromRepair), len(direct))
+	}
+
+	unpinned := 0
+	for i, m := range fromRepair {
+
+		if m.hasProfile || m.profile != 0 {
+			t.Fatalf("第 %d 条图级前移不应带来源档案：%+v", i, m)
+		}
+		if m.dec.Mode != wire.SolveDispatchSgs || m.dec.Rule != wire.SolveRuleAtc || m.dec.AtcKNum != 3 || m.dec.AtcKDen != 2 {
+			t.Fatalf("第 %d 条图级前移应保留 SGS 与 ATC(3/2)：%+v", i, m.dec)
+		}
+		checkTopological(t, &o, m.dec.GraphRanks, fmt.Sprintf("linear-graphPromote[%d]", i))
+		if len(m.dec.Pins) < len(cur.dec.Pins) {
+			unpinned++
+		}
+	}
+	if unpinned == 0 {
+		t.Fatal("夹具至少应有 1 条候选实际解钉了已钉选的被前移工序")
 	}
 }
 
@@ -808,5 +878,283 @@ func TestRepairCursorFollowsParent(t *testing.T) {
 	before := reused
 	if back := fxPropose(&o, seen, &reused, improveRepair, dir, &curA, 10, 64); len(back) != 0 || int(reused-before) != len(allA)+int(reusedWholeA) {
 		t.Fatalf("换回原当前解时收 %d 条、新增复用 %d 次，应全部计复用（%d 次）", len(back), reused-before, len(allA)+int(reusedWholeA))
+	}
+}
+
+// 0 挡住 3，1 是 3 的前道，2 与它们无关。三种资源冲突都应把 [1,3] 整块提前，保留 2 的钉选。
+func TestCausalRepair(t *testing.T) {
+	req := fxTrioShop()
+	req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	req.SolveOps[0].WorkUs = 4 * fxHour
+	req.SolveOps = append(req.SolveOps, fxInternal(1, 40, 2, 1, fxHour))
+	fxFinalize(&req, fxChain(&req))
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	const dir = wire.SolveObjMinOverdue
+	for i, tc := range []struct {
+		m, p model.ResourceID
+		side uint8
+	}{
+		{0, 3, machineSide}, {1, 2, operatorSide}, {0, 2, machineSide | operatorSide},
+	} {
+		d := o.base
+		d.GraphRanks = []uint32{0, 1, 2, 3}
+		d.Pins = []decode.Pin{{Op: 0, Machine: 0, Operator: 2}, {Op: 1, Machine: 1, Operator: 3}, {Op: 2, Machine: 1, Operator: 3}, {Op: 3, Machine: tc.m, Operator: tc.p}}
+		cur := fxAttempt(&card, d, uint32(i+1))
+		c := o.critical(dir, &cur)
+		if p := o.parent(&cur); p.blockers == nil {
+			t.Fatalf("同序号 %d 应复用 parentView 缓存中的 blockers", cur.seq)
+		}
+		if c.risky || !slices.Equal(c.edges, []blockerEdge{{0, 3}}) || c.sides[0] != tc.side {
+			t.Fatalf("跨度链 %v，边 %v，预期受阻侧 %d，实际 %v", c.anchors, c.edges, tc.side, c.sides)
+		}
+		promote := o.graphPromoteMoves(&cur, c)
+		if len(promote) != 1 || !slices.Equal(promote[0].dec.GraphRanks, []uint32{2, 0, 3, 1}) || !slices.Equal(promote[0].dec.Pins, d.Pins[2:3]) {
+			t.Fatalf("跨距前移未保持祖先闭包与无关钉选：%+v", promote)
+		}
+		child := fxAttempt(&card, promote[0].dec, 10)
+		if !child.out.Scope.IsComplete || child.out.Results[1].OpIdx != 3 {
+			t.Fatalf("前移后未能提前派出 3：%v", child.out.Results)
+		}
+		moves := o.tardyResourceMoves(dir, &cur)
+		if len(moves) < 2 {
+			t.Fatal("未产生两条卸载候选")
+		}
+		for j, m := range moves[:2] {
+			pin := m.dec.Pins[0]
+			if pin.Op != 0 || (tc.side == machineSide || tc.side == 3 && j == 0) && pin.Machine == 0 || (tc.side == operatorSide || tc.side == 3 && j == 0) && pin.Operator == 2 {
+				t.Fatalf("受阻侧 %d 第 %d 条卸载不符：%v", tc.side, j, pin)
+			}
+		}
+	}
+}
+
+func TestSeedAloneDeterminesSpan(t *testing.T) {
+	req := fxTrioShop(2)
+	for b := range req.SolveBatches {
+		req.SolveBatches[b].DueDay = fxMonday + 2
+	}
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	cur := fxAttempt(&card, o.base, 1)
+	c := o.critical(wire.SolveObjMinOverdue, &cur)
+	if len(cur.out.Results) != 2 || c.risky || len(c.anchors) != 0 {
+		t.Fatalf("固定终点不应牵出待排工序：%v", c.anchors)
+	}
+}
+
+// 分件卡两个独立工序只能用同一配对，唯一可行修补是将受阻者提到前面。
+func TestGraphOnlyRepair(t *testing.T) {
+	req := fxShop{machines: 1, operators: 1, types: [][2]uint32{{0, 1}}, auths: [][3]int32{{0, 0, 0}}}.request()
+	req.SolveBatches = []wire.SolveBatchRow{fxNoDue(wire.SolvePriorityNormal)}
+	req.SolveOps = []wire.SolveOpRow{fxPiece(fxInternal(0, 10, 1, 1, fxHour), 0), fxPiece(fxInternal(0, 20, 1, 1, fxHour), 1)}
+	fxFinalize(&req, nil)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	cur := fxAttempt(&card, o.base, 1)
+	moves := o.repairMoves(wire.SolveObjMinOverdue, &cur)
+	if len(moves) != 1 || moves[0].dec.GraphRanks[cur.out.Results[1].OpIdx] != 0 {
+		t.Fatalf("单配对分件图应仅前移受阻工序：%v", moves)
+	}
+}
+
+// 纯固定批逾期不影响可移动批次的风险判定，跨度链仍从严格超出固定终点的可变工序出发。
+func TestFixedBatchOverdueDoesNotMaskSpanChain(t *testing.T) {
+	req := fxTrioShop(2) // 批 2 在周二 [10,11) 钉死且交期周一，纯固定批逾期
+	req.SolveBatches[0].DueDay = fxMonday + 5
+	req.SolveBatches[1].DueDay = fxMonday + 5
+	req.SolveOps[0].HasExecRelease, req.SolveOps[0].ExecReleaseUs = true, fxAt(fxMonday+2, 8)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	cur := fxAttempt(&card, o.base, 1)
+	c := o.critical(wire.SolveObjMinOverdue, &cur)
+	if !c.facts[2].overdue() {
+		t.Fatalf("夹具期望固定批 2 逾期：%+v", c.facts[2])
+	}
+	if c.risky || !slices.Equal(c.anchors, []uint32{0}) {
+		t.Fatalf("纯固定批逾期不应置 risky 或令跨度链失明：risky=%v anchors=%v", c.risky, c.anchors)
+	}
+}
+
+// 超过 36 条连带跳过失败归一到根失败，不撑爆锚点上限，关键链仍能经前道追出资源阻塞者。
+func TestCascadeFailuresFoldToRootAnchor(t *testing.T) {
+	shop := fxShop{
+		machines: 2, operators: 2,
+		types: [][2]uint32{{0, 1}, {1, 1}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}, {0, 1, 11}, {1, 0, 11}},
+	}
+	req := shop.request()
+	req.DispatchMode = wire.SolveDispatchBatchOrder
+	req.WindowEndExclUs = fxAt(fxMonday, 15)
+	req.SolveBatches = []wire.SolveBatchRow{
+		fxBatch(wire.SolvePriorityNormal, fxMonday+5),
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+	}
+	req.SolveOps = append(req.SolveOps,
+		fxInternal(0, 10, 1, 1, 4*fxHour),
+		fxInternal(1, 20, 1, 1, fxHour),
+		fxInternal(1, 30, 2, 1, 4*fxHour),
+	)
+	for k := range 40 {
+		req.SolveOps = append(req.SolveOps, fxInternal(1, int64(40+10*k), int64(3+k), 1, fxHour))
+	}
+	fxFinalize(&req, fxChain(&req))
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	dec := o.base
+	dec.BatchOrder = []uint32{0, 1}
+	dec.Pins = []decode.Pin{{Op: 0, Machine: 0, Operator: 2}, {Op: 1, Machine: 0, Operator: 2}}
+	cur := fxAttempt(&card, dec, 1)
+	if len(cur.out.Failures) != 41 {
+		t.Fatalf("夹具期望 1 条根失败 + 40 条连带跳过，实际 %d 条失败", len(cur.out.Failures))
+	}
+	c := o.critical(wire.SolveObjMinOverdue, &cur)
+	if !slices.Contains(c.anchors, uint32(2)) || !slices.Contains(c.anchors, uint32(1)) ||
+		!slices.Contains(c.edges, blockerEdge{0, 1}) {
+		t.Fatalf("连带跳过归一后应保留根失败 2、前道 1 与阻塞边 0->1：anchors=%v edges=%v", c.anchors, c.edges)
+	}
+}
+
+// 固定终点与可变终点并列时不误抓待排工序；严格超出固定终点时才抓可变终点。
+func TestSeedTieDoesNotAnchorPending(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		workH   int64
+		wantAnc []uint32
+	}{
+		{"并列固定终点不抓", 4, nil},
+		{"严格超出固定终点必抓", 5, []uint32{0}},
+	} {
+		shop := fxShop{machines: 2, operators: 2, types: [][2]uint32{{0, 1}, {1, 1}}, auths: [][3]int32{{0, 0, 0}, {1, 1, 0}}}
+		req := shop.request()
+		req.SolveBatches = []wire.SolveBatchRow{
+			fxBatch(wire.SolvePriorityNormal, fxMonday+5),
+			fxBatch(wire.SolvePriorityNormal, fxMonday+5),
+		}
+		req.SolveOps = []wire.SolveOpRow{
+			fxInternal(0, 10, 1, 1, tc.workH*fxHour),
+			fxInternal(1, 20, 1, 1, 4*fxHour),
+		}
+		fxFinalize(&req, nil)
+		fxSeedBatch(&req, 1, 0, 0, fxAt(fxMonday, 8))
+		card := fxCard(t, &req)
+		o := newOps(&card, fxConfigured(&card))
+		cur := fxAttempt(&card, o.base, 1)
+		c := o.critical(wire.SolveObjMinOverdue, &cur)
+		if c.risky || len(cur.out.Results) != 1 || !slices.Equal(c.anchors, tc.wantAnc) {
+			t.Fatalf("%s：risky=%v resEnd=%d seedEnd=%d anchors=%v，期望 %v",
+				tc.name, c.risky, cur.out.Results[0].EndUs, card.Seeds()[0].EndUs, c.anchors, tc.wantAnc)
+		}
+	}
+}
+
+// 因果阻塞边存在但阻塞者不可换配对（0 因果产出）时，带秩 SGS 仍严守 resourceRepairRanked(2)；
+// 因果侧无解的阻塞者不标 offered，回退仍可为它换另一侧资源。
+func TestTardyResourceMovesRankedLimitZeroCausal(t *testing.T) {
+	shop := fxShop{
+		machines: 2, operators: 2,
+		types: [][2]uint32{{0, 1}, {1, 1}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}, {0, 1, 11}, {1, 0, 11}},
+	}
+	req := shop.request()
+	req.DispatchMode, req.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	req.SolveBatches = []wire.SolveBatchRow{fxBatch(wire.SolvePriorityNormal, fxMonday+5)}
+	op0 := fxInternal(0, 10, 1, 1, 8*fxHour)
+	op0.HasMachine, op0.MachineIdx, op0.HasOperator, op0.OperatorIdx = true, 0, true, 0
+	req.SolveOps = []wire.SolveOpRow{op0}
+	for b := uint32(1); b <= 4; b++ {
+		req.SolveBatches = append(req.SolveBatches, fxBatch(wire.SolvePriorityNormal, fxMonday))
+		req.SolveOps = append(req.SolveOps, fxInternal(b, int64(10*(b+1)), 1, 1, 2*fxHour))
+	}
+	fxFinalize(&req, nil)
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	dec := o.base
+	dec.GraphRanks = []uint32{0, 1, 2, 3, 4}
+	dec.Pins = []decode.Pin{{Op: 1, Machine: 0, Operator: 2}}
+	cur := fxAttempt(&card, dec, 1)
+	c := o.critical(wire.SolveObjMinTardiness, &cur)
+	if len(c.edges) == 0 || len(o.pairs[0]) != 0 {
+		t.Fatalf("夹具期望非空阻塞边且阻塞者 op0 无替代配对：edges=%v pairs0=%v", c.edges, o.pairs[0])
+	}
+	moves := o.tardyResourceMoves(wire.SolveObjMinTardiness, &cur)
+	if len(moves) != resourceRepairRanked {
+		t.Fatalf("0 因果产出时带秩 SGS 应严守 resourceRepairRanked=%d，实际 %d", resourceRepairRanked, len(moves))
+	}
+
+	// 同机双人且仅机台侧受阻：因果循环对 op0 无可换机台（0 产出），回退循环仍应允许 op0 同机换人。
+	s2 := fxShop{machines: 1, operators: 2, types: [][2]uint32{{0, 1}}, auths: [][3]int32{{0, 0, 0}, {1, 0, 1}}}
+	r2 := s2.request()
+	r2.DispatchMode, r2.GraphSearchEnabled = wire.SolveDispatchSgs, true
+	r2.SolveBatches = []wire.SolveBatchRow{
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+	}
+	r2.SolveOps = []wire.SolveOpRow{fxInternal(0, 10, 1, 1, 8*fxHour), fxInternal(1, 20, 1, 1, 2*fxHour)}
+	fxFinalize(&r2, nil)
+	c2 := fxCard(t, &r2)
+	o2 := newOps(&c2, fxConfigured(&c2))
+	d2 := o2.base
+	d2.GraphRanks = []uint32{0, 1}
+	d2.Pins = []decode.Pin{{Op: 0, Machine: 0, Operator: 1}, {Op: 1, Machine: 0, Operator: 2}}
+	cur2 := fxAttempt(&c2, d2, 1)
+	ch2 := o2.critical(wire.SolveObjMinTardiness, &cur2)
+	if ch2.sides[0] != machineSide {
+		t.Fatalf("夹具期望 op0 仅机台侧阻塞 op1，实际 side=%d", ch2.sides[0])
+	}
+	m2 := o2.tardyResourceMoves(wire.SolveObjMinTardiness, &cur2)
+	if !slices.ContainsFunc(m2, func(p proposal) bool {
+		return slices.ContainsFunc(p.dec.Pins, func(pin decode.Pin) bool { return pin.Op == 0 && pin.Operator == 2 })
+	}) {
+		t.Fatalf("因果无产出的 op0 应由回退补出同机换人候选：%+v", m2)
+	}
+}
+
+// 相邻异工种结果段 x -> y 中一侧预设固定单候选配对（len(o.pairs[op]) == 0）时，换型修补只产出可换资源那一侧的候选。
+func TestChangeoverResourceMovesSkipsFixedSide(t *testing.T) {
+	shop := fxShop{
+		machines: 2, operators: 2,
+		types: [][2]uint32{{0, 1}, {0, 2}, {1, 1}, {1, 2}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}},
+	}
+	for _, tc := range []struct {
+		name              string
+		fixedOp, movableOp uint32
+	}{
+		{"leftFixed", 0, 1},
+		{"rightFixed", 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := shop.request()
+			req.SolveBatches = []wire.SolveBatchRow{
+				fxNoDue(wire.SolvePriorityNormal),
+				fxNoDue(wire.SolvePriorityNormal),
+			}
+			req.SolveOps = []wire.SolveOpRow{
+				fxInternal(0, 10, 1, 1, fxHour),
+				fxInternal(1, 20, 1, 2, fxHour),
+			}
+			req.SolveOps[tc.fixedOp].HasMachine, req.SolveOps[tc.fixedOp].MachineIdx = true, 0
+			req.SolveOps[tc.fixedOp].HasOperator, req.SolveOps[tc.fixedOp].OperatorIdx = true, 0
+			fxFinalize(&req, nil)
+			card := fxCard(t, &req)
+			base := fxConfigured(&card)
+			o := newOps(&card, base)
+			if len(o.pairs[tc.fixedOp]) != 0 || len(o.pairs[tc.movableOp]) == 0 {
+				t.Fatalf("夹具期望固定侧 %d 无替代配对且活动侧 %d 可换资源：pairs=%v", tc.fixedOp, tc.movableOp, o.pairs)
+			}
+			base.Pins = []decode.Pin{{Op: tc.movableOp, Machine: 0, Operator: 2}}
+			cur := fxAttempt(&card, base, 1)
+			v := o.machineView(&cur)
+			if len(v.segs[0]) != 2 || !v.segs[0][0].result || !v.segs[0][1].result ||
+				v.segs[0][0].res.OpIdx != 0 || v.segs[0][1].res.OpIdx != 1 || cur.out.Metrics.ChangeoverCount != 1 {
+				t.Fatalf("夹具期望 m0 上相邻异工种结果段 0->1 且计 1 次换型，实际 segs=%+v co=%d", v.segs[0], cur.out.Metrics.ChangeoverCount)
+			}
+			moves := o.changeoverResourceMoves(&cur, &v)
+			if len(moves) != 1 || len(moves[0].dec.Pins) != 1 ||
+				moves[0].dec.Pins[0].Op != tc.movableOp || moves[0].dec.Pins[0].Machine != 1 {
+				t.Fatalf("换型修补应仅产出可换资源侧 %d 切向 m1 的 1 条候选，实际 %+v", tc.movableOp, moves)
+			}
+		})
 	}
 }

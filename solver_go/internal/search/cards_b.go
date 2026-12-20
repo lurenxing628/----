@@ -63,11 +63,7 @@ func (r *chassisRun) assess(dc decodedCard) trial {
 	return trial{dc: dc, t: t, st: r.del.rushOf(&t)}
 }
 
-// searchB 定 B 卡安排，fromA 时复用 A 卡。不复用 A 时才推 B 保留集（A 卡保留集 aFills 释放个体不可行候选 infeasible 的闭包）。没
-// 有急单时 A 卡有效即复用 A，否则在 B 保留集上按优先级排序单趟解码；有急单时 A 卡有效且急单全部按期就复用 A，否则按切点从全保留到
-// 全释放逐个试算（同保留集只算一次，与按优先级排序的 A 卡同保留集时不重算；B 保留集为空时全保留与全释放是同一个空集，不必找争用开
-// 工时刻），第一个让急单全部按期的切点即 B 卡，否则在 A 卡与各有效切点里取 bKey 最小者。都被发布复核拒绝时 ok 为假，t.dc 是最后一
-// 次被拒的解码。没有急单而复用 A 时不算交付账（松弛不对复用卡做），急单统计为空。
+// searchB 先完整保留全局切点的救急机会。找到首个全按期基准后才用剩余额度缩小释放范围。
 func (s *solver) searchB(r *chassisRun, a cardRun, aFills, infeasible []uint32) (t trial, fromA, ok bool) {
 	dec := s.configured(wire.SolveSortPriority)
 	if len(r.del.rush) == 0 {
@@ -81,45 +77,117 @@ func (s *solver) searchB(r *chassisRun, a cardRun, aFills, infeasible []uint32) 
 		return r.assess(dc), false, true
 	}
 	var tried []trial
+	var aTrial trial
 	if a.ok {
-		t := r.assess(a.dc)
-		if len(t.st.unmet) == 0 {
-			return t, true, true
+		aTrial = r.assess(a.dc)
+		if len(aTrial.st.unmet) == 0 {
+			return aTrial, true, true
 		}
-		tried = append(tried, t)
+		tried = append(tried, aTrial)
 	}
 	fills := s.frame.ReleaseFills(aFills, infeasible)
 	var starts []int64
 	if len(fills) != 0 {
-		starts = s.competingStarts(r, fills)
+		used := s.rushResources(r, r.del.isRush)
+		starts = s.competingStarts(s.competingFills(fills, r.del.isRush, used))
 	}
 	var seen [][]uint32
 	var last decodedCard
-	for _, k := range cutIndices(len(starts) + 2) {
-		retained := s.cutFills(fills, starts, k)
-		if containsSet(seen, retained) {
-			continue
-		}
-		seen = append(seen, retained)
+	try := func(retained []uint32) (trial, bool) {
 		if a.ok && slices.Equal(retained, a.out.fills) && a.dc.found.a.dec.Sort == wire.SolveSortPriority {
-			continue
+			return trial{}, false
 		}
 		dc := s.decodeOn(r, r.derive(&s.frame, retained), dec, wire.SolveStageCutpoints)
 		if dc.found.a.rejected {
 			last = dc
+			return trial{}, false
+		}
+		return r.assess(dc), true
+	}
+	for _, k := range cutIndices(len(starts)+2, maxCutpoints) {
+		retained := s.cutFills(fills, fills, starts, k)
+		if containsSet(seen, retained) {
 			continue
 		}
-		t := r.assess(dc)
-		if len(t.st.unmet) == 0 {
+		seen = append(seen, retained)
+		t, valid := try(retained)
+		if !valid {
+			continue
+		}
+		if len(t.st.unmet) != 0 {
+			tried = append(tried, t)
+			continue
+		}
+		if !a.ok || len(seen) == maxCutpoints {
 			return t, false, true
 		}
-		tried = append(tried, t)
+		// 全按期时 bKey 前三项相同，只比挪动数与完工后移。老单与覆盖始终对照首个全按期切点。
+		best, key := t, s.bKeyOf(r, &t)
+		if key.moved == 0 {
+			return best, false, true
+		}
+		for _, retained := range s.narrowCuts(r, aTrial, fills, seen) {
+			cand, valid := try(retained)
+			if !valid || len(cand.st.unmet) != 0 || !isSubset(t.dc.found.a.out.Scope.ScheduledOps, cand.dc.found.a.out.Scope.ScheduledOps) ||
+				!r.del.protectedOldIntact(&cand.t, &t.t) {
+				continue
+			}
+			if next := s.bKeyOf(r, &cand); next.less(key) {
+				best, key = cand, next
+			}
+		}
+		return best, false, true
 	}
 	if len(tried) == 0 {
 		return trial{dc: last}, false, false
 	}
 	best := s.bestB(r, tried)
 	return tried[best], a.ok && best == 0, true
+}
+
+// narrowCuts 先给 A 卡未达急单实际占用的资源一半名额，再从硬底候选资源中采样，两个范围共用保留集去重。
+func (s *solver) narrowCuts(r *chassisRun, a trial, fills []uint32, seen [][]uint32) [][]uint32 {
+	initial := len(seen)
+	budget := maxCutpoints - initial
+	target := make([]bool, len(r.del.batches))
+	for _, u := range a.st.unmet {
+		target[u.BatchIdx] = true
+	}
+	used := make([]bool, s.frame.ResourceCount())
+	card := &r.cards[a.dc.card]
+	for i, seed := range card.Seeds() {
+		if target[r.del.ops[seed.OpIdx].BatchIdx] {
+			for _, occ := range card.CardSeedOccupancies(i) {
+				used[occ.Machine], used[occ.Operator] = true, true
+			}
+		}
+	}
+	for _, row := range a.dc.found.a.out.Results {
+		op := &r.del.ops[row.OpIdx]
+		if target[op.BatchIdx] && !op.External && row.StartUs < row.EndUs {
+			m, p := card.ResultResources(row)
+			used[m], used[p] = true, true
+		}
+	}
+	for layer := range 2 {
+		take := (budget + 1) / 2
+		if layer == 1 {
+			used = s.rushResources(r, target)
+			take = maxCutpoints - len(seen)
+		}
+		pool := s.competingFills(fills, target, used)
+		starts := s.competingStarts(pool)
+		for _, j := range cutIndices(len(starts), take) {
+			retained := s.cutFills(fills, pool, starts, j+1)
+			if !containsSet(seen, retained) {
+				seen = append(seen, retained)
+				if len(seen) == maxCutpoints {
+					return seen[initial:]
+				}
+			}
+		}
+	}
+	return seen[initial:]
 }
 
 // bKey 是没有切点让急单全部按期时挑 B 卡的键：按期急单数降序、无从判定数、已知拖期、挪动的底盘候选数、底盘完工后移微秒，依次升
@@ -155,53 +223,51 @@ func (s *solver) bKeyOf(r *chassisRun, t *trial) bKey {
 	return bKey{onTime: len(t.st.onTime), unknown: t.st.unknown, moved: moved, tardinessUs: t.st.tardinessUs, shiftUs: shift}
 }
 
-// cutIndices 是 count 个切点规格里实际试算的规格下标（升序）：等距取 16 个 round(i·last/15)，即整数 (i·last+7)/15（i·last/15 的小
-// 数部分不会恰为 1/2）；规格不足 16 个时恰好全部取到。
-func cutIndices(count int) []int {
-	last := count - 1
-	var out []int
-	for i := range maxCutpoints {
-		k := (i*last + (maxCutpoints-1)/2) / (maxCutpoints - 1)
-		if len(out) == 0 || k != out[len(out)-1] {
-			out = append(out, k)
-		}
+// cutIndices 从晚到早等距取样，单个名额取最晚切点。全局扫描始终用 maxCutpoints，含全保留、全释放两端。
+func cutIndices(count, limit int) []int {
+	out := make([]int, min(count, limit))
+	last := len(out) - 1
+	for i := 1; i <= last; i++ {
+		out[i] = (i*(count-1) + last/2) / last
 	}
 	return out
 }
 
-// cutFills 是第 k 个切点规格的保留集：规格依次是全保留 fills、按 starts（降序）逐个释放原开工不早于该时刻的候选及其后继与合并外协
-// 组闭包、全释放。
-func (s *solver) cutFills(fills []uint32, starts []int64, k int) []uint32 {
+// cutFills 从 pool 里释放原开工不早于切点的候选及其闭包。全局扫描的 pool 为全部保留集，定向扫描仅含争用候选。
+func (s *solver) cutFills(fills, pool []uint32, starts []int64, k int) []uint32 {
 	switch k {
 	case 0:
 		return fills
 	case len(starts) + 1:
 		return nil
 	}
-	f := &s.frame
-	req := f.Request()
-	var roots []uint32
-	for _, x := range fills {
-		if req.SolveFills[x].StartUs >= starts[k-1] {
-			roots = append(roots, x)
-		}
-	}
-	return f.ReleaseFills(fills, roots)
+	rows := s.frame.Request().SolveFills
+	first, _ := slices.BinarySearchFunc(pool, starts[k-1], func(x uint32, at int64) int {
+		return cmp.Compare(rows[x].StartUs, at)
+	})
+	return s.frame.ReleaseFills(fills, pool[first:])
 }
 
-// competingStarts 是 B 保留集里与急单争用的底盘候选的不同原开工时刻（降序）：候选的原设备或原人员是急单自制工序可能占用的资源
-// （rushResources），或候选本身属急单批次。fills 按 FillIdx 升序，准入保证原开工随之不减，倒着扫即降序。
-func (s *solver) competingStarts(r *chassisRun, fills []uint32) []int64 {
-	f := &s.frame
-	req := f.Request()
-	used := s.rushResources(r)
+func (s *solver) competingFills(fills []uint32, target, used []bool) []uint32 {
+	req := s.frame.Request()
+	var pool []uint32
+	for _, k := range fills {
+		m, p := s.frame.FillResources(int(k))
+		if target[req.SolveOps[req.SolveFills[k].OpIdx].BatchIdx] || m != model.NoResource && (used[m] || used[p]) {
+			pool = append(pool, k)
+		}
+	}
+	return pool
+}
+
+// 准入保证 FillIdx 顺序下原开工不减，逆序即切点从晚到早。
+func (s *solver) competingStarts(pool []uint32) []int64 {
+	rows := s.frame.Request().SolveFills
 	var starts []int64
-	for _, k := range slices.Backward(fills) {
-		fill := &req.SolveFills[k]
-		m, o := f.FillResources(int(k))
-		competing := m != model.NoResource && used[m] || o != model.NoResource && used[o] || r.del.isRush[req.SolveOps[fill.OpIdx].BatchIdx]
-		if competing && (len(starts) == 0 || starts[len(starts)-1] != fill.StartUs) {
-			starts = append(starts, fill.StartUs)
+	for _, k := range slices.Backward(pool) {
+		at := rows[k].StartUs
+		if len(starts) == 0 || starts[len(starts)-1] != at {
+			starts = append(starts, at)
 		}
 	}
 	return starts
@@ -209,27 +275,30 @@ func (s *solver) competingStarts(r *chassisRun, fills []uint32) []int64 {
 
 // rushResources 是急单自制工序可能占用的设备与人员（按 ResourceID 标记）：硬底卡上急单批次的待排自制工序（去掉预隔离）与硬底自制
 // 工序，各按 CardEnv.MarkHardRushResources 标记。
-func (s *solver) rushResources(r *chassisRun) []bool {
+func (s *solver) rushResources(r *chassisRun, target []bool) []bool {
 	req := s.frame.Request()
 	hard := &r.cards[0]
 	used := make([]bool, s.frame.ResourceCount())
-	for _, b := range r.del.rush {
-		for _, op := range hard.PendingOps(b) {
+	for b, active := range target {
+		if !active {
+			continue
+		}
+		for _, op := range hard.PendingOps(uint32(b)) {
 			if !req.SolveOps[op].External {
 				hard.MarkHardRushResources(int(op), used)
 			}
 		}
 	}
-	for i := range req.SolveOps {
-		if op := &req.SolveOps[i]; op.Role == wire.SolveOpHardSeed && !op.External && r.del.isRush[op.BatchIdx] {
-			hard.MarkHardRushResources(i, used)
+	for _, seed := range hard.Seeds() {
+		if op := &req.SolveOps[seed.OpIdx]; !op.External && target[op.BatchIdx] {
+			hard.MarkHardRushResources(int(seed.OpIdx), used)
 		}
 	}
 	return used
 }
 
 // relaxSqueezed 是受挤老批次松弛：B 卡里有受挤批次的有预设待排自制工序时，清掉它们的预设再证一张卡；候选配对确有新增才按优先级排
-// 序单趟解码。松弛卡通过发布复核、不丢 B 卡已排工序、急单按期集不缩、急单三元组不劣（拖期放宽 3600 微秒）且在用底盘老批次逾期减轻
+// 序单趟解码。松弛卡通过发布复核、不丢 B 卡已排工序、急单按期集不缩、急单三元组不劣、非急底盘按期批次不受挤且底盘逾期减轻
 // 时取代 B 卡（relaxed 为真），否则 B 卡不变。
 func (s *solver) relaxSqueezed(r *chassisRun, b trial) (t trial, relaxed bool) {
 	d := &r.del

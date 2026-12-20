@@ -63,9 +63,7 @@ func TestProfilesShareOneCursor(t *testing.T) {
 	}
 }
 
-// TestGraphReadyCursorPerDirection：GraphReady 每个方向沿自己的档案池逐档推进，候选沿用当前解的批次次序：每档恰被看一次——秩与先前
-// 档案相同的（同决策）计复用，其余按池序收下，页收满即停在下一档；当前解换了而批次次序不变时接着推进，批次次序变了就从池首重来。
-// 各方向的池是同一批档案换了次序，所以另一方向在同一批次次序上看到的全是已解码的决策。
+// 线性卡前四档里，拖期方向只比超期方向多一条新决策。
 func TestGraphReadyCursorPerDirection(t *testing.T) {
 	req := fxCapShop()
 	card := fxCard(t, &req)
@@ -76,47 +74,66 @@ func TestGraphReadyCursorPerDirection(t *testing.T) {
 	ov, td := wire.SolveObjMinOverdue, wire.SolveObjMinTardiness
 	cur := fxAttempt(&card, base, 1)
 	order := decode.BatchSequence(&card, &cur.dec)
-	// walk 是一页的档案在池里的位置：须严格递增（按池序），且都带档案、沿用批次次序 order。
-	walk := func(ps []proposal, pool []uint16, order []uint32) []int {
-		var at []int
+	page := func(dir wire.SolveObjective, n int, want ...uint16) {
+		t.Helper()
+		ps := fxPropose(&o, seen, &reused, improveGraphReady, dir, &cur, 0, n)
+		var got []uint16
 		for _, p := range ps {
-			k := slices.Index(pool, p.profile)
-			if !p.hasProfile || !slices.Equal(p.dec.BatchOrder, order) || len(at) > 0 && k <= at[len(at)-1] {
-				t.Fatalf("GraphReady 候选应带档案、按池序、沿用批次次序 %v：%+v", order, p)
+			if !p.hasProfile || !slices.Equal(p.dec.BatchOrder, order) {
+				t.Fatalf("GraphReady 候选应带档案、沿用批次次序 %v：%+v", order, p)
 			}
-			at = append(at, k)
+			got = append(got, p.profile)
 		}
-		return at
-	}
-	first := walk(fxPropose(&o, seen, &reused, improveGraphReady, ov, &cur, 0, 13), poolOf(ov), order)
-	if len(first) != 13 || int(reused)+len(first) != first[12]+1 {
-		t.Fatalf("超期方向首页 %v（复用 %d 次）应收满 13 档并停在第 13 档之后", first, reused)
-	}
-	sameOrder := fxAttempt(&card, cur.dec, 7)
-	var rest []int
-	for k := uint32(2); ; k++ {
-		page := walk(fxPropose(&o, seen, &reused, improveGraphReady, ov, &sameOrder, k, 16), poolOf(ov), order)
-		if len(page) == 0 {
-			break
+		if !slices.Equal(got, want) {
+			t.Fatalf("方向 %d 收到档案 %v，应为 %v", dir, got, want)
 		}
-		if len(rest) > 0 && page[0] <= rest[len(rest)-1] || page[0] <= first[12] {
-			t.Fatalf("同一批次次序上应接着推进：%v 之后 %v", append(first, rest...), page)
+	}
+	page(ov, 2, 20, 22)
+	cur = fxAttempt(&card, base, 7)
+	page(ov, 16, 0, 9)
+	page(td, 16, 21)
+	if reused != 3 {
+		t.Fatalf("两个方向共用 22、0、9，应复用三次，实际 %d", reused)
+	}
+	order = slices.Clone(order)
+	slices.Reverse(order)
+	base.BatchOrder = order
+	cur = fxAttempt(&card, base, 8)
+	page(ov, 1, 20)
+}
+
+func TestGraphReadyActivePools(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		req   wire.SolveRequest
+		obj   wire.SolveObjective
+		sizes [dirCount]int
+	}{
+		{"线性", fxCapShop(), wire.SolveObjMinOverdue, [dirCount]int{4, 4, 31}},
+		{"线性加权", fxCapShop(), wire.SolveObjMinWeightedTardiness, [dirCount]int{4, 4, 31}},
+		{"分件", fxPieceShop(), wire.SolveObjMinOverdue, [dirCount]int{29, 29, 31}},
+		{"换型", fxCapShop(), wire.SolveObjMinChangeover, [dirCount]int{31, 29, 29}},
+	} {
+		c.req.Objective = c.obj
+		card := fxCard(t, &c.req)
+		o := newOps(&card, fxConfigured(&card))
+		cur := fxAttempt(&card, o.base, 1)
+		needed := make([]bool, len(profileSpecs))
+		for i, dir := range specOf(c.obj).targets {
+			var reused uint32
+			ps := fxPropose(&o, fxSeen(&card, o.base), &reused, improveGraphReady, dir, &cur, 0, len(profileSpecs))
+			if len(ps) == 0 || len(ps)+int(reused) != c.sizes[i] {
+				t.Fatalf("%s方向 %d 收 %d 档、复用 %d 次，应合计 %d 档", c.name, dir, len(ps), reused, c.sizes[i])
+			}
+			for _, id := range poolOf(dir)[:c.sizes[i]] {
+				needed[id] = true
+			}
 		}
-		rest = append(rest, page...)
-	}
-	if visited := len(first) + len(rest) + int(reused); visited != len(poolOf(ov)) || len(rest) == 0 {
-		t.Fatalf("超期方向收 %d 档、复用 %d 次，应恰把池里 %d 档各看一次", len(first)+len(rest), reused, len(poolOf(ov)))
-	}
-	before := reused
-	if other := fxPropose(&o, seen, &reused, improveGraphReady, td, &cur, 1, 16); len(other) != 0 || int(reused-before) != len(poolOf(td)) {
-		t.Fatalf("拖期方向应从自己的池首起看完整池（档案在超期方向都解码过、全部计复用）：收 %d 档、新增复用 %d 次", len(other), reused-before)
-	}
-	moved := base
-	moved.BatchOrder = slices.Clone(order)
-	slices.Reverse(moved.BatchOrder)
-	reversed := fxAttempt(&card, moved, 8)
-	if got := walk(fxPropose(&o, seen, &reused, improveGraphReady, ov, &reversed, 9, 1), poolOf(ov), moved.BatchOrder); !slices.Equal(got, []int{0}) {
-		t.Fatalf("批次次序变了应从池首重来：%v", got)
+		for id, want := range needed {
+			if (o.graph.ranks[id] != nil) != want {
+				t.Fatalf("%s档案 %d 建秩与方向池不符，期望建秩 %v", c.name, id, want)
+			}
+		}
 	}
 }
 
@@ -143,8 +160,8 @@ func TestGraphReadyCursorIgnoresEmptySlots(t *testing.T) {
 		}
 		got += len(page)
 	}
-	if got+int(reused) != len(poolOf(ov)) {
-		t.Fatalf("收 %d 档、复用 %d 次，应恰把池里 %d 档各看一次（交期当前解接着推进）", got, reused, len(poolOf(ov)))
+	if got+int(reused) != 4 {
+		t.Fatalf("收 %d 档、复用 %d 次，应恰把池里 %d 档各看一次（交期当前解接着推进）", got, reused, 4)
 	}
 }
 

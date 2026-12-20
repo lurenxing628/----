@@ -18,7 +18,7 @@ type proposal struct {
 }
 
 // explorer 是一张卡上 improve 搜索的状态：卡内档案、初始构造解（档案为空时的父解）、已解码决策去重表、各并发槽解码缓冲、
-// 改进算子与阶段顺序、各方向状态、无改进早停阈值与最后一次被拒解码。贪心只用档案与 last。
+// 改进算子与阶段顺序、各方向状态、档案停滞阈值与最后一次被拒解码。贪心只用档案与 last。
 type explorer struct {
 	ar       archive
 	base     entry
@@ -31,18 +31,18 @@ type explorer struct {
 	last     attempt
 }
 
-// dirSearch 是一个方向的搜索状态：配额与已用、所在阶段、连续无改进计数（本阶段内与跨阶段）、连续空跑次数、迭代贪心独立代号
-// （igGen > 0 即已访迭代贪心）与持久退火轨迹（igCur / igAnchorSeq / igIdleSince），以及结束、停于无改进、曾经改进三个标志。
+// dirSearch 是一个方向的搜索状态：配额与已用、所在阶段、连续未换解计数（本阶段内与跨阶段）、连续空跑次数、迭代贪心独立代号
+// （igGen > 0 即已访迭代贪心）与持久退火轨迹（igCur / igAnchorSeq / igIdleSince），以及结束、停滞、曾经严格改进三个标志。
 type dirSearch struct {
-	quota, used              uint32
-	stage                    int
-	idle, idleStage          uint32
-	dry                      int
-	igGen                    uint32
-	igCur                    entry
-	igAnchorSeq              uint32
-	igIdleSince              uint32
-	done, stagnated, gained  bool
+	quota, used             uint32
+	stage                   int
+	idle, idleStage         uint32
+	dry                     int
+	igGen                   uint32
+	igCur                   entry
+	igAnchorSeq             uint32
+	igIdleSince             uint32
+	done, stagnated, gained bool
 }
 
 // workspaces 给卡 card 建并发解码槽：槽数取 GOMAXPROCS（不超过一代的槽数）。槽只是可复用缓冲，解码结果只由 (卡, 决策) 决定。
@@ -128,20 +128,20 @@ func (o *ops) offer(g *gather, p proposal) {
 	g.props = append(g.props, p)
 }
 
-// record 提交一次解码：编号记账；通过发布复核的进卡内档案，返回它是否让方向 d 严格改进；被拒的记为最后一次被拒。
-func (x *explorer) record(s *solver, a attempt, d int) (entry, bool) {
+// record 提交一次解码，返回方向 d 的卡内档案是否换解、是否同范围严格改进。
+func (x *explorer) record(s *solver, a attempt, d int) (entry, bool, bool) {
 	e := s.commit(a)
 	if e.a.rejected {
 		x.last = e.a
-		return e, false
+		return e, false, false
 	}
-	_, improved := x.ar.add(&e)
-	return e, improved[d]
+	changed, improved := x.ar.add(&e)
+	return e, changed[d], improved[d]
 }
 
 // construct 是配置的单趟构造（主方向的第一个解码）。
 func (x *explorer) construct(s *solver, card *model.CardEnv, ws *decode.Workspace, base decode.Decision) entry {
-	e, _ := x.record(s, attemptOn(card, ws, proposal{dec: base}, wire.SolveStageConstruct, s.targets[0]), 0)
+	e, _, _ := x.record(s, attemptOn(card, ws, proposal{dec: base}, wire.SolveStageConstruct, s.targets[0]), 0)
 	s.progress()
 	return e
 }
@@ -171,7 +171,7 @@ func firstVisitReserve(stage improveStage, hasGraph, igVisited bool) uint32 {
 	return resv
 }
 
-// advanceStage 推进方向 ds 到下一阶段并清零本阶段连续无改进计数：
+// advanceStage 推进方向 ds 到下一阶段并清零本阶段连续未换解计数：
 // Profiles → 下标 +1（有图进 GraphReady，无图进 Repair）；GraphReady → Repair；Repair ↔ IteratedGreedy。
 func (ds *dirSearch) advanceStage(stage improveStage, repIdx, igIdx int) {
 	ds.idleStage = 0
@@ -224,8 +224,8 @@ func (s *solver) improve(card *model.CardEnv, base decode.Decision) explorer {
 }
 
 // generation 是方向 d 的一代：若剩余配额不超过首访预留线则直接推进到下一阶段；否则收集至多 min(genSlots, rem-resv) 个新鲜候选，
-// 进迭代贪心前即递增 igGen（igGen > 0 唯一表示已访迭代贪心），空批仅更新 dry，非空批清零 dry 并提交解码与本方向改进统计（跨方向
-// 改善只刷新档案，不污染本方向 idle/gained/PausedNoGain）；两条路径汇合后统一判定配额耗尽、停滞（igGen > 0 && idle >= patience）
+// 进迭代贪心前即递增 igGen（igGen > 0 唯一表示已访迭代贪心），空批仅更新 dry，非空批清零 dry 并提交解码与本方向未换解/严格改进统计
+// （跨方向换解只刷新档案，不污染本方向 idle/gained/PausedNoGain）；两条路径汇合后统一判定配额耗尽、停滞（igGen > 0 && idle >= patience）
 // 与循环双空批（dry >= 2），未结束再推进阶段。
 func (s *solver) generation(card *model.CardEnv, x *explorer, d int) {
 	ds := &x.dirs[d]
@@ -278,10 +278,10 @@ func (s *solver) generation(card *model.CardEnv, x *explorer, d int) {
 		ds.dry = 0
 		curIG := parent
 		for _, a := range decodeAll(card, x.pool, g.props, stCode, dir) {
-			e, gain := x.record(s, a, d)
-			ds.tally(gain)
+			e, changed, gain := x.record(s, a, d)
+			ds.tally(changed, gain)
 			if stage == improveIteratedGreedy {
-				if gain {
+				if changed {
 					curIG = e
 					ds.igAnchorSeq = e.a.seq
 					ds.igIdleSince = 0
@@ -334,17 +334,19 @@ func (s *solver) generation(card *model.CardEnv, x *explorer, d int) {
 // temperature 是方向剩余配额占比的 Q32（1.0 = 1<<32），给算子的接受准则作退火温度。
 func temperature(quota, used uint32) uint64 { return uint64(quota-used) << 32 / uint64(quota) }
 
-// tally 记方向的一次解码：严格改进清零两个无改进计数，否则各加一。
-func (ds *dirSearch) tally(gain bool) {
+// tally 记方向的一次解码。覆盖升层也刷新耐心，只有同范围严格改进才记入 gained。
+func (ds *dirSearch) tally(prog, gain bool) {
 	ds.used++
-	ds.idle++
-	ds.idleStage++
-	if gain {
-		ds.idle, ds.idleStage, ds.gained = 0, 0, true
+	if prog {
+		ds.idle, ds.idleStage = 0, 0
+		ds.gained = ds.gained || gain
+	} else {
+		ds.idle++
+		ds.idleStage++
 	}
 }
 
-// paused 是方向 d 结束时是否算停于无改进（PausedNoGain）：只对辅方向，停于连续无改进且从未改进过。
+// paused 是方向 d 结束时是否算停于无改进（PausedNoGain）：只对辅方向，停于连续未换解（达档案停滞阈值）且从未严格改进过。
 func (ds *dirSearch) paused(d int) bool { return d != 0 && ds.stagnated && !ds.gained }
 
 // pick 选下一代的方向：未结束、且（主方向，或卡内档案已有完整解）的方向里，已用/配额最小者，平局取目标序在前者。
@@ -362,7 +364,7 @@ func (x *explorer) pick() (int, bool) {
 	return best, found
 }
 
-// stopReason 是搜索结束的原因：各方向配额都用完是预算用尽；否则有方向停于连续无改进是停滞；其余是搜索穷尽。
+// stopReason 是搜索结束的原因：各方向配额都用完是预算用尽；否则有方向停于连续未换解（达档案停滞阈值）是停滞；其余是搜索穷尽。
 func (x *explorer) stopReason() wire.SolveStopReason {
 	spent, stagnated := true, false
 	for d := range dirCount {

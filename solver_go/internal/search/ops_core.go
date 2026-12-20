@@ -46,10 +46,16 @@ type ops struct {
 	profileNext int
 	graphs      [objectiveSlots]graphCursor
 	repairs     [objectiveSlots]repairCursor
+	chains      [objectiveSlots]criticalChain
+	parents     [parentCacheSlots]parentView // 定长环形缓存，复用近期父解的批次事实与阻塞回放
+	parentNext  int
 }
 
 // objectiveSlots 是按 SolveObjective 原值（1..4）作下标的表长。
-const objectiveSlots = int(wire.SolveObjMinChangeover) + 1
+const (
+	objectiveSlots   = int(wire.SolveObjMinChangeover) + 1
+	parentCacheSlots = 8
+)
 
 // newOps 为卡 card 建改进算子：base 是配置的构造决策。本卡有工艺图就绪派工图（card.GraphMode：活动分件工艺图或配置启用工艺图搜
 // 索）时才有 GraphReady 阶段。
@@ -96,7 +102,7 @@ func (o *ops) propose(stage improveStage, dir wire.SolveObjective, cur *attempt,
 	case improveRepair:
 		o.repair(dir, cur, g)
 	case improveIteratedGreedy:
-		o.ruins(cur, r, g)
+		o.ruins(dir, cur, r, g)
 	}
 }
 
@@ -113,7 +119,7 @@ func (o *ops) graphReady(dir wire.SolveObjective, cur *attempt, g *gather) {
 	if order := decode.BatchSequence(&o.card, &cur.dec); !slices.Equal(gc.order, order) {
 		*gc = graphCursor{order: order}
 	}
-	pool := poolOf(dir)
+	pool := o.activePool(dir)
 	for !g.full() && gc.next < len(pool) {
 		o.offer(g, o.graph.proposal(pool[gc.next], gc.order))
 		gc.next++
@@ -125,6 +131,7 @@ func (o *ops) graphReady(dir wire.SolveObjective, cur *attempt, g *gather) {
 type batchFact struct {
 	hasDue, hasFinish, failed bool
 	dueUs, finishUs           int64
+	last                      int // 本趟最晚完工的结果下标，-1 表示无待排结果
 }
 
 // overdue 是批次逾期：有交期、有安排，且最晚完工不早于排他交期（恰在交期上的是拖期为 0 的逾期）。
@@ -143,6 +150,7 @@ func (o *ops) batchFacts(cur *attempt) []batchFact {
 	req := o.card.Request()
 	facts := make([]batchFact, len(req.SolveBatches))
 	for b, row := range req.SolveBatches {
+		facts[b].last = -1
 		facts[b].dueUs, facts[b].hasDue = model.DueExclusive(row.HasDueDay, row.DueDay)
 	}
 	finish := func(op uint32, endUs int64) {
@@ -155,14 +163,22 @@ func (o *ops) batchFacts(cur *attempt) []batchFact {
 	for _, s := range o.card.Seeds() {
 		finish(s.OpIdx, s.EndUs)
 	}
-	for _, r := range cur.out.Results {
+	for i := range cur.out.Results {
+		r := &cur.out.Results[i]
 		finish(r.OpIdx, r.EndUs)
+		f := &facts[req.SolveOps[r.OpIdx].BatchIdx]
+		if f.last < 0 || r.EndUs >= cur.out.Results[f.last].EndUs {
+			f.last = i
+		}
 	}
 	for _, f := range cur.out.Failures {
 		facts[req.SolveOps[f.OpIdx].BatchIdx].failed = true
 	}
 	return facts
 }
+
+// unscheduledUs 是 actualBatchOrder 中尚无排出工序的批次开工键。
+const unscheduledUs = 1<<63 - 1
 
 // actualBatchOrder 是父解 cur 的有效批次次序（精英修补与迭代贪心共用）：批次序父解沿用 decode.BatchSequence；SGS 父解把可移动
 // 批次按首道已排工序开工升序（未排排在最后，同开工按批次下标升序）投影。
@@ -214,4 +230,67 @@ func (o *ops) pendingFlow() dag {
 		}
 	}
 	return newDag(succ)
+}
+
+// parentView 的方向无关数据由同一提交序号的修补与 IG 共用。换型修补只取批次事实。
+type parentView struct {
+	seq                     uint32
+	facts                   []batchFact
+	risky                   bool
+	order, positions, picks []int
+	blockers                []decode.OpBlocker
+	resultAt                []int // Results 下标加一，0 表示未排
+	busy                    []int64
+}
+
+func (o *ops) parent(cur *attempt) *parentView {
+	for i := range o.parents {
+		if o.parents[i].facts != nil && o.parents[i].seq == cur.seq {
+			return &o.parents[i]
+		}
+	}
+	facts := o.batchFacts(cur)
+	risky := slices.ContainsFunc(o.card.MovableBatches(), func(b uint32) bool { return facts[b].overdue() || facts[b].failed })
+	slot := &o.parents[o.parentNext]
+	o.parentNext = (o.parentNext + 1) % len(o.parents)
+	*slot = parentView{seq: cur.seq, facts: facts, risky: risky}
+	return slot
+}
+
+func (o *ops) critical(dir wire.SolveObjective, cur *attempt) *criticalChain {
+	chain := &o.chains[dir]
+	if chain.seq == cur.seq && chain.sides != nil {
+		return chain
+	}
+	p := o.parent(cur)
+	if p.blockers == nil {
+		p.blockers = decode.TraceBlockers(&o.card, cur.dec, &cur.out)
+		if o.useOpSpace(cur) {
+			p.order = o.dispatchOrder(cur)
+			p.picks = o.riskyOps(p.order, p.facts)
+			p.positions = make([]int, len(p.order))
+			for i, k := range p.order {
+				p.positions[k] = i
+			}
+		}
+		p.resultAt = make([]int, o.card.OpCount())
+		p.busy = make([]int64, o.card.ResourceCount())
+		for s := range o.card.Seeds() {
+			for _, occ := range o.card.CardSeedOccupancies(s) {
+				p.busy[occ.Machine] += occ.EndUs - occ.StartUs
+				p.busy[occ.Operator] += occ.EndUs - occ.StartUs
+			}
+		}
+		for i := range cur.out.Results {
+			r := &cur.out.Results[i]
+			p.resultAt[r.OpIdx] = i + 1
+			if m, w := o.card.ResultResources(*r); m != model.NoResource {
+				p.busy[m] += r.EndUs - r.StartUs
+				p.busy[w] += r.EndUs - r.StartUs
+			}
+		}
+	}
+	*chain = criticalChain{parentView: *p, sides: make([]uint8, o.card.OpCount())}
+	chain.trace(&o.card, dir, &cur.out)
+	return chain
 }

@@ -146,6 +146,68 @@ dir obj=4 status=3 allot=0 used=0 win=true:0:0 events=2
 	}
 }
 
+// fixedTailShop 将末批最后一道工序钉在指定日的 16:00。
+func fixedTailShop(batches []chassisBatch, day int64) wire.SolveRequest {
+	req := chassisRequest(batches)
+	req.GraphSearchEnabled = true
+	i := len(req.SolveOps) - 1
+	op := &req.SolveOps[i]
+	op.Role, op.HasMachine, op.HasOperator = wire.SolveOpHardSeed, true, true
+	start := dayBase + day*dayUs + 16*hourUs
+	req.SolveSeeds = []wire.SolveSeedRow{{
+		OpIdx: uint32(i), Kind: wire.SolveSeedPinned, HasMachine: true, HasOperator: true, StartUs: start, EndUs: start + op.WorkUs,
+	}}
+	return req
+}
+
+// 普通批的 4h 自制必须在中午前完工，留足 4h 外协。两台设备每天共 18h 产能。
+func TestFixedTailCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		urgent  int
+		lastDay int64
+		algo    wire.SolveAlgoMode
+	}{
+		{"85h/108h", 8, 7, wire.SolveAlgoGreedy},
+		{"105h/90h", 10, 6, wire.SolveAlgoImprove},
+	} {
+		batches := make([]chassisBatch, tc.urgent)
+		for b := range batches {
+			batches[b] = chassisBatch{wire.SolvePriorityUrgent, int32(b % 2), false, []chassisOp{{0, 2}, {0, 2}, {0, 2}, {0, 2}, {0, 2}}}
+		}
+		req := fixedTailShop(append(batches, chassisBatch{wire.SolvePriorityNormal, 4, false, []chassisOp{{0, 4}, {0, 4}, {0, 1}}}), 0)
+		ext := &req.SolveOps[len(req.SolveOps)-2]
+		ext.External, ext.HasWorkType = true, false
+		withResources(&req, [][]uint32{{0}, {0}}, 2, [][2]uint32{{0, 0}, {1, 1}})
+		req.WindowEndExclUs = dayBase + tc.lastDay*dayUs + 17*hourUs
+		req.AlgoMode, req.SearchDepthTier = tc.algo, wire.SolveDepthStandard
+		resp, _ := solveRun(t, req)
+		if !resp.HasSelectedCard {
+			t.Fatalf("%s 固定链未排通：%s", tc.name, renderSolve(&resp))
+		}
+		c := resp.SolveCards[resp.SelectedCardIdx]
+		if tc.algo == wire.SolveAlgoGreedy {
+			if !resp.ProcHasFirstComplete || resp.ProcFirstCompleteSeq != 1 || c.FailedOps != 0 {
+				t.Fatalf("%s 贪心首趟应完整：%s", tc.name, renderSolve(&resp))
+			}
+		} else if resp.ProcHasFirstComplete || c.FailedOps == 0 {
+			t.Fatalf("%s 产能不足却排出完整解：%s", tc.name, renderSolve(&resp))
+		}
+	}
+}
+
+func TestFixedTailLeavesRoomForUrgent(t *testing.T) {
+	req := fixedTailShop([]chassisBatch{
+		{wire.SolvePriorityUrgent, 1, false, []chassisOp{{0, 10}}},
+		{wire.SolvePriorityNormal, 4, false, []chassisOp{{0, 16}, {0, 1}}},
+	}, 2)
+	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
+	resp, _ := solveRun(t, req)
+	if !resp.HasSelectedCard || !resp.ProcHasFirstComplete || resp.SolveCards[resp.SelectedCardIdx].OverdueCount != 0 {
+		t.Fatalf("10h 急单应先于 16h 普通工序，两个批次都能按期完成：%s", renderSolve(&resp))
+	}
+}
+
 // sameAcrossProcs 在 GOMAXPROCS = 1/2/8/16 下各跑一次 Run，核结果体与进度帧逐字节相同（每次之后还原 GOMAXPROCS）。
 func sameAcrossProcs(t *testing.T, name string, req wire.SolveRequest) {
 	t.Helper()

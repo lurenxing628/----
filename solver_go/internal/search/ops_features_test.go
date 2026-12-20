@@ -34,6 +34,27 @@ func pieceOps(t *testing.T) ops {
 	return newOps(&card, fxConfigured(&card))
 }
 
+func TestFixedTailWithoutBatchDue(t *testing.T) {
+	req := fixedTailShop([]chassisBatch{
+		{wire.SolvePriorityNormal, 1, false, []chassisOp{{0, 6}}},
+		{wire.SolvePriorityNormal, 0, false, []chassisOp{{0, 6}, {0, 1}}},
+	}, 0)
+	withResources(&req, [][]uint32{{0}}, 1, [][2]uint32{{0, 0}})
+	req.SolveBatches[1].HasDueDay, req.SolveBatches[1].DueDay = false, 0
+	card := fxCard(t, &req)
+	o := newOps(&card, fxConfigured(&card))
+	if rank := o.graphFeatures().ranks[basisSuccessor][featDueDeadline]; rank[1] >= rank[0] {
+		t.Fatalf("固定后道截止应早于次日交期，实际秩 %v", rank)
+	}
+	for _, rule := range []wire.SolveDispatchRule{wire.SolveRuleSlack, wire.SolveRuleCr, wire.SolveRuleAtc} {
+		req.DispatchRule = rule
+		resp, _ := solveRun(t, req)
+		if !resp.HasSelectedCard || !resp.ProcHasFirstComplete {
+			t.Fatalf("规则 %d 应先排没有批次交期的固定链：%s", rule, renderSolve(&resp))
+		}
+	}
+}
+
 // TestWorkBuckets：合并外协组的成员共一个桶、工时取组总工时，其余各自一个桶，桶按首成员编号。流水车间批次 3 的两个成员（工序 9、10）
 // 同属组 0，共桶 9（5h）；分件车间两件各带自己的组（组身份含分件），各自一个桶。
 func TestWorkBuckets(t *testing.T) {

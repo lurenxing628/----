@@ -124,22 +124,35 @@ func rushWorse(relaxed, orig *rushStats) bool {
 	) > 0
 }
 
-// chassisOverdue 是在用底盘批次里交付已知而逾期的批次数与拖期之和。
-func (d *delivery) chassisOverdue(t *tally) (count int, tardinessUs int64) {
+// chassisDelta 逐批保护非急老单，并汇总逾期变化。松弛原有的总量口径包括在用底盘急单。
+func (d *delivery) chassisDelta(cand, base *tally, includeRush bool) (over int, delayUs int64, intact bool) {
 	for _, b := range d.chassis {
-		if v := d.verdict(t, b); v.known && v.overdue {
-			count++
-			tardinessUs += v.delayUs
+		if d.isRush[b] && !includeRush {
+			continue
 		}
+		vb, vc := d.verdict(base, b), d.verdict(cand, b)
+		if !d.isRush[b] && vb.known && (!vc.known || !vb.overdue && vc.overdue) {
+			return 0, 0, false
+		}
+		if vc.overdue {
+			over++
+		}
+		if vb.overdue {
+			over--
+		}
+		delayUs += vc.delayUs - vb.delayUs
 	}
-	return count, tardinessUs
+	return over, delayUs, true
 }
 
-// oldRelieved 是松弛卡减轻了在用底盘老批次的逾期：逾期批次更少，或同数而拖期减少超过 3600 微秒。
+func (d *delivery) protectedOldIntact(cand, base *tally) bool {
+	over, delay, intact := d.chassisDelta(cand, base, false)
+	return intact && over <= 0 && delay <= 0
+}
+
 func (d *delivery) oldRelieved(relaxed, base *tally) bool {
-	ro, rt := d.chassisOverdue(relaxed)
-	bo, bt := d.chassisOverdue(base)
-	return ro < bo || ro == bo && rt < bt-relaxEpsilonUs
+	over, delay, intact := d.chassisDelta(relaxed, base, true)
+	return intact && (over < 0 || over == 0 && delay < -relaxEpsilonUs)
 }
 
 // squeezedOps 是一张 B 卡里受挤老批次带有效预设设备或人员的本卡待排工序（外协没有预设；没有预设的自制工序清空前后候选相同，不

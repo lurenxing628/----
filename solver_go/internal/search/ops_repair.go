@@ -16,7 +16,7 @@ const (
 	changeoverClusterLimit   = 8
 	changeoverTardyPullLimit = 3
 	tardyPullLimit           = 10
-	graphPromoteLimit        = 8
+	graphPromoteLimit        = 10
 	resourceRepairDefault    = 4
 	resourceRepairChangeover = 6
 	resourceRepairRanked     = 2
@@ -83,6 +83,7 @@ type machineSeg struct {
 	workType       uint32
 	anchored       bool
 	batch          uint32
+	billable       bool // 进入本段的换型计入父解目标
 	result         bool
 	res            wire.SolveResultRow
 }
@@ -109,7 +110,7 @@ func (o *ops) machineView(cur *attempt) machineView {
 		row := &req.SolveOps[op]
 		return machineSeg{
 			startUs: startUs, endUs: endUs, opID: row.OpID, hasType: row.HasWorkType, workType: row.WorkTypeIdx,
-			anchored: len(o.card.PendingOps(row.BatchIdx)) > 0, batch: row.BatchIdx,
+			billable: true, anchored: len(o.card.PendingOps(row.BatchIdx)) > 0, batch: row.BatchIdx,
 		}
 	}
 	for _, r := range cur.out.Results {
@@ -126,7 +127,12 @@ func (o *ops) machineView(cur *attempt) machineView {
 	}
 	for j, out := range req.SolveOutside {
 		m, _ := o.card.OutsideResources(j)
-		add(m, machineSeg{startUs: out.StartUs, endUs: out.EndUs, opID: out.OpID, hasType: out.HasWorkType, workType: out.WorkTypeIdx})
+		s := machineSeg{startUs: out.StartUs, endUs: out.EndUs, opID: out.OpID, hasType: out.HasWorkType, workType: out.WorkTypeIdx}
+		if owner := o.card.OutsideOwner(j); owner >= 0 {
+			// ScheduledOps 含本卡种子和本趟成功工序。
+			_, s.billable = slices.BinarySearch(cur.out.Scope.ScheduledOps, uint32(owner))
+		}
+		add(m, s)
 	}
 	for m := model.ResourceID(0); o.card.IsMachine(m); m++ {
 		slices.SortFunc(v.segs[m], func(a, b machineSeg) int {
@@ -194,14 +200,15 @@ func (o *ops) repair(dir wire.SolveObjective, cur *attempt, g *gather) {
 }
 
 // repairMoves 生成父解 cur 在方向 dir 上的分决策空间修补候选，再按批次/图/资源三路交错：
-//   - 资源修补：单点 Pin 替换，保持派工模式与图优先秩不变，沿用父解来源档案（活动分件图换型方向继承父解全量钉选保护聚类）；
+//   - 资源修补：单点 Pin 替换，保持派工模式与图优先秩不变，沿用父解来源档案（换型方向优先消异工种相邻切换，活动分件图继承全量
+//     钉选保护聚类；其余方向先卸载关键链资源阻塞者，不足基础上限时按风险工序补齐）；
 //   - 批次顺序与跨模式投影（仅非分件图且可移动批次 ≥ 2）：SGS 父解先产出纯跨模式批次序投影，换型做同工种 A-B-A 聚类加少量拖期前移，
 //     其余方向做目标导向拖期前移，批次序父解补风险批邻接优先的相邻交换；
-//   - 图级拓扑前移（带图优先秩或活动分件图、非换型方向、GraphMode 且待排工序 ≥ 2）：逾期/失败批次工序前移至最晚前道之后并解钉。
+//   - 图级拓扑前移（工序空间、非换型方向且待排工序 ≥ 2）：先沿关键链阻塞边把受阻工序及必要祖先前移到阻塞者之前，再按风险工序前移至
+//     最晚前道之后，并解钉被移动工序。
 func (o *ops) repairMoves(dir wire.SolveObjective, cur *attempt) []proposal {
-	facts := o.batchFacts(cur)
+	facts := o.parent(cur).facts
 	isPiece := o.card.PieceGraph()
-	isRanked := cur.dec.GraphRanks != nil
 	isSGS := cur.dec.Mode == wire.SolveDispatchSgs
 
 	var view machineView
@@ -210,7 +217,7 @@ func (o *ops) repairMoves(dir wire.SolveObjective, cur *attempt) []proposal {
 		view = o.machineView(cur)
 		resMoves = o.changeoverResourceMoves(cur, &view)
 	} else {
-		resMoves = o.tardyResourceMoves(dir, cur, facts)
+		resMoves = o.tardyResourceMoves(dir, cur)
 	}
 
 	var ordMoves []proposal
@@ -237,8 +244,8 @@ func (o *ops) repairMoves(dir wire.SolveObjective, cur *attempt) []proposal {
 	}
 
 	var graphMoves []proposal
-	if (isRanked || isPiece) && dir != wire.SolveObjMinChangeover && len(o.pending) >= 2 {
-		graphMoves = o.graphPromoteMoves(cur, facts)
+	if o.useOpSpace(cur) && dir != wire.SolveObjMinChangeover && len(o.pending) >= 2 {
+		graphMoves = o.graphPromoteMoves(cur, o.critical(dir, cur))
 	}
 
 	return interleave3(ordMoves, graphMoves, resMoves)
@@ -249,7 +256,7 @@ func adjacentSwapProposals(order []uint32, facts []batchFact, base decode.Decisi
 	nb := len(order)
 	var risky []int
 	for i, b := range order {
-		if facts[b].tardinessUs() > 0 {
+		if facts[b].overdue() {
 			risky = append(risky, i)
 		}
 	}
@@ -330,16 +337,7 @@ func (o *ops) tardyPullMoves(dir wire.SolveObjective, facts []batchFact, order [
 		if !f.overdue() && !f.failed {
 			continue
 		}
-		tard := f.tardinessUs()
-		var key int64
-		switch dir {
-		case wire.SolveObjMinOverdue:
-			key = -tard
-		case wire.SolveObjMinWeightedTardiness:
-			key = tard * decode.PriorityWeight(req.SolveBatches[b].Priority)
-		case wire.SolveObjMinTardiness, wire.SolveObjMinChangeover:
-			key = tard
-		}
+		key := f.priorityKey(dir, req.SolveBatches[b].Priority)
 		cands = append(cands, cand{pos: pos, key: key, finish: f.finishUs})
 	}
 	if len(cands) == 0 {
@@ -398,7 +396,7 @@ func pickChangeoverAlt(cands []decode.Pin, curM, curP model.ResourceID, workType
 	return pickResourceAlt(cands, curM, curP)
 }
 
-// changeoverResourceMoves 生成换型方向的单点资源修补候选：挑机台视图上相邻异工种段的涉及结果工序，按机台忙时降序、工序升序，
+// changeoverResourceMoves 生成换型方向的单点资源修补候选：挑计入目标的相邻异工种切换涉及的结果工序，按机台忙时降序、工序升序，
 // 优先换向已跑同工种的异机台；PieceGraph 下继承父解全量钉选保护聚类且上限为 genSlots；只改 Pins 并沿用父解 hasProfile/profile。
 func (o *ops) changeoverResourceMoves(cur *attempt, view *machineView) []proposal {
 	base := cur.dec
@@ -422,7 +420,7 @@ func (o *ops) changeoverResourceMoves(cur *attempt, view *machineView) []proposa
 	for m, segs := range view.segs {
 		for j := 1; j < len(segs); j++ {
 			x, y := &segs[j-1], &segs[j]
-			if x.hasType && y.hasType && x.workType != y.workType {
+			if y.billable && x.hasType && y.hasType && x.workType != y.workType {
 				if y.result && len(o.pairs[y.res.OpIdx]) > 0 {
 					_, p := o.card.ResultResources(y.res)
 					targets = append(targets, chgTarget{op: y.res.OpIdx, busy: view.busy[m], curM: model.ResourceID(m), curP: p, workType: y.workType})
@@ -463,100 +461,153 @@ func (o *ops) changeoverResourceMoves(cur *attempt, view *machineView) []proposa
 	return out
 }
 
-// tardyResourceMoves 生成非换型方向的单点资源修补候选：只改 Pins，沿用父解 hasProfile/profile；按
-// (tardy desc, primary desc, endUs desc, op asc) 分组排序（不变量：整体时间平移不改变排序，见 [TestResourceMovesTimeShiftInvariant]）。
-func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt, facts []batchFact) []proposal {
-	limit := resourceRepairDefault
+// 先释放挡住下游的资源（因果上限 8），不足基础上限时再按风险工序补齐。两种排序都只比较时差或完工先后。
+func (o *ops) tardyResourceMoves(dir wire.SolveObjective, cur *attempt) []proposal {
+	if !o.card.Request().AutoAssign {
+		return nil
+	}
+	c := o.critical(dir, cur)
+	baseLimit := resourceRepairDefault
 	if cur.dec.GraphRanks != nil && !o.card.PieceGraph() {
-		limit = resourceRepairRanked
+		baseLimit = resourceRepairRanked
 	}
-	req := o.card.Request()
-	type opTarget struct {
-		op      uint32
-		tardy   bool
-		primary int64
-		endUs   int64
-		curM    model.ResourceID
-		curP    model.ResourceID
+	const causalLimit = 8
+	var out []proposal
+	offer := func(pin decode.Pin) {
+		out = append(out, proposal{dec: withPin(cur.dec, pin), hasProfile: cur.hasProfile, profile: cur.profile})
 	}
-	var targets []opTarget
-	for _, r := range cur.out.Results {
-		if len(o.pairs[r.OpIdx]) == 0 {
+	offered := make([]bool, o.card.OpCount())
+	type alt struct {
+		pin      decode.Pin
+		released int
+		busy     int64
+	}
+	var alts []alt
+	for _, op := range c.anchors {
+		side := c.sides[op]
+		if side == 0 || len(o.pairs[op]) == 0 {
 			continue
 		}
-		row := &req.SolveOps[r.OpIdx]
-		f := &facts[row.BatchIdx]
-		m, p := o.card.ResultResources(r)
-		tard := f.tardinessUs()
-		isTardy := tard > 0
-		prim := tard
-		if isTardy && dir == wire.SolveObjMinWeightedTardiness {
-			prim *= decode.PriorityWeight(req.SolveBatches[row.BatchIdx].Priority)
+		m, w := o.card.ResultResources(cur.out.Results[c.resultAt[op]-1])
+		alts = alts[:0]
+		for _, pin := range o.pairs[op] {
+			score := 0
+			if side&machineSide != 0 && pin.Machine != m {
+				score++
+			}
+			if side&operatorSide != 0 && pin.Operator != w {
+				score++
+			}
+			if score > 0 {
+				alts = append(alts, alt{pin, score, c.busy[pin.Machine] + c.busy[pin.Operator]})
+			}
 		}
-		targets = append(targets, opTarget{op: r.OpIdx, tardy: isTardy, primary: prim, endUs: r.EndUs, curM: m, curP: p})
+		slices.SortStableFunc(alts, func(a, b alt) int {
+			return cmp.Or(cmp.Compare(b.released, a.released), cmp.Compare(a.busy, b.busy))
+		})
+		for _, a := range alts[:min(2, len(alts))] {
+			offered[op] = true
+			offer(a.pin)
+			if len(out) == causalLimit {
+				return out
+			}
+		}
 	}
-	slices.SortStableFunc(targets, func(a, b opTarget) int {
-		if a.tardy != b.tardy {
-			if a.tardy {
+	if len(out) >= baseLimit {
+		return out
+	}
+	req := o.card.Request()
+	type target struct {
+		op             uint32
+		risky          bool
+		primary, endUs int64
+	}
+	var targets []target
+	for _, r := range cur.out.Results {
+		op := r.OpIdx
+		if len(o.pairs[op]) == 0 || offered[op] {
+			continue
+		}
+		b := req.SolveOps[op].BatchIdx
+		f := &c.facts[b]
+		targets = append(targets, target{op, f.overdue() || f.failed, f.priorityKey(dir, req.SolveBatches[b].Priority), r.EndUs})
+	}
+	slices.SortFunc(targets, func(a, b target) int {
+		if a.risky != b.risky {
+			if a.risky {
 				return -1
 			}
 			return 1
 		}
-		if a.tardy {
-			return cmp.Or(cmp.Compare(b.primary, a.primary), cmp.Compare(b.endUs, a.endUs), cmp.Compare(a.op, b.op))
-		}
-		return cmp.Or(cmp.Compare(b.endUs, a.endUs), cmp.Compare(a.op, b.op))
+		return cmp.Or(cmp.Compare(b.primary, a.primary), cmp.Compare(b.endUs, a.endUs), cmp.Compare(a.op, b.op))
 	})
-	var out []proposal
-	for _, t := range targets {
-		if len(out) >= limit {
-			break
-		}
-		chosen := pickResourceAlt(o.pairs[t.op], t.curM, t.curP)
-		out = append(out, proposal{dec: withPin(cur.dec, chosen), hasProfile: cur.hasProfile, profile: cur.profile})
+	for _, t := range targets[:min(baseLimit-len(out), len(targets))] {
+		m, w := o.card.ResultResources(cur.out.Results[c.resultAt[t.op]-1])
+		offer(pickResourceAlt(o.pairs[t.op], m, w))
 	}
 	return out
 }
 
-// graphPromoteMoves 把逾期或失败批次的待排工序按拖期降序在拓扑序里前移到最晚前道之后 lo（lo < p），重建 GraphRanks 并解钉该工序。
-func (o *ops) graphPromoteMoves(cur *attempt, facts []batchFact) []proposal {
-	seq := o.decodedOrder(cur)
-	req := o.card.Request()
-	var picks []int
-	for _, k := range seq {
-		b := req.SolveOps[o.pending[k]].BatchIdx
-		if facts[b].overdue() || facts[b].failed {
-			picks = append(picks, k)
-		}
-	}
-	slices.SortStableFunc(picks, func(a, b int) int {
-		ba, bb := req.SolveOps[o.pending[a]].BatchIdx, req.SolveOps[o.pending[b]].BatchIdx
-		return cmp.Compare(facts[bb].tardinessUs(), facts[ba].tardinessUs())
-	})
+// 沿阻塞边逆扫区间，只搬走受阻工序及其必要祖先，保持两组内部的拓扑次序。
+func (o *ops) graphPromoteMoves(cur *attempt, c *criticalChain) []proposal {
+	seq, pos := c.order, c.positions
 	var out []proposal
-	for _, k := range picks {
-		if len(out) >= graphPromoteLimit {
-			break
-		}
-		p := slices.Index(seq, k)
-		lo := 0
-		for i := range p {
-			if slices.Contains(o.flow.pred[k], seq[i]) {
-				lo = i + 1
+	marked := make([]bool, len(seq))
+	offer := func(order []int) {
+		dec := o.withDispatchOrder(cur.dec, order)
+		dec.Pins = slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(pin decode.Pin) bool { return marked[o.pos[pin.Op]] })
+		out = append(out, proposal{dec: dec})
+	}
+	for _, edge := range c.edges {
+		u, v := o.pos[edge.from], o.pos[edge.to]
+		lo, hi := pos[u], pos[v]
+		clear(marked)
+		marked[v] = true
+		size := 1
+		for i := hi; i > lo && size <= 16 && !marked[u]; i-- {
+			if marked[seq[i]] {
+				for _, p := range o.flow.pred[seq[i]] {
+					if pos[p] >= lo && !marked[p] {
+						marked[p] = true
+						size++
+					}
+				}
 			}
 		}
-		if lo >= p {
+		if marked[u] || size > 16 {
 			continue
 		}
-		kept := moved(seq, p, lo)
-		ranks := make([]uint32, o.card.OpCount())
-		for i, q := range kept {
-			ranks[o.pending[q]] = uint32(i)
+		order := slices.Clone(seq)
+		left, right := lo, lo+size
+		for _, k := range seq[lo : hi+1] {
+			if marked[k] {
+				order[left] = k
+				left++
+			} else {
+				order[right] = k
+				right++
+			}
 		}
-		dec := cur.dec
-		dec.GraphRanks = ranks
-		dec.Pins = slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(pin decode.Pin) bool { return pin.Op == o.pending[k] })
-		out = append(out, proposal{dec: dec})
+		marked[u] = true
+		offer(order)
+		if len(out) == graphPromoteLimit {
+			return out
+		}
+	}
+	clear(marked)
+	for _, k := range c.picks {
+		lo := 0
+		for _, p := range o.flow.pred[k] {
+			lo = max(lo, pos[p]+1)
+		}
+		if lo < pos[k] {
+			marked[k] = true
+			offer(moved(seq, pos[k], lo))
+			marked[k] = false
+			if len(out) == graphPromoteLimit {
+				break
+			}
+		}
 	}
 	return out
 }
@@ -583,4 +634,127 @@ func interleave3(a, b, c []proposal) []proposal {
 		}
 	}
 	return out
+}
+
+func (f *batchFact) priorityKey(dir wire.SolveObjective, priority wire.SolvePriority) int64 {
+	key := f.tardinessUs()
+	switch dir {
+	case wire.SolveObjMinOverdue:
+		key = -key
+		if f.failed {
+			key = 1
+		}
+	case wire.SolveObjMinWeightedTardiness:
+		key *= decode.PriorityWeight(priority)
+	case wire.SolveObjMinTardiness, wire.SolveObjMinChangeover:
+	}
+	return key
+}
+
+const (
+	machineSide  uint8 = 1
+	operatorSide uint8 = 2
+)
+
+type blockerEdge struct{ from, to uint32 }
+
+type criticalChain struct {
+	parentView
+	anchors []uint32
+	sides   []uint8
+	edges   []blockerEdge
+}
+
+// 风险批取失败工序（连带跳过归一到根失败）和最后派完的待排工序。全按期时只从严格超出固定终点的可变终点出发。
+func (c *criticalChain) trace(card *model.CardEnv, dir wire.SolveObjective, out *decode.Outcome) {
+	req := card.Request()
+	seen := make([]bool, card.OpCount())
+	add := func(op uint32) bool {
+		if !seen[op] && len(c.anchors) < 36 {
+			seen[op] = true
+			c.anchors = append(c.anchors, op)
+		}
+		return seen[op]
+	}
+	if c.risky {
+		var batches []uint32
+		for _, b := range card.MovableBatches() {
+			if f := &c.facts[b]; f.overdue() || f.failed {
+				batches = append(batches, b)
+			}
+		}
+		key := func(b uint32) int64 { return c.facts[b].priorityKey(dir, req.SolveBatches[b].Priority) }
+		slices.SortStableFunc(batches, func(a, b uint32) int {
+			return cmp.Or(cmp.Compare(key(b), key(a)), cmp.Compare(c.facts[b].finishUs, c.facts[a].finishUs))
+		})
+		for _, b := range batches[:min(6, len(batches))] {
+			for _, f := range out.Failures {
+				if req.SolveOps[f.OpIdx].BatchIdx == b {
+					op := f.OpIdx
+					if f.HasSourceOp {
+						op = f.SourceOpIdx
+					}
+					add(op)
+				}
+			}
+			if i := c.facts[b].last; i >= 0 {
+				add(out.Results[i].OpIdx)
+			}
+		}
+	} else if len(out.Results) > 0 {
+		resEnd := out.Results[0].EndUs
+		for _, r := range out.Results[1:] {
+			resEnd = max(resEnd, r.EndUs)
+		}
+		seeds := card.Seeds()
+		fixedDominates := false
+		if len(seeds) > 0 {
+			seedEnd := seeds[0].EndUs
+			for _, s := range seeds[1:] {
+				seedEnd = max(seedEnd, s.EndUs)
+			}
+			fixedDominates = seedEnd >= resEnd
+		}
+		if !fixedDominates {
+			for _, r := range out.Results {
+				if r.EndUs == resEnd {
+					add(r.OpIdx)
+				}
+			}
+		}
+	}
+	// anchors 同时是 BFS 队列。只保留每个资源前驱的一条边，两侧并列时合并掩码。
+	head := 0
+	for depth := 0; depth < 5 && head < len(c.anchors); depth++ {
+		for stop := len(c.anchors); head < stop; head++ {
+			op := c.anchors[head]
+			b := c.blockers[op]
+			for i, u := range [2]int32{b.MachBlocker, b.OperBlocker} {
+				if u < 0 || !add(uint32(u)) {
+					continue
+				}
+				c.sides[u] |= 1 << i
+				if i == 0 || u != b.MachBlocker {
+					c.edges = append(c.edges, blockerEdge{uint32(u), op})
+				}
+			}
+			if !b.HasRelease {
+				continue
+			}
+			var preds []uint32
+			if card.GraphMode() {
+				preds = card.DispatchPreds(int(op))
+			} else {
+				rows := card.PendingOps(req.SolveOps[op].BatchIdx)
+				if i := slices.Index(rows, op); i > 0 {
+					preds = rows[i-1 : i]
+				}
+			}
+			for _, p := range preds {
+				if i := c.resultAt[p]; i > 0 && out.Results[i-1].EndUs >= b.ReleaseUs {
+					add(p)
+				}
+			}
+		}
+	}
 }

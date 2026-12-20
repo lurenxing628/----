@@ -11,46 +11,42 @@ import (
 // destroySizes 是批次级迭代贪心逐次尝试的拆除规模轮换。
 var destroySizes = [...]int{3, 2, 4, 1, 5, 6}
 
-// opRuinSpec 显式绑定按图工序级拆除的规模与拆除方式。
-// 不变量：window=false（tardyPick 乱序拆）仅用于 size ≤ probeWindow，window=true（按原位置升序拆连续时间窗）允许 size > probeWindow
-// 且重插区间 [a, b] 恒非空，见 [TestOpRuin] 与 [TestReinsertKeepsTopology]。
-type opRuinSpec struct {
-	size   int
-	window bool
+var waveSizes = [...]int{24, 48, 80, 32, 64, 120, 16, 96}
+
+func (o *ops) useOpSpace(cur *attempt) bool {
+	return o.card.GraphMode() && cur.dec.Mode == wire.SolveDispatchSgs
 }
 
-var opRuinPlan = [...]opRuinSpec{
-	{size: 3, window: true},
-	{size: 2, window: false},
-	{size: 5, window: true},
-	{size: 1, window: false},
-	{size: 8, window: true},
-	{size: 4, window: false},
-	{size: 10, window: true},
-	{size: 6, window: false},
-}
-
-// probeWindow 是按图重插时离原位置的最大偏移。
-const probeWindow = 6
-
-// unscheduledUs 是没有排出的工序在“解码次序”里的开工与完工键：排在全部排出工序之后。
-const unscheduledUs = 1<<63 - 1
-
-// ruins 是迭代贪心的一代：在当前解 cur 上做至多 n 次拆除重建尝试，逐次取本代随机流 r，撞去重表的照常计复用、不补抽：
-//   - 按图解码（活动分件图，或 cur 带图优先秩）的解按 opRuinPlan 轮换拆工序：window=true 拆解码次序连续一段（时间窗），
-//     window=false 一半取拖期批次的工序（拖期降序）、其余随机；被拆工序逐个在原位置附近重插到派工图允许的区间里，新次序即图优先秩。
-//   - 其余的解按 actualBatchOrder 与 destroySizes 拆批次：批次序 + SLACK 构造，随机拆出若干批次再逐个随机插回。
-//
-// 被拆工序（批次）的资源钉选去掉，其余照 cur。待排工序或可移动批次不足两个时没有候选。
-func (o *ops) ruins(cur *attempt, r *rng, g *gather) {
-	if o.card.PieceGraph() || cur.dec.GraphRanks != nil {
-		if len(o.pending) < 2 {
+// ruins 每四个工序级槽位做三次同秩派工、一次宽窗重插。批次级按实际批次序拆批，撞去重表不补抽。
+func (o *ops) ruins(dir wire.SolveObjective, cur *attempt, r *rng, g *gather) {
+	if o.useOpSpace(cur) {
+		n := len(o.pending)
+		if n < 2 {
 			return
 		}
-		seq, facts := o.decodedOrder(cur), o.batchFacts(cur)
+		chain, rules := o.critical(dir, cur), rulesFrom(o.rule)
 		for j := range g.n {
-			sp := opRuinPlan[j%len(opRuinPlan)]
-			o.offer(g, proposal{dec: o.opRuin(cur, seq, facts, r, sp.size, sp.window)})
+			var dec decode.Decision
+			if j%4 == 3 {
+				removed := chain.tardyPick(r, min(1+(j/4)%6, n-1))
+				dec = o.withDispatchOrder(cur.dec, o.reinsert(chain.order, chain.positions, removed, r))
+				dec.Pins = slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool {
+					return slices.Contains(removed, int(o.pos[p.Op]))
+				})
+			} else {
+				wave := j - j/4
+				width := min(n, waveSizes[wave%len(waveSizes)])
+				var at int
+				if len(chain.anchors) > 0 && r.below(3) != 0 {
+					op := chain.anchors[r.below(len(chain.anchors))]
+					at = min(n-width, max(0, chain.positions[o.pos[op]]-r.below(width)))
+				} else {
+					at = r.below(n - width + 1)
+				}
+				dual := dir != wire.SolveObjMinChangeover && chain.risky && wave%2 == 0
+				dec = o.waveDecision(withRule(cur.dec, rules[wave%len(rules)]), chain, at, at+width, dual)
+			}
+			o.offer(g, proposal{dec: dec})
 		}
 		return
 	}
@@ -100,39 +96,44 @@ func (o *ops) batchRuin(cur *attempt, order []uint32, r *rng, d int) decode.Deci
 	return dec
 }
 
-// opRuin 是按图的工序级拆除重建（seq 是 cur 的解码次序，facts 是 cur 的批次完工事实）：window 为真拆解码次序里随机位置起的连续
-// d 道（时间窗），否则按 tardyPick 取；被拆工序按 reinsert 逐道重插，新次序即图优先秩。
-func (o *ops) opRuin(cur *attempt, seq []int, facts []batchFact, r *rng, d int, window bool) decode.Decision {
-	n := len(seq)
-	d = min(d, n-1)
-	var removed []int
-	if window {
-		at := r.below(n - d + 1)
-		removed = seq[at : at+d]
-	} else {
-		removed = o.tardyPick(seq, facts, r, d)
-	}
-	gone := make([]bool, n)
-	for _, k := range removed {
-		gone[k] = true
-	}
+// waveDecision 窗外保留派工顺序。逆拓扑赋窗内秩时，所有后继已定秩，沿边把首波资格传给前道。
+func (o *ops) waveDecision(dec decode.Decision, chain *criticalChain, at, end int, dual bool) decode.Decision {
 	ranks := make([]uint32, o.card.OpCount())
-	for i, k := range o.reinsert(seq, removed, r) {
+	for i, k := range chain.order[:at] {
 		ranks[o.pending[k]] = uint32(i)
 	}
-	dec := cur.dec
+	for i, k := range chain.order[end:] {
+		ranks[o.pending[k]] = uint32(at + 2 + i)
+	}
+	hasFirst := !dual
+	for _, k := range slices.Backward(chain.order[at:end]) {
+		op := o.pending[k]
+		ranks[op] = uint32(at)
+		if !dual {
+			continue
+		}
+		f := &chain.facts[o.card.Request().SolveOps[op].BatchIdx]
+		if f.overdue() || f.failed || slices.ContainsFunc(o.flow.succ[k], func(s int) bool { return ranks[o.pending[s]] == uint32(at) }) {
+			hasFirst = true
+			continue
+		}
+		ranks[op]++
+	}
+	if !hasFirst {
+		for _, k := range chain.order[at:end] {
+			ranks[o.pending[k]] = uint32(at)
+		}
+	}
 	dec.GraphRanks = ranks
-	dec.Pins = slices.DeleteFunc(slices.Clone(cur.dec.Pins), func(p decode.Pin) bool { return gone[o.pos[p.Op]] })
+	dec.Pins = slices.DeleteFunc(slices.Clone(dec.Pins), func(p decode.Pin) bool {
+		pos := chain.positions[o.pos[p.Op]]
+		return pos >= at && pos < end
+	})
 	return dec
 }
 
-// reinsert 在拓扑序 seq 上逐道重插 removed 里的工序：每道先从当前的完整拓扑序里单点抽出（其余工序都在场，它的前道与后道都在），
-// 再在 [最晚前道之后, 最早后道之前] 与它在 seq 里的原位置 ± probeWindow 的交里均匀随机取位置插回，所以每一步都保持拓扑序。
-func (o *ops) reinsert(seq, removed []int, r *rng) []int {
-	anchor := make([]int, len(seq))
-	for i, k := range seq {
-		anchor[k] = i
-	}
+// reinsert 每次只抽出一道，插回前后道之间。其余至多五道重插引起的位置变化小于两侧窗宽，交集必含当前位置。
+func (o *ops) reinsert(seq, anchor, removed []int, r *rng) []int {
 	kept := slices.Clone(seq)
 	for _, k := range removed {
 		p := slices.Index(kept, k)
@@ -146,25 +147,31 @@ func (o *ops) reinsert(seq, removed []int, r *rng) []int {
 				hi = min(hi, i)
 			}
 		}
-		a, b := max(lo, anchor[k]-probeWindow), min(hi, anchor[k]+probeWindow)
+		a, b := max(lo, anchor[k]-64), min(hi, anchor[k]+16)
 		kept = slices.Insert(kept, a+r.below(b-a+1), k)
 	}
 	return kept
 }
 
-// tardyPick 取 d 道要拆的工序：一半（向上取整）取拖期批次的工序（拖期降序，同拖期按解码次序 seq），其余从剩下的工序里随机取。
-func (o *ops) tardyPick(seq []int, facts []batchFact, r *rng, d int) []int {
+// riskyOps 为拓扑前移和宽窗重插共用的风险工序序列。拖期相同时保持父解派工顺序。
+func (o *ops) riskyOps(seq []int, facts []batchFact) []int {
 	ops := o.card.Request().SolveOps
-	late := func(k int) int64 { return facts[ops[o.pending[k]].BatchIdx].tardinessUs() }
-	var flagged, rest []int
+	fact := func(k int) *batchFact { return &facts[ops[o.pending[k]].BatchIdx] }
+	var flagged []int
 	for _, k := range seq {
-		if late(k) > 0 {
+		if f := fact(k); f.overdue() || f.failed {
 			flagged = append(flagged, k)
 		}
 	}
-	slices.SortStableFunc(flagged, func(a, b int) int { return cmp.Compare(late(b), late(a)) })
-	take := flagged[:min((d+1)/2, len(flagged))]
-	for _, k := range seq {
+	slices.SortStableFunc(flagged, func(a, b int) int { return cmp.Compare(fact(b).tardinessUs(), fact(a).tardinessUs()) })
+	return flagged
+}
+
+// tardyPick 一半优先从风险工序里取，不足的名额和另一半从剩余工序里随机取。
+func (p *parentView) tardyPick(r *rng, d int) []int {
+	take := p.picks[:min((d+1)/2, len(p.picks))]
+	rest := make([]int, 0, len(p.order)-len(take))
+	for _, k := range p.order {
 		if !slices.Contains(take, k) {
 			rest = append(rest, k)
 		}
@@ -176,47 +183,32 @@ func (o *ops) tardyPick(seq []int, facts []batchFact, r *rng, d int) []int {
 	return out
 }
 
-// decodedOrder 是当前解的待排工序次序（pending 下标）：排出的按 (开工, 完工, 下标)、没排出的排在后面按下标，再按派工图做稳定拓扑
-// 整理——每道工序之前先放它还没放的前道。
-func (o *ops) decodedOrder(cur *attempt) []int {
-	n := len(o.pending)
-	start, end := make([]int64, n), make([]int64, n)
-	for k := range start {
-		start[k], end[k] = unscheduledUs, unscheduledUs
+// dispatchOrder 保留 Results 的真实派工顺序，未排工序按拓扑序补在末尾。成功工序的待排前道一定已先派出。
+func (o *ops) dispatchOrder(cur *attempt) []int {
+	seq := make([]int, 0, len(o.pending))
+	for _, r := range cur.out.Results {
+		seq = append(seq, int(o.pos[r.OpIdx]))
 	}
-	for _, res := range cur.out.Results {
-		k := o.pos[res.OpIdx]
-		start[k], end[k] = res.StartUs, res.EndUs
+	if len(seq) == len(o.pending) {
+		return seq
 	}
-	byTime := make([]int, n)
-	for k := range byTime {
-		byTime[k] = k
+	placed := make([]bool, len(o.pending))
+	for _, k := range seq {
+		placed[k] = true
 	}
-	slices.SortFunc(byTime, func(a, b int) int {
-		return cmp.Or(cmp.Compare(start[a], start[b]), cmp.Compare(end[a], end[b]), cmp.Compare(a, b))
-	})
-	p := placer{pred: o.flow.pred, placed: make([]bool, n)}
-	for _, k := range byTime {
-		p.place(k)
+	for _, k := range o.flow.topo {
+		if !placed[k] {
+			seq = append(seq, k)
+		}
 	}
-	return p.out
+	return seq
 }
 
-// placer 是稳定拓扑整理的状态：placed 是已放的节点，out 是放好的次序。
-type placer struct {
-	pred   [][]int
-	placed []bool
-	out    []int
-}
-
-// place 放节点 k：先递归放它还没放的前道。
-func (p *placer) place(k int) {
-	if p.placed[k] {
-		return
+// withDispatchOrder 将待排工序的拓扑序转为 SGS 图优先秩。
+func (o *ops) withDispatchOrder(dec decode.Decision, seq []int) decode.Decision {
+	dec.GraphRanks = make([]uint32, o.card.OpCount())
+	for i, k := range seq {
+		dec.GraphRanks[o.pending[k]] = uint32(i)
 	}
-	p.placed[k] = true
-	for _, q := range p.pred[k] {
-		p.place(q)
-	}
-	p.out = append(p.out, k)
+	return dec
 }

@@ -6,7 +6,7 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// TestDepthTiers：三档逻辑预算、无改进早停与方向配额是可读常量表；配额加起来恰是预算，贪心只做 1 次构造。
+// TestDepthTiers：三档逻辑预算、档案停滞阈值与方向配额是可读常量表；配额加起来恰是预算，贪心只做 1 次构造。
 func TestDepthTiers(t *testing.T) {
 	cases := []struct {
 		tier     wire.SolveDepthTier
@@ -22,7 +22,7 @@ func TestDepthTiers(t *testing.T) {
 		d := depthOf(c.tier)
 		q := quotas(d.budget)
 		if d.budget != c.budget || d.patience != c.patience || q != c.quota || q[0]+q[1]+q[2] != c.budget {
-			t.Fatalf("档位 %d：预算 %d 早停 %d 配额 %v，期望 %d %d %v", c.tier, d.budget, d.patience, q, c.budget, c.patience, c.quota)
+			t.Fatalf("档位 %d：预算 %d 停滞阈值 %d 配额 %v，期望 %d %d %v", c.tier, d.budget, d.patience, q, c.budget, c.patience, c.quota)
 		}
 		improve := wire.SolveRequest{AlgoMode: wire.SolveAlgoImprove, SearchDepthTier: c.tier}
 		greedy := wire.SolveRequest{AlgoMode: wire.SolveAlgoGreedy, SearchDepthTier: c.tier}

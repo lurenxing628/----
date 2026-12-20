@@ -65,11 +65,12 @@ func TestProfileTable(t *testing.T) {
 
 // TestPools：四个方向池互不重复、都覆盖 v1 与两个视图的十个公式，方向偏好的公式在最前；超期与拖期方向没有加权、换型专属公式。
 func TestPools(t *testing.T) {
-	head := map[wire.SolveObjective][2]uint16{
+	head := [...][2]uint16{
 		wire.SolveObjMinOverdue: {20, 22}, wire.SolveObjMinTardiness: {21, 22},
 		wire.SolveObjMinWeightedTardiness: {29, 30}, wire.SolveObjMinChangeover: {31, 32},
 	}
-	for dir, first := range head {
+	for dir := wire.SolveObjMinOverdue; dir <= wire.SolveObjMinChangeover; dir++ {
+		first := head[dir]
 		pool := poolOf(dir)
 		if [2]uint16{pool[0], pool[1]} != first {
 			t.Errorf("方向 %d 的池首 %v，应为 %v", dir, pool[:2], first)
@@ -159,14 +160,15 @@ func renderProfileRanks(o *ops) string {
 // TestGraphReadyRanksGolden：分件车间与剩余产能车间上全部 33 个档案的图优先秩（按待排工序列出）。黄金表锁住特征到秩的整条装配：
 // 两个视图各用自己的剩余工作量与交期特征、视图无关的特征共用一份秩、v1 键与 v2 键、扰动种子。
 func TestGraphReadyRanksGolden(t *testing.T) {
-	piece := pieceOps(t)
-	capacity := capOps(t)
 	for _, c := range []struct {
 		name string
-		o    *ops
+		req  wire.SolveRequest
 		want string
-	}{{"分件车间", &piece, pieceRanksGolden}, {"剩余产能车间", &capacity, capRanksGolden}} {
-		if got := renderProfileRanks(c.o); got != c.want {
+	}{{"分件车间", fxPieceShop(), pieceRanksGolden}, {"剩余产能车间", fxCapShop(), capRanksGolden}} {
+		c.req.Objective = wire.SolveObjMinWeightedTardiness
+		card := fxCard(t, &c.req)
+		o := newOps(&card, fxConfigured(&card))
+		if got := renderProfileRanks(&o); got != c.want {
 			t.Errorf("%s的档案秩：\n%s\n期望：\n%s", c.name, got, c.want)
 		}
 	}

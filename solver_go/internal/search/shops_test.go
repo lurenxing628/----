@@ -102,9 +102,9 @@ func rejectingShop() wire.SolveRequest {
 
 // processShop 是 completableShop 加批 5（交期 09-10）：工序 6 工种 0 两小时，是硬底种子工序 7（机台 0/人员 0，钉在 09-10
 // 10:00-12:00）的前道。工序 6 赶不上种子开工的解码被 PredBlockedByFixed 拒绝，于是同一帧里有被拒、不完整与完整的解码。下列次序
-// （配置构造是按优先级排序的 SGS）：
+// （配置构造按优先级和交期排批次）：
 //
-//	配置构造、[0 1 2 3 4 5]  被拒：工序 6 没排上
+//	配置构造 [0 2 1 3 4 5]  被拒：工序 6 没排上
 //	[3 4 5 0 1 2]            不完整：工序 0 3-7 / 批 0 3 4 5（6 道、4 批），未安排 2、超期 1、拖期 14 小时、跨度 30 小时、换型 1
 //	[1 0 3 2 4 5]            不完整：工序 0 1 3-7 / 批 0 1 3 4 5（7 道、5 批），未安排 1、超期 1、拖期 12 小时、跨度 28 小时、换型 0
 //	[3 5 0 1 2 4]            同上范围：超期 1、拖期 10 小时、跨度 30 小时、换型 1
@@ -114,6 +114,7 @@ func rejectingShop() wire.SolveRequest {
 //	[0 2 3 1 4 5]、[0 2 3 1 5 4]  完整：超期 0、拖期 0、跨度 33 小时、换型 2
 func processShop() wire.SolveRequest {
 	req := completableShop()
+	req.DispatchMode = wire.SolveDispatchBatchOrder
 	n := uint32(len(req.SolveOps))
 	req.SolveBatches = append(req.SolveBatches, wire.SolveBatchRow{
 		Priority: wire.SolvePriorityNormal, HasDueDay: true, DueDay: day0 + 1, BaseUs: dayBase + 8*hourUs,

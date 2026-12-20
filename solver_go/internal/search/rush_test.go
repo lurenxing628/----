@@ -119,9 +119,9 @@ func TestRushWorse(t *testing.T) {
 	}
 }
 
-// TestChassisOverdueAndRelief 核在用底盘老批次的逾期统计与松弛判定：只数交付已知而逾期的在用底盘批次；逾期批次更少即减轻，同数时
+// TestOldRelief 核在用底盘老批次的逾期统计与松弛判定：只数交付已知而逾期的在用底盘批次；逾期批次更少即减轻，同数时
 // 拖期须少 3600 微秒以上。
-func TestChassisOverdueAndRelief(t *testing.T) {
+func TestOldRelief(t *testing.T) {
 	normal := wire.SolvePriorityNormal
 	d := rushDelivery(t, []chassisBatch{
 		{normal, 0, true, opsOf(1)}, {normal, 0, true, opsOf(1)}, {normal, 0, false, opsOf(1)}, {normal, 0, true, opsOf(2)},
@@ -129,9 +129,6 @@ func TestChassisOverdueAndRelief(t *testing.T) {
 	base := d.tally(nil, []wire.SolveResultRow{
 		resultAt(0, rushDueUs+10000), resultAt(1, rushDueUs+5000), resultAt(2, rushDueUs+77777), resultAt(3, rushDueUs+1),
 	})
-	if n, tard := d.chassisOverdue(&base); n != 2 || tard != 15000 {
-		t.Fatalf("底盘逾期 = (%d, %d)，期望 (2, 15000)：非底盘批次与整批未覆盖的批次不计", n, tard)
-	}
 	relief := func(ends ...int64) bool {
 		rows := make([]wire.SolveResultRow, len(ends))
 		for i, e := range ends {
@@ -154,6 +151,51 @@ func TestChassisOverdueAndRelief(t *testing.T) {
 		if got := relief(c.ends...); got != c.ok {
 			t.Errorf("%s：oldRelieved = %v", c.name, got)
 		}
+	}
+}
+
+// 即使逾期总数和拖期都下降，也不能把损失转给原本按期的另一批；定向切点同时拦截 over<0&&delay>0 与 known->unknown；
+// 松弛口径保留在用底盘急单的减负判定。
+func TestProtectedOldIdentity(t *testing.T) {
+	normal := chassisBatch{wire.SolvePriorityNormal, 0, true, opsOf(1)}
+	d := rushDelivery(t, []chassisBatch{normal, normal, normal}, keepRequest)
+	early, late := rushDueUs-8*hourUs, rushDueUs+9*hourUs
+	base := d.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, late), resultAt(2, late)})
+	swap := d.tally(nil, []wire.SolveResultRow{resultAt(0, late), resultAt(1, early), resultAt(2, early)})
+	if d.protectedOldIntact(&swap, &base) || d.oldRelieved(&swap, &base) {
+		t.Fatal("两批恢复按期却新增批 0 逾期，定向切点和松弛都应拒绝")
+	}
+
+	// over < 0 && delay > 0：救回批 1（少 1 批逾期），但批 2 拖期暴涨使总拖期增加，定向切点必须拦截。
+	delayBlowup := d.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, early), resultAt(2, rushDueUs+25*hourUs)})
+	if d.protectedOldIntact(&delayBlowup, &base) {
+		t.Fatal("over < 0 且 delay > 0 时 protectedOldIntact 应拒绝")
+	}
+	// 正对照：over < 0 且 delay <= 0 时放行。
+	delayBound := d.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, early), resultAt(2, rushDueUs+18*hourUs)})
+	if !d.protectedOldIntact(&delayBound, &base) {
+		t.Fatal("over < 0 且 delay <= 0 时 protectedOldIntact 应放行")
+	}
+	// known -> unknown：原本交付已知（即使逾期）的批 1 丢失覆盖，定向切点与松弛都必须拒绝。
+	lostCover := d.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(2, early)})
+	if d.protectedOldIntact(&lostCover, &base) || d.oldRelieved(&lostCover, &base) {
+		t.Fatal("非急老单 known -> unknown 时定向切点和松弛都应拒绝")
+	}
+
+	// 在用底盘急单：松弛口径 includeRush=true 认可在用底盘急单逾期减轻，而不计入非在用底盘急单。
+	dr := rushDelivery(t, []chassisBatch{
+		{wire.SolvePriorityNormal, 0, true, opsOf(1)},
+		{wire.SolvePriorityUrgent, 0, true, opsOf(1)},
+		{wire.SolvePriorityUrgent, 0, false, opsOf(1)},
+	}, keepRequest)
+	rushBase := dr.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, rushDueUs+2*hourUs), resultAt(2, rushDueUs+2*hourUs)})
+	chassisRushBetter := dr.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, rushDueUs+hourUs), resultAt(2, rushDueUs+2*hourUs)})
+	if !dr.oldRelieved(&chassisRushBetter, &rushBase) {
+		t.Fatal("在用底盘急单拖期减轻时 oldRelieved 应放行")
+	}
+	nonChassisRushBetter := dr.tally(nil, []wire.SolveResultRow{resultAt(0, early), resultAt(1, rushDueUs+2*hourUs), resultAt(2, early)})
+	if dr.oldRelieved(&nonChassisRushBetter, &rushBase) {
+		t.Fatal("仅非底盘急单改善不应触发 oldRelieved")
 	}
 }
 

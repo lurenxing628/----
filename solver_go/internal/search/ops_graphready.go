@@ -8,8 +8,7 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// graphReady 是一张卡的 GraphReady v2 档案：ranks 按全局档案下标（profileSpecs）给出工序行的图优先秩（长度 OpCount，本卡待排工序
-// 之外的行为 0），本卡没有派工图时为空；sgs 是档案候选的基础决策（配置的排序策略、SGS、配置的 SGS 规则）。
+// graphReady 按全局档案下标保存本卡三个方向用到的工序秩，未用档案留 nil。
 type graphReady struct {
 	ranks [][]uint32
 	sgs   decode.Decision
@@ -152,6 +151,14 @@ func poolOf(dir wire.SolveObjective) []uint16 {
 		p = poolChangeover
 	}
 	return p
+}
+
+func (o *ops) activePool(dir wire.SolveObjective) []uint16 {
+	pool := poolOf(dir)
+	if !o.card.PieceGraph() && o.card.Request().Objective != wire.SolveObjMinChangeover && dir != wire.SolveObjMinChangeover {
+		return pool[:4]
+	}
+	return pool
 }
 
 // rankOf 是 n 个对象按 compare 升序的等价类秩：相等的一类取它在排序里的首末下标之和 index+end。归一化秩 ((index+end)/2)/(n−1) 对

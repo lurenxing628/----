@@ -189,12 +189,17 @@ func proposalDecisions(ps []proposal) []decode.Decision {
 // TestDirectionTallyReserveAndAdvance：验证计数 tally、首访预留 firstVisitReserve、阶段推进 advanceStage 与暂停判定 paused。
 func TestDirectionTallyReserveAndAdvance(t *testing.T) {
 	ds := dirSearch{quota: 10, used: 3, idle: 5, idleStage: 1}
-	ds.tally(false)
+	ds.tally(false, false)
 	if ds.used != 4 || ds.idle != 6 || ds.idleStage != 2 || ds.gained {
 		t.Fatalf("无改进计数不对: %+v", ds)
 	}
-	ds.tally(true)
-	if ds.used != 5 || ds.idle != 0 || ds.idleStage != 0 || !ds.gained {
+	ds.tally(true, false)
+	if ds.used != 5 || ds.idle != 0 || ds.idleStage != 0 || ds.gained {
+		t.Fatalf("覆盖升层应清零两个停滞计数，保留严格改进标记: %+v", ds)
+	}
+	ds.tally(false, false)
+	ds.tally(true, true)
+	if ds.used != 7 || ds.idle != 0 || ds.idleStage != 0 || !ds.gained {
 		t.Fatalf("严格改进计数不对: %+v", ds)
 	}
 	resvCases := []struct {
@@ -248,6 +253,47 @@ func TestDirectionTallyReserveAndAdvance(t *testing.T) {
 		if d2.paused(c.d) != c.want {
 			t.Fatalf("方向 %d 停滞 %t 改进过 %t：暂停应为 %t", c.d, c.stagnated, c.gained, c.want)
 		}
+	}
+}
+
+func TestIGCoverageRefreshesPatienceWithoutGain(t *testing.T) {
+	// 两批都只能上机台 1，一天只够排其中一批。IG 交换批次后已排工序从 1 道增至 2 道。
+	req := twoMachineShop(1, []chassisBatch{
+		{wire.SolvePriorityNormal, 0, false, []chassisOp{{1, 8}}},
+		{wire.SolvePriorityNormal, 0, false, []chassisOp{{1, 4}, {1, 4}}},
+	})
+	req.AlgoMode, req.DispatchMode = wire.SolveAlgoImprove, wire.SolveDispatchBatchOrder
+	s, r := chassisSolver(t, req)
+	card := &r.cards[0]
+	base := orderDecision(0, 1)
+	dp := depthOf(req.SearchDepthTier)
+	x := explorer{seen: fxSeen(card, base), pool: workspaces(card), o: newOps(card, base), patience: dp.patience}
+	x.stages = x.o.stages()
+	x.base = x.construct(&s, card, &x.pool[0], base)
+	ds := &x.dirs[0]
+	*ds = dirSearch{
+		quota:       quotas(dp.budget)[0],
+		used:        1,
+		stage:       slices.Index(x.stages, improveIteratedGreedy),
+		idle:        3,
+		idleStage:   3,
+		igGen:       1,
+		igCur:       x.base,
+		igAnchorSeq: x.base.a.seq,
+		igIdleSince: 3,
+	}
+	s.generation(card, &x, 0)
+	best := x.ar.best[0].a
+	if !slices.Equal(x.base.a.out.Scope.ScheduledOps, []uint32{0}) || !slices.Equal(best.out.Scope.ScheduledOps, []uint32{1, 2}) {
+		t.Fatalf("期望覆盖升层，实际 %v → %v", x.base.a.out.Scope.ScheduledOps, best.out.Scope.ScheduledOps)
+	}
+	if ds.igCur.a.seq != best.seq || ds.igAnchorSeq != best.seq || ds.igIdleSince != 0 || ds.idle != 0 || ds.idleStage != 0 || ds.gained {
+		t.Fatalf("升层未正确重锚或刷新耐心：anchor=%d cur=%d best=%d igIdle=%d idle=%d stageIdle=%d gained=%t",
+			ds.igAnchorSeq, ds.igCur.a.seq, best.seq, ds.igIdleSince, ds.idle, ds.idleStage, ds.gained)
+	}
+	rows := s.led.dirs[0].stages
+	if len(rows) != 2 || rows[1].Stage != wire.SolveStageIteratedGreedy || rows[1].Decodes != 1 || rows[1].Improvements != 0 {
+		t.Fatalf("IG 覆盖升层只计 1 次解码、0 次严格改进，实际 %+v", rows)
 	}
 }
 
@@ -363,6 +409,7 @@ func TestFirstIGEmptyBatchStagnates(t *testing.T) {
 	req.SearchDepthTier = wire.SolveDepthFast
 	req.DispatchMode = wire.SolveDispatchBatchOrder
 	req.GraphSearchEnabled = true
+	req.Objective = wire.SolveObjMinChangeover
 	req.CalPeriods = []wire.CalPeriodRow{{LowMin: 480, HighMin: 960}}
 	req.WindowEndExclUs = dayBase + dayUs
 	prios := [3]wire.SolvePriority{wire.SolvePriority(1), wire.SolvePriority(2), wire.SolvePriority(0)}
@@ -461,7 +508,7 @@ func TestCrossDirectionGainDoesNotPollutePausedNoGain(t *testing.T) {
 			seenCopy[k] = v
 		}
 		g := gather{seen: seenCopy, n: int(min(genSlots, x.dirs[1].quota-x.dirs[1].used))}
-		x.o.ruins(parent, &rP, &g)
+		x.o.ruins(dir1, parent, &rP, &g)
 		if len(g.props) == 0 {
 			return nil
 		}
@@ -669,8 +716,8 @@ func TestPickDirection(t *testing.T) {
 	}
 }
 
-// TestStopReasonAndTemperature：配额全部用完是预算用尽，否则有方向停于无改进是停滞，其余是搜索穷尽；退火温度是剩余配额占比的 Q32。
-// 状态取标准档的真实可达组合：配额 (252, 84, 84) 都不少于早停阈值 64，停于无改进的方向恰用掉阈值次（配额未用完）。
+// TestStopReasonAndTemperature：配额全部用完是预算用尽，否则有方向停于连续未换解是停滞，其余是搜索穷尽；退火温度是剩余配额占比的 Q32。
+// 状态取标准档的真实可达组合：配额 (252, 84, 84) 都不少于档案停滞阈值 64，停于连续未换解的方向恰用掉阈值次（配额未用完）。
 func TestStopReasonAndTemperature(t *testing.T) {
 	dp := depthOf(wire.SolveDepthStandard)
 	q := quotas(dp.budget)

@@ -212,20 +212,20 @@ selected=true:1 budget=19 consumed=4 stop=1
 card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=13 spanH=29 co=0 preExcl=0 fills=0,1,2,3, rush=
   op 4 m0/o2 16:00-34:00
   op 5 m1/o1 34:00-37:00
-card 2 pub=0 cut=7 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=30 co=0 preExcl=0 fills= rush=
+card 2 pub=0 cut=7 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
   op 4 m0/o0 8:00-11:00
   op 5 m1/o1 11:00-14:00
   op 0 m0/o2 11:00-15:00
-  op 1 m1/o1 15:00-34:00
-  op 2 m0/o0 15:00-34:00
-  op 3 m1/o2 34:00-38:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=30 co=0 preExcl=0 fills= rush=
+  op 2 m1/o1 14:00-33:00
+  op 3 m0/o0 33:00-37:00
+  op 1 m1/o2 33:00-37:00
+card 3 pub=0 reused=2 cut=0 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=29 co=0 preExcl=0 fills= rush=
   op 4 m0/o0 8:00-11:00
   op 5 m1/o1 11:00-14:00
   op 0 m0/o2 11:00-15:00
-  op 1 m1/o1 15:00-34:00
-  op 2 m0/o0 15:00-34:00
-  op 3 m1/o2 34:00-38:00
+  op 2 m1/o1 14:00-33:00
+  op 3 m0/o0 33:00-37:00
+  op 1 m1/o2 33:00-37:00
 dir obj=1 win=true:1:0
 dir obj=2 win=true:1:0
 dir obj=4 win=true:1:0
@@ -277,9 +277,7 @@ dir obj=2 win=true:0:0
 dir obj=4 win=true:0:0
 `)
 
-	// 切点只看开工时刻：人员 k 只授权机台 k；底盘批次 0（工种 1）在机台 2/人员 2 的 08:00-10:00，不与急单争用；底盘批次 1、2 占机台
-	// 0、1 的 10:00-14:00，挡住急单批次 3（7 小时、工种 0、交期 09-09）。争用开工时刻只有 10:00：释放 10:00 起的候选后急单按期，即
-	// B 卡（切点结论 7），开工早于它的候选 0 照样保留。
+	// 全局 10:00 切点释放 1、2 后急单按期。定向只释放 1，少挪一道，C 卡仍能缩短跨度。
 	cut := chassisRequest([]chassisBatch{
 		{normal, 3, true, []chassisOp{{1, 2}}}, {normal, 3, true, []chassisOp{{0, 4}}}, {normal, 3, true, []chassisOp{{0, 4}}},
 		{critical, 0, false, []chassisOp{{0, 7}}},
@@ -288,20 +286,20 @@ dir obj=4 win=true:0:0
 		return a.OperatorIdx != a.MachineIdx
 	})
 	add("切点保留早开工候选", cut, `
-selected=true:1 budget=19 consumed=3 stop=1
+selected=true:1 budget=19 consumed=4 stop=1
 card 1 pub=0 cut=0 relaxed=false seq=1 stage=2 sort=1 kind=1 failed=0 overdue=1 tardH=12 spanH=28 co=0 preExcl=0 fills=0,1,2, rush=
   op 3 m0/o0 14:00-36:00
-card 2 pub=0 cut=7 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills=0, rush=
+card 2 pub=0 cut=7 relaxed=false seq=3 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=25 co=0 preExcl=0 fills=0,2, rush=
+  op 3 m0/o0 8:00-15:00
+  op 1 m1/o1 14:00-33:00
+card 3 pub=0 cut=0 relaxed=false seq=4 stage=1 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills= rush=
   op 3 m0/o0 8:00-15:00
   op 1 m1/o1 8:00-12:00
   op 2 m1/o1 12:00-16:00
-card 3 pub=0 reused=2 cut=0 relaxed=false seq=2 stage=3 sort=1 kind=1 failed=0 overdue=0 tardH=0 spanH=8 co=0 preExcl=0 fills=0, rush=
-  op 3 m0/o0 8:00-15:00
-  op 1 m1/o1 8:00-12:00
-  op 2 m1/o1 12:00-16:00
-dir obj=1 win=true:1:0
-dir obj=2 win=true:1:0
-dir obj=4 win=true:1:0
+  op 0 m2/o2 8:00-10:00
+dir obj=1 win=true:2:0
+dir obj=2 win=true:2:0
+dir obj=4 win=true:2:0
 `)
 
 	// 受挤老批次松弛：底盘批次 0（交期 09-09、底盘版本 12:00 完工）与急单批次 1 都预设机台 0。A 卡急单逾期；全释放后急单按期但批次 0

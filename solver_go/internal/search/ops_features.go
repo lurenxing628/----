@@ -70,12 +70,15 @@ type dueFeature struct {
 	weighted                  frac
 }
 
-// buildGraphReady 建本卡的 GraphReady v2 档案：全部 33 个档案的图优先秩一次算好，候选只按方向池取用。
 func (o *ops) buildGraphReady() graphReady {
 	f := o.graphFeatures()
 	ranks := make([][]uint32, len(profileSpecs))
-	for p, spec := range profileSpecs {
-		ranks[p] = f.profileRanks(spec, o.pending, o.card.OpCount())
+	for _, dir := range specOf(o.card.Request().Objective).targets {
+		for _, p := range o.activePool(dir) {
+			if ranks[p] == nil {
+				ranks[p] = f.profileRanks(profileSpecs[p], o.pending, o.card.OpCount())
+			}
+		}
 	}
 	sgs := withRule(o.base, o.rule)
 	sgs.Mode = wire.SolveDispatchSgs
@@ -114,8 +117,7 @@ func (o *ops) graphFeatures() graphFeatures {
 		due[basisSuccessor][k], due[basisBatch][k] = o.dueFeatures(&cv, k, f.bott[k], remS[k], capS[k], remB[k], capB[k])
 	}
 
-	// 与视图无关的特征（交期距离、工时、加权工时、换型族、图加分）两个视图共用一份秩。交期距离只进秩，从排产起点量与直接取排他
-	// 交期同序，没有交期的取 noDueHorizonUs（大于任何真实交期时刻）。
+	// 两个视图共用一份交期距离秩，按批次交期与固定后道倒推截止的较早者排序。
 	deadline := make([]int64, n)
 	family := make([][2]uint32, n)
 	weightedProc := make([]frac, n)
@@ -124,6 +126,13 @@ func (o *ops) graphFeatures() graphFeatures {
 		op := &req.SolveOps[row]
 		batch := &req.SolveBatches[op.BatchIdx]
 		dueUs, known := model.DueExclusive(batch.HasDueDay, batch.DueDay)
+		if lf, hasLF := o.card.LatestFinish(int(row)); hasLF {
+			if known {
+				dueUs = min(dueUs, lf)
+			} else {
+				dueUs, known = lf, true
+			}
+		}
 		deadline[k] = noDueHorizonUs
 		if known {
 			deadline[k] = dueUs
