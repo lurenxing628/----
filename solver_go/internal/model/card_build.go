@@ -22,12 +22,15 @@ func (c *CardEnv) buildExpected() {
 	}
 }
 
-// prove 以 prior 为起点做本卡日历可达证明（card_prove.go），再据结论派生其余卡级量：收紧候选、待排序、平均工时、需求链与派工图。
+// prove 以 prior 为起点做本卡日历可达证明（card_prove.go），再据结论派生其余卡级量：收紧候选、待排序、平均工时、最迟完工、需求链与派工图。
 // ownCands 为真时 c.cands 已是本卡自有的表（松弛时克隆过），收紧可原地改写。
 func (c *CardEnv) prove(prior proveResult, ownCands bool) {
-	c.proof = c.proveCard(proveInput{pending: c.pending, candidates: c.cands, windows: c.windows, prior: prior})
+	var nodes []Supernode
+	c.proof, nodes = c.proveCard(proveInput{pending: c.pending, candidates: c.cands, windows: c.windows, prior: prior})
 	c.settleCandidates(ownCands)
 	c.buildPending()
+	c.latestFinish = c.propagateFinish(nodes)
+	c.softDueFinish = c.propagateSoftDue(nodes)
 	if c.req.AutoAssign {
 		c.buildDemandChains()
 	}

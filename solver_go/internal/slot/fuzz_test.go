@@ -69,7 +69,7 @@ func checkPlaceSequence(t *testing.T, seed uint64) placeSequenceHits {
 			return false
 		}
 		for _, res := range [...]model.ResourceID{machine, operator} {
-			timelines[res].Occupy(g.StartUs, g.EndUs)
+			timelines[res].Occupy(g.StartUs, g.EndUs, -1)
 			logs[res] = append(logs[res], g)
 		}
 		return true

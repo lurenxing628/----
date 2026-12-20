@@ -3,25 +3,12 @@
 package slot
 
 import (
-	"cmp"
 	"slices"
 	"sort"
 
 	"aps/solver_go/internal/calendar"
 	"aps/solver_go/internal/model"
 )
-
-// Family 是放置不动点里的一族约束。每轮尝试按 families 的顺序过一遍：日历族先在人员日历上推进工时得出尝试槽位，或以越截止、日历
-// 耗尽终止放置；两类互斥族再各自给出尝试槽位须避让到的时刻。没有族要求避让时槽位即为不动点。
-type Family uint8
-
-const (
-	FamilyCalendar Family = iota // 日历班段与截止族
-	FamilyTimeline               // 资源时间线互斥族：设备、人员已有的正长占用
-	FamilyDowntime               // 设备停机互斥族
-)
-
-var families = [...]Family{FamilyCalendar, FamilyTimeline, FamilyDowntime}
 
 // Outcome 是一次放置的结局。
 type Outcome uint8
@@ -62,25 +49,30 @@ type Slot struct {
 	EndProven      bool
 }
 
-// Timeline 是一个资源的占用时间线：正长占用段按 StartUs 升序（同起点的段先后不影响查询），maxEnd[k] 是 segs[:k+1] 的最大终点（段
-// 可互相重叠，前缀最大终点让重叠查询只需一次二分）。时间线只增不减，段数 len(segs) 供槽位缓存判断它是否变过。
+// Timeline 按起点存正长占用，maxEnd、maxOwner 记每个前缀的最大终点及其归属。固定占用的 owner 为 -1。
 type Timeline struct {
-	segs   []calendar.Span
-	maxEnd []int64
+	segs     []calendar.Span
+	owners   []int32
+	maxEnd   []int64
+	maxOwner []int32
 }
 
-// Occupy 写入一段正长占用 [startUs, endUs)（startUs < endUs；零长的点事件不占时间线，由调用方不写入）。
-func (t *Timeline) Occupy(startUs, endUs int64) {
-	k, _ := slices.BinarySearchFunc(t.segs, startUs, func(s calendar.Span, v int64) int { return cmp.Compare(s.StartUs, v) })
-	t.segs = append(t.segs, calendar.Span{})
-	copy(t.segs[k+1:], t.segs[k:])
-	t.segs[k] = calendar.Span{StartUs: startUs, EndUs: endUs}
+// Occupy 写入正长占用。同终点保留先达段。
+func (t *Timeline) Occupy(startUs, endUs int64, owner int32) {
+	k := sort.Search(len(t.segs), func(i int) bool { return t.segs[i].StartUs > startUs })
+	t.segs = slices.Insert(t.segs, k, calendar.Span{StartUs: startUs, EndUs: endUs})
+	t.owners = slices.Insert(t.owners, k, owner)
 	t.maxEnd = append(t.maxEnd, 0)
+	t.maxOwner = append(t.maxOwner, 0)
 	for ; k < len(t.segs); k++ {
-		t.maxEnd[k] = t.segs[k].EndUs
+		end, who := t.segs[k].EndUs, t.owners[k]
 		if k > 0 {
-			t.maxEnd[k] = max(t.maxEnd[k], t.maxEnd[k-1])
+			prev, prior := t.maxEnd[k-1], t.maxOwner[k-1]
+			if end <= prev {
+				end, who = prev, prior
+			}
 		}
+		t.maxEnd[k], t.maxOwner[k] = end, who
 	}
 }
 
@@ -88,19 +80,19 @@ func (t *Timeline) Occupy(startUs, endUs int64) {
 func (t *Timeline) Len() int { return len(t.segs) }
 
 // shiftEnd 是正长尝试 [startUs, endUs) 须避让到的时刻：起点早于 endUs 的段里最大的终点晚于 startUs 时就是它。
-func (t *Timeline) shiftEnd(startUs, endUs int64) (int64, bool) {
+func (t *Timeline) shiftEnd(startUs, endUs int64) (to int64, owner int32, hit bool) {
 	n := len(t.segs)
 	if n == 0 || t.maxEnd[n-1] <= startUs || t.segs[0].StartUs >= endUs {
-		return 0, false
+		return 0, -1, false
 	}
 	if t.segs[n-1].StartUs < endUs {
-		return t.maxEnd[n-1], true
+		return t.maxEnd[n-1], t.maxOwner[n-1], true
 	}
 	k := sort.Search(n, func(k int) bool { return t.segs[k].StartUs >= endUs })
 	if t.maxEnd[k-1] > startUs {
-		return t.maxEnd[k-1], true
+		return t.maxEnd[k-1], t.maxOwner[k-1], true
 	}
-	return 0, false
+	return 0, -1, false
 }
 
 // downtimeShiftEnd 是正长尝试 [startUs, endUs) 在停机并集（升序、互不相交也不相接）上须避让到的时刻。
@@ -130,55 +122,70 @@ func downtimeShiftEnd(spans []calendar.Span, startUs, endUs int64) (int64, bool)
 // 时 lbStartUs 为 0）：起点只增不减，被放弃的尝试最终的开工也必然不早于 lbStartUs，调用方本就会剪掉它（只在已有最优配对时设界，此
 // 时越截止或日历耗尽的配对同样不会入选）。
 func Place(env *model.CardEnv, p Probe, bound Bound, startCur int64, machine, operator *Timeline) (s Slot, aborted bool, lbStartUs int64) {
-	cur := startCur
+	var b blockers
+	return b.place(env, p, bound, startCur, machine, operator)
+}
+
+// PlaceWithBlockers 从放行时刻完整放置，Placed 时返回最后一次推进到最远终点的机台和人员占用者，非 Placed 返回 (-1, -1)。
+func PlaceWithBlockers(env *model.CardEnv, p Probe, machine, operator *Timeline) (s Slot, machBlocker, operBlocker int32) {
+	b := blockers{-1, -1}
+	s, _, _ = b.place(env, p, Bound{}, p.ReleaseUs, machine, operator)
+	if s.Outcome != Placed {
+		return s, -1, -1
+	}
+	return s, b.machine, b.operator
+}
+
+type blockers struct{ machine, operator int32 }
+
+func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, machine, operator *Timeline) (Slot, bool, int64) {
 	for {
-		var slotUs, endUs, shiftUs int64
-		var status calendar.ForwardStatus
-		real, blocked := false, false
-		for _, f := range families {
-			switch f {
-			case FamilyCalendar:
-				slotUs, endUs, status = env.ForwardBounded(p.Operator, p.Urgent, cur, p.WorkUs,
-					calendar.SearchEndDay(cur), p.HasFinishBy, p.FinishByUs)
-				if status == calendar.ForwardOK && bound.prunes(slotUs) {
-					return Slot{}, true, slotUs
-				}
-				// 正工时推不完时 ForwardBounded 交出 (0, 0)；其余越截止交出真实槽位，正工时的真实槽位完工晚于开工。
-				real = status != calendar.ForwardCalendarExhausted && (p.WorkUs == 0 || endUs > slotUs)
-			case FamilyTimeline:
-				if real && p.WorkUs > 0 {
-					for _, t := range [...]*Timeline{machine, operator} {
-						if to, hit := t.shiftEnd(slotUs, endUs); hit {
-							shiftUs, blocked = max(shiftUs, to), true
-						}
-					}
-				}
-			case FamilyDowntime:
-				if real && p.WorkUs > 0 {
-					if to, hit := downtimeShiftEnd(env.Downtimes(p.Machine), slotUs, endUs); hit {
-						shiftUs, blocked = max(shiftUs, to), true
-					}
-				}
-			}
-		}
+		start, end, status := env.ForwardBounded(p.Operator, p.Urgent, cur, p.WorkUs,
+			calendar.SearchEndDay(cur), p.HasFinishBy, p.FinishByUs)
+		outcome := Placed
 		switch status {
 		case calendar.ForwardCalendarExhausted:
 			return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: CalendarExhausted}, false, 0
 		case calendar.ForwardDeadlineExceeded:
-			if real && !blocked {
-				return Slot{StartUs: slotUs, EndUs: endUs, Outcome: DeadlineExceeded, EndProven: true}, false, 0
+			outcome = DeadlineExceeded
+			if p.WorkUs > 0 && end == start {
+				return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: outcome}, false, 0
 			}
-			return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: DeadlineExceeded}, false, 0
 		case calendar.ForwardOK:
-			if !blocked {
-				return Slot{StartUs: slotUs, EndUs: endUs, Outcome: Placed, EndProven: true}, false, 0
+			if bound.prunes(start) {
+				return Slot{}, true, start
 			}
 		}
-		cur = shiftUs
+		if p.WorkUs > 0 {
+			mTo, mOwner, mHit := machine.shiftEnd(start, end)
+			oTo, oOwner, oHit := operator.shiftEnd(start, end)
+			dtTo, dtHit := downtimeShiftEnd(env.Downtimes(p.Machine), start, end)
+			if mHit || oHit || dtHit {
+				if outcome == DeadlineExceeded {
+					return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: outcome}, false, 0
+				}
+				*b = blockers{-1, -1}
+				if mHit {
+					cur, b.machine = mTo, mOwner
+				}
+				if oHit && oTo >= cur {
+					if oTo > cur {
+						b.machine = -1
+					}
+					cur, b.operator = oTo, oOwner
+				}
+				if dtHit && dtTo >= cur {
+					cur, *b = dtTo, blockers{-1, -1}
+				}
+				continue
+			}
+		}
+		return Slot{StartUs: start, EndUs: end, Outcome: outcome, EndProven: true}, false, 0
 	}
 }
 
 // Reset 清空时间线，保留底层数组供下一趟解码复用。
 func (t *Timeline) Reset() {
 	t.segs, t.maxEnd = t.segs[:0], t.maxEnd[:0]
+	t.owners, t.maxOwner = t.owners[:0], t.maxOwner[:0]
 }

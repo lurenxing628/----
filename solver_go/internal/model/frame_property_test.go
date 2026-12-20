@@ -71,7 +71,7 @@ func enumerateCandidates(req *wire.SolveRequest, op int, excluded []ResourceID) 
 // TestCandidatesPropertiesRandom 用随机授权、设备工种、停用、未证、技能、预设与个人休息日（人员随机从周二起休到日历末日，证明据此
 // 给出排除人员）生成大量准入通过的帧，逐工序核：
 //   - Candidates 恰是从原始资源表独立枚举、再扣掉本卡证明排除人员的候选（enumerateCandidates，含授权秩）；
-//   - BlocksAllPairs 的常数时间判定为真当且仅当工序的每条候选配对都用到这台设备或这名人员（逐 (设备, 人员) 对拍）。
+//   - 对应需求掩码位置位当且仅当工序的每条候选配对都用到这台设备或这名人员（逐 (设备, 人员) 对拍）。
 func TestCandidatesPropertiesRandom(t *testing.T) {
 	r := lcg(7)
 	admitted, checked, blocking, tightened, presetOperator := 0, 0, 0, 0, 0
@@ -122,7 +122,8 @@ func TestCandidatesPropertiesRandom(t *testing.T) {
 		}
 		admitted++
 		c := f.Card(CardSpec{})
-		for _, op := range []uint32{0, 2, 5} {
+		masks := demandMaskTable(&c, candidateOps[:]...)
+		for _, op := range candidateOps {
 			cands := c.Candidates(int(op))
 			if want := enumerateCandidates(&req, int(op), c.proof.exhausted[op]); !slices.EqualFunc(cands, want, equalCandidate) {
 				t.Fatalf("工序 %d：候选 %+v，按原始资源表应为 %+v", op, cands, want)
@@ -135,14 +136,9 @@ func TestCandidatesPropertiesRandom(t *testing.T) {
 			}
 			for m := range ResourceID(3) {
 				for o := operatorRes(0); o <= operatorRes(2); o++ {
-					want := true
-					for _, mc := range cands {
-						for _, ro := range mc.Operators {
-							want = want && (mc.Machine == m || ro.Operator == o)
-						}
-					}
-					if got := c.BlocksAllPairs(op, m, o); got != want {
-						t.Fatalf("工序 %d 候选 %+v：BlocksAllPairs(%d,%d)=%v，枚举为 %v", op, cands, m, o, got, want)
+					want := allPairsHit(cands, m, o)
+					if got := masks[m][o]&(1<<op) != 0; got != want {
+						t.Fatalf("工序 %d 候选 %+v：需求掩码(%d,%d)=%v，枚举为 %v", op, cands, m, o, got, want)
 					}
 					checked++
 					if want {

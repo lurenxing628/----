@@ -9,15 +9,14 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// opMemo 是 SGS 就绪集里单道活跃工序的记忆槽：复用底层数组的候选配对几何记忆、上轮估算与赢家坐标、以及上次派键输入与结果。
-// est.found 兼作“是否持有上轮可行/固定估算”标记（双预设/钉选首次估算恒置 found=true，自动派工可行置 found=true、失败置 false）。
+type tieCoord struct{ ci, oi, pairIdx int }
+
+// opMemo 只在一道工序停留在就绪集时有效。自动派工保留全部最早完工坐标，预设和钉选只有一个配对。
 type opMemo struct {
 	pairs           []slot.PairMemo
+	ties            []tieCoord
 	est             estimate
-	unique          bool // 自动派工上次可行赢家是否严格唯一最早完工
-	winCand         int
-	winOp           int
-	winPairIdx      int
+	winPendingRight int32
 	winMachineSegs  int
 	winOperatorSegs int
 	hasKey          bool
@@ -25,7 +24,7 @@ type opMemo struct {
 	lastKey         dispatchKey
 }
 
-// borrowMemo 取得工序 op 的活跃记忆槽；首次评分时按需从空闲池或尾部借槽并清零状态（保留 pairs 底层数组容量）。
+// borrowMemo 取得工序 op 的活跃记忆槽；首次评分时按需从空闲池或尾部借槽并清零状态（复用配对和并列集缓冲）。
 func (d *decoder) borrowMemo(op uint32) *opMemo {
 	if ref := d.memoOf[op]; ref != 0 {
 		return &d.activeOps[ref-1]
@@ -40,7 +39,7 @@ func (d *decoder) borrowMemo(op uint32) *opMemo {
 	}
 	d.memoOf[op] = idx + 1
 	m := &d.activeOps[idx]
-	*m = opMemo{pairs: m.pairs[:0]}
+	*m = opMemo{pairs: m.pairs[:0], ties: m.ties[:0]}
 	return m
 }
 
@@ -69,10 +68,9 @@ func (d *decoder) probe(op uint32, pair resourcePair, prevEndUs int64) slot.Prob
 	}
 }
 
-// place 放置配对：SGS 传入活跃槽经 PairMemo 复用，批次序传 nil 直调 slot.Place；已有最优配对时以它的完工为早停界，pruned 为真时
-// 这一配对被剪掉（开工晚于当前最优完工），不参与比较也不计入阻塞归因。
+// 最高效率 20000bp，开工恰好在界上仍可能并列完工。
 func (d *decoder) place(m *opMemo, pairIdx int, p slot.Probe, hasBest bool, bestEndUs int64) (s slot.Slot, pruned bool) {
-	bound := slot.Bound{Active: hasBest, EndUs: bestEndUs}
+	bound := slot.Bound{Active: hasBest, EndUs: bestEndUs - (p.WorkUs+1)/2}
 	if m == nil {
 		s, pruned, _ = slot.Place(&d.c, p, bound, p.ReleaseUs, &d.timelines[p.Machine], &d.timelines[p.Operator])
 		return s, pruned
@@ -81,50 +79,54 @@ func (d *decoder) place(m *opMemo, pairIdx int, p slot.Probe, hasBest bool, best
 }
 
 // changeoverOf 是放下的槽位的换型增量：只有放下的正长槽位才算。
-func (d *decoder) changeoverOf(op uint32, machine model.ResourceID, s slot.Slot) int32 {
+func (d *decoder) changeoverOf(op uint32, machine model.ResourceID, s slot.Slot) (penalty, pendingRight int32) {
 	if s.Outcome != slot.Placed || s.StartUs == s.EndUs {
-		return 0
+		return 0, -1
 	}
 	row := d.c.Request().SolveOps[op]
 	return d.insertionPenalty(machine, s.StartUs, s.EndUs, row.OpID, int64(row.WorkTypeIdx))
 }
 
-// estimateInternal 估算待排自制工序：本趟有双侧资源（钉选，或本卡双侧预设）时就在这一对上放置；否则自动派工。m 非 nil 时复用活跃槽。
+// canReuseEstimate 要求单一赢家的几何和换型均未改变；并列时仍须重比需求、负荷与换型。
+func (d *decoder) canReuseEstimate(m *opMemo) bool {
+	if m == nil || !m.est.found || len(m.ties) > 1 {
+		return false
+	}
+	pair := m.est.pair
+	return d.timelines[pair.machine].Len() == m.winMachineSegs &&
+		d.timelines[pair.operator].Len() == m.winOperatorSegs &&
+		(m.winPendingRight < 0 || !d.done[m.winPendingRight])
+}
+
 func (d *decoder) estimateInternal(op uint32, prevEndUs int64, m *opMemo) estimate {
+	if d.canReuseEstimate(m) {
+		return m.est
+	}
 	machine, operator := d.c.OpResources(int(op))
 	if k := d.pinOf[op]; k >= 0 {
 		machine, operator = d.dec.Pins[k].Machine, d.dec.Pins[k].Operator
 	}
-	if machine != model.NoResource && operator != model.NoResource {
-		pair := resourcePair{machine: machine, operator: operator}
-		if m != nil {
-			mSegs, oSegs := d.timelines[machine].Len(), d.timelines[operator].Len()
-			if m.est.found && mSegs == m.winMachineSegs && oSegs == m.winOperatorSegs {
-				return m.est
-			}
-			if len(m.pairs) == 0 {
-				m.pairs = slices.Grow(m.pairs, 1)[:1]
-				clear(m.pairs)
-			}
-			s, _ := d.place(m, 0, d.probe(op, pair, prevEndUs), false, 0)
-			est := estimate{found: true, pair: pair, slot: s, changeover: d.changeoverOf(op, machine, s)}
-			m.est, m.winMachineSegs, m.winOperatorSegs = est, mSegs, oSegs
-			return est
+	var est estimate
+	var pendingRight int32
+	if machine == model.NoResource || operator == model.NoResource {
+		est, pendingRight = d.autoAssign(op, prevEndUs, m)
+	} else {
+		if m != nil && len(m.pairs) == 0 {
+			m.pairs = append(m.pairs, slot.PairMemo{})
 		}
-		s, _ := d.place(nil, 0, d.probe(op, pair, prevEndUs), false, 0)
-		return estimate{found: true, pair: pair, slot: s, changeover: d.changeoverOf(op, machine, s)}
+		est = estimate{found: true, pair: resourcePair{machine: machine, operator: operator}}
+		est.slot, _ = d.place(m, 0, d.probe(op, est.pair, prevEndUs), false, 0)
+		est.changeover, pendingRight = d.changeoverOf(op, machine, est.slot)
 	}
-	return d.autoAssign(op, prevEndUs, m)
-}
-
-// blocksAllPairs 报告配对 (machine, operator) 是否挡住工序 op 的全部候选配对：钉选工序的资源需求声明只有钉定的那一对，挡住它即用
-// 到同一台设备或同一名人员。
-func (d *decoder) blocksAllPairs(op uint32, machine, operator model.ResourceID) bool {
-	if k := d.pinOf[op]; k >= 0 {
-		p := d.dec.Pins[k]
-		return p.Machine == machine || p.Operator == operator
+	if m != nil {
+		m.est = est
+		if est.found {
+			m.winMachineSegs = d.timelines[est.pair.machine].Len()
+			m.winOperatorSegs = d.timelines[est.pair.operator].Len()
+			m.winPendingRight = pendingRight
+		}
 	}
-	return d.c.BlocksAllPairs(op, machine, operator)
+	return est
 }
 
 // pairScore 是候选配对的比较元组（越小越优）：(完工, 换型, 设备与人员忙时之和, 授权秩, 设备, 人员)。
@@ -145,38 +147,36 @@ func (d *decoder) prefers(op uint32, a, b pairScore) bool {
 		cmp.Compare(a.pair.machine, b.pair.machine), cmp.Compare(a.pair.operator, b.pair.operator)) == -1
 }
 
-// autoAssign 是缺设备或人员时的自动派工：逐对放置合格候选，按 pairScore 与资源需求提示取最优。比较是 (完工, 换型, 需求提示, 负荷,
-// 授权秩, 设备, 人员) 的全序，最优配对与遍历顺序无关：m 非 nil 时先复用上次严格唯一最早完工且两侧段数未变的赢家，否则先探上轮可行
-// 赢家压紧早停界，再遍历其余候选跳过该坐标；可行槽位完工晚于当前最优完工时跳过换型与元组构造。没有可放置的配对时按阻塞归因失败：越
-// 出排产窗口一旦出现就定为窗口阻塞；越截止优先取已证的、已证里完工最早的；日历耗尽只在还没有归因时记。归因同样与遍历顺序无关。
-func (d *decoder) autoAssign(op uint32, prevEndUs int64, m *opMemo) estimate {
-	if m != nil && m.est.found && m.unique &&
-		d.timelines[m.est.pair.machine].Len() == m.winMachineSegs &&
-		d.timelines[m.est.pair.operator].Len() == m.winOperatorSegs {
-		return m.est
-	}
+// autoAssign 先重探上轮并列集。时间线只增，若仍可达到上轮最早完工，原来的慢配对就不可能追平。
+func (d *decoder) autoAssign(op uint32, prevEndUs int64, m *opMemo) (estimate, int32) {
 	cands := d.c.Candidates(int(op))
-	if m != nil && len(m.pairs) == 0 {
-		total := 0
-		for _, c := range cands {
-			total += len(c.Operators)
+	var previous []tieCoord
+	if m != nil {
+		if len(m.pairs) == 0 {
+			total := 0
+			for _, c := range cands {
+				total += len(c.Operators)
+			}
+			m.pairs = slices.Grow(m.pairs, total)[:total]
+			clear(m.pairs)
 		}
-		m.pairs = slices.Grow(m.pairs, total)[:total]
-		clear(m.pairs)
+		previous = append(d.prevTies[:0], m.ties...)
+		d.prevTies = previous
+		m.ties = m.ties[:0]
 	}
 	base := d.probe(op, resourcePair{}, prevEndUs)
 	var best pairScore
 	var bestSlot slot.Slot
-	hasBest, unique := false, false
-	winCand, winOp, winPairIdx := 0, 0, 0
+	var bestRight int32
+	hasBest := false
 	var block slot.Slot
 	blockKind := blockNone
-	probePair := func(ci, oi, pairIdx int) {
-		c := cands[ci]
-		ro := c.Operators[oi]
+	evalPair := func(coord tieCoord) {
+		c := cands[coord.ci]
+		ro := c.Operators[coord.oi]
 		p := base
 		p.Machine, p.Operator = c.Machine, ro.Operator
-		s, pruned := d.place(m, pairIdx, p, hasBest, best.endUs)
+		s, pruned := d.place(m, coord.pairIdx, p, hasBest, best.endUs)
 		if pruned {
 			return
 		}
@@ -187,44 +187,42 @@ func (d *decoder) autoAssign(op uint32, prevEndUs int64, m *opMemo) estimate {
 		if hasBest && s.EndUs > best.endUs {
 			return
 		}
+		earlier := !hasBest || s.EndUs < best.endUs
+		if m != nil {
+			if earlier {
+				m.ties = m.ties[:0]
+			}
+			m.ties = append(m.ties, coord)
+		}
+		penalty, right := d.changeoverOf(op, c.Machine, s)
 		score := pairScore{
-			endUs: s.EndUs, changeover: d.changeoverOf(op, c.Machine, s),
+			endUs: s.EndUs, changeover: penalty,
 			loadUs: d.busyUs[c.Machine] + d.busyUs[ro.Operator], rank: ro.Rank,
 			pair: resourcePair{machine: c.Machine, operator: ro.Operator},
 		}
-		if !hasBest || score.endUs < best.endUs {
-			best, bestSlot, hasBest, unique = score, s, true, true
-			winCand, winOp, winPairIdx = ci, oi, pairIdx
-			return
-		}
-		unique = false
-		if d.prefers(op, score, best) {
-			best, bestSlot = score, s
-			winCand, winOp, winPairIdx = ci, oi, pairIdx
+		if earlier || d.prefers(op, score, best) {
+			best, bestSlot, bestRight, hasBest = score, s, right, true
 		}
 	}
-	skipCand, skipOp := -1, -1
-	if m != nil && m.est.found {
-		skipCand, skipOp = m.winCand, m.winOp
-		probePair(m.winCand, m.winOp, m.winPairIdx)
+	for _, coord := range previous {
+		evalPair(coord)
 	}
-	pairIdx := 0
-	for ci, c := range cands {
-		for oi := range c.Operators {
-			if ci != skipCand || oi != skipOp {
-				probePair(ci, oi, pairIdx)
+	if len(previous) == 0 || !hasBest || best.endUs != m.est.slot.EndUs {
+		slices.SortFunc(previous, func(a, b tieCoord) int { return cmp.Compare(a.pairIdx, b.pairIdx) })
+		pairIdx, skip := 0, 0
+		for ci, c := range cands {
+			for oi := range c.Operators {
+				if skip < len(previous) && previous[skip].pairIdx == pairIdx {
+					skip++
+				} else {
+					evalPair(tieCoord{ci, oi, pairIdx})
+				}
+				pairIdx++
 			}
-			pairIdx++
 		}
 	}
 	if hasBest {
-		est := estimate{found: true, pair: best.pair, slot: bestSlot, changeover: best.changeover}
-		if m != nil {
-			m.est, m.unique = est, unique
-			m.winCand, m.winOp, m.winPairIdx = winCand, winOp, winPairIdx
-			m.winMachineSegs, m.winOperatorSegs = d.timelines[best.pair.machine].Len(), d.timelines[best.pair.operator].Len()
-		}
-		return est
+		return estimate{found: true, pair: best.pair, slot: bestSlot, changeover: best.changeover}, bestRight
 	}
 	var est estimate
 	switch blockKind {
@@ -235,10 +233,7 @@ func (d *decoder) autoAssign(op uint32, prevEndUs int64, m *opMemo) estimate {
 	case blockNone, blockWindow:
 		est = estimate{failCode: wire.SolveFailAutoAssignWindowBlocked}
 	}
-	if m != nil {
-		m.est, m.unique = est, false
-	}
-	return est
+	return est, -1
 }
 
 // provenEnd 是已证槽位的完工，未证为 0。

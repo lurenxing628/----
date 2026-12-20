@@ -121,7 +121,7 @@ func randomSegs(r *splitMix, n int) []calendar.Span {
 func timelineOf(segs []calendar.Span) Timeline {
 	var t Timeline
 	for _, g := range segs {
-		t.Occupy(g.StartUs, g.EndUs)
+		t.Occupy(g.StartUs, g.EndUs, -1)
 	}
 	return t
 }
@@ -223,7 +223,7 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 		var timelines [5]Timeline
 		var logs [5][]calendar.Span // 每条时间线按写入顺序的段
 		write := func(res int, g calendar.Span) {
-			timelines[res].Occupy(g.StartUs, g.EndUs)
+			timelines[res].Occupy(g.StartUs, g.EndUs, -1)
 			logs[res] = append(logs[res], g)
 		}
 		last := map[Probe]seen{}
@@ -316,12 +316,12 @@ func TestPairMemoDeadlineTrap(t *testing.T) {
 	unproven := Slot{StartUs: u(0), EndUs: u(0), Outcome: DeadlineExceeded}
 	var memo PairMemo
 	var machine, operator Timeline
-	machine.Occupy(u(0), u(4))
+	machine.Occupy(u(0), u(4), -1)
 	if got, _ := memo.Place(&env, p, Bound{}, &machine, &operator); got != first {
 		t.Fatalf("首查 %+v，应为 %+v", got, first)
 	}
-	machine.Occupy(u(5), u(11))
-	machine.Occupy(u(12), u(22))
+	machine.Occupy(u(5), u(11), -1)
+	machine.Occupy(u(12), u(22), -1)
 	direct, _, _ := Place(&env, p, Bound{}, p.ReleaseUs, &machine, &operator)
 	if got, _ := memo.Place(&env, p, Bound{}, &machine, &operator); got != unproven || direct != unproven {
 		t.Fatalf("重查：记忆 %+v，直接放置 %+v，应为 %+v", got, direct, unproven)
@@ -338,7 +338,7 @@ func TestPairMemoResumesWithoutDeadline(t *testing.T) {
 	p := Probe{Machine: m1, Operator: o0, WorkUs: 10 * gridUs, ReleaseUs: u(0)}
 	var memo PairMemo
 	var machine, operator Timeline
-	machine.Occupy(u(0), u(4))
+	machine.Occupy(u(0), u(4), -1)
 	placed := func(startUs, endUs int64) Slot {
 		return Slot{StartUs: startUs, EndUs: endUs, Outcome: Placed, EndProven: true}
 	}
@@ -353,8 +353,8 @@ func TestPairMemoResumesWithoutDeadline(t *testing.T) {
 		{[2]int64{1, 3}, [2]int64{23, 25}, resumed},
 	} {
 		if c.machine != c.operator {
-			machine.Occupy(u(c.machine[0]), u(c.machine[1]))
-			operator.Occupy(u(c.operator[0]), u(c.operator[1]))
+			machine.Occupy(u(c.machine[0]), u(c.machine[1]), -1)
+			operator.Occupy(u(c.operator[0]), u(c.operator[1]), -1)
 		}
 		direct, _, _ := Place(&env, p, Bound{}, p.ReleaseUs, &machine, &operator)
 		if got, _ := memo.Place(&env, p, Bound{}, &machine, &operator); got != c.want || direct != c.want {
@@ -378,7 +378,7 @@ func TestPairMemoTransitions(t *testing.T) {
 		p := Probe{Machine: m1, Operator: o0, WorkUs: hourUs, ReleaseUs: at(monday, 8)}
 		var memo PairMemo
 		var machine, operator Timeline
-		machine.Occupy(at(monday, 8), at(monday, 10))
+		machine.Occupy(at(monday, 8), at(monday, 10), -1)
 		if _, pruned := memo.Place(&env, p, Bound{Active: true, EndUs: at(monday, 9)}, &machine, &operator); !pruned {
 			t.Fatalf("首次应被早停界剪掉")
 		}
@@ -386,7 +386,7 @@ func TestPairMemoTransitions(t *testing.T) {
 			t.Fatalf("剪枝后状态 (%v, lb=%d)，应为 (memoPrunedLB, %d)", memo.state, memo.lbStartUs, at(monday, 10))
 		}
 		// 新增人员占用至 11:00 后再按原界 09:00 查询：O(1) 命中 memoPrunedLB，不重算，lbStartUs 仍保持 10:00。
-		operator.Occupy(at(monday, 8), at(monday, 11))
+		operator.Occupy(at(monday, 8), at(monday, 11), -1)
 		if _, pruned := memo.Place(&env, p, Bound{Active: true, EndUs: at(monday, 9)}, &machine, &operator); !pruned || memo.state != memoPrunedLB || memo.lbStartUs != at(monday, 10) {
 			t.Fatalf("仍严于旧 lb 时应直接命中剪掉且 lb 保持 10:00：pruned=%v state=%v lb=%d", pruned, memo.state, memo.lbStartUs)
 		}
@@ -418,7 +418,7 @@ func TestPairMemoTransitions(t *testing.T) {
 		if got, pruned := memo.Place(&env, p, Bound{}, &machine, &operator); pruned || got != first {
 			t.Fatalf("首查 %+v/%v，应为 %+v", got, pruned, first)
 		}
-		machine.Occupy(at(monday, 8), at(monday, 12))
+		machine.Occupy(at(monday, 8), at(monday, 12), -1)
 		if _, pruned := memo.Place(&env, p, Bound{Active: true, EndUs: at(monday, 10)}, &machine, &operator); !pruned {
 			t.Fatalf("冲突重算后应被早停界剪掉")
 		}
@@ -442,8 +442,8 @@ func TestPairMemoTransitions(t *testing.T) {
 		if got, pruned := memo.Place(&env, p, Bound{}, &machine, &operator); pruned || got != want {
 			t.Fatalf("首查 %+v/%v，应为 %+v", got, pruned, want)
 		}
-		machine.Occupy(at(monday+1, 12), at(monday+1, 14))
-		operator.Occupy(at(monday+1, 12), at(monday+1, 14))
+		machine.Occupy(at(monday+1, 12), at(monday+1, 14), -1)
+		operator.Occupy(at(monday+1, 12), at(monday+1, 14), -1)
 		// o0 同期零工时落点在 12:30，作为自动派工真实早停界剪掉 o1 的 13:00。
 		other, _, _ := Place(&env, Probe{Machine: m1, Operator: o0, WorkUs: 0, ReleaseUs: release}, Bound{}, release, &machine, &Timeline{})
 		if other.Outcome != Placed || other.EndUs != release {
@@ -472,7 +472,7 @@ func TestPairMemoTransitions(t *testing.T) {
 		if got, pruned := memoA.Place(&env, pA, Bound{}, &mA, &oA); pruned || got != provenA {
 			t.Fatalf("(a) 首查 %+v/%v，应为 %+v", got, pruned, provenA)
 		}
-		mA.Occupy(at(monday+1, 10), at(monday+1, 11))
+		mA.Occupy(at(monday+1, 10), at(monday+1, 11), -1)
 		directA, _, _ := Place(&env, pA, Bound{}, pA.ReleaseUs, &mA, &oA)
 		if got, pruned := memoA.Place(&env, pA, Bound{}, &mA, &oA); pruned || got != unprovenA || directA != unprovenA {
 			t.Fatalf("(a) 已证越截止遇新增占用：记忆 %+v/%v，直接 %+v，应为 %+v", got, pruned, directA, unprovenA)
@@ -485,12 +485,12 @@ func TestPairMemoTransitions(t *testing.T) {
 		unprovenB := Slot{StartUs: pB.ReleaseUs, EndUs: pB.ReleaseUs, Outcome: DeadlineExceeded}
 		var memoB PairMemo
 		var mB, oB Timeline
-		mB.Occupy(at(fri, 8), at(fri, 9))
-		mB.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16))
+		mB.Occupy(at(fri, 8), at(fri, 9), -1)
+		mB.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16), -1)
 		if got, pruned := memoB.Place(&env, pB, Bound{}, &mB, &oB); pruned || got != exhaustedB {
 			t.Fatalf("(b) 首查 %+v/%v，应为 %+v", got, pruned, exhaustedB)
 		}
-		oB.Occupy(at(fri, 8), at(fri, 10))
+		oB.Occupy(at(fri, 8), at(fri, 10), -1)
 		directB, _, _ := Place(&env, pB, Bound{}, pB.ReleaseUs, &mB, &oB)
 		if got, pruned := memoB.Place(&env, pB, Bound{}, &mB, &oB); pruned || got != unprovenB || directB != unprovenB {
 			t.Fatalf("(b) 日历耗尽遇新增占用：记忆 %+v/%v，直接 %+v，应为 %+v", got, pruned, directB, unprovenB)
@@ -502,12 +502,12 @@ func TestPairMemoTransitions(t *testing.T) {
 		exhaustedC := Slot{StartUs: pC.ReleaseUs, EndUs: pC.ReleaseUs, Outcome: CalendarExhausted}
 		var memoC PairMemo
 		var mC, oC Timeline
-		mC.Occupy(at(fri, 8), at(fri, 9))
-		mC.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16))
+		mC.Occupy(at(fri, 8), at(fri, 9), -1)
+		mC.Occupy(at(fri, 11)+30*minuteUs, at(fri, 16), -1)
 		if got, pruned := memoC.Place(&env, pC, Bound{}, &mC, &oC); pruned || got != unprovenC {
 			t.Fatalf("(c) 首查 %+v/%v，应为 %+v", got, pruned, unprovenC)
 		}
-		oC.Occupy(at(fri, 8), at(fri, 16))
+		oC.Occupy(at(fri, 8), at(fri, 16), -1)
 		directC, _, _ := Place(&env, pC, Bound{}, pC.ReleaseUs, &mC, &oC)
 		if got, pruned := memoC.Place(&env, pC, Bound{}, &mC, &oC); pruned || got != exhaustedC || directC != exhaustedC {
 			t.Fatalf("(c) 未证越截止遇新增占用：记忆 %+v/%v，直接 %+v，应为 %+v", got, pruned, directC, exhaustedC)
@@ -519,7 +519,7 @@ func TestPairMemoTransitions(t *testing.T) {
 // 并核对 downtimeShiftEnd 的相同边界。
 func TestTimelineShiftEnd(t *testing.T) {
 	var empty Timeline
-	if to, hit := empty.shiftEnd(0, 10); to != 0 || hit {
+	if to, _, hit := empty.shiftEnd(0, 10); to != 0 || hit {
 		t.Fatalf("空时间线 shiftEnd=(%d,%v)，应为 (0,false)", to, hit)
 	}
 	if to, hit := downtimeShiftEnd(nil, 0, 10); to != 0 || hit {
@@ -527,7 +527,7 @@ func TestTimelineShiftEnd(t *testing.T) {
 	}
 	var tl Timeline
 	for _, g := range [][2]int64{{30, 40}, {10, 50}, {20, 25}, {10, 12}, {60, 61}, {2, 5}} {
-		tl.Occupy(g[0], g[1])
+		tl.Occupy(g[0], g[1], -1)
 	}
 	for _, c := range []struct {
 		s, e, to int64
@@ -543,7 +543,7 @@ func TestTimelineShiftEnd(t *testing.T) {
 		{26, 29, 50, true}, // 落在 [10,50) 里
 		{3, 4, 5, true},
 	} {
-		if to, hit := tl.shiftEnd(c.s, c.e); to != c.to || hit != c.hit {
+		if to, _, hit := tl.shiftEnd(c.s, c.e); to != c.to || hit != c.hit {
 			t.Fatalf("shiftEnd(%d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
 		}
 	}

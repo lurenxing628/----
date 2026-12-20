@@ -200,11 +200,11 @@ func TestCardRelax(t *testing.T) {
 	if !slices.EqualFunc(f.candidates[0], c.Candidates(0), equalCandidate) || len(f.candidates[0]) != 1 {
 		t.Fatal("松弛不改 Frame 与原卡的候选")
 	}
-	// 松弛后覆盖描述按新候选：(机1,人0) 挡不住 (机0,人0)；原卡双固定 (机0,人0) 挡住唯一配对。
-	if !r.BlocksAllPairs(0, 1, operatorRes(0)) {
+	relaxed, original := demandMaskTable(&r, 0), demandMaskTable(&c, 0)
+	if relaxed[1][operatorRes(0)] != 1 {
 		t.Fatal("松弛后 (机1,人0) 挡住 (机0,人0)、(机1,人0)、(机1,人1)")
 	}
-	if r.BlocksAllPairs(0, 0, operatorRes(1)) || !c.BlocksAllPairs(0, 0, operatorRes(1)) {
+	if relaxed[0][operatorRes(1)] != 0 || original[0][operatorRes(1)] != 1 {
 		t.Fatal("松弛后 (机0,人1) 挡不住 (机1,人0)；原卡 (机0,·) 挡住唯一配对")
 	}
 	// 松弛卡重建需求链与可移动批次，不接在原卡后面：工序 0 仍与工序 2 同链，两批仍各出现一次。
@@ -234,7 +234,7 @@ func TestCardSettleCandidates(t *testing.T) {
 	if len(f.candidates[2]) != 2 || !slices.EqualFunc(c.Candidates(0), f.candidates[0], equalCandidate) {
 		t.Fatal("收紧不改 Frame 的候选与其他工序")
 	}
-	if !c.BlocksAllPairs(2, 0, o1) || f.covers[2].blocks(0, o1) {
+	if demandMaskTable(&c, 2)[0][o1] != 1<<2 || demandMaskTable(&CardEnv{covers: f.covers}, 2)[0][o1] != 0 {
 		t.Fatal("收紧后覆盖描述按新候选，Frame 的不变")
 	}
 
@@ -271,42 +271,70 @@ func TestWithoutOperators(t *testing.T) {
 	}
 }
 
-// TestPairCoverMatchesBruteForce：两台设备、三名人员的全部非空候选配对集上，BlocksAllPairs 的常数时间判定与逐条配对检查一致。
-func TestPairCoverMatchesBruteForce(t *testing.T) {
-	type pair struct{ m, o ResourceID }
-	var all []pair
-	for m := range ResourceID(2) {
-		for o := ResourceID(3); o < 6; o++ {
-			all = append(all, pair{m, o})
+// demandMaskTable 以工序号为位号，把测试帧的单侧与精确配对掩码铺成表，含一对候选外的资源。
+func demandMaskTable(c *CardEnv, ops ...uint32) [3][7]uint64 {
+	var res [7]uint64
+	var table [3][7]uint64
+	for _, op := range ops {
+		c.AddDemandMask(op, 1<<op, res[:], func(m, o ResourceID, bit uint64) {
+			table[m][o] |= bit
+		})
+	}
+	for m := range table {
+		for o := range table[m] {
+			table[m][o] |= res[m] | res[o]
 		}
 	}
-	for mask := 1; mask < 1<<len(all); mask++ {
+	return table
+}
+
+// 两台设备、三名人员的全部 63 个非空候选集同时写入第 1..63 位，逐对枚举整张掩码表。
+func TestPairCoverMatchesBruteForce(t *testing.T) {
+	var want [3][7]uint64
+	var ops []uint32
+	c := CardEnv{covers: make([]pairCover, 64)}
+	for op := uint32(1); op < 64; op++ {
 		var cands []MachineCandidate
-		var pairs []pair
-		for k, p := range all {
-			if mask&(1<<k) == 0 {
-				continue
+		for m := range ResourceID(2) {
+			mc := MachineCandidate{Machine: m}
+			for o := ResourceID(3); o < 6; o++ {
+				if op&(1<<(3*m+o-3)) != 0 {
+					mc.Operators = append(mc.Operators, RankedOperator{Operator: o})
+				}
 			}
-			pairs = append(pairs, p)
-			if n := len(cands); n > 0 && cands[n-1].Machine == p.m {
-				cands[n-1].Operators = append(cands[n-1].Operators, RankedOperator{Operator: p.o})
-			} else {
-				cands = append(cands, MachineCandidate{Machine: p.m, Operators: []RankedOperator{{Operator: p.o}}})
+			if len(mc.Operators) > 0 {
+				cands = append(cands, mc)
 			}
 		}
-		cover := newPairCover(cands)
+		c.covers[op] = newPairCover(cands)
+		ops = append(ops, op)
 		for m := range ResourceID(3) {
 			for o := ResourceID(3); o < 7; o++ {
-				want := true
-				for _, p := range pairs {
-					want = want && (p.m == m || p.o == o)
-				}
-				if got := cover.blocks(m, o); got != want {
-					t.Fatalf("配对集 %v 上 (%d, %d)：得 %v，应为 %v", pairs, m, o, got, want)
+				if allPairsHit(cands, m, o) {
+					want[m][o] |= 1 << op
 				}
 			}
 		}
 	}
+	got := demandMaskTable(&c, ops...)
+	for m := range want {
+		for o := 3; o < 7; o++ {
+			if got[m][o] != want[m][o] {
+				t.Fatalf("配对 (%d,%d) 覆盖 %064b，枚举为 %064b", m, o, got[m][o], want[m][o])
+			}
+		}
+	}
+}
+
+func allPairsHit(cands []MachineCandidate, m, o ResourceID) bool {
+	for _, mc := range cands {
+		for _, ro := range mc.Operators {
+			if mc.Machine != m && ro.Operator != o {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func TestCardGraphMode(t *testing.T) {

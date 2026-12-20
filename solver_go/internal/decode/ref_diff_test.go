@@ -18,13 +18,13 @@ func comparePairScore(a, b pairScore) int {
 
 func (r *refDecoder) prefers(op uint32, a, b pairScore) bool {
 	c := comparePairScore(a, b)
-	if a.endUs == b.endUs && a.changeover == b.changeover {
-		c = cmp.Or(r.d.demandCompare(op, a.pair, b.pair), c)
+	if a.endUs == b.endUs && a.changeover == b.changeover && r.d.c.Request().AutoAssign && r.d.c.Request().SolveOps[op].WorkUs > 0 {
+		c = cmp.Or(cmp.Compare(enumerateDemand(&r.d, op, a.pair), enumerateDemand(&r.d, op, b.pair)), c)
 	}
 	return c == -1
 }
 
-// refDecoder 是完全独立、无任何缓存与快路径的参考解码器：不共享 PairMemo、活跃记忆槽、上轮赢家优先、唯一最早完工复用、超界跳过换型、
+// refDecoder 是完全独立、无任何缓存与快路径的参考解码器：不共享 PairMemo、活跃记忆槽、上轮并列集优先、单一赢家复用、超界跳过换型、
 // keyInput 派键复用或线性全罚尾段一次性收尾。每步全扫 ready、按候选原序逐对无界直调 slot.Place、每次重算换型与派键，并逐轮记录实际
 // 派发出的 candidate 序列，供与生产 decoder 逐步按值差分对账。
 type refDecoder struct {
@@ -50,7 +50,8 @@ func (r *refDecoder) estimateInternal(op uint32, prevEndUs int64) estimate {
 		pair := resourcePair{machine: machine, operator: operator}
 		p := d.probe(op, pair, prevEndUs)
 		s, _, _ := slot.Place(&d.c, p, slot.Bound{}, p.ReleaseUs, &d.timelines[machine], &d.timelines[operator])
-		return estimate{found: true, pair: pair, slot: s, changeover: d.changeoverOf(op, machine, s)}
+		penalty, _ := d.changeoverOf(op, machine, s)
+		return estimate{found: true, pair: pair, slot: s, changeover: penalty}
 	}
 	var best pairScore
 	var bestSlot slot.Slot
@@ -66,8 +67,9 @@ func (r *refDecoder) estimateInternal(op uint32, prevEndUs int64) estimate {
 				block, blockKind = preferBlock(block, blockKind, s, kind)
 				continue
 			}
+			penalty, _ := d.changeoverOf(op, c.Machine, s)
 			score := pairScore{
-				endUs: s.EndUs, changeover: d.changeoverOf(op, c.Machine, s),
+				endUs: s.EndUs, changeover: penalty,
 				loadUs: d.busyUs[c.Machine] + d.busyUs[ro.Operator], rank: ro.Rank, pair: pair,
 			}
 			if !hasBest || r.prefers(op, score, best) {
@@ -135,7 +137,6 @@ func (r *refDecoder) run() (Outcome, []candidate) {
 				if d.done[op] {
 					continue
 				}
-				d.demand.blockBatch(b)
 				for _, s := range pending[k+1:] {
 					d.failedOps++
 					d.recordFailure(s, wire.SolveFailSkippedAfterBatchFailure, false, 0, true, op)
@@ -272,9 +273,9 @@ func TestDecodeMatchesReferenceRandom(t *testing.T) {
 	}
 }
 
-// TestRefDiffTargetedScenarios 定向实证覆盖裁决单要求的全部 8 类边界场景：
+// TestRefDiffTargetedScenarios 定向覆盖派工缓存边界：
 // ① PrunedLB 界放宽、② 有截止旧槽失效、③ 同完工同换型需求变、④ 上轮赢家失效、⑤ 同派键换设备、
-// ⑥ 图传播移除未评分工序、⑦ 线性全罚尾段收尾、⑧ batch_order 绕过缓存。
+// ⑥ 图传播移除未评分工序、⑦ 线性全罚尾段收尾、⑧ batch_order 绕过缓存、⑨ 右邻历史段归属工序 0。
 func TestRefDiffTargetedScenarios(t *testing.T) {
 	// ① PrunedLB 界放宽：批次 1（低优）的自动派工工序在首轮探 (M0,O0) 得 09:00，剪掉 (M1,O1)（开工 10:00 > 09:00，写入 memoPrunedLB）；
 	// 批次 0（高优）先占满 M0 到 14:00；次轮 (M0,O0) 推迟到 15:00 放宽早停界，(M1,O1) 从 memoPrunedLB 重算并胜出。
@@ -307,48 +308,59 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		}
 	})
 
-	// ② 有截止旧槽失效（DeadlineTrap）：批次 1 的固定工序 op2 后道是钉在 u(14) 的外协固定种子 op3（闭截止 u(14) 且不占 M0），
-	// 首轮 op2 落下 [u(4), u(14))；批次 0 先后排出两道工序把 M0 的 [u(5), u(11)) 与 [u(12), u(22)) 占满，次轮 op2 旧槽失效且须
-	// 从放行 u(0) 重算得到未证越截止（若从 u(4) 续算会错成已证）。
+	// ② 有截止旧槽失效（DeadlineTrap）与 hardZero 等号抢救：
+	//   - 种子钉在 u(14) 时 op2 完工恰等于闭截止 u(14)，触发 hardZero 抢先排出（0 失败）；
+	//   - 种子钉在 u(15) 时 op2 留有 10 分钟硬余量不触发抢救，批次 0 先占满 [5, 11) 与 [12, 22)，次轮 op2 旧槽失效须从 u(0) 重算得未证越截止。
 	t.Run("2_deadline_old_slot_invalidated", func(t *testing.T) {
-		w := world{
-			machines: 1, operators: 2,
-			types: [][2]uint32{{0, 0}},
-			auths: [][3]int32{{0, 0, 0}, {1, 0, 0}},
-		}
-		req := w.request()
-		req.SolveBatches = []wire.SolveBatchRow{
-			batch(wire.SolvePriorityCritical, monday+1),
-			batch(wire.SolvePriorityNormal, monday+4),
+		buildReq := func(seedStart int64) wire.SolveRequest {
+			w := world{
+				machines: 1, operators: 2,
+				types: [][2]uint32{{0, 0}},
+				auths: [][3]int32{{0, 0, 0}, {1, 0, 0}},
+			}
+			req := w.request()
+			req.SolveBatches = []wire.SolveBatchRow{
+				batch(wire.SolvePriorityCritical, monday-1),
+				batch(wire.SolvePriorityNormal, monday+4),
+			}
+			u := func(k int64) int64 { return at(monday, 8) + k*10*minuteUs }
+			req.SolveOutside = []wire.SolveOutsideRow{
+				{OpID: 9001, MachineIdx: 0, OperatorIdx: 1, StartUs: u(0), EndUs: u(4)},
+			}
+			req.SolveOps = []wire.SolveOpRow{
+				released(fixed(internalOp(0, 10, 1, 0, 60*minuteUs), 0, 1), u(5)),   // 占 M0 [5, 11)
+				released(fixed(internalOp(0, 11, 2, 0, 100*minuteUs), 0, 1), u(12)), // 占 M0 [12, 22)
+				fixed(internalOp(1, 20, 1, 0, 100*minuteUs), 0, 0),                  // 首轮放下 [4, 14)
+				seedOp(externalOp(1, 21, 2, hourUs)),                                // 外协固定后道种子
+			}
+			req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(3, seedStart, seedStart+hourUs)}
+			finalize(&req, chain(&req))
+			return req
 		}
 		u := func(k int64) int64 { return at(monday, 8) + k*10*minuteUs }
-		req.SolveOutside = []wire.SolveOutsideRow{
-			{OpID: 9001, MachineIdx: 0, OperatorIdx: 1, StartUs: u(0), EndUs: u(4)},
+
+		req14 := buildReq(u(14))
+		card14 := cardOf(t, &req14)
+		dec14 := configured(&req14)
+		ws14 := NewWorkspace(&card14)
+		out14, _ := assertMatchesRef(t, &card14, &dec14, &ws14)
+		if len(out14.Failures) != 0 || len(out14.Results) != 3 || out14.Results[0].OpIdx != 2 {
+			t.Fatalf("场景② u(14) 应由 hardZero 抢救 op2 且 0 失败，实际 results=%+v failures=%+v", out14.Results, out14.Failures)
 		}
-		req.SolveOps = []wire.SolveOpRow{
-			released(fixed(internalOp(0, 10, 1, 0, 60*minuteUs), 0, 1), u(5)),   // 占 M0 [5, 11)
-			released(fixed(internalOp(0, 11, 2, 0, 100*minuteUs), 0, 1), u(12)), // 占 M0 [12, 22)
-			fixed(internalOp(1, 20, 1, 0, 100*minuteUs), 0, 0),                  // 首轮放下 [4, 14)，闭截止 u(14)
-			seedOp(externalOp(1, 21, 2, hourUs)),                                // 外协固定后道种子，钉在 u(14)
-		}
-		req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(3, u(14), u(20))}
-		finalize(&req, chain(&req))
-		card := cardOf(t, &req)
-		dec := configured(&req)
-		ws := NewWorkspace(&card)
-		out, _ := assertMatchesRef(t, &card, &dec, &ws)
-		if len(out.Failures) != 1 || out.Failures[0].Code != wire.SolveFailFixedSuccessorDeadline || out.Failures[0].HasEstimatedEnd {
-			t.Fatalf("场景②应报未证越截止，实际 %+v", out.Failures)
+
+		req15 := buildReq(u(15))
+		card15 := cardOf(t, &req15)
+		dec15 := configured(&req15)
+		ws15 := NewWorkspace(&card15)
+		out15, _ := assertMatchesRef(t, &card15, &dec15, &ws15)
+		if len(out15.Failures) != 1 || out15.Failures[0].Code != wire.SolveFailFixedSuccessorDeadline || out15.Failures[0].HasEstimatedEnd {
+			t.Fatalf("场景② u(15) 应报未证越截止，实际 %+v", out15.Failures)
 		}
 	})
 
-	// ③ 同完工同换型需求变与平完工不恢复 unique：M0/O0 授权秩 1、M1/O1 授权秩 0；三批 Critical 均用 CR 规则、交期 monday+2。
-	//   - 首轮：op0（4h，M2/O2）先排；op4（2h，工种 1，自动派工，候选 (M0,O0) 秩 1 与 (M1,O1) 秩 0）同完工同换型无需求差，凭秩选 M1 且 unique=false；
-	//   - 次轮：op0 排出令批 0 需求链头推进至 op1（工种 1，固定 M1/O1），op2（3h，M2/O2）先排；M0/O0 与 M1/O1 时间线零变化，op4 重评因 (M1,O1) 挡住链头 op1
-	//     改选 M0，且同完工凭需求胜出后绝不恢复 unique=true；
-	//   - 第 3 轮：op2 排出令批 1 需求链头推进至 op3（工种 1，固定 M0/O0），M0/O0 与 M1/O1 时间线仍零变化；因上轮 unique 仍为 false，op4 重评时两侧各挡 1 条链头，
-	//     重新凭秩改选 M1 并排出。
+	// ③ 同完工同换型需求变 + 并列集经续扫乱序后下一轮再次续扫。
 	t.Run("3_same_end_demand_changes", func(t *testing.T) {
+		// 3a：op4 两对配对始终同完工同换型，链首先后新增 M1/O1、M0/O0 时与无缓存参考逐步一致。
 		w := world{
 			machines: 3, operators: 3,
 			types: [][2]uint32{{0, 0}, {0, 1}, {1, 1}, {2, 0}},
@@ -373,32 +385,46 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		card := cardOf(t, &req)
 		dec := configured(&req)
 		ws := NewWorkspace(&card)
-		assertMatchesRef(t, &card, &dec, &ws)
+		out, _ := assertMatchesRef(t, &card, &dec, &ws)
+		if len(out.Results) != 5 || out.Results[2].OpIdx != 4 || out.Results[2].MachineIdx != 1 {
+			t.Fatalf("场景③a 应按 op0、op2、op4(M1) 派工，实际 %+v", out.Results)
+		}
 
-		// 逐轮显式观测 op4 在活跃槽中的配对切换与 unique 标志：R1 选 M1(!unique) → R2 翻 M0(!unique) → R3 翻回 M1 排出。
-		d := newDecoder(&card)
-		d.reset(&card, &dec)
-		d.inject()
-		d.initReady()
-		best1 := d.pickCandidate()
-		m4 := &d.activeOps[d.memoOf[4]-1]
-		if best1.op != 0 || m4.est.pair.machine != 1 || m4.unique {
-			t.Fatalf("场景③第 1 轮：应派 op0、op4 暂选 M1 且 unique=false，实际派 op%d、op4 选 M%d unique=%v", best1.op, m4.est.pair.machine, m4.unique)
+		// 3b：op2 候选 (M0,O0)=0、(M1,O0)=1、(M2,O1)=2。第 1 轮 (M1,O0) 独占 08..09（并列集 [1]），op0 占去 M1 08..10；
+		// 第 2 轮续扫补入并列 (M0,O0) 10..11，并列集乱序为 [1, 0]，op1 占去 (M0,O0) 10..12；
+		// 第 3 轮 [1, 0] 均推至 12..13，触发再次续扫（须排序跳过 0、1）并由 (M2,O1) 在 11..12 胜出。
+		w2 := world{
+			machines: 3, operators: 4,
+			types: [][2]uint32{{0, 0}, {1, 0}, {2, 0}},
+			auths: [][3]int32{{0, 0, 0}, {0, 1, 0}, {1, 2, 0}},
 		}
-		d.dispatch(best1)
-		best2 := d.pickCandidate()
-		m4 = &d.activeOps[d.memoOf[4]-1]
-		if best2.op != 2 || m4.est.pair.machine != 0 || m4.unique {
-			t.Fatalf("场景③第 2 轮：应派 op2、op4 改选 M0 且 unique 仍为 false，实际派 op%d、op4 选 M%d unique=%v", best2.op, m4.est.pair.machine, m4.unique)
+		req2 := w2.request()
+		req2.AutoAssign = true
+		req2.SolveBatches = []wire.SolveBatchRow{
+			batch(wire.SolvePriorityCritical, monday+1),
+			batch(wire.SolvePriorityCritical, monday+1),
+			batch(wire.SolvePriorityNormal, monday+4),
 		}
-		d.dispatch(best2)
-		best3 := d.pickCandidate()
-		if best3.op != 4 || best3.internal.pair.machine != 1 {
-			t.Fatalf("场景③第 3 轮：应派 op4 并重新改选 M1，实际派 op%d 机 M%d", best3.op, best3.internal.pair.machine)
+		req2.SolveOutside = []wire.SolveOutsideRow{
+			{OpID: 9001, MachineIdx: 0, OperatorIdx: 2, StartUs: at(monday, 8), EndUs: at(monday, 10)},
+			{OpID: 9002, MachineIdx: 2, OperatorIdx: 3, StartUs: at(monday, 8), EndUs: at(monday, 11)},
+		}
+		req2.SolveOps = []wire.SolveOpRow{
+			fixed(internalOp(0, 10, 1, 0, 2*hourUs), 1, 0),
+			released(fixed(internalOp(1, 20, 1, 0, 2*hourUs), 0, 0), at(monday, 10)),
+			internalOp(2, 30, 1, 0, hourUs),
+		}
+		finalize(&req2, chain(&req2))
+		card2 := cardOf(t, &req2)
+		dec2 := configured(&req2)
+		ws2 := NewWorkspace(&card2)
+		out2, _ := assertMatchesRef(t, &card2, &dec2, &ws2)
+		if len(out2.Results) != 3 || out2.Results[2].OpIdx != 2 || out2.Results[2].MachineIdx != 2 || out2.Results[2].StartUs != at(monday, 11) {
+			t.Fatalf("场景③b 并列集乱序后再次续扫应落到 (M2,O1) 11:00..12:00，实际 %+v", out2.Results)
 		}
 	})
 
-	// ④ 上轮赢家失效：自动派工工序首轮赢家 (M0,O0)（unique=true），次轮被高优工序占满 M0 超出窗口而失效，回退到备选 (M1,O1)。
+	// ④ 上轮赢家失效：自动派工工序首轮赢家 (M0,O0)（唯一最早完工），次轮被高优工序占满 M0 超出窗口而失效，回退到备选 (M1,O1)。
 	t.Run("4_prev_winner_invalidated", func(t *testing.T) {
 		w := world{
 			machines: 2, operators: 2,
@@ -417,7 +443,7 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		}
 		req.SolveOps = []wire.SolveOpRow{
 			fixed(internalOp(0, 10, 1, 0, 8*hourUs), 0, 0), // 占满 M0 全天
-			internalOp(1, 20, 1, 0, 2*hourUs),              // 首轮赢家 (M0,O0) 08..10 (unique=true)，次轮 M0 满窗失效转 (M1,O1) 10..12
+			internalOp(1, 20, 1, 0, 2*hourUs),              // 首轮赢家 (M0,O0) 08..10 (唯一最早完工)，次轮 M0 满窗失效转 (M1,O1) 10..12
 		}
 		finalize(&req, chain(&req))
 		card := cardOf(t, &req)
@@ -585,6 +611,30 @@ func TestRefDiffTargetedScenarios(t *testing.T) {
 		}
 		if len(out.Results) != 3 || len(out.Failures) != 2 {
 			t.Fatalf("场景⑧应排出 3 道、失败 2 道，实际 %+v", out)
+		}
+	})
+
+	// 工序 0 在机 1 续排，机 0 上的历史段开始计费。两个同余量的批头由同工种的工序 2 胜出。
+	t.Run("9_pending_right_owner_zero", func(t *testing.T) {
+		req := world{machines: 2, operators: 2, types: [][2]uint32{{0, 0}, {0, 1}, {1, 1}},
+			auths: [][3]int32{{0, 0, 0}, {1, 1, 0}}}.request()
+		req.SolveBatches = []wire.SolveBatchRow{
+			batch(wire.SolvePriorityCritical, monday),
+			batch(wire.SolvePriorityNormal, monday+3), batch(wire.SolvePriorityNormal, monday+3),
+		}
+		req.SolveOutside = []wire.SolveOutsideRow{{OpID: 10, HasWorkType: true, WorkTypeIdx: 1, StartUs: at(monday, 10), EndUs: at(monday, 11)}}
+		req.SolveOps = []wire.SolveOpRow{
+			released(fixed(internalOp(0, 10, 1, 1, hourUs), 1, 1), at(monday, 11)),
+			fixed(internalOp(1, 20, 1, 0, hourUs), 0, 0),
+			fixed(internalOp(2, 30, 1, 1, hourUs), 0, 0),
+		}
+		finalize(&req, nil)
+		card := cardOf(t, &req)
+		dec := configured(&req)
+		ws := NewWorkspace(&card)
+		out, _ := assertMatchesRef(t, &card, &dec, &ws)
+		if len(out.Results) != 3 || out.Results[0].OpIdx != 0 || out.Results[1].OpIdx != 2 {
+			t.Fatalf("应按 0、2、1 派工，实际 %+v", out.Results)
 		}
 	})
 }

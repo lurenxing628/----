@@ -232,7 +232,7 @@ func (f *Frame) authorizationApplies(o, m uint32) bool {
 	return false
 }
 
-// pairCover 是一道待排自制工序全部候选配对的覆盖描述，供 BlocksAllPairs 常数时间判定：first* 是首条候选配对，offMachine 是设备
+// pairCover 是一道待排自制工序全部候选配对的覆盖描述：first* 是首条候选配对，offMachine 是设备
 // 不是 firstMachine 的配对里人员的取值，offOperator 是人员不是 firstOperator 的配对里设备的取值。
 type pairCover struct {
 	firstMachine, firstOperator ResourceID
@@ -255,11 +255,6 @@ func (v sideValues) with(r ResourceID) sideValues {
 	return v
 }
 
-// allEqual 是这组取值是否都等于 r（空组为真）。
-func (v sideValues) allEqual(r ResourceID) bool {
-	return v.distinct == 0 || v.distinct == 1 && v.only == r
-}
-
 func newPairCover(cands []MachineCandidate) pairCover {
 	c := pairCover{firstMachine: cands[0].Machine, firstOperator: cands[0].Operators[0].Operator}
 	for _, mc := range cands {
@@ -273,13 +268,4 @@ func newPairCover(cands []MachineCandidate) pairCover {
 		}
 	}
 	return c
-}
-
-// blocks 报告配对 (machine, operator) 是否挡住全部候选配对：设备是首条配对的设备时，其余设备上的配对须都用这名人员；否则首条配对
-// 须用这名人员，且人员不是它的配对须都用这台设备。
-func (c pairCover) blocks(machine, operator ResourceID) bool {
-	if machine == c.firstMachine {
-		return c.offMachine.allEqual(operator)
-	}
-	return operator == c.firstOperator && c.offOperator.allEqual(machine)
 }

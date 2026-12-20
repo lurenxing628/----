@@ -155,6 +155,72 @@ func (c *Calendar) ForwardBounded(
 	return 0, 0, ForwardCalendarExhausted
 }
 
+// latestPointBefore 在工作轴上找不晚于 at 的最迟有效时刻（班段不含右端点）。
+func (wp *workPrefix) latestPointBefore(at int64) (int64, bool) {
+	i := sort.Search(len(wp.segs), func(i int) bool { return wp.segs[i].startUs > at }) - 1
+	if i < 0 {
+		return 0, false
+	}
+	return min(at, wp.segs[i].endUs-1), true
+}
+
+// startForSkip 按可跳过的缩放产能 skip 定位开工时刻（前缀恰等于 skip 时从下一段开工）。
+func (wp *workPrefix) startForSkip(skip num.U128) int64 {
+	i := sort.Search(len(wp.segs), func(i int) bool { return skip.Less(wp.prefix[i+1]) })
+	seg := wp.segs[i]
+	return seg.endUs - int64(wp.prefix[i+1].Sub(skip).CeilDiv64(seg.effBp))
+}
+
+// BackwardLatestStart 在 ForwardBounded 的视界和闭截止内，找不早于 lowerUs 的最迟可行开工。调用方保证 lowerUs 不早于
+// FirstDay+1 零点。
+func (c *Calendar) BackwardLatestStart(s Subject, urgent bool, lowerUs, finishByUs, workUs int64, maxDay int32) (int64, bool) {
+	wp := c.axis(c.bucketOf(s), urgent)
+	horizonEnd := dayStart(maxDay + 1)
+	var start int64
+	if workUs == 0 {
+		// 点事件可落在截止上，班段和视界均不含右端点。
+		var ok bool
+		start, ok = wp.latestPointBefore(min(finishByUs, horizonEnd-1))
+		if !ok {
+			return 0, false
+		}
+	} else {
+		total := wp.scaledUntil(min(finishByUs, horizonEnd))
+		need := num.Mul64(uint64(workUs), FullEffBp)
+		if total.Less(need) {
+			return 0, false
+		}
+		start = wp.startForSkip(total.Sub(need))
+	}
+	if start < lowerUs {
+		return 0, false
+	}
+	return start, true
+}
+
+// BackwardLatestStartDeficit 在 (lowerUs, horizonEnd] 内按工作轴逆推最迟开工；finishByUs 不在该区间内时按满效线性微秒回退，
+// 区间产能不足时从 lowerUs 起向左扣除缺口工作微秒。调用方保证 lowerUs 不早于 FirstDay+1 零点。
+func (c *Calendar) BackwardLatestStartDeficit(s Subject, urgent bool, lowerUs, finishByUs, workUs int64, maxDay int32) int64 {
+	horizonEnd := dayStart(maxDay + 1)
+	if finishByUs <= lowerUs || finishByUs > horizonEnd {
+		return finishByUs - workUs
+	}
+	wp := c.axis(c.bucketOf(s), urgent)
+	if workUs == 0 {
+		if pt, ok := wp.latestPointBefore(min(finishByUs, horizonEnd-1)); ok {
+			return max(lowerUs, pt)
+		}
+		return lowerUs
+	}
+	total := wp.scaledUntil(finishByUs)
+	avail := total.Sub(wp.scaledUntil(lowerUs))
+	need := num.Mul64(uint64(workUs), FullEffBp)
+	if avail.Less(need) {
+		return lowerUs - int64(need.Sub(avail).CeilDiv64(FullEffBp))
+	}
+	return wp.startForSkip(total.Sub(need))
+}
+
 // WorkingUsBetween 是主体 s 许可该优先级的有效班段落在 [startUs, endUs) 里的总长（µs，不按效率折算），endUs 早于 startUs 时是
 // [endUs, startUs) 里总长的相反数，两端相等为 0。班段按主体所在的桶取，跨零点的班段按跨夜覆盖后的归属计入，不看资源状态与停机。调
 // 用方保证两端都在可查询范围 [FirstDay+1 零点, LastDay+1 零点] 内。

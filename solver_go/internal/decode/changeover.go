@@ -5,12 +5,10 @@ import (
 	"slices"
 
 	"aps/solver_go/internal/model"
-	"aps/solver_go/internal/wire"
 )
 
 // typeEntry 是机台上一段带实际工种的占用 (起, 止, OpID, 工种)：工种缺省为 -1（见 workType）；owner 是它算作结果段所依的工序——固定
-// 安排与本趟结果是它自己，范围外占用是 OpID 命中的工序（没有命中为 -1），终评时该工序已完成即为结果段。宿主的工种与归属都由 OpID
-// 唯一决定，(起, 止, OpID) 相同的段彼此无从区分。
+// 安排与本趟结果是它自己，范围外占用是 OpID 命中的工序，未命中和纯背景为 -1。
 type typeEntry struct {
 	startUs, endUs int64
 	opID           int64
@@ -30,7 +28,7 @@ func (d *decoder) recordMachine(machine model.ResourceID, startUs, endUs, opID, 
 	d.machineTypes[machine] = slices.Insert(entries, spanIndex(entries, row), row)
 }
 
-// spanIndex 是邻接表里 (起, 止, OpID) 小于 row 的段数，即 row 的键在表里的位置（同键段无从区分，排在它们之前即可）。
+// spanIndex 是邻接表里 (起, 止, OpID) 小于 row 的段数，即 row 的键在表里的位置（同键时结果在纯背景之前）。
 func spanIndex(entries []typeEntry, row typeEntry) int {
 	k, _ := slices.BinarySearchFunc(entries, row, func(e, r typeEntry) int { return compareSpan(e, r.startUs, r.endUs, r.opID) })
 	return k
@@ -44,53 +42,45 @@ func typeTransition(prevType, nextType int64) int32 {
 	return 1
 }
 
-// insertionPenalty 是把已知工种 workType 的正长占用 [startUs, endUs) 插进机台工种邻接表的换型增量：插入点按 spanIndex 定位，左右
-// 新切换之和减去原相邻切换。
-func (d *decoder) insertionPenalty(machine model.ResourceID, startUs, endUs, opID, workType int64) int32 {
+func (d *decoder) injectChangeoverBg() {
+	for m := model.ResourceID(0); d.c.IsMachine(m); m++ {
+		for _, bg := range d.c.ChangeoverBg(m) {
+			d.recordMachine(m, bg.StartUs, bg.EndUs, bg.OpID, workType(bg.HasWorkType, bg.WorkTypeIdx), -1)
+		}
+	}
+}
+
+// insertionPenalty 只计算进入结果段的切换差。暂停历史的归属工序排入后，右邻即使没移动也会开始计费。
+func (d *decoder) insertionPenalty(machine model.ResourceID, startUs, endUs, opID, workType int64) (penalty, pendingRightOwner int32) {
 	entries := d.machineTypes[machine]
 	k := spanIndex(entries, typeEntry{startUs: startUs, endUs: endUs, opID: opID})
-	var penalty int32
+	prev := int64(-1)
 	if k > 0 {
-		before := entries[k-1]
-		penalty += typeTransition(before.workType, workType)
-		if k < len(entries) {
-			penalty -= typeTransition(before.workType, entries[k].workType)
+		prev = entries[k-1].workType
+	}
+	penalty = typeTransition(prev, workType)
+	if k < len(entries) && entries[k].owner >= 0 {
+		r := entries[k]
+		if !d.done[r.owner] {
+			return penalty, r.owner
 		}
+		penalty += typeTransition(workType, r.workType) - typeTransition(prev, r.workType)
 	}
-	if k < len(entries) {
-		penalty += typeTransition(workType, entries[k].workType)
-	}
-	return penalty
+	return penalty, -1
 }
 
-// countChangeovers 统计已知工种切换次数：每台机台上的段是它工种邻接表里的全部段（范围外占用、固定安排占用与本趟正长结果），再补上
-// 与已有段 (起, 止, OpID) 都不同的纯换型背景（背景不算结果段）；按 (起, 止, OpID) 排序的序列里，进入结果段的相邻已知工种切换各记
-// 一次。
 func (d *decoder) countChangeovers() uint32 {
-	total := uint32(0)
+	var total uint32
 	for m := model.ResourceID(0); d.c.IsMachine(m); m++ {
-		total += d.machineChangeovers(d.machineTypes[m], d.c.ChangeoverBg(m))
+		prev := int64(-1)
+		for _, e := range d.machineTypes[m] {
+			if e.owner >= 0 && d.done[e.owner] {
+				total += uint32(typeTransition(prev, e.workType))
+			}
+			prev = e.workType
+		}
 	}
 	return total
-}
-
-// machineChangeovers 是一台机台的切换数：邻接表与该机背景（都按 (起, 止, OpID) 有序）线性归并。早于当前段的背景只更新前邻工种、不
-// 计数；结果段与前邻的已知工种切换计一次。还没有前邻时前邻工种记为未知，不构成切换。与已有段同键的背景就是那一段：工种由 OpID 唯一
-// 决定，归并停在它前面、不改当前段的前邻，下一段扫过它时重赋的也是同一工种，于是无需单独跳过。
-func (d *decoder) machineChangeovers(entries []typeEntry, bg []wire.SolveChangeoverBgRow) uint32 {
-	count := uint32(0)
-	prevType := int64(-1)
-	j := 0
-	for _, e := range entries {
-		for ; j < len(bg) && compareSpan(e, bg[j].StartUs, bg[j].EndUs, bg[j].OpID) > 0; j++ {
-			prevType = workType(bg[j].HasWorkType, bg[j].WorkTypeIdx)
-		}
-		if e.owner >= 0 && d.done[e.owner] && typeTransition(prevType, e.workType) == 1 {
-			count++
-		}
-		prevType = e.workType
-	}
-	return count
 }
 
 // workType 是可缺的工种身份：缺省为 -1，是未知工种，不构成已知切换。

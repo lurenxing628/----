@@ -38,7 +38,9 @@ type CardEnv struct {
 	expLo, exp   []uint32 // 批次 b 的解码目标是 exp[expLo[b]:expLo[b+1]]，按 (Seq, OpIdx) 升序
 	pendLo, pend []uint32 // 批次 b 的待排（解码目标去掉预隔离）是 pend[pendLo[b]:pendLo[b+1]]
 	movable      []uint32 // 本卡有待排工序的批次（可移动批次），批次下标升序
-	avgProcUs    int64
+	avgProcUs     int64
+	latestFinish  []finishLimit // 按工序行，仅有待排工序受固定后道约束时建立
+	softDueFinish []finishLimit // 按工序行，仅有待排工序有有限批次交期时建立（仅作派工评分参考）
 
 	chainLo []uint32      // AutoAssign 时建：批次 b 的需求链是 chains[chainLo[b]:chainLo[b+1]]
 	chains  []DemandChain // AutoAssign 时建：按（批次，首成员 (Seq, OpIdx)）升序
@@ -176,10 +178,22 @@ func (c *CardEnv) MarkHardRushResources(i int, used []bool) {
 	}
 }
 
-// BlocksAllPairs 报告配对 (machine, operator) 是否挡住工序 op 的全部候选配对：op 的每条候选配对都用到这台设备或这名人员。op 须是
-// AutoAssign 下本卡的待排自制工序。
-func (c *CardEnv) BlocksAllPairs(op uint32, machine, operator ResourceID) bool {
-	return c.covers[op].blocks(machine, operator)
+// AddDemandMask 把挡住 op 全部候选的资源记上链首位 bit（只供 AutoAssign 下本卡待排自制工序调用）。
+// 挡住首对至少要占它的一侧，其余候选若共用另一侧，则仅两者组成的精确配对能全部挡住；exact 回调允许重复或与单侧掩码重叠，由调用方按位或吸收。
+func (c *CardEnv) AddDemandMask(op uint32, bit uint64, resMask []uint64, exact func(ResourceID, ResourceID, uint64)) {
+	cv := c.covers[op]
+	switch cv.offMachine.distinct {
+	case 0:
+		resMask[cv.firstMachine] |= bit
+	case 1:
+		exact(cv.firstMachine, cv.offMachine.only, bit)
+	}
+	switch cv.offOperator.distinct {
+	case 0:
+		resMask[cv.firstOperator] |= bit
+	case 1:
+		exact(cv.offOperator.only, cv.firstOperator, bit)
+	}
 }
 
 // DemandChains 是批次 batch 的本卡资源需求链，只供 AutoAssign 模式调用。
@@ -195,6 +209,23 @@ func (c *CardEnv) ReleaseUs(i int) int64 { return c.windows.releaseUs(&c.Frame, 
 
 // FinishBy 是本卡待排工序 i 的可达固定后道闭截止。
 func (c *CardEnv) FinishBy(i int) (int64, bool) { return c.windows.finishBy(i) }
+
+// LatestFinish 是派工参考的最迟完工，已从固定后道截止中扣除中间工序所需时间。
+func (c *CardEnv) LatestFinish(i int) (int64, bool) {
+	if c.latestFinish == nil {
+		return 0, false
+	}
+	limit := c.latestFinish[i]
+	return limit.us, limit.known
+}
+
+// SoftDueFinish 是批次交期逆推的工序级软最迟完工（仅作派工评分参考）；未建表或无有限交期时返回 NoDueUs 与 false。
+func (c *CardEnv) SoftDueFinish(i int) (int64, bool) {
+	if c.softDueFinish == nil || !c.softDueFinish[i].known {
+		return NoDueUs, false
+	}
+	return c.softDueFinish[i].us, true
+}
 
 // Seeds 是本卡全部固定安排：硬底在前（宿主序）、保留底盘在后（FillIdx 序）。
 func (c *CardEnv) Seeds() []CardSeed { return c.seeds }

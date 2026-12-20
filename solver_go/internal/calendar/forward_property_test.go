@@ -186,12 +186,51 @@ func checkForwardScenario(t *testing.T, name string, sc scenario, h *fwdHits) {
 							duration(work), ok, clock(slot), clock(end), want.ok, clock(want.slot), clock(want.end))
 					}
 					results[u] = want
+					if start >= dayStart(first+1) {
+						by := dayStart(refFloorDay(start) + 1)
+						_, _, bounded := c.ForwardBounded(s, isUrgent, start, work, maxDay, true, by)
+						checkLatestStart(t, &c, s, isUrgent, start, work, maxDay, by, bounded == ForwardOK)
+						if want.ok {
+							checkLatestStart(t, &c, s, isUrgent, start, work, maxDay, want.end, true)
+							_, _, tight := c.ForwardBounded(s, isUrgent, start, work, maxDay, true, want.end-1)
+							checkLatestStart(t, &c, s, isUrgent, start, work, maxDay, want.end-1, tight == ForwardOK)
+						}
+					}
 					countForward(m, s, daySegs, isUrgent, start, work, pieces, want, h)
 				}
 				if results[0] != results[1] {
 					h[fwdUrgencyDiffers]++
 				}
 			}
+		}
+	}
+}
+
+func checkLatestStart(t *testing.T, c *Calendar, s Subject, urgent bool, lower, work int64, maxDay int32, by int64, feasible bool) {
+	t.Helper()
+	latest, ok := c.BackwardLatestStart(s, urgent, lower, by, work, maxDay)
+	if ok != feasible || !ok && latest != 0 {
+		t.Fatalf("主体 %+v 急件=%v 起点 %s 工时 %s 末日 %s 截止 %s：可行=%v，逆推得 (%d, %v)",
+			s, urgent, clock(lower), duration(work), dateText(maxDay), clock(by), feasible, latest, ok)
+	}
+	if !ok {
+		return
+	}
+	wantDeficit := latest
+	if by > dayStart(maxDay+1) {
+		wantDeficit = by - work
+	}
+	if got := c.BackwardLatestStartDeficit(s, urgent, lower, by, work, maxDay); got != wantDeficit {
+		t.Fatalf("主体 %+v 急件=%v 起点 %s 工时 %s 末日 %s 截止 %s：可行时 BackwardLatestStartDeficit=%s != 期望 %s",
+			s, urgent, clock(lower), duration(work), dateText(maxDay), clock(by), clock(got), clock(wantDeficit))
+	}
+	slot, end, status := c.ForwardBounded(s, urgent, latest, work, maxDay, true, by)
+	if latest < lower || status != ForwardOK || slot != latest || end > by {
+		t.Fatalf("逆推开工 %s 不可行，下界 %s 截止 %s，正推得 %s..%s 状态 %v", clock(latest), clock(lower), clock(by), clock(slot), clock(end), status)
+	}
+	if latest < by {
+		if _, _, next := c.ForwardBounded(s, urgent, latest+1, work, maxDay, true, by); next == ForwardOK {
+			t.Fatalf("逆推开工 %s 延后 1µs 仍能在 %s 前完工", clock(latest), clock(by))
 		}
 	}
 }

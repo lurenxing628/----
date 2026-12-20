@@ -102,7 +102,7 @@ func candidateFrame(seed uint64) wire.SolveRequest {
 }
 
 // FuzzAdmitFrameCandidates：任意种子扰动出的合法求解帧都过准入；硬底卡上每道待排自制工序至少有一条候选，候选恰是从原始资源表独立
-// 枚举、再扣掉本卡证明排除人员的结果（enumerateCandidates，含授权秩），且 BlocksAllPairs 在全部 (设备, 人员) 上与逐对枚举一致。
+// 枚举、再扣掉本卡证明排除人员的结果（enumerateCandidates，含授权秩），且需求掩码在全部 (设备, 人员) 上与逐对枚举一致。
 func FuzzAdmitFrameCandidates(f *testing.F) {
 	// 种子 5：双固定、只预设设备与不预设并存，证明排除了人员；种子 60：有停用设备、可用时刻不明的设备与人员，预设人员声明了技能，
 	// 有工序预隔离；种子 31：只预设设备与不预设的工序都被排除人员，另有声明技能的预设人员；种子 7：三道都不预设、候选横跨多台设备，
@@ -117,6 +117,7 @@ func FuzzAdmitFrameCandidates(f *testing.F) {
 			t.Fatalf("种子 %d 的合法求解帧被拒 %+v：%+v", seed, rejection, req)
 		}
 		c := frame.Card(CardSpec{})
+		masks := demandMaskTable(&c, candidateOps[:]...)
 		for _, op := range candidateOps {
 			cands := c.Candidates(int(op))
 			if len(cands) == 0 {
@@ -127,14 +128,9 @@ func FuzzAdmitFrameCandidates(f *testing.F) {
 			}
 			for m := range ResourceID(3) {
 				for o := operatorRes(0); o <= operatorRes(2); o++ {
-					want := true
-					for _, mc := range cands {
-						for _, ro := range mc.Operators {
-							want = want && (mc.Machine == m || ro.Operator == o)
-						}
-					}
-					if got := c.BlocksAllPairs(op, m, o); got != want {
-						t.Fatalf("种子 %d 工序 %d 候选 %+v：BlocksAllPairs(%d,%d)=%v，枚举为 %v", seed, op, cands, m, o, got, want)
+					want := allPairsHit(cands, m, o)
+					if got := masks[m][o]&(1<<op) != 0; got != want {
+						t.Fatalf("种子 %d 工序 %d 候选 %+v：需求掩码(%d,%d)=%v，枚举为 %v", seed, op, cands, m, o, got, want)
 					}
 				}
 			}

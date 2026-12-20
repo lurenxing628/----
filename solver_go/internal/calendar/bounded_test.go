@@ -206,6 +206,9 @@ func checkBounded(t *testing.T, c Calendar, s Subject, urgent bool, start, work 
 		t.Fatalf("主体 %+v 急件=%v 起点 %s 工时 %s 末日 %s 截止 %v/%s\ngot  %s %s..%s\nwant %s %s..%s", s, urgent, clock(start),
 			duration(work), dateText(maxDay), hasBy, clock(by), got, clock(slot), clock(end), want, clock(wantSlot), clock(wantEnd))
 	}
+	if hasBy {
+		checkLatestStart(t, &c, s, urgent, start, work, maxDay, by, status == ForwardOK)
+	}
 	switch {
 	case want == "ok" && hasBy && end == by:
 		hits["ok 完工恰在截止"]++
@@ -411,5 +414,54 @@ func TestSearchEndDay(t *testing.T) {
 		if got := SearchEndDay(c.us); got != c.want {
 			t.Fatalf("SearchEndDay(%d) = %d，应为 %d", c.us, got, c.want)
 		}
+	}
+}
+
+// TestBackwardLatestStartDeficit 核无夹断逆推的各边界：区间够排、产能不足跨下界、已早于或等于下界、越视界与恰在视界、
+// 零工时在午休/开班点/首班前/早于下界/跨夜视界右端。
+func TestBackwardLatestStartDeficit(t *testing.T) {
+	f := newFixture(dec13, dec16)
+	daySet := f.set(period(8, 0, 12, 0), period(13, 0, 17, 0))
+	f.global(dec14, workday(daySet))
+	f.global(dec15, workday(daySet))
+	f.global(dec16, workday(daySet))
+	c := admitEval(t, f)
+	lo := dayStart(dec14)
+	cases := []struct {
+		name           string
+		lower, by, w   int64
+		maxDay         int32
+		want           int64
+	}{
+		{"区间够排跨午休", lo, at(dec14, 15, 0), 4 * hourUs, dec15, at(dec14, 10, 0)},
+		{"区间够排恰落段首", lo, at(dec14, 12, 0), 4 * hourUs, dec15, at(dec14, 8, 0)},
+		{"产能不足跨下界", lo, at(dec14, 17, 0), 10 * hourUs, dec15, lo - 2*hourUs},
+		{"非零下界产能不足", at(dec14, 10, 0), at(dec14, 12, 0), 3 * hourUs, dec15, at(dec14, 9, 0)},
+		{"截止等于下界", lo, lo, 2 * hourUs, dec15, lo - 2*hourUs},
+		{"截止早于下界", lo, lo - hourUs, 2 * hourUs, dec15, lo - 3*hourUs},
+		{"截止越过视界", lo, dayStart(dec16) + hourUs, 2 * hourUs, dec15, dayStart(dec16) - hourUs},
+		{"截止恰在视界末日零点", lo, dayStart(dec16), 2 * hourUs, dec15, at(dec15, 15, 0)},
+		{"午休零工时", lo, at(dec14, 12, 30), 0, dec15, at(dec14, 12, 0) - 1},
+		{"开班点零工时", lo, at(dec14, 13, 0), 0, dec15, at(dec14, 13, 0)},
+		{"首班前零工时无班段", lo, at(dec14, 7, 0), 0, dec15, lo},
+		{"午休零工时早于下界", at(dec14, 12, 30), at(dec14, 12, 45), 0, dec15, at(dec14, 12, 30)},
+	}
+	for _, tc := range cases {
+		if got := c.BackwardLatestStartDeficit(global, false, tc.lower, tc.by, tc.w, tc.maxDay); got != tc.want {
+			t.Errorf("%s：got %s，want %s", tc.name, clock(got), clock(tc.want))
+		}
+	}
+
+	// 跨夜班视界右端零工时：22:00-06:00 合并为连续段，dec15 00:00 是段内时刻，maxDay=dec14 时 horizonEnd=dec15 00:00 不含右端点，应落 dec14 23:59:59.999999；
+	// 同班段设 75% 效率，区间 [dec14 22:00:00.000001, dec15 00:00) 产能不足 2h，赤字 (0.5h*10000+7500) 经 CeilDiv64 向上取整为 0.5h+1µs（与向下取整差 1µs）。
+	fn := newFixture(dec13, dec16)
+	fn.global(dec14, workday(fn.set(period(22, 0, 6, 0))).withEff(7500))
+	cn := admitEval(t, fn)
+	if got, want := cn.BackwardLatestStartDeficit(global, false, lo, dayStart(dec15), 0, dec14), dayStart(dec15)-1; got != want {
+		t.Errorf("跨夜班视界右端零工时：got %s，want %s", clock(got), clock(want))
+	}
+	nightLo := at(dec14, 22, 0) + 1
+	if got, want := cn.BackwardLatestStartDeficit(global, false, nightLo, dayStart(dec15), 2*hourUs, dec14), nightLo-(hourUs/2+1); got != want {
+		t.Errorf("非满效率赤字向上取整：got %s，want %s", clock(got), clock(want))
 	}
 }

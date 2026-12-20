@@ -378,8 +378,7 @@ func TestGoldenEvaluation(t *testing.T) {
 }
 
 // TestGoldenChangeover：换型。自动派工的两个配对完工相同，机台 0 末尾是工种 0（范围外占用 900），机台 1 末尾是工种 1（901），
-// 插入工种 1 的工序在机台 1 上换型增量为 0，入选。最终统计里纯换型背景与已有段 (OpID, 起, 止) 相同的去重；不同的背景插在工序
-// 之前时，工序那一段记一次换型。
+// 插入工种 1 的工序在机台 1 上换型增量为 0，入选。同键背景不改变选择；机台 1 后加工种 0 背景时，两机换型增量都为 1，按机台编号选机台 0。
 func TestGoldenChangeover(t *testing.T) {
 	w := world{machines: 2, operators: 1, types: [][2]uint32{{0, 1}, {1, 1}}, auths: [][3]int32{{0, 0, 1}, {0, 1, 1}}}
 	base := w.request()
@@ -406,7 +405,7 @@ func TestGoldenChangeover(t *testing.T) {
 排 10 机1 人0 周一 08:00..周一 10:00
 指标 完整 完工批1 未排批0 失败0 超期0 拖期0h 加权0h 跨度2h 换型0` + scope},
 		{[]wire.SolveChangeoverBgRow{bg(902, 0, at(monday, 6)+30*minuteUs)}, `
-排 10 机1 人0 周一 08:00..周一 10:00
+排 10 机0 人0 周一 08:00..周一 10:00
 指标 完整 完工批1 未排批0 失败0 超期0 拖期0h 加权0h 跨度2h 换型1` + scope},
 	} {
 		req := base
@@ -475,10 +474,10 @@ func TestGoldenClosedBounds(t *testing.T) {
 	}
 	req.SolveSeeds = []wire.SolveSeedRow{pinnedSeed(1, at(monday, 12), at(monday, 13)), pinnedSeed(3, at(monday, 12), at(monday, 13))}
 	expectRender(t, req, chain(&req), configured(&req), `
-排 40 周二 08:00..周二 12:00
-排 30 机1 人1 周一 08:00..周二 12:00
 排 10 机0 人0 周一 08:00..周一 12:00
 排 20 周一 08:00..周一 12:00
+排 40 周二 08:00..周二 12:00
+排 30 机1 人1 周一 08:00..周二 12:00
 指标 完整 完工批4 未排批0 失败0 超期0 拖期0h 加权0h 跨度28h 换型0
 范围 工序[10 11 20 21 30 40] 批[0 1 2 3] 已知=true 完整=true
 `)

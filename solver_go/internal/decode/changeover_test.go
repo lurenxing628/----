@@ -35,7 +35,7 @@ func entry(startUs, endUs, opID, workType int64) typeEntry {
 
 // TestInsertionPenalty：插入点两侧的新切换减去原相邻切换；未知工种（-1）的邻居不算。
 func TestInsertionPenalty(t *testing.T) {
-	d := decoder{machineTypes: [][]typeEntry{{entry(0, 10, 2, 0), entry(20, 30, 4, 1), entry(40, 50, 6, -1)}}}
+	d := decoder{done: []bool{true}, machineTypes: [][]typeEntry{{entry(0, 10, 2, 0), entry(20, 30, 4, 1), entry(40, 50, 6, -1)}}}
 	for _, c := range []struct {
 		row  typeEntry
 		want int32
@@ -47,13 +47,25 @@ func TestInsertionPenalty(t *testing.T) {
 		{entry(30, 40, 17, 0), 1}, // 1 | 0 | 未知
 		{entry(60, 70, 19, 1), 0}, // 最后：前段未知
 	} {
-		if got := d.insertionPenalty(0, c.row.startUs, c.row.endUs, c.row.opID, c.row.workType); got != c.want {
-			t.Fatalf("insertionPenalty(%+v) = %d，应为 %d", c.row, got, c.want)
+		if got, pending := d.insertionPenalty(0, c.row.startUs, c.row.endUs, c.row.opID, c.row.workType); got != c.want || pending != -1 {
+			t.Fatalf("insertionPenalty(%+v) = (%d,%d)，应为 (%d,-1)", c.row, got, pending, c.want)
 		}
 	}
-	if got := (&decoder{machineTypes: make([][]typeEntry, 1)}).insertionPenalty(0, 0, 1, 1, 0); got != 0 {
-		t.Fatalf("空机台的换型增量 %d", got)
+	d.machineTypes[0] = nil
+	check := func(want, owner int32) {
+		t.Helper()
+		if got, pending := d.insertionPenalty(0, 0, 1, 1, 0); got != want || pending != owner {
+			t.Fatalf("换型增量和待激活右邻 (%d,%d)，应为 (%d,%d)", got, pending, want, owner)
+		}
 	}
+	check(0, -1)
+	d.recordMachine(0, 4, 5, 3, 1, -1)
+	check(0, -1)
+	d.done[0] = false
+	d.recordMachine(0, 2, 3, 2, 1, 0)
+	check(0, 0)
+	d.done[0] = true
+	check(1, -1)
 }
 
 // changeoverRef 是最终换型统计的朴素口径：段按录入顺序列出，并入与已有段键都不同的背景后按 (起, 止, OpID) 稳定排序；进入结果段的
@@ -88,7 +100,7 @@ func changeoverRef(rows []typeEntry, result []bool, bg []wire.SolveChangeoverBgR
 }
 
 // TestCountChangeoversMatchesReference：随机录入（键在小格上大量重合；每趟 OpID 1..3 各定一个工种与归属，归属工序或已完成、或未
-// 完成、或没有）与同口径的随机背景，邻接表与背景的线性归并逐台等于朴素口径；同键段、背景去重与插入、非结果段都要充分出现。
+// 完成、或没有）与同口径的随机背景，统一邻接表逐台等于朴素口径；同键段、背景去重与插入、非结果段都要充分出现。
 func TestCountChangeoversMatchesReference(t *testing.T) {
 	req := world{machines: 2}.request()
 	r := splitMix{state: 41}
@@ -113,6 +125,7 @@ func TestCountChangeoversMatchesReference(t *testing.T) {
 		}
 		card := cardOf(t, &req)
 		d := decoder{c: card, machineTypes: make([][]typeEntry, card.ResourceCount()), done: make([]bool, 3)}
+		d.injectChangeoverBg()
 		for k := range d.done {
 			d.done[k] = r.chance(2)
 		}
@@ -169,6 +182,7 @@ func TestCountChangeovers(t *testing.T) {
 	run := func(machine0, machine1 []typeEntry, resultOwner []bool) uint32 {
 		card := cardOf(t, &req)
 		d := decoder{c: card, machineTypes: make([][]typeEntry, card.ResourceCount()), done: resultOwner}
+		d.injectChangeoverBg()
 		for m, rows := range [][]typeEntry{machine0, machine1} {
 			for _, e := range rows {
 				d.recordMachine(model.ResourceID(m), e.startUs, e.endUs, e.opID, e.workType, e.owner)
@@ -245,6 +259,40 @@ func TestPreferBlock(t *testing.T) {
 		}
 		if kind != c.wantKind || cur.EndProven != c.wantProof || provenEnd(cur) != c.wantEnd {
 			t.Fatalf("%s：归因 %d %+v，应为 %d 已证=%v 完工=%d", c.name, kind, cur, c.wantKind, c.wantProof, c.wantEnd)
+		}
+	}
+}
+
+// 暂停工序在机 1 续排，机 0 的时间线不变，但进入它在机 0 上的历史段开始计费。
+func TestMemoPendingRightActivation(t *testing.T) {
+	req := world{machines: 2, operators: 2, types: [][2]uint32{{0, 0}, {0, 1}, {1, 1}},
+		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}}}.request()
+	req.AutoAssign = true
+	req.SolveBatches = []wire.SolveBatchRow{batch(wire.SolvePriorityNormal, monday+3), batch(wire.SolvePriorityCritical, monday)}
+	req.SolveOutside = []wire.SolveOutsideRow{{OpID: 20, HasWorkType: true, WorkTypeIdx: 1, StartUs: at(monday, 10), EndUs: at(monday, 11)}}
+	req.SolveOps = []wire.SolveOpRow{internalOp(0, 10, 1, 0, hourUs), released(fixed(internalOp(1, 20, 1, 1, hourUs), 1, 1), at(monday, 11))}
+	finalize(&req, nil)
+	card := cardOf(t, &req)
+	dec := configured(&req)
+	d := newDecoder(&card)
+	for _, pins := range [][]Pin{nil, {{Op: 0, Machine: 0, Operator: 2}}} {
+		dec.Pins = pins
+		d.reset(&card, &dec)
+		d.inject()
+		d.initReady()
+		first := d.pickCandidate()
+		m := &d.activeOps[d.memoOf[0]-1]
+		if first.op != 1 || !d.canReuseEstimate(m) || m.est.changeover != 0 {
+			t.Fatalf("钉选 %v：首轮应先续排工序 1，工序 0 可复用且换型为零", pins)
+		}
+		d.dispatch(first)
+		if d.canReuseEstimate(m) {
+			t.Fatalf("钉选 %v：历史段已激活，旧换型不能复用", pins)
+		}
+		second := d.pickCandidate()
+		d.dispatch(second)
+		if second.internal.changeover != 1 || d.countChangeovers() != 1 {
+			t.Fatalf("钉选 %v：右邻激活后派工及终评应各计一次换型，实际 %+v，换型 %d", pins, second, d.countChangeovers())
 		}
 	}
 }

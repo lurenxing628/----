@@ -86,27 +86,24 @@ func (d *decoder) drainLinearPenaltyTail() {
 }
 
 // initReady 建首轮候选集：线性模式是各批的首道待排工序（批次序只含可移动批次，各批都有）；图模式的候选是派工图
-// （CardEnv.DispatchPreds）上待排前道数为 0 的工序，同时为每道待排工序算好固定前道给出的完工下界（批次进度起点与固定前道完工的最大者）。
+// （CardEnv.DispatchPreds）上待排前道数为 0 的工序。
 func (d *decoder) initReady() {
 	if !d.ranked {
 		for i := range d.readyPos {
 			d.readyPos[i] = -1
 		}
 	}
-	batches := d.c.Request().SolveBatches
 	if d.graph {
 		clear(d.blocked)
 		for _, b := range d.batchOrder {
 			for _, op := range d.c.PendingOps(b) {
-				lower, remaining := batches[b].BaseUs, uint32(0)
+				var remaining uint32
 				for _, p := range d.c.DispatchPreds(int(op)) {
-					if d.c.IsSeed(int(p)) {
-						lower = max(lower, d.lower[p])
-					} else {
+					if !d.c.IsSeed(int(p)) {
 						remaining++
 					}
 				}
-				d.lower[op], d.remainingPred[op] = lower, remaining
+				d.remainingPred[op] = remaining
 				if remaining == 0 {
 					d.addReady(op)
 				}
@@ -204,7 +201,7 @@ func (d *decoder) succeed(op uint32, machine, operator model.ResourceID, startUs
 	row := d.c.Request().SolveOps[op]
 	d.results = append(d.results, d.c.BuildSolveResultRow(op, machine, operator, startUs, endUs))
 	if machine != model.NoResource && startUs != endUs {
-		d.occupy(machine, operator, startUs, endUs)
+		d.occupy(machine, operator, startUs, endUs, int32(op))
 		d.addBusy(machine, operator, endUs-startUs)
 		d.recordMachine(machine, startUs, endUs, row.OpID, int64(row.WorkTypeIdx), int32(op))
 	}

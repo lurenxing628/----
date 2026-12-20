@@ -9,11 +9,12 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// dispatchKey 是 SGS 候选的完整派工键（越小越优）：(可行惩罚, [图优先秩], 规则主键, 换型, 优先级名次, 剩余时间, 批次名次, Seq,
+// dispatchKey 是 SGS 候选的完整派工键（越小越优）：(可行惩罚, [图优先秩], 零硬余量抢救, 规则主键, 换型, 优先级名次, 剩余时间, 批次名次, Seq,
 // OpIdx)。规则主键：slack 是整数；cr 是精确分数 crNum/crDen（分母为正）；atc 是 (无交期在后, −V)，V 越大越优。
 type dispatchKey struct {
 	penalty    bool
 	graphRank  uint32
+	hardZero   bool
 	slackKey   int64
 	crNum      int64
 	crDen      int64
@@ -28,7 +29,7 @@ type dispatchKey struct {
 }
 
 func (d *decoder) compareKeys(a, b *dispatchKey) int {
-	if c := cmp.Or(compareBool(a.penalty, b.penalty), cmp.Compare(a.graphRank, b.graphRank)); c != 0 {
+	if c := cmp.Or(compareBool(a.penalty, b.penalty), cmp.Compare(a.graphRank, b.graphRank), compareBool(!a.hardZero, !b.hardZero)); c != 0 {
 		return c
 	}
 	var primary int
@@ -104,15 +105,33 @@ func (d *decoder) scoreCandidate(op uint32) candidate {
 	return c
 }
 
+// singleInternalPair 报告工序 op 是否仅有一对可选自制资源（钉选或单机单人候选）。
+func (d *decoder) singleInternalPair(op uint32) bool {
+	if d.c.Request().SolveOps[op].External {
+		return false
+	}
+	if d.pinOf[op] >= 0 {
+		return true
+	}
+	cands := d.c.Candidates(int(op))
+	return len(cands) == 1 && len(cands[0].Operators) == 1
+}
+
 // dispatchKey 组装派工键：剩余时间（全部规则的破平项）与余量（slack 与有限交期的 atc 才用）按 dueSpan 量取，工时尺度（cr 与有限交期
 // 的 atc 才用）按 procScale 量取。
 func (d *decoder) dispatchKey(op uint32, in keyInput) dispatchKey {
 	row := d.c.Request().SolveOps[op]
 	batch := d.c.Request().SolveBatches[row.BatchIdx]
 	urgent := d.c.RushBatch(row.BatchIdx)
-	dueUs := d.dueExclUs[row.BatchIdx]
+	dueUs, dueKnown := d.c.SoftDueFinish(int(op))
+	hardZero := false
+	if lf, ok := d.c.LatestFinish(int(op)); ok {
+		hardZero = !in.penalty && (in.endUs == lf ||
+			in.endUs < lf && d.singleInternalPair(op) && d.dueSpan(in.subject, urgent, in.endUs, lf) == 0)
+		dueUs, dueKnown = min(dueUs, lf), true
+	}
 	k := dispatchKey{
-		penalty: in.penalty, changeover: in.changeover, priority: batch.Priority,
+		penalty: in.penalty, hardZero: hardZero, changeover: in.changeover, priority: batch.Priority,
 		timeLeftUs: d.dueSpan(in.subject, urgent, in.startUs, dueUs), batchRank: d.batchRank[row.BatchIdx], seq: row.Seq, op: op,
 	}
 	if d.ranked {
@@ -129,7 +148,7 @@ func (d *decoder) dispatchKey(op uint32, in keyInput) dispatchKey {
 		left := k.timeLeftUs
 		k.crNum, k.crDen = max(left, 0)+min(left, 0)*w*w, d.procScale(in, urgent)*w
 	case wire.SolveRuleAtc:
-		k.atcNoDue = !d.dueKnown[row.BatchIdx]
+		k.atcNoDue = !dueKnown
 		if !k.atcNoDue {
 			slackUs := d.dueSpan(in.subject, urgent, in.endUs, dueUs)
 			kNum, kDen := uint64(d.dec.AtcKNum), uint64(d.dec.AtcKDen)
@@ -154,11 +173,13 @@ func (d *decoder) procScale(in keyInput, urgent bool) int64 {
 	return procUs
 }
 
-// dueSpan 是从 fromUs 到交期排他时刻 dueUs 的有符号微秒：排产窗口止点 H 以内按主体日历的许可工作时长，H 之外按自然时长。两端都不
-// 早于日历可查询起点（进度下界不早于窗口起点，有限交期由准入保证），H 在视界内。
+// dueSpan 是从 fromUs 到截止时刻 dueUs 的有符号微秒：[CalFirstUs, WindowEndExclUs] 内按主体日历的许可工作时长量取，
+// 低于 CalFirstUs 与高于 WindowEndExclUs 的部分按线性微秒拼接。
 func (d *decoder) dueSpan(subject model.ResourceID, urgent bool, fromUs, dueUs int64) int64 {
-	h := d.c.Request().WindowEndExclUs
-	return max(dueUs, h) - max(fromUs, h) + d.c.WorkingUsBetween(subject, urgent, min(fromUs, h), min(dueUs, h))
+	lo, h := d.calFirstUs, d.c.Request().WindowEndExclUs
+	below := min(dueUs, lo) - lo
+	above := max(dueUs, h) - max(fromUs, h)
+	return below + above + d.c.WorkingUsBetween(subject, urgent, min(fromUs, h), min(max(dueUs, lo), h))
 }
 
 // externalWindow 是外协工序的窗口：开工 max(进度下界, 本卡放行下界)；合并外协组已有组块时取组块，否则自然时长推组周期；单道按自身

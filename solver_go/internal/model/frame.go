@@ -107,6 +107,9 @@ type DemandChain struct{ Members []uint32 }
 // Request 是已准入的请求：下游读标量与非资源字段。
 func (f *Frame) Request() *wire.SolveRequest { return &f.req }
 
+// CalFirstUs 是日历可查询起点（CalFirstDay 次日零点）。
+func (f *Frame) CalFirstUs() int64 { return int64(f.req.CalFirstDay+1) * DayUs }
+
 // OpCount 是工序行数。
 func (f *Frame) OpCount() int { return len(f.req.SolveOps) }
 

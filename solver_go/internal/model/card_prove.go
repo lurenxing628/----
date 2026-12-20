@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"aps/solver_go/internal/calendar"
+	"aps/solver_go/internal/num"
 	"aps/solver_go/internal/wire"
 )
 
@@ -59,18 +60,19 @@ type prover struct {
 	people   []ResourceID
 }
 
-// proveCard 是一张卡的日历可达证明。
-func (f *Frame) proveCard(in proveInput) proveResult {
+// proveCard 正推最早完工，返回同一份拓扑供派工截止逆推。
+func (f *Frame) proveCard(in proveInput) (proveResult, []Supernode) {
 	n := f.OpCount()
 	p := prover{
 		f: *f, in: in, earliest: make([]int64, n), rootOf: make([]int, n), maxDay: calendar.SearchEndDay(f.req.WindowStartUs),
 		res: proveResult{excluded: make([]bool, n), rows: slices.Clone(in.prior.rows), exhausted: make([][]ResourceID, n)},
 	}
 	copy(p.res.excluded, in.prior.excluded)
-	for _, nd := range f.proveNodes(in, p.res.excluded) {
+	nodes := f.proveNodes(in, p.res.excluded)
+	for _, nd := range nodes {
 		p.advance(nd)
 	}
-	return p.res
+	return p.res, nodes
 }
 
 // advance 推进一个超节点：外部前道已被隔离的（取外部前道序里首个被隔离者的源头）整节点级联隔离；固定安排直接以完工定型。
@@ -146,25 +148,26 @@ func (p *prover) settleExternal(members []int, finishUs, finishBy int64, bounded
 	}
 }
 
-// advanceInternal 推进一道自制行：逐个候选人员按其日历有界推进，取视界与截止内的最早完工；有人能排时只把视界内无足够班段的人员
-// 记为本工序排除人员（截止竞争项留给解码判定）；都排不了时，有人因真实班段越过截止即按固定后道截止隔离（估算完工取越界者里已推
-// 出完工的最早者），否则按视界内无工作时间隔离。
-func (p *prover) advanceInternal(row int, lower, finishBy int64, bounded bool) {
-	people := p.people[:0]
-	for _, mc := range p.in.candidates[row] {
+func candidatePeople(buf []ResourceID, candidates []MachineCandidate) []ResourceID {
+	people := buf[:0]
+	for _, mc := range candidates {
 		for _, o := range mc.Operators {
 			people = append(people, o.Operator)
 		}
 	}
 	slices.Sort(people)
-	people = slices.Compact(people)
-	p.people = people
+	return slices.Compact(people)
+}
+
+// advanceInternal 取视界与截止内的最早完工。有人能排时只扣除视界内无足够班段的人员。
+func (p *prover) advanceInternal(row int, lower, finishBy int64, bounded bool) {
+	p.people = candidatePeople(p.people, p.in.candidates[row])
 	op := &p.f.req.SolveOps[row]
 	rush := p.f.RushBatch(op.BatchIdx)
 	var best, estimated int64
 	found, missed, estimatedKnown := false, false, false
 	var exhausted []ResourceID
-	for _, o := range people {
+	for _, o := range p.people {
 		_, end, status := p.f.ForwardBounded(o, rush, lower, op.WorkUs, p.maxDay, bounded, finishBy)
 		switch status {
 		case calendar.ForwardOK:
@@ -204,4 +207,148 @@ func (p *prover) exclude(r wire.SolveCardPreExclusionRow, root int) {
 	p.res.excluded[r.OpIdx] = true
 	p.rootOf[r.OpIdx] = root
 	p.res.rows = append(p.res.rows, r)
+}
+
+type finishLimit struct {
+	us    int64
+	known bool
+}
+
+func (f *finishLimit) tighten(us int64) {
+	if !f.known || us < f.us {
+		f.us, f.known = us, true
+	}
+}
+
+// groupLimit 归并超节点在 limits 上的最紧截止；合并外协组各成员共享最紧截止并回写。
+func groupLimit(limits []finishLimit, nd Supernode) finishLimit {
+	finish := limits[nd.Members[0]]
+	if nd.Group {
+		for _, m := range nd.Members[1:] {
+			if limits[m].known {
+				finish.tighten(limits[m].us)
+			}
+		}
+		for _, m := range nd.Members {
+			limits[m] = finish
+		}
+	}
+	return finish
+}
+
+// tightenOutside 把最迟开工收紧到超节点的全部非种子外部前道。
+func (c *CardEnv) tightenOutside(limits []finishLimit, outside []int, start int64) {
+	for _, q := range outside {
+		if !c.IsSeed(q) {
+			limits[q].tighten(start)
+		}
+	}
+}
+
+// propagateFinish 沿证明拓扑逆推。合并组所有成员共用最早截止，前道只需赶上任一可行人员的最迟开工。
+func (c *CardEnv) propagateFinish(nodes []Supernode) []finishLimit {
+	var limits []finishLimit
+	for _, i := range c.pend {
+		if by, ok := c.FinishBy(int(i)); ok {
+			if limits == nil {
+				limits = make([]finishLimit, c.OpCount())
+			}
+			limits[i] = finishLimit{us: by, known: true}
+		}
+	}
+	if limits == nil {
+		return nil
+	}
+	maxDay := calendar.SearchEndDay(c.req.WindowStartUs)
+	var people []ResourceID
+	for _, nd := range slices.Backward(nodes) {
+		row := nd.Members[0]
+		if c.IsSeed(row) || c.proof.excluded[row] {
+			continue
+		}
+		finish := groupLimit(limits, nd)
+		if !finish.known || len(nd.Outside) == 0 {
+			continue
+		}
+		op := &c.req.SolveOps[row]
+		var start int64
+		switch {
+		case nd.Group:
+			start = finish.us - c.req.SolveExtGroups[op.ExtGroupIdx].TotalUs
+		case op.External:
+			start = finish.us - op.WorkUs
+		default:
+			people = candidatePeople(people, c.cands[row])
+			lower, rush := c.ReleaseUs(row), c.RushBatch(op.BatchIdx)
+			// 正推已证至少一人可行，最迟开工不早于放行，见 [TestLatestFinishAcrossGroupAndRelax]。
+			start = lower
+			for _, person := range people {
+				if s, ok := c.cal.BackwardLatestStart(c.subject(person), rush, lower, finish.us, op.WorkUs, maxDay); ok {
+					start = max(start, s)
+				}
+			}
+		}
+		c.tightenOutside(limits, nd.Outside, start)
+	}
+	return limits
+}
+
+// propagateSoftDue 沿证明拓扑从批次交期闭截止（排他交期减 1µs）逆推工序级软截止，不写入 FinishBy。
+// 下界取 CalFirstUs 且不夹断：自制工序按 BackwardLatestStartDeficit 倒推负余量，外协跨界溢出按全局日历工时占比折算。
+func (c *CardEnv) propagateSoftDue(nodes []Supernode) []finishLimit {
+	var limits []finishLimit
+	for _, i := range c.pend {
+		b := c.req.SolveBatches[c.req.SolveOps[i].BatchIdx]
+		if dueUs, ok := DueExclusive(b.HasDueDay, b.DueDay); ok {
+			if limits == nil {
+				limits = make([]finishLimit, c.OpCount())
+			}
+			limits[i] = finishLimit{us: dueUs - 1, known: true}
+		}
+	}
+	if limits == nil {
+		return nil
+	}
+	calFirstUs := c.CalFirstUs()
+	maxDay := calendar.SearchEndDay(c.req.WindowStartUs)
+	wallRef := min(28*DayUs, c.req.WindowEndExclUs-calFirstUs)
+	workRef := c.WorkingUsBetween(NoResource, false, calFirstUs, calFirstUs+wallRef)
+	if workRef == 0 {
+		workRef = c.WorkingUsBetween(NoResource, true, calFirstUs, calFirstUs+wallRef)
+	}
+	if workRef == 0 {
+		workRef = wallRef
+	}
+	var people []ResourceID
+	for _, nd := range slices.Backward(nodes) {
+		row := nd.Members[0]
+		if c.IsSeed(row) || c.proof.excluded[row] {
+			continue
+		}
+		finish := groupLimit(limits, nd)
+		if !finish.known || len(nd.Outside) == 0 {
+			continue
+		}
+		op := &c.req.SolveOps[row]
+		var start int64
+		switch {
+		case op.External:
+			dur := op.WorkUs
+			if nd.Group {
+				dur = c.req.SolveExtGroups[op.ExtGroupIdx].TotalUs
+			}
+			raw := finish.us - dur
+			spill := min(dur, max(0, calFirstUs-raw))
+			start = raw + spill - int64(num.Mul64(uint64(spill), uint64(workRef)).Div64(uint64(wallRef)).Lo)
+		default:
+			people = candidatePeople(people, c.cands[row])
+			rush := c.RushBatch(op.BatchIdx)
+			start = c.cal.BackwardLatestStartDeficit(c.subject(people[0]), rush, calFirstUs, finish.us, op.WorkUs, maxDay)
+			for _, person := range people[1:] {
+				start = max(start, c.cal.BackwardLatestStartDeficit(c.subject(person), rush, calFirstUs, finish.us, op.WorkUs, maxDay))
+			}
+		}
+		c.tightenOutside(limits, nd.Outside, start)
+	}
+	return limits
 }

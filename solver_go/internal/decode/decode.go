@@ -21,8 +21,9 @@ type decoder struct {
 	graph  bool // 本趟按工艺图就绪派工（见 reset）
 	ranked bool // 本趟按图优先秩评分
 
-	dueExclUs []int64 // 按批次：交期排他时刻（model.DueExclusive）
-	dueKnown  []bool
+	dueExclUs  []int64 // 按批次：交期排他时刻（model.DueExclusive）
+	dueKnown   []bool
+	calFirstUs int64
 
 	batchOrder []uint32 // 本卡可移动批次按名次排好
 	batchRank  []uint32 // 按批次下标：可移动批次 → 名次（SGS 派键只读待排工序所在的批次）
@@ -32,14 +33,15 @@ type decoder struct {
 	machineTypes [][]typeEntry // 按 ResourceID（只用机台段）：机台的工种邻接表，按 (起, 止, OpID) 升序
 	progress     []int64       // 非图模式：批次进度
 	groups       []groupBlock
-	memoOf       []int32  // SGS 活跃工序 → activeOps 下标 + 1（0 表示未分配）
-	activeOps    []opMemo // SGS 活跃工序记忆槽池（跨调用只存下标，防扩容悬空）
-	freeSlots    []int32  // 已归还的记忆槽下标
+	memoOf       []int32    // SGS 活跃工序 → activeOps 下标 + 1（0 表示未分配）
+	activeOps    []opMemo   // SGS 活跃工序记忆槽池（跨调用只存下标，防扩容悬空）
+	freeSlots    []int32    // 已归还的记忆槽下标
+	prevTies     []tieCoord // autoAssign 复用：暂存上轮并列集
 
 	pinOf []int32 // 工序 → Decision.Pins 下标，没有钉选为 -1
 
 	done          []bool   // 固定安排或本趟已排出
-	lower         []int64  // 图模式：待排工序的前道完工下界（批次进度起点与已排出前道完工的最大者），固定安排是它的完工
+	lower         []int64  // 图模式：待排工序的前道完工下界（批次进度起点与已排出前道完工的最大者）
 	blocked       []bool   // 图模式：因失败传播阻塞
 	remainingPred []uint32 // 图模式：尚未排出的待排前道数
 	nextIdx       []int    // 非图 SGS：批次 → 批头在 PendingOps 里的位置
@@ -62,12 +64,13 @@ func newDecoder(c *model.CardEnv) decoder {
 	n, nb, nr := c.OpCount(), len(req.SolveBatches), c.ResourceCount()
 	d := decoder{
 		dueExclUs: make([]int64, nb), dueKnown: make([]bool, nb),
-		batchRank: make([]uint32, nb),
+		calFirstUs: c.CalFirstUs(),
+		batchRank:  make([]uint32, nb),
 		timelines: make([]slot.Timeline, nr), busyUs: make([]int64, nr), machineTypes: make([][]typeEntry, nr),
 		progress: make([]int64, nb), groups: make([]groupBlock, len(req.SolveExtGroups)), memoOf: make([]int32, n),
 		pinOf: make([]int32, n), done: make([]bool, n), lower: make([]int64, n), blocked: make([]bool, n),
 		remainingPred: make([]uint32, n), nextIdx: make([]int, nb), readyPos: make([]int, n),
-		demand: newDemandState(n, nb), tally: newTally(nb),
+		demand: newDemandState(n, nb, nr), tally: newTally(nb),
 	}
 	for i, batch := range req.SolveBatches {
 		d.dueExclUs[i], d.dueKnown[i] = model.DueExclusive(batch.HasDueDay, batch.DueDay)
@@ -75,7 +78,7 @@ func newDecoder(c *model.CardEnv) decoder {
 	return d
 }
 
-// reset 让槽从干净状态开始卡 c 上按决策 dec 的一趟：清空时间线、活跃工序记忆槽、忙时、工种邻接、组块与完成标记，批次进度回到起点，重建
+// reset 让槽从干净状态开始卡 c 上按决策 dec 的一趟：清空时间线、活跃工序记忆槽、忙时、工种邻接、组块与完成标记，重建
 // 钉选、批次名次与资源需求链。只在某一派工模式下才读的状态由该模式的初始化覆盖（见 initReady）。
 //
 // 按工艺图就绪派工只在 SGS 下，且卡有活动分件图（每趟都按图）或决策带图优先秩；非分件卡上不带秩的解码（构造、局部搜索、GRASP/IG）
@@ -83,7 +86,7 @@ func newDecoder(c *model.CardEnv) decoder {
 func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 	d.c, d.dec = *c, *dec
 	d.ranked = dec.GraphRanks != nil
-	d.graph = dec.Mode == wire.SolveDispatchSgs && (c.PieceGraph() || d.ranked)
+	d.graph = dec.usesGraph(c)
 	for k := range d.timelines {
 		d.timelines[k].Reset()
 		d.machineTypes[k] = d.machineTypes[k][:0]
@@ -97,12 +100,9 @@ func (d *decoder) reset(c *model.CardEnv, dec *Decision) {
 		d.freeSlots = append(d.freeSlots, int32(i))
 	}
 	d.ready = d.ready[:0]
-	for b, batch := range c.Request().SolveBatches {
-		d.progress[b] = batch.BaseUs
-	}
 	d.setPins()
 	d.rankBatches()
-	d.demand.reset(c, d.batchOrder, c.Request().AutoAssign)
+	d.demand.reset(c, d.batchOrder)
 	d.results = make([]wire.SolveResultRow, 0, len(c.Pending()))
 	d.failures, d.conflicts, d.failedOps = nil, nil, 0
 }
@@ -129,36 +129,67 @@ func (d *decoder) run() Outcome {
 	return d.evaluate()
 }
 
-// inject 先注入范围外占用（宿主顺序：占设备、人员时间线并记工种邻接，不计忙时；OpID 命中工序的记下该工序，终评时它已排出的段算
-// 结果段），再注入本卡固定安排（硬底在前、保留底盘在后：占用时段进时间线、计忙时、记工种邻接，完工供图模式后道的前道完工下界；
-// 合并外协成员重建组块）。固定安排不推进批次进度。
-func (d *decoder) inject() {
+func (dec *Decision) usesGraph(c *model.CardEnv) bool {
+	return dec.Mode == wire.SolveDispatchSgs && (c.PieceGraph() || dec.GraphRanks != nil)
+}
+
+func (d *decoder) injectTiming() {
 	req := d.c.Request()
 	ops := req.SolveOps
+	if d.graph {
+		for _, op := range d.c.Pending() {
+			d.lower[op] = req.SolveBatches[ops[op].BatchIdx].BaseUs
+		}
+	} else {
+		for b, batch := range req.SolveBatches {
+			d.progress[b] = batch.BaseUs
+		}
+	}
 	for j, o := range req.SolveOutside {
-		machine, operator := d.c.OutsideResources(j)
-		d.occupy(machine, operator, o.StartUs, o.EndUs)
-		d.recordMachine(machine, o.StartUs, o.EndUs, o.OpID, workType(o.HasWorkType, o.WorkTypeIdx), d.c.OutsideOwner(j))
+		m, p := d.c.OutsideResources(j)
+		d.occupy(m, p, o.StartUs, o.EndUs, -1)
 	}
 	for s, seed := range d.c.Seeds() {
-		op := ops[seed.OpIdx]
 		for _, occ := range d.c.CardSeedOccupancies(s) {
-			d.occupy(occ.Machine, occ.Operator, occ.StartUs, occ.EndUs)
-			d.addBusy(occ.Machine, occ.Operator, occ.EndUs-occ.StartUs)
-			d.recordMachine(occ.Machine, occ.StartUs, occ.EndUs, op.OpID, workType(op.HasWorkType, op.WorkTypeIdx), int32(seed.OpIdx))
+			d.occupy(occ.Machine, occ.Operator, occ.StartUs, occ.EndUs, -1)
 		}
-		d.done[seed.OpIdx] = true
-		d.lower[seed.OpIdx] = seed.EndUs
-		if op.HasExtGroup {
+		if d.graph {
+			for _, succ := range d.c.DispatchSuccs(int(seed.OpIdx)) {
+				d.lower[succ] = max(d.lower[succ], seed.EndUs)
+			}
+		}
+		if op := ops[seed.OpIdx]; op.HasExtGroup {
 			d.groups[op.ExtGroupIdx] = groupBlock{set: true, startUs: seed.StartUs, endUs: seed.EndUs}
 		}
 	}
 }
 
+// inject 先铺纯换型背景，再注入范围外占用（宿主顺序：占设备、人员时间线并记工种邻接，不计忙时；OpID 命中工序的记下该工序，终评时它已排出的段算
+// 结果段），再注入本卡固定安排（硬底在前、保留底盘在后：占用时段进时间线、计忙时、记工种邻接，完工供图模式后道的前道完工下界；
+// 合并外协成员重建组块）。固定安排不推进批次进度。
+func (d *decoder) inject() {
+	d.injectChangeoverBg()
+	d.injectTiming()
+	req := d.c.Request()
+	ops := req.SolveOps
+	for j, o := range req.SolveOutside {
+		machine, _ := d.c.OutsideResources(j)
+		d.recordMachine(machine, o.StartUs, o.EndUs, o.OpID, workType(o.HasWorkType, o.WorkTypeIdx), d.c.OutsideOwner(j))
+	}
+	for s, seed := range d.c.Seeds() {
+		op := ops[seed.OpIdx]
+		for _, occ := range d.c.CardSeedOccupancies(s) {
+			d.addBusy(occ.Machine, occ.Operator, occ.EndUs-occ.StartUs)
+			d.recordMachine(occ.Machine, occ.StartUs, occ.EndUs, op.OpID, workType(op.HasWorkType, op.WorkTypeIdx), int32(seed.OpIdx))
+		}
+		d.done[seed.OpIdx] = true
+	}
+}
+
 // occupy 把正长占用写进设备与人员的时间线。
-func (d *decoder) occupy(machine, operator model.ResourceID, startUs, endUs int64) {
-	d.timelines[machine].Occupy(startUs, endUs)
-	d.timelines[operator].Occupy(startUs, endUs)
+func (d *decoder) occupy(machine, operator model.ResourceID, startUs, endUs int64, owner int32) {
+	d.timelines[machine].Occupy(startUs, endUs, owner)
+	d.timelines[operator].Occupy(startUs, endUs, owner)
 }
 
 // addBusy 给设备与人员计忙时。
