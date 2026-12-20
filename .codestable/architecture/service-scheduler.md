@@ -5,8 +5,8 @@ scope: 当前工作台排产计算、事务事实、Go 内核求解交接、试�
 summary: 工作台拥有受理、求解编排与持久化，排产求解只走 Go 内核 CMD_SOLVE；事实、业务准备与已解码结果在各自作用域内共享
 status: current
 created: 2026-06-28
-last_reviewed: 2026-12-19
-updated: 2026-12-19
+last_reviewed: 2026-12-20
+updated: 2026-12-20
 tags: [scheduler, core, service, 排产, architecture]
 depends_on: [ARCHITECTURE]
 implements: []
@@ -64,7 +64,15 @@ implements: []
 
 ## 4. Go 确定性搜索与存储定型
 
-- **三层搜索模型（`solver_go/internal/search`）**：`model.Frame`（一次冻结闭包准入）→ `model.CardEnv`（按卡派生只读环境，可并发解码）→ `decode.Decision`（单次解码私有状态）。四阶段改进搜索（`Profiles → GraphReady → Repair ↔ IteratedGreedy` 含对数域 SA）按 `seq` 计费（`fast / standard / deep = 101 / 420 / 1168`，`greedy = 1`），搜索内核不读挂钟，任意 `GOMAXPROCS` 下确定性结果体（`det_body`）与进度帧字节逐位一致（终帧观测尾段含实测 `ElapsedUs`，见 `solver_go/cmd/aps-solver/main.go`）。
+- **三层搜索模型（`solver_go/internal/search`）**：`model.Frame`（一次冻结闭包准入）→ `model.CardEnv`（按卡派生只读环境：硬死线 `LatestFinish` 与工序级无夹断软死线 `SoftDueFinish` 逆推，支持 `dueUs - 1` 半开转闭、穿透排产窗起点的 `BackwardLatestStartDeficit` 赤字传播、外协工期比例折算及普通轴零产能向加急轴回退，可并发解码）→ `decode.Decision`（单次解码私有状态：64 位位掩码资质匹配、`20000bp` 最早完工界剪枝、换型背景预注入与右邻接计费、`slot.PlaceWithBlockers` + `decode.TraceBlockers` 因果阻塞回放及收窄零硬松弛抢救键 `hardZero`）。四阶段改进搜索（`Profiles → GraphReady → Repair ↔ IteratedGreedy` 含对数域 SA、因果阻塞资源卸载、单/双波次并列秩动态 SGS 窗口重建与急单 B 卡 `narrowCuts` + `protectedOldIntact` 零拖期老单护栏）按 `seq` 计费（`fast / standard / deep = 101 / 420 / 1168`，`greedy = 1`），搜索内核不读挂钟，任意 `GOMAXPROCS` 下确定性结果体（`det_body`）与进度帧字节逐位一致（终帧观测尾段含实测 `ElapsedUs`，见 `solver_go/cmd/aps-solver/main.go`）。
 - **核心存储表与 Schema v54**：正式版本自有归档三表（`ScheduleVersionBatches`、`ScheduleDeferredOperations`、`ScheduleBatchWithdrawals`）保证历史版本回看零反查活表；`Schedule` 以 `basis_kind` 区分计划行与执行种子行；`WorkbenchRunCandidateTasks` 存候选安排正文，`WorkbenchPlanImpacts` 统一存运行候选与试调方案五档影响账单；试调三表（`WorkbenchTrialDrafts` / `Scenarios` / `ScenarioRows`）支撑一稿多案；全新空库单次执行 `schema.sql` 初始化，非空库启动与备份恢复共用 `require_current_database` 严格核验 v54 结构契约。
+
+### 4.1 排产内核后续演进方向与实证禁区（对标 OR-Tools CP-SAT）
+
+1. **解码中途目标上界早停剪枝（Objective-Bound Early-Stop）**：在 `Repair` / `IteratedGreedy` 局部扰动解码中途实时累加已确定逾期批/工序下界与换型成本，一旦字典序劣于当前最优解（`incumbent`）即提前中止剩余工序排程，削减劣质邻居的后半程无效解码耗时。
+2. **时间线前缀快照与增量回放（Prefix Snapshot / Trail Reuse）**：面向数千至上万工序规模（逼近 `MAX_SOLVE_OPERATIONS = 10000`），当邻域扰动仅触及派工序列中后段时，复用前缀槽位占用快照或轻量变更轨迹（trail），仅从首个受影响工序向后增量解码。
+3. **精英池解交叉（Solution Crossover / RINS）**：利用搜索归档池中不同 `Profile` 或不同波次产出的高质量精英解，锁定两份精英解达成共识的“工序 → 设备+人员/相对次序”骨架，仅对分歧子集做小规模重排。
+4. **时间窗 + 瓶颈机群联合大邻域拆解（Time-Window & Bottleneck-Group LNS）**：针对极端满载扎堆交期（如 `Tight14` 级超载）与 `MinChangeover` 密集换型场景，按“高拥堵时间窗 × 同资质瓶颈设备/班组簇”成片抽空局部工序联合重排，突破单链/单机移动的局部鞍点。
+5. **已实证证伪禁区（避免重复试错）**：真实五分厂沙盒消融已证伪两类方向——① 在同构并行机池场景下按自然日或单机聚合的静态拥堵密度账本（`rho` 日负载表，因跨机分流失真导致 `2W/30T/22L` 负收益）；② 在 `SoftDueFinish` 消除上游松弛盲区后叠加搜索层软禁忌（soft-tabu）或机器钉死保留（pin-retention，`0W/1L`）。后续优化不得重引入静态日密度近似或退火记忆补丁。
 
 相关说明：[架构总入口](ARCHITECTURE.md)、[工作台宿主](workbench-shell.md)、[甘特显示架构](ui-gantt.md)。
