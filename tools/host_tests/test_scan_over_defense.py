@@ -197,6 +197,7 @@ def test_scan_hits_each_signal_and_skips_exemptions(tmp_path):
         "zero_ref_func": 2,
         "test_only_func": 2,
         "foreign_private_attr_assign": 4,
+        "dict_subscript_write": 0,
         "js_typeof_command_reset": 2,
         "js_raw_fetch": 0,
         "js_raw_write_expiry": 0,
@@ -597,6 +598,7 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
         "zero_ref_func": "OD-ZEROREF",
         "test_only_func": "OD-TESTONLY",
         "foreign_private_attr_assign": "OD-PRIVATTR",
+        "dict_subscript_write": "OD-DICTWRITE",
         "js_typeof_command_reset": "OD-JSRESET",
         "js_raw_fetch": "OD-JSFETCH",
         "js_raw_write_expiry": "OD-JSEXPIRY",
@@ -612,6 +614,11 @@ def test_every_kind_has_a_four_part_prescription(tmp_path, capsys):
           fetch('/api/raw');
           return Date.parse(data.expires_at);
         }
+    """)
+    _write(tmp_path, _p("core", "dict_write.py"), """
+        class BadCarrier:
+            def seed(self):
+                self.__dict__["cached"] = 1
     """)
     _write(tmp_path, _p("tests", "test_vacuous.py"), VACUOUS_SAMPLE)
     assert scanner.main(["--repo-root", str(tmp_path)]) == 0
@@ -1325,3 +1332,39 @@ def test_full_test_debt_verifies_shard_nodeids_and_terminal_reports(tmp_path):
         single_signal = {**base_payload, "reports": [signal_report, _make_report(n2, "setup", "skipped")]}
         with pytest.raises(QualityGateError, match="全量 pytest 不允许 xfail"):
             check_mod.build_full_test_debt_summary(single_signal, require_clean_worktree_proof=False)
+
+
+def test_dict_subscript_write_rule_distinguishes_reads_and_writes(tmp_path):
+    dict_rw_path = _p("core", "dict_rw.py")
+    _write(tmp_path, dict_rw_path, """
+        class Sample:
+            def read_only(self, obj, k):
+                a = self.__dict__.get("x")
+                b = "y" in obj.__dict__
+                c = obj.__dict__[k]
+                return a, b, c
+
+            def write_cases(self, obj, k):
+                self.__dict__["x"] = 1
+                obj.__dict__[k] += 1
+                left, obj.__dict__["y"] = 1, 2
+                obj.__dict__["z"]: int = 3
+                return left
+    """)
+    result = scanner.scan(str(tmp_path))
+    grouped = _by_kind(result)
+    assert result["kind_totals"]["dict_subscript_write"] == 4
+    assert _symbols(grouped, "dict_subscript_write") == [
+        "obj.__dict__['y']",
+        "obj.__dict__['z']",
+        "obj.__dict__[k]",
+        "self.__dict__['x']",
+    ]
+    prescriptions = [item["text"] for item in result["prescriptions"] if item["kind"] == "dict_subscript_write"]
+    assert len(prescriptions) == 4
+    assert all(
+        text.startswith(f"[OD-DICTWRITE] {dict_rw_path}:")
+        and "｜事实：直接向实例 __dict__ 下标写入属性 " in text
+        and "｜源头修法：回到对象的构造函数显式保存定型字段，由唯一属性或方法读取原语消费｜禁止修法：" in text
+        for text in prescriptions
+    )

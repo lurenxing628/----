@@ -59,6 +59,12 @@ PRESCRIPTIONS: Dict[str, Prescription] = {
         "把要传递的数据改成显式参数、返回值或所属类自己的构造字段，在构造时一次定型",
         "禁止改用 setattr/__dict__ 写入、改成公开属性名绕过检查，禁止临时写入后在 finally 里置空复原",
     ),
+    "dict_subscript_write": Prescription(
+        "OD-DICTWRITE",
+        "直接向实例 __dict__ 下标写入属性 {symbol}",
+        "回到对象的构造函数显式保存定型字段，由唯一属性或方法读取原语消费",
+        "禁止改成 setattr、vars() 写入或临时挂私有属性后在 finally 置空复原",
+    ),
     "js_typeof_command_reset": Prescription(
         "OD-JSRESET",
         "前端探测 typeof {symbol}",

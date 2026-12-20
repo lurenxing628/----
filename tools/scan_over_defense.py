@@ -228,6 +228,40 @@ def _foreign_private_targets(node: AssignNode, imported: Set[str]) -> List[Tuple
     return found
 
 
+def _dict_subscript_symbol(target: ast.Subscript) -> Optional[str]:
+    if not (isinstance(target.value, ast.Attribute) and target.value.attr == "__dict__"):
+        return None
+    owner_node = target.value.value
+    if isinstance(owner_node, ast.Name):
+        owner = owner_node.id
+    elif isinstance(owner_node, ast.Attribute):
+        owner = f"...{owner_node.attr}"
+    else:
+        owner = "<expr>"
+    slice_node: Any = target.slice
+    if isinstance(slice_node, ast.Index):
+        slice_node = next(ast.iter_child_nodes(slice_node), slice_node)
+    if isinstance(slice_node, ast.Constant) and isinstance(slice_node.value, str):
+        key_repr = repr(slice_node.value)
+    elif isinstance(slice_node, ast.Name):
+        key_repr = slice_node.id
+    else:
+        key_repr = "..."
+    return f"{owner}.__dict__[{key_repr}]"
+
+
+def _dict_subscript_write_targets(node: AssignNode) -> List[str]:
+    if isinstance(node, ast.AnnAssign) and node.value is None:
+        return []
+    found: List[str] = []
+    for target in _flat_targets(node):
+        if isinstance(target, ast.Subscript):
+            symbol = _dict_subscript_symbol(target)
+            if symbol is not None:
+                found.append(symbol)
+    return found
+
+
 def _scan_prod_tree(
     rel_path: str,
     tree: ast.Module,
@@ -252,7 +286,11 @@ def _scan_prod_tree(
             hit = _reflect_hit(rel_path, node, imported)
             if hit is not None:
                 hits.append(hit)
-        elif func is not None and isinstance(node, ASSIGN_TYPES):
+        elif isinstance(node, ASSIGN_TYPES):
+            for symbol in _dict_subscript_write_targets(node):
+                hits.append(Hit(rel_path, "dict_subscript_write", node.lineno, symbol))
+            if func is None:
+                continue
             targets = _foreign_private_targets(node, imported)
             if not targets:
                 continue
