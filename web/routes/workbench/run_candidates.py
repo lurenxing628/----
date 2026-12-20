@@ -1,9 +1,11 @@
 """Register permanent candidate GETs explicitly; no global initialization here."""
 
 import re
+from dataclasses import dataclass
 from io import BytesIO
+from typing import Any, Dict, Optional, Tuple
 
-from flask import g, request, send_file
+from flask import current_app, g, request, send_file
 
 from core.models.workbench_run_candidate import (
     MAX_RESPONSE_BYTES,
@@ -11,19 +13,35 @@ from core.models.workbench_run_candidate import (
     RunCandidateReadScope,
     reject,
 )
+from core.services.workbench.facts.candidate_read_source import CandidateReadSource, candidate_snapshot_identity
+from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidate_export import write_run_candidate_export
 from core.services.workbench.run.candidate_history import read_candidate_history
-from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
-from web.api_responses import encode_json_bytes, query_success_issued_bytes
+from core.services.workbench.run.candidates import (
+    CandidateWorkspaceBase,
+    WorkbenchRunCandidateQueryService,
+    build_candidate_workspace_base,
+    project_candidate_workspace_from_base,
+)
+from web.api_responses import encode_json_bytes, query_success_issued_bytes, query_success_issued_chunks
+from web.read_cache import CachedValue, get_read_cache
 
 from .api_responses import api_endpoint
+from .read_budget import PLAN_READ_SLOTS
 from .read_context import DeferredReadSnapshot, snapshot_binder
 from .request_json import single_value_arguments
-from .run_decision import register_run_decision_routes
+from .run_decision import encode_object_with_preencoded_field, register_run_decision_routes
 
 WORKSPACE_ARGS = ("range_start", "range_end", "batch_ref", "sort", "order", "snapshot_ref")
 ARGUMENTS_REJECTED = "候选方案的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
+
+
+@dataclass(frozen=True)
+class _CachedCandidateWorkspaceBase:
+    base: CandidateWorkspaceBase
+    gantt_graph_bytes: bytes
 
 
 def _integer(name, default: str):
@@ -71,11 +89,67 @@ def run_candidate_workspace(candidate_ref):
     single_value_arguments(WORKSPACE_ARGS, message=ARGUMENTS_REJECTED)
     scope = _scope(candidate_ref)
     token = request.args.get("snapshot_ref")
-    return candidate_response(
-        token,
-        lambda snap: WorkbenchRunCandidateQueryService(g.db).workspace(
-            scope, bind_snapshot=snap.bind, continuation=token is not None
-        ),
+    snap = DeferredReadSnapshot(token)
+    store = CandidateStore(g.db)
+    run_ref = store.candidate_run(candidate_ref)
+    identity = candidate_snapshot_identity(run_ref, candidate_ref)
+    # 永久候选归属不可变：一次完成续读范围与身份核验（409 先于 404），首读仅挂起待出口过字节上限后签票。
+    snap.bind(scope.scope(), identity)
+
+    cache = get_read_cache(current_app)
+    base_key = ("candidate_workspace_base", run_ref, candidate_ref)
+    cached: Optional[_CachedCandidateWorkspaceBase] = cache.get_cached(base_key)
+    if cached is None:
+        if scope.batch_ref is not None and not store.has_admitted_batch(run_ref, scope.batch_ref):
+            reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
+
+        def _load_base(
+            _ctx: Any,
+            _publish_binding: Any,
+        ) -> Tuple[CandidateReadSource, Dict[str, Any]]:
+            return WorkbenchRunCandidateQueryService(g.db).load_workspace_source(candidate_ref)
+
+        def _project_base(
+            loaded: Tuple[CandidateReadSource, Dict[str, Any]],
+        ) -> Tuple[CandidateWorkspaceBase, Dict[str, Any]]:
+            source, candidate_dto = loaded
+            return build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+
+        def _encode_base(
+            raw: Tuple[CandidateWorkspaceBase, Dict[str, Any]],
+        ) -> CachedValue[_CachedCandidateWorkspaceBase]:
+            compact_base, raw_gantt_graph = raw
+            graph_bytes = encode_json_bytes(raw_gantt_graph)
+            return CachedValue(
+                payload=_CachedCandidateWorkspaceBase(
+                    base=compact_base,
+                    gantt_graph_bytes=graph_bytes,
+                ),
+            )
+
+        cached = cache.get_or_compute(
+            base_key,
+            slot_budget=PLAN_READ_SLOTS,
+            open_snapshot=lambda: candidate_read_snapshot(g.db),
+            read_actual_key=lambda _ctx: base_key,
+            load=_load_base,
+            project=_project_base,
+            encode=_encode_base,
+        )
+
+    base = cached.base
+    data_without_graph = project_candidate_workspace_from_base(base, scope)
+    chunks = encode_object_with_preencoded_field(
+        data_without_graph, "gantt_graph", cached.gantt_graph_bytes
+    )
+    return query_success_issued_chunks(
+        chunks,
+        snapshot=snap.rebound,
+        as_of_text=snap.as_of_text,
+        issue_snapshot=snap.issue,
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_code="candidate_capacity_exceeded",
+        too_large_message="这次要读的候选方案数据太多，系统没有给出不完整结果。请缩小筛选范围后点「刷新」。",
     )
 
 

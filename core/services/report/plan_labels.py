@@ -7,10 +7,35 @@ Planned machine and operator are nullable. An external operation (the ``source``
 outsourcing supplier, under the name the row froze (nullable), and occupies no plant machine or operator.
 """
 
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional, Protocol
 
 from core.models.resource_identity import resource_display_label
 from core.services.workbench.facts.export_cells import local_time_text
+
+
+class PlannedReviewRow(Protocol):
+    @property
+    def batch_id(self) -> str: ...
+    @property
+    def op_code(self) -> str: ...
+    @property
+    def op_type_name(self) -> str: ...
+    @property
+    def source(self) -> str: ...
+    @property
+    def supplier_label(self) -> Optional[str]: ...
+    @property
+    def start_time(self) -> str: ...
+    @property
+    def end_time(self) -> str: ...
+    @property
+    def machine_id(self) -> Optional[str]: ...
+    @property
+    def operator_id(self) -> Optional[str]: ...
+    @property
+    def machine_name(self) -> Optional[str]: ...
+    @property
+    def operator_name(self) -> Optional[str]: ...
 
 #: 外协工序不占本厂设备、人员：这类列写“不适用”。
 NOT_APPLICABLE_LABEL = "不适用"
@@ -18,8 +43,10 @@ NOT_APPLICABLE_LABEL = "不适用"
 UNSPECIFIED_SUPPLIER_LABEL = "未指定外协供应商"
 
 
-def operation_label(row: Dict[str, Any]) -> str:
-    return f"{row['op_code']} / {row['op_type_name']}"
+def operation_label(row: Any) -> str:
+    if isinstance(row, Mapping):
+        return f"{row['op_code']} / {row['op_type_name']}"
+    return f"{row.op_code} / {row.op_type_name}"
 
 
 def resource_pair_label(machine_display: str, operator_display: str, *, empty_label: str) -> str:
@@ -32,22 +59,21 @@ def resource_pair_label(machine_display: str, operator_display: str, *, empty_la
     return empty_label
 
 
-def _planned_resource_label(row: Dict[str, Any]) -> str:
-    if row["source"] == "external":
-        supplier = row["supplier_label"]
-        return UNSPECIFIED_SUPPLIER_LABEL if supplier is None else "外协供应商：" + supplier
-    machine = resource_display_label(row["machine_id"], row["machine_name"])
-    operator = resource_display_label(row["operator_id"], row["operator_name"])
+def _planned_resource_label(row: PlannedReviewRow) -> str:
+    if row.source == "external":
+        return UNSPECIFIED_SUPPLIER_LABEL if row.supplier_label is None else "外协供应商：" + row.supplier_label
+    machine = resource_display_label(row.machine_id, row.machine_name)
+    operator = resource_display_label(row.operator_id, row.operator_name)
     return resource_pair_label(machine, operator, empty_label="未安排计划资源")
 
 
-def planned_review_labels(row: Dict[str, Any]) -> Dict[str, Any]:
+def planned_review_labels(row: PlannedReviewRow) -> Dict[str, Any]:
     """Render only planned facts; actual labels come from the relevant ledger."""
     return {
-        "batch_id_label": row["batch_id"],
+        "batch_id_label": row.batch_id,
         "operation_label": operation_label(row),
         # Schedule.start_time/end_time 是 NOT NULL 的工厂本地 ISO 文本，复盘导出写成空格分隔的展示写法。
-        "planned_start_time_label": local_time_text(row["start_time"]),
-        "planned_end_time_label": local_time_text(row["end_time"]),
+        "planned_start_time_label": local_time_text(row.start_time),
+        "planned_end_time_label": local_time_text(row.end_time),
         "planned_resource_label": _planned_resource_label(row),
     }

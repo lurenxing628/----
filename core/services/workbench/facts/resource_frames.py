@@ -45,6 +45,20 @@ _HORIZON_DAYS = MAX_CALENDAR_DATES + 1
 
 #: One occupancy row of an index: the row, its whole interval in microseconds, and whether it is actual.
 IndexRow = Tuple[Dict[str, Any], Tuple[int, int], bool]
+
+
+class CompactOccupancyRow(NamedTuple):
+    """Compact 7-tuple occupancy row for request-local ``resource_days`` measurement without task dicts."""
+
+    row_ref: str
+    segment_index: Optional[int]
+    operation_ref: str
+    machine_ref: Optional[str]
+    operator_ref: Optional[str]
+    span: Tuple[int, int]
+    actual: bool
+
+
 #: One measured cell of a resource on an index: ``(low, high, whole)`` in microseconds.
 CellKey = Tuple[int, int, bool]
 #: A resource on an index: ``(kind, ref)``.
@@ -219,6 +233,64 @@ def _frame_key(calendar: FrameCalendar, resource) -> str:
     return present[0] if present else resource["ref"]
 
 
+def _register_compact_rows(
+    frame: ProjectFrame,
+    queries: OccupancyQueries,
+    source: int,
+    index: ResourceTaskIndex,
+    resources: Mapping[Tuple[str, str], List[Need]],
+    keys: Mapping[Tuple[str, str], str],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    entries: Dict[OccupancyKey, CompactOccupancyRow] = {}
+    for resource_key in resources:
+        for row in index.rows[resource_key]:
+            entries.setdefault((row.row_ref, row.segment_index), row)
+    operation_refs = tuple(sorted({row.operation_ref for row in entries.values()}))
+    row_refs = tuple(sorted({row.row_ref for row in entries.values()}))
+    op_rank = {ref: rank for rank, ref in enumerate(operation_refs)}
+    row_rank = {ref: rank for rank, ref in enumerate(row_refs)}
+    for row in entries.values():
+        start, end = row.span
+        m_key = keys.get(("machine", row.machine_ref)) if row.machine_ref is not None else None
+        o_key = keys.get(("operator", row.operator_ref)) if row.operator_ref is not None else None
+        arrangement = frame.arrangement(start, end, op_rank[row.operation_ref], m_key, o_key)
+        queries.row(
+            source,
+            arrangement,
+            actual=row.actual,
+            rank=row_rank[row.row_ref],
+            segment=0 if row.segment_index is None else row.segment_index + 1,
+        )
+    return operation_refs, row_refs
+
+
+def _register_dict_rows(
+    frame: ProjectFrame,
+    queries: OccupancyQueries,
+    source: int,
+    index: ResourceTaskIndex,
+    resources: Mapping[Tuple[str, str], List[Need]],
+    keys: Mapping[Tuple[str, str], str],
+    row_tasks: List[Tuple[Dict[str, Any], bool]],
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    entries: Dict[OccupancyKey, IndexRow] = {}
+    for resource_key in resources:
+        for entry in index.rows[resource_key]:
+            entries.setdefault(occupancy_key(entry[0]), entry)
+    operation_refs = tuple(sorted({task["operation_ref"] for task, _span, _actual in entries.values()}))
+    row_refs = tuple(sorted({task["row_ref"] for task, _span, _actual in entries.values()}))
+    op_rank = {ref: rank for rank, ref in enumerate(operation_refs)}
+    row_rank = {ref: rank for rank, ref in enumerate(row_refs)}
+    for task, (start, end), actual in entries.values():
+        # 行的另一类资源不在本帧目录里时，这条安排只记它在本帧目录里的那一类资源。
+        resource_keys = [keys.get((kind, task[kind]["ref"])) if task[kind] is not None else None for kind in KINDS]
+        arrangement = frame.arrangement(start, end, op_rank[task["operation_ref"]], *resource_keys)
+        queries.row(source, arrangement, actual=actual, rank=row_rank[task["row_ref"]],
+                    segment=0 if task["segment_index"] is None else task["segment_index"] + 1)
+        row_tasks.append((task, actual))
+    return operation_refs, row_refs
+
+
 def measure_frame(calendar: FrameCalendar, items: Sequence[Tuple[ResourceTaskIndex, Mapping[str, Any], Need]]) -> None:
     """One kernel call for ``items``: each resource of each index named once, its frame key found once and its rows
     read once, with its needs registered against them."""
@@ -237,21 +309,10 @@ def measure_frame(calendar: FrameCalendar, items: Sequence[Tuple[ResourceTaskInd
     row_tasks: List[Tuple[Dict[str, Any], bool]] = []
     for index, resources in wanted.values():
         source = queries.source(*index.bounds, cross_window=index.cross_window)
-        entries: Dict[OccupancyKey, IndexRow] = {}
-        for resource_key in resources:
-            for entry in index.rows[resource_key]:
-                entries.setdefault(occupancy_key(entry[0]), entry)
-        operation_refs = tuple(sorted({task["operation_ref"] for task, _span, _actual in entries.values()}))
-        row_refs = tuple(sorted({task["row_ref"] for task, _span, _actual in entries.values()}))
-        op_rank = {ref: rank for rank, ref in enumerate(operation_refs)}
-        row_rank = {ref: rank for rank, ref in enumerate(row_refs)}
-        for task, (start, end), actual in entries.values():
-            # 行的另一类资源不在本帧目录里时，这条安排只记它在本帧目录里的那一类资源。
-            resource_keys = [keys.get((kind, task[kind]["ref"])) if task[kind] is not None else None for kind in KINDS]
-            arrangement = frame.arrangement(start, end, op_rank[task["operation_ref"]], *resource_keys)
-            queries.row(source, arrangement, actual=actual, rank=row_rank[task["row_ref"]],
-                        segment=0 if task["segment_index"] is None else task["segment_index"] + 1)
-            row_tasks.append((task, actual))
+        if index.compact:
+            operation_refs, row_refs = _register_compact_rows(frame, queries, source, index, resources, keys)
+        else:
+            operation_refs, row_refs = _register_dict_rows(frame, queries, source, index, resources, keys, row_tasks)
         if index.extension is not None:
             frame.policy_days(*index.extension)
         for resource_key, needs in resources.items():

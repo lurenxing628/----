@@ -11,9 +11,11 @@ from flask import current_app, g, send_file
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES, reference
+from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES, reference, reject
 from core.models.workbench_terms import DECISION_FILTER_FIELD_LABELS
 from core.services.workbench.decision_file_export import write_decision_xlsx
+from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.candidate_values import corrupt
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.decision import load_run_decision, load_run_decision_summary
 from core.services.workbench.run.decision_completion_queries import (
@@ -55,7 +57,13 @@ from core.services.workbench.run.decision_session import (
     read_run_version,
 )
 from core.services.workbench.run.decision_source import AdmittedDecisionQuery, admit_decision_query
-from core.services.workbench.run.decision_workspace import load_reference_workspace
+from core.services.workbench.run.decision_workspace import (
+    ReferenceWorkspaceBase,
+    load_reference_workspace,
+    load_reference_workspace_base,
+    project_reference_workspace_from_base,
+)
+from core.shared.strict_json import clone_json
 from web.api_responses import (
     checked_query_response,
     deferred_envelope_tail,
@@ -64,12 +72,14 @@ from web.api_responses import (
     query_envelope_tail,
     query_success_bytes,
     query_success_issued_bytes,
+    query_success_issued_chunks,
 )
 from web.read_cache import CachedRejection, CachedValue, PrivateRequestAbort, get_read_cache
 
 from .api_responses import api_endpoint, rejection_payload
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import (
+    ReadBinding,
     current_snapshot_time,
     fact_value,
     issue_read_facts,
@@ -85,7 +95,6 @@ _FILTERS = ("batch_ref", "resource_ref", "change_kind", "sort", "order", "delive
 _RESOURCE_PERIOD_FILTERS = ("grain", "pressure_threshold", "display_start", "display_end", "bucket_start", "bucket_end")
 
 
-_AdmittedBinding = Optional[Tuple[Tuple[str, Tuple[str, bytes]], Dict[str, Any]]]
 # summary, resource view, effective query, resource error, both scope texts, state, token dropped, view read, defaults
 _WorkspaceRaw = Tuple[
     Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any], Optional[WorkbenchCommandRejected], str, Optional[str],
@@ -115,6 +124,36 @@ class _CachedResourceWorkspaceEntry:
     resource_data_bytes: Optional[bytes]
     resource_view_error: Optional[CachedRejection]
     resource_error_bytes: Optional[bytes]
+
+
+@dataclass(frozen=True)
+class _CachedReferenceWorkspaceBase:
+    base: ReferenceWorkspaceBase
+    state_fp: Tuple[str, bytes]
+    gantt_graph_bytes: bytes
+
+
+def encode_object_with_preencoded_field(
+    data_without_field: Mapping[str, Any],
+    field_name: str,
+    field_bytes: bytes,
+) -> Tuple[bytes, ...]:
+    """Assemble canonical compact UTF-8 JSON object chunks splicing pre-encoded ``field_bytes`` at ``field_name``."""
+    before = {key: value for key, value in data_without_field.items() if key < field_name}
+    after = {key: value for key, value in data_without_field.items() if key > field_name}
+    field_key_bytes = encode_json_bytes(field_name) + b":"
+    chunks: List[bytes] = []
+    if before:
+        chunks.append(encode_json_bytes(before)[:-1])
+        chunks.append(b"," + field_key_bytes)
+    else:
+        chunks.append(b"{" + field_key_bytes)
+    chunks.append(field_bytes)
+    if after:
+        chunks.append(b"," + encode_json_bytes(after)[1:])
+    else:
+        chunks.append(b"}")
+    return tuple(chunks)
 
 
 def _query(allowed) -> Dict[str, str]:
@@ -220,6 +259,38 @@ def _admit_base_query(
     )
 
 
+def _run_nonterminal_decision_read(
+    *,
+    token: Optional[str],
+    binding: Optional[ReadBinding],
+    as_of_text: str,
+    load_fn: Callable[[Callable[[Any, Any], Any]], DecisionLoad],
+):
+    bound_nonterminal: List[Tuple[Any, Any]] = []
+
+    def binder(scope, state):
+        if token is not None:
+            return rebind_read_snapshot(scope, state, token, binding=binding)
+        bound_nonterminal.append((scope, state))
+        return None
+
+    with PLAN_READ_SLOTS.slot():
+        # 读快照只包住读取；投影在快照关闭后进行。
+        with candidate_read_snapshot(g.db):
+            loaded = load_fn(binder)
+        data = loaded.project()
+    return query_success_issued_bytes(
+        encode_json_bytes(data),
+        snapshot=loaded.snapshot,
+        as_of_text=as_of_text,
+        issue_snapshot=lambda: issue_read_facts(
+            bound_nonterminal[0][0], fact_value(bound_nonterminal[0][1]), as_of=as_of_text
+        ),
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_code="candidate_capacity_exceeded",
+    )
+
+
 def _cached_decision_read(
     projection_id: str,
     run_ref: str,
@@ -239,28 +310,11 @@ def _cached_decision_read(
     if binding is not None and probe_version is not None:
         binding.require_scope_fields(*known_view(admitted_query, parsed))
     if not is_terminal:
-        bound_nonterminal: List[Tuple[Any, Any]] = []
-
-        def binder(scope, state):
-            if token is not None:
-                return rebind_read_snapshot(scope, state, token, binding=binding)
-            bound_nonterminal.append((scope, state))
-            return None
-
-        with PLAN_READ_SLOTS.slot():
-            # 读快照只包住读取；投影在快照关闭后进行。
-            with candidate_read_snapshot(g.db):
-                loaded = run_loader(binder, admitted_query, parsed)
-            data = loaded.project()
-        return query_success_issued_bytes(
-            encode_json_bytes(data),
-            snapshot=loaded.snapshot,
+        return _run_nonterminal_decision_read(
+            token=token,
+            binding=binding,
             as_of_text=as_of_text,
-            issue_snapshot=lambda: issue_read_facts(
-                bound_nonterminal[0][0], fact_value(bound_nonterminal[0][1]), as_of=as_of_text
-            ),
-            byte_limit=MAX_RESPONSE_BYTES,
-            too_large_code="candidate_capacity_exceeded",
+            load_fn=lambda binder: run_loader(binder, admitted_query, parsed),
         )
 
     cache = get_read_cache(current_app)
@@ -271,15 +325,13 @@ def _cached_decision_read(
         defaults=defaults,
     )
     probe_key = _decision_cache_key(projection_id, probe_version, base_key, extra_key)
-    admitted: Optional[Tuple[Tuple[str, Tuple[str, bytes]], Dict[str, Any]]] = None
     admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
     if token is not None:
         req_token = token
 
         def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
-            nonlocal admitted
             fact_scope_text, fact_fp = binding_fact
-            admitted = (binding_fact, rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding))
+            rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding)
 
         admit_binding = _admit_binding
 
@@ -290,7 +342,6 @@ def _cached_decision_read(
         captured: List[Tuple[Dict[str, Any], str, Tuple[str, bytes]]] = []
 
         def capture(scope: Dict[str, Any], state: Any) -> Optional[Dict[str, Any]]:
-            nonlocal admitted
             scope_text = content_text(scope)
             state_fp = fact_value(state)
             binding_fact = (scope_text, state_fp)
@@ -301,7 +352,6 @@ def _cached_decision_read(
                     snapshot = rebind_read_facts_text(scope_text, state_fp, token, binding=binding)
                 except WorkbenchCommandRejected as exc:
                     raise PrivateRequestAbort(exc) from None
-                admitted = (binding_fact, snapshot)
             captured.append((scope, scope_text, state_fp))
             return snapshot
 
@@ -339,7 +389,6 @@ def _cached_decision_read(
             )
         return CachedValue(
             payload=cached_entry,
-            size_bytes=len(data_bytes) + len(scope_text.encode("utf-8")),
             store_key=store_key,
             run_defaults=observed_defaults if observed_defaults is not None else defaults,
             version_key=probe_version,
@@ -356,10 +405,7 @@ def _cached_decision_read(
         admit_binding=admit_binding,
     )
     if token is not None:
-        if admitted is not None and admitted[0] == (entry.scope_text, entry.state_fingerprint):
-            snapshot = admitted[1]
-        else:
-            snapshot = rebind_read_facts_text(entry.scope_text, entry.state_fingerprint, token, binding=binding)
+        snapshot = rebind_read_facts_text(entry.scope_text, entry.state_fingerprint, token, binding=binding)
         return _response_bytes(entry.data_bytes, snapshot)
     return query_success_issued_bytes(
         entry.data_bytes,
@@ -630,30 +676,124 @@ def run_decision_reference_workspace(run_ref):
     reference(run_ref)
     values = _query(_QUERY + ("batch_ref", "snapshot_ref"))
     token = values.pop("snapshot_ref", None)
-    base, extra = _split_query(values)
+    base_query, extra = _split_query(values)
+    admitted_query = _admit_base_query(base_query, default_comparison_mode="admission_official")
+    admitted_query.require_official_selected("受理时正式时间轴需要指定所选候选和正式基准模式。")
+    batch_ref = extra.get("batch_ref")
+    if batch_ref is not None:
+        reference(batch_ref)
 
-    def parse_extra(admitted_query: AdmittedDecisionQuery) -> Tuple[Optional[str], Optional[str]]:
-        admitted_query.require_official_selected("受理时正式时间轴需要指定所选候选和正式基准模式。")
-        batch_ref = extra.get("batch_ref")
-        if batch_ref is not None:
-            reference(batch_ref)
-        return batch_ref, batch_ref
+    binding = None if token is None else resolve_read_snapshot(token)
+    as_of_text = "" if token is not None else current_snapshot_time().isoformat(timespec="seconds")
+    probe_version, is_terminal = read_run_version(g.db, run_ref)
+    if binding is not None and probe_version is not None:
+        binding.require_scope_fields(
+            {**known_decision_fields("run-decision-reference", run_ref, admitted_query), "batch_ref": batch_ref},
+            None,
+        )
+    if not is_terminal:
+        return _run_nonterminal_decision_read(
+            token=token,
+            binding=binding,
+            as_of_text=as_of_text,
+            load_fn=lambda binder: load_reference_workspace(
+                g.db,
+                run_ref,
+                bind_snapshot=binder,
+                admitted_query=admitted_query,
+                batch_ref=batch_ref,
+            ),
+        )
 
-    return _cached_decision_read(
-        "reference_workspace",
-        run_ref,
-        base,
-        token=token,
-        parse_extra=parse_extra,
-        default_comparison_mode="admission_official",
-        known_view=lambda query, batch_ref: ({**known_decision_fields("run-decision-reference", run_ref, query), "batch_ref": batch_ref}, None),
-        run_loader=lambda binder, admitted_query, batch_ref: load_reference_workspace(
-            g.db,
-            run_ref,
-            bind_snapshot=binder,
-            admitted_query=admitted_query,
-            batch_ref=batch_ref,
-        ),
+    assert admitted_query.selected_candidate_ref is not None
+    selected_ref = admitted_query.selected_candidate_ref
+    cache = get_read_cache(current_app)
+    ref_base_key = ("reference_workspace_base", probe_version, admitted_query.resource_view)
+    cached_entry: Optional[_CachedReferenceWorkspaceBase] = cache.get_cached(ref_base_key)
+    if cached_entry is None:
+        if CandidateStore(g.db).candidate_run(selected_ref) != run_ref:
+            reject("invalid_input", "比较候选属于另一轮排产，请选择本次排产中的方案。", 422)
+
+        def _load_base(_ctx: Any, _publish_binding: Any) -> DecisionLoad:
+            return load_reference_workspace_base(
+                g.db,
+                run_ref,
+                resource_view=admitted_query.resource_view,
+            )
+
+        def _project_base(loaded: DecisionLoad) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any]]:
+            return loaded.project()
+
+        def _encode_base(
+            raw: Tuple[ReferenceWorkspaceBase, Dict[str, Any]],
+        ) -> CachedValue[_CachedReferenceWorkspaceBase]:
+            compact_base, raw_gantt_graph = raw
+            graph_bytes = encode_json_bytes(raw_gantt_graph)
+            payload = _CachedReferenceWorkspaceBase(
+                base=compact_base,
+                state_fp=fact_value(compact_base.state_dict),
+                gantt_graph_bytes=graph_bytes,
+            )
+            return CachedValue(
+                payload=payload,
+                version_key=probe_version,
+            )
+
+        cached_entry = cache.get_or_compute(
+            ref_base_key,
+            slot_budget=PLAN_READ_SLOTS,
+            open_snapshot=lambda: candidate_read_snapshot(g.db),
+            read_actual_key=lambda _ctx: ref_base_key,
+            load=_load_base,
+            project=_project_base,
+            encode=_encode_base,
+        )
+
+    ref_base = cached_entry.base
+    if selected_ref not in ref_base.valid_candidate_refs:
+        if CandidateStore(g.db).candidate_run(selected_ref) != run_ref:
+            reject("invalid_input", "比较候选属于另一轮排产，请选择本次排产中的方案。", 422)
+        corrupt()
+    if batch_ref is not None and batch_ref not in ref_base.batch_ref_set:
+        reject("entity_not_found", "该批次不在这次排产的归档范围，请重新选择。", 404)
+
+    if admitted_query.window is not None:
+        range_start = admitted_query.window.start.isoformat()
+        range_end = admitted_query.window.end.isoformat()
+        window_bounds = (admitted_query.window.start, admitted_query.window.end)
+    else:
+        range_start = ref_base.default_range_start
+        range_end = ref_base.default_range_end
+        window_bounds = ref_base.default_window_bounds
+    scope = {
+        **clone_json(ref_base.scope_template),
+        "selected_candidate_ref": selected_ref,
+        "range_start": range_start,
+        "range_end": range_end,
+    }
+    scope_text = content_text({"kind": "run-decision-reference", **scope, "batch_ref": batch_ref})
+    snapshot = (
+        rebind_read_facts_text(scope_text, cached_entry.state_fp, token, binding=binding)
+        if token is not None
+        else None
+    )
+    data_without_graph = project_reference_workspace_from_base(
+        ref_base,
+        scope=scope,
+        window_bounds=window_bounds,
+        selected_ref=selected_ref,
+        batch_ref=batch_ref,
+    )
+    chunks = encode_object_with_preencoded_field(
+        data_without_graph, "gantt_graph", cached_entry.gantt_graph_bytes
+    )
+    return query_success_issued_chunks(
+        chunks,
+        snapshot=snapshot,
+        as_of_text=as_of_text,
+        issue_snapshot=lambda: issue_read_facts_text(scope_text, cached_entry.state_fp, as_of=as_of_text),
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_code="candidate_capacity_exceeded",
     )
 
 
@@ -894,17 +1034,14 @@ def run_decision_resource_workspace(run_ref):
     def _load_entry(
         probe_key: Tuple[Any, ...],
         defaults: Optional[Tuple[Optional[str], ...]],
-    ) -> Tuple[_CachedResourceWorkspaceEntry, _AdmittedBinding, _AdmittedBinding]:
-        admitted_summary: _AdmittedBinding = None
-        admitted_resource: _AdmittedBinding = None
+    ) -> _CachedResourceWorkspaceEntry:
         admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
         if summary_token is not None:
             req_summary_token = summary_token
 
             def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
-                nonlocal admitted_summary
                 fact_scope_text, fact_fp = binding_fact
-                admitted_summary = (binding_fact, rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token, binding=summary_binding))
+                rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token, binding=summary_binding)
 
             admit_binding = _admit_binding
 
@@ -912,23 +1049,20 @@ def run_decision_resource_workspace(run_ref):
             _ctx: Any,
             publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
         ) -> Tuple[ResourceWorkspaceLoad, Tuple[str, Optional[str], Tuple[str, bytes]], bool]:
-            nonlocal admitted_summary, admitted_resource
             captured: List[Tuple[str, Optional[str], Tuple[str, bytes]]] = []
             inner_stale = False
 
             def capture(scope: Dict[str, Any], state: Any, resource: Any):
-                nonlocal admitted_summary, admitted_resource, inner_stale
+                nonlocal inner_stale
                 summary_scope_text = content_text(scope)
                 state_fp = fact_value(state)
-                binding_fact = (summary_scope_text, state_fp)
-                publish_binding(binding_fact)
+                publish_binding((summary_scope_text, state_fp))
                 summary_snapshot = None
                 if summary_token is not None:
                     try:
                         summary_snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding)
                     except WorkbenchCommandRejected as exc:
                         raise PrivateRequestAbort(exc) from None
-                    admitted_summary = (binding_fact, summary_snapshot)
                 res_filters = resource[0] if resource is not None else None
                 effective_res_token = resource[1] if resource is not None else None
                 resource_scope_text = (
@@ -942,7 +1076,6 @@ def run_decision_resource_workspace(run_ref):
                         inner_stale = True
                         captured.append((summary_scope_text, resource_scope_text, state_fp))
                         return summary_snapshot, None, exc, False
-                    admitted_resource = ((resource_scope_text, state_fp), resource_snapshot)
                 captured.append((summary_scope_text, resource_scope_text, state_fp))
                 return summary_snapshot, resource_snapshot, None, resource is not None
 
@@ -1010,26 +1143,6 @@ def run_decision_resource_workspace(run_ref):
                 view_error = CachedRejection.from_exception(resource_error) if resource_error is not None else None
                 resource_error_bytes = None
                 allow_lru = True
-            view_error_size = (
-                len(view_error.code.encode("utf-8"))
-                + len(view_error.message.encode("utf-8"))
-                + sum(len(field.encode("utf-8")) for field in view_error.fields)
-                + (len(view_error.conflicts_json.encode("utf-8")) if view_error.conflicts_json is not None else 0)
-                if view_error is not None
-                else 0
-            )
-            size_bytes = (
-                len(prefix_bytes)
-                + len(mid_bytes)
-                + len(suffix_bytes)
-                + len(summary_scope_text.encode("utf-8"))
-                + (len(resource_scope_text.encode("utf-8")) if resource_scope_text is not None else 0)
-                + len(eq_prefix_bytes)
-                + len(eq_suffix_bytes)
-                + (len(resource_data_bytes) if resource_data_bytes is not None else 0)
-                + (len(resource_error_bytes) if resource_error_bytes is not None else 0)
-                + view_error_size
-            )
             cached_entry = _CachedResourceWorkspaceEntry(
                 prefix_bytes=prefix_bytes,
                 mid_bytes=mid_bytes,
@@ -1053,14 +1166,13 @@ def run_decision_resource_workspace(run_ref):
                 )
             return CachedValue(
                 payload=cached_entry,
-                size_bytes=size_bytes,
                 allow_lru=allow_lru,
                 store_key=store_key,
                 run_defaults=observed_defaults if observed_defaults is not None else defaults,
                 version_key=probe_version,
             )
 
-        loaded = cache.get_or_compute(
+        return cache.get_or_compute(
             probe_key,
             slot_budget=PLAN_READ_SLOTS,
             open_snapshot=lambda: candidate_read_snapshot(g.db),
@@ -1070,22 +1182,23 @@ def run_decision_resource_workspace(run_ref):
             encode=encode,
             admit_binding=admit_binding,
         )
-        return loaded, admitted_summary, admitted_resource
 
     while True:
         defaults = cache.get_run_defaults(probe_version)
         base_key = _base_query_key(summary_query, defaults=defaults)
         probe_key = _decision_cache_key("resource_workspace", probe_version, base_key, saved_view_key)
-        entry, admitted_summary, admitted_resource = _load_entry(probe_key, defaults)
+        entry = _load_entry(probe_key, defaults)
 
-        summary_fact = (entry.summary_scope_text, entry.state_fingerprint)
-        if summary_token is not None:
-            if admitted_summary is not None and admitted_summary[0] == summary_fact:
-                snapshot = admitted_summary[1]
-            else:
-                snapshot = rebind_read_facts_text(entry.summary_scope_text, entry.state_fingerprint, summary_token, binding=summary_binding)
-        else:
-            snapshot = None
+        snapshot = (
+            rebind_read_facts_text(
+                entry.summary_scope_text,
+                entry.state_fingerprint,
+                summary_token,
+                binding=summary_binding,
+            )
+            if summary_token is not None
+            else None
+        )
 
         effective_resource_token = None if entry.dropped_resource_token else resource_token
         resource_snapshot = None
@@ -1093,17 +1206,13 @@ def run_decision_resource_workspace(run_ref):
             entry.resource_view_error.to_exception() if entry.resource_view_error is not None else None
         )
         if entry.resource_scope_text is not None:
-            res_fact = (entry.resource_scope_text, entry.state_fingerprint)
             if effective_resource_token is not None:
                 try:
-                    if admitted_resource is not None and admitted_resource[0] == res_fact:
-                        resource_snapshot = admitted_resource[1]
-                    else:
-                        resource_snapshot = rebind_read_facts_text(
-                            entry.resource_scope_text,
-                            entry.state_fingerprint,
-                            effective_resource_token,
-                        )
+                    resource_snapshot = rebind_read_facts_text(
+                        entry.resource_scope_text,
+                        entry.state_fingerprint,
+                        effective_resource_token,
+                    )
                 except WorkbenchCommandRejected as exc:
                     resource_error = exc
             if not entry.resource_loaded and resource_error is None:

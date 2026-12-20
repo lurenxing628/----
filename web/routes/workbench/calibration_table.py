@@ -1,30 +1,216 @@
 """Calibration facets bind all toolbar filters and every other column to one snapshot."""
 
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 
-from flask import g, request
+from flask import current_app, g, request
 
+from core.models.content import content_text
 from core.models.workbench_calibration import DUPLICATE_FILTER_MESSAGE, CalibrationQuery
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench import messages
-from core.services.workbench.calibration.facts import evaluate_calibration
+from core.services.workbench.calibration.facts import CalibrationRows, evaluate_calibration
 from core.services.workbench.calibration.service import WorkbenchCalibrationService, filtered_suggestions
-from core.services.workbench.calibration.table import facet_data, validate_facet
+from core.services.workbench.calibration.table import cells, facet_data, validate_facet
+from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS, read_source_revisions
 from core.shared.key_sets import keys_conform
 from core.shared.strict_json import load_strict_json
 from web.api_responses import query_success
+from web.read_cache import CachedValue, PrivateRequestAbort, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import (
+    ReadBinding,
     current_snapshot_time,
     fact_value,
     issue_read_facts,
     page_integer,
-    rebind_read_snapshot,
+    rebind_read_facts_text,
     resolve_read_snapshot,
 )
 from .request_json import rejecter, single_value_arguments
+
+
+@dataclass(frozen=True)
+class CalibrationEvaluatedChassis:
+    """单一前置范围版本底盘：不可变已评估校准结果与预计算单元格，供列表、列筛选与导出第一阶段共享。"""
+
+    revisions: Dict[str, int]
+    content_fp: Tuple[str, bytes]
+    facts: Dict[str, Any]
+    cells_by_ref: Mapping[str, Mapping[str, Any]]
+    max_confirmed_finish: Optional[datetime]
+
+
+def _calibration_rev_tuple(revisions: Mapping[str, int]) -> Tuple[int, ...]:
+    return tuple(revisions[key] for key in CALIBRATION_SOURCE_KEYS)
+
+
+def _calibration_base_key(revisions: Mapping[str, int], query: CalibrationQuery) -> Tuple[Any, ...]:
+    return (
+        "calibration_evaluated",
+        _calibration_rev_tuple(revisions),
+        query.part_ref,
+        query.source,
+        query.query.strip().casefold(),
+    )
+
+
+def _calibration_timed_key(
+    revisions: Mapping[str, int], query: CalibrationQuery, as_of_text: str
+) -> Tuple[Any, ...]:
+    return (
+        "calibration_evaluated_at",
+        _calibration_rev_tuple(revisions),
+        query.part_ref,
+        query.source,
+        query.query.strip().casefold(),
+        as_of_text,
+    )
+
+
+def _max_instance_finish(rows: CalibrationRows) -> Optional[datetime]:
+    latest: Optional[datetime] = None
+    for inst in rows.instances:
+        raw_end = inst["max_actual_end"]
+        if raw_end is not None:
+            dt = datetime.fromisoformat(raw_end)
+            if latest is None or dt > latest:
+                latest = dt
+    return latest
+
+
+def _build_evaluated_chassis(
+    revisions: Dict[str, int],
+    content_fp: Tuple[str, bytes],
+    rows: CalibrationRows,
+    *,
+    eval_as_of: datetime,
+) -> CalibrationEvaluatedChassis:
+    facts = evaluate_calibration(rows, as_of=eval_as_of)
+    max_cf: Optional[datetime] = None
+    for sample in facts["samples_by_ref"].values():
+        raw_cf = sample["confirmed_finish"]
+        if raw_cf is not None:
+            dt = datetime.fromisoformat(raw_cf)
+            if max_cf is None or dt > max_cf:
+                max_cf = dt
+    cells_by_ref = MappingProxyType(
+        {row["suggestion_ref"]: MappingProxyType(cells(row)) for row in facts["rows"]}
+    )
+    return CalibrationEvaluatedChassis(
+        revisions=revisions,
+        content_fp=content_fp,
+        facts=facts,
+        cells_by_ref=cells_by_ref,
+        max_confirmed_finish=max_cf,
+    )
+
+
+def _compute_calibration_chassis(
+    service: WorkbenchCalibrationService,
+    query: CalibrationQuery,
+    *,
+    probe_revs: Dict[str, int],
+    as_of: datetime,
+    timed: bool,
+    binding: Optional[ReadBinding],
+) -> CalibrationEvaluatedChassis:
+    cache = get_read_cache(current_app)
+    as_of_text = as_of.isoformat(timespec="seconds")
+    make_key = (
+        (lambda revs: _calibration_timed_key(revs, query, as_of_text))
+        if timed
+        else (lambda revs: _calibration_base_key(revs, query))
+    )
+    probe_key = make_key(probe_revs)
+
+    admit_binding: Optional[Callable[[Tuple[str, bytes]], None]] = None
+    if binding is not None:
+        req_binding = binding
+
+        def _admit_binding(content_fp: Tuple[str, bytes]) -> None:
+            if req_binding.fingerprint != content_fp:
+                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+        admit_binding = _admit_binding
+
+    @contextmanager
+    def open_snapshot():
+        with service.read_snapshot():
+            yield service.source_content()
+
+    def read_actual_key(content: Dict[str, Any]) -> Tuple[Any, ...]:
+        return make_key(content["revisions"])
+
+    def load(
+        content: Dict[str, Any],
+        publish_binding: Callable[[Tuple[str, bytes]], None],
+    ) -> Tuple[Dict[str, int], Tuple[str, bytes], CalibrationRows]:
+        revs = content["revisions"]
+        content_fp = fact_value(content)
+        publish_binding(content_fp)
+        if binding is not None and binding.fingerprint != content_fp:
+            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+        return revs, content_fp, service.read(query)
+
+    def project(
+        loaded: Tuple[Dict[str, int], Tuple[str, bytes], CalibrationRows],
+    ) -> CalibrationEvaluatedChassis:
+        revs, content_fp, rows = loaded
+        if timed:
+            eval_as_of = as_of
+        else:
+            max_end = _max_instance_finish(rows)
+            eval_as_of = max_end if (max_end is not None and max_end > as_of) else as_of
+        return _build_evaluated_chassis(revs, content_fp, rows, eval_as_of=eval_as_of)
+
+    return cache.get_or_compute(
+        probe_key,
+        slot_budget=PLAN_READ_SLOTS,
+        open_snapshot=open_snapshot,
+        read_actual_key=read_actual_key,
+        load=load,
+        project=project,
+        encode=CachedValue,
+        admit_binding=admit_binding,
+    )
+
+
+def read_calibration_evaluated(
+    query: CalibrationQuery,
+    *,
+    as_of: datetime,
+    token: Optional[str],
+    binding: Optional[ReadBinding],
+    scope_dict: Mapping[str, Any],
+) -> Tuple[CalibrationEvaluatedChassis, Optional[Dict[str, str]]]:
+    """槽外读取单一前置范围校准底盘并完成旧票核验；当样本存在 ``confirmed_finish > as_of`` 时自动切至绑定 ``as_of`` 键。"""
+    scope_text = content_text(scope_dict)
+    if binding is not None and binding.scope != scope_text:
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+    probe_revs = read_source_revisions(g.db, CALIBRATION_SOURCE_KEYS)
+    if binding is not None and binding.fingerprint != fact_value({"revisions": probe_revs}):
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    service = WorkbenchCalibrationService(g.db)
+    chassis = _compute_calibration_chassis(
+        service, query, probe_revs=probe_revs, as_of=as_of, timed=False, binding=binding
+    )
+    if chassis.max_confirmed_finish is not None and chassis.max_confirmed_finish > as_of:
+        chassis = _compute_calibration_chassis(
+            service, query, probe_revs=chassis.revisions, as_of=as_of, timed=True, binding=binding
+        )
+    snapshot = (
+        rebind_read_facts_text(scope_text, chassis.content_fp, token, binding=binding)
+        if token is not None
+        else None
+    )
+    return chassis, snapshot
 
 
 def _facet_arguments(column, *, selection):
@@ -59,26 +245,19 @@ def _facet_arguments(column, *, selection):
 def calibration_facets(column, selection=False):
     query, search, number, size, token = _facet_arguments(column, selection=selection)
     binding = resolve_read_snapshot(token) if token is not None else None
-    service = WorkbenchCalibrationService(g.db)
+    effective_as_of = binding.as_of_time if binding is not None else current_snapshot_time()
     bound = {"kind": "calibration_table_facets", "scope": query.scope(), "column": column, "query": search, "size": size}
-    with PLAN_READ_SLOTS.slot():
-        with service.read_snapshot():
-            if binding is not None:
-                effective_as_of = binding.as_of_time
-                snapshot, read = service.read_bound(
-                    query, bind_snapshot=lambda content: rebind_read_snapshot(bound, content, token, binding=binding)
-                )
-            else:
-                effective_as_of = current_snapshot_time()
-                content = service.source_content()
-                read = service.read(query)
-        # 读事务已释放：样本评估和列筛选计数只在内存里用已读出的事实做，仍占着读额度。
-        cell_cache = {}
-        facts = evaluate_calibration(read, as_of=effective_as_of)
-        rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache)
-        data = facet_data(rows, column, search, number, size, selection=selection, cell_cache=cell_cache)
-        if binding is None:
-            snapshot = issue_read_facts(bound, fact_value(content), as_of=effective_as_of)
+    chassis, snapshot = read_calibration_evaluated(
+        query,
+        as_of=effective_as_of,
+        token=token,
+        binding=binding,
+        scope_dict=bound,
+    )
+    rows = filtered_suggestions(chassis.facts["rows"], query, cell_cache=chassis.cells_by_ref)
+    data = facet_data(rows, column, search, number, size, selection=selection, cell_cache=chassis.cells_by_ref)
+    if snapshot is None:
+        snapshot = issue_read_facts(bound, chassis.content_fp, as_of=effective_as_of)
     return query_success(data, snapshot)
 
 

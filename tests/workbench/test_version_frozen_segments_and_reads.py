@@ -799,12 +799,18 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
             end=DAY + "T11:00:00", qty=1, hours=1.0)
 
     # A8：/actual-gantt 与 /actual-gantt/export 中，M2/O2 均保持 v2 冻结旧名，全新 M3/O3 取活表名。
+    from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
+    from core.services.workbench.plan.queries import open_window_seed_snapshot, read_official_version_graph_inputs
+
+    with open_window_seed_snapshot(case.conn) as repo:
+        raw_graph, reservations = read_official_version_graph_inputs(repo, v2["version"])
+    artifact = build_official_version_graph_artifact(v2["version"], raw_graph, reservations)
     ag = ActualGanttService(case.conn)
     ag_scope = ActualGanttScope.parse({"plan_ref": v2["plan_ref"]})
+    with ag.read_snapshot(version_graphs={v2["version"]: artifact}) as ag_read:
+        full_doc, _ = ag.workspace(ag_read, ag_scope, artifact=artifact)
     with ag.read_snapshot() as ag_read:
-        full_doc, _ = ag.workspace(ag_read, ag_scope, full_workspace=True)
-    with ag.read_snapshot() as ag_read:
-        exp_doc, _ = ag.workspace(ag_read, ag_scope, full_workspace=False)
+        exp_doc, _ = ag.export_workspace(ag_read, ag_scope)
 
     for doc in (full_doc, exp_doc):
         labels = {row["ref"]: row["label"] for row in doc["resources"]}
@@ -1108,9 +1114,20 @@ def test_b5r3_actual_gantt_handover_continuation_n0_and_n1_tail_lane_and_scroll_
     settings = case.settings("B1", start_date=DAY, end_date="2026-09-20")
 
     def read_actual(plan_ref: str):
+        from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
+        from core.services.workbench.plan.queries import (
+            open_window_seed_snapshot,
+            read_official_version_graph_inputs,
+            resolve_plan_versions,
+        )
+
+        ver, _ = resolve_plan_versions(case.conn, plan_ref)
+        with open_window_seed_snapshot(case.conn) as repo:
+            raw_graph, reservations = read_official_version_graph_inputs(repo, ver)
+        artifact = build_official_version_graph_artifact(ver, raw_graph, reservations)
         svc = ActualGanttService(case.conn)
-        with svc.read_snapshot() as scope:
-            data, _ = svc.workspace(scope, ActualGanttScope.parse({"plan_ref": plan_ref}), full_workspace=True)
+        with svc.read_snapshot(version_graphs={ver: artifact}) as scope:
+            data, _ = svc.workspace(scope, ActualGanttScope.parse({"plan_ref": plan_ref}), artifact=artifact)
         as_of = DAY + "T13:30:00"
         return {"data": bind_axis_time(data, as_of), "meta": {"as_of": as_of, "snapshot_ref": "snap-r3-g6"}}
 

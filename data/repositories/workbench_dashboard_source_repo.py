@@ -51,6 +51,9 @@ _REPORTED_BATCHES_SQL = (
     ' CROSS JOIN "WorkbenchPlanSourceRefs" psr ON psr.ref = oes.operation_ref AND +psr.active=1'
     ' JOIN "BatchOperations" o ON o.id = CAST(psr.source_key AS INTEGER) WHERE oes.active_report_count > 0'
 )
+_ACTIVE_REPORTED_OPERATION_REFS_SQL = (
+    'SELECT DISTINCT operation_ref FROM "WorkbenchProductionReports" WHERE voided = 0'
+)
 _REVIEWED_ARRIVALS_SQL = (
     'SELECT a.requirement_id, a.arrival_date, a.quantity '
     'FROM json_each(?) j '
@@ -205,6 +208,10 @@ class DashboardSourceRepository:
     def reported_active_batch_ids(self):
         """已有有效报工的批次（当前正式计划在用底盘的批次由调用方另读 ``active_chassis_batch_ids`` 合并）。"""
         return frozenset(row[0] for row in self.conn.execute(_REPORTED_BATCHES_SQL))
+
+    def active_reported_operation_refs(self) -> FrozenSet[str]:
+        """当前存在未撤销报工（``voided = 0``）的工序永久编号集合（走 ``idx_wb_exec_reports_active_op`` 部分覆盖索引）。"""
+        return frozenset(row[0] for row in self.conn.execute(_ACTIVE_REPORTED_OPERATION_REFS_SQL))
 
     def active_chassis_batch_ids(self, version: int) -> FrozenSet[str]:
         """当前正式计划 ``version`` 在用底盘批次的当前批次号（含已排程与整批待料批次，不含已删除与登记撤出的批次）。"""

@@ -24,14 +24,16 @@ def in_use_schedule_row_sql(alias: str) -> str:
     )
 
 
-# 给定工序在 plan_ref 这一版里的任务行（一版每道工序至多一行，``UNIQUE(version, operation_ref)``）；参数 (plan_ref, 工序编号 JSON)。
-_TASK_ROWS_SQL = """SELECT s.task_ref, h.plan_ref, s.operation_ref,
+# 给定工序在 plan_ref 这一版里仍在用的任务行（一版每道工序至多一行，``UNIQUE(version, operation_ref)``）；参数 (plan_ref, 工序编号 JSON)。
+_IN_USE_TASK_ROWS_SQL = (
+    """SELECT s.task_ref, h.plan_ref, s.operation_ref,
     s.op_id, s.version, s.id AS schedule_id, s.start_time, s.end_time, s.start_us, s.end_us,
     s.machine_id, s.operator_id, s.retention_reason
     FROM Schedule s
     JOIN ScheduleHistory h ON h.version=s.version
-    WHERE h.plan_ref=? AND s.operation_ref IN (SELECT value FROM json_each(?))"""
-_IN_USE_TASK_ROWS_SQL = _TASK_ROWS_SQL + " AND " + in_use_schedule_row_sql("s")
+    WHERE h.plan_ref=? AND s.operation_ref IN (SELECT value FROM json_each(?)) AND """
+    + in_use_schedule_row_sql("s")
+)
 
 
 def closed_out_batches_sql(batch_where: str) -> str:
@@ -107,11 +109,6 @@ class WorkbenchExecutionRepository(BaseRepository):
         """``operation_refs`` 在 ``plan_ref`` 这一版里仍在用的任务行：工序身份有效、所在批次没有在这一版登记撤出。
         当前任务、报工安排与执行范围都只认这些行。"""
         return self.fetchall(_IN_USE_TASK_ROWS_SQL, (plan_ref, json.dumps(list(operation_refs))))
-
-    def archived_task_rows(self, operation_refs, plan_ref):
-        """``operation_refs`` 在 ``plan_ref`` 这一版发布时的任务行，不论工序身份是否已失效、所在批次是否已登记撤出；
-        回看这一版的历史对照只读这些行。"""
-        return self.fetchall(_TASK_ROWS_SQL, (plan_ref, json.dumps(list(operation_refs))))
 
     def active_reports(self, refs, limit):
         """Active (non-voided) inline report rows grouped by operation_ref, ordered by (recorded_at, report_no)."""

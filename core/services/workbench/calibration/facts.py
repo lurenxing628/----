@@ -6,7 +6,7 @@ samples are evaluated from them after it is released.
 """
 
 from datetime import datetime
-from typing import ContextManager, NamedTuple, Optional, Tuple
+from typing import ContextManager, NamedTuple, Optional
 
 from core.models.workbench_calibration import (
     EXPORT_TOO_LARGE_MESSAGE,
@@ -148,8 +148,8 @@ class CalibrationFacts:
 
     def read(self, query) -> CalibrationRows:
         """The listing's stored rows only, inside the caller's read snapshot; evaluating up to the whole window's
-        samples waits for the read to end. A new read takes ``source_content`` in the same snapshot for the ticket
-        it issues later; a ticketed read goes through ``read_bound``."""
+        samples waits for the read to end. Callers take ``source_content`` in the same snapshot to bind or issue
+        the read ticket."""
         part_identity = self._resolve_part_identity(query)
         templates = read_templates(self.repo, query, part_identity=part_identity)
         instances = read_candidate_instances(
@@ -158,12 +158,6 @@ class CalibrationFacts:
             [row.operation_ref for row in templates],
         )
         return CalibrationRows(templates, instances)
-
-    def read_bound(self, query, *, bind_snapshot) -> Tuple[dict, CalibrationRows]:
-        """A ticketed read: ``bind_snapshot`` rebinds the ticket to the source content first, so a stale ticket is
-        refused before any row is read; returns the bound snapshot and the rows."""
-        snapshot = self._bind(bind_snapshot)
-        return snapshot, self.read(query)
 
     def read_selected_reports(self, sample_refs, *, bind_snapshot):
         """An export's narrow follow-up read of non-empty ``sample_refs`` inside the caller's read snapshot: the same

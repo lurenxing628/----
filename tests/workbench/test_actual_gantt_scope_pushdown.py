@@ -456,8 +456,8 @@ def test_actual_gantt_first_read_413_issues_no_orphan_read_token_and_export_prec
     with monkeypatch.context() as mp_view:
         mp_view.setattr(
             ActualGanttService,
-            "workspace",
-            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("非法视图语法不应进入 reader.workspace 明细查询")),
+            "export_workspace",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("非法视图语法不应进入 reader.export_workspace 明细查询")),
         )
         bad_late = client.post(
             ACTUAL + "/export",

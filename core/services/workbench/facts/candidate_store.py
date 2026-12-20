@@ -242,6 +242,16 @@ class CandidateStore:
         self._capture_by_run[run_ref] = parsed
         return parsed
 
+    def has_admitted_batch(self, run_ref: str, batch_ref: str) -> bool:
+        """窄标量核查 ``batch_ref`` 是否属于 ``run_ref`` 受理输入 ``$.batch_refs``，不解码四份大归档。"""
+        row = self.repo.job_batch_membership(run_ref, batch_ref, MAX_FACT_BYTES)
+        if row is None or row["input_typeof"] != "text":
+            corrupt()
+        bounded_size(row["input_bytes"], MAX_FACT_BYTES)
+        if not row["input_valid"] or row["batch_refs_type"] != "array":
+            corrupt()
+        return bool(row["in_batches"])
+
     def dispositions(self, run_ref):
         if run_ref in self._dispositions_by_run:
             return self._dispositions_by_run[run_ref]

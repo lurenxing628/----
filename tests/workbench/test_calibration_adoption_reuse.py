@@ -171,17 +171,30 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
         lambda self: (calls.__setitem__("report_to_dict", calls["report_to_dict"] + 1), orig_report_to_dict(self))[1],
     )
 
-    cal = WorkbenchCalibrationService(case.conn)
-    with pytest.raises(WorkbenchCommandRejected) as stale:
-        with cal.read_snapshot():
-            cal.read_bound(
-                CalibrationQuery(part_ref=part_ref),
-                bind_snapshot=lambda _content: (_ for _ in ()).throw(
-                    WorkbenchCommandRejected("snapshot_stale", "stale", 409)
-                ),
-            )
-    assert stale.value.code == "snapshot_stale"
+    from flask import Blueprint, Flask, g
+
+    from web.routes.workbench.calibration import register_calibration_routes
+    from web.runtime_host import install_wall_clock
+
+    app = Flask("calibration-stale-short-circuit")
+    app.config.update(TESTING=True, SECRET_KEY="calibration-stale-short-circuit")
+    install_wall_clock(app, lambda: NOW)
+    bp = Blueprint("calibration_stale_short_circuit", __name__)
+    register_calibration_routes(bp)
+    app.register_blueprint(bp)
+
+    @app.before_request
+    def _bind_db():
+        g.db = case.conn
+
+    stale_resp = app.test_client().get(
+        "/api/workbench/v1/calibration",
+        query_string={"part_ref": part_ref, "snapshot_ref": "stale-token"},
+    )
+    assert stale_resp.status_code == 409 and stale_resp.get_json()["error"]["code"] == "snapshot_stale"
     assert calls["part_identity"] == 0 and calls["template_rows"] == 0
+
+    cal = WorkbenchCalibrationService(case.conn)
 
     calls.clear()
     from core.services.execution import projection as exec_projection
@@ -203,12 +216,23 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
 
     query = CalibrationQuery(part_ref=part_ref)
     with cal.read_snapshot():
-        snapshot, read = cal.read_bound(query, bind_snapshot=bind)
+        snapshot = bind(cal.source_content())
+        read = cal.read(query)
         assert calls["part_identity"] == 1 and calls["template_rows"] == 1
         assert calls["report_to_dict"] == 0 and calls["correction_history"] == 0
+    from core.services.workbench.calibration.table import cells as calibration_cells
+
     facts = evaluate_calibration(read, as_of=NOW)
-    list_data = calibration_workspace(facts, query, clamp_page=True, check_suggestion_ref=None)
-    selected = export_suggestions(facts, query)
+    cell_cache = {row["suggestion_ref"]: calibration_cells(row) for row in facts["rows"]}
+    list_data = calibration_workspace(
+        facts,
+        query,
+        clamp_page=True,
+        check_suggestion_ref=None,
+        cell_cache=cell_cache,
+        generated_at=NOW.isoformat(timespec="seconds"),
+    )
+    selected = export_suggestions(facts, query, cell_cache=cell_cache)
     with cal.read_snapshot():
         revision_refs = cal.read_selected_reports([ref for row in selected for ref in row["sample_refs"]], bind_snapshot=bind)
     exported = export_rows(facts, selected, revision_refs, snapshot=snapshot)
@@ -230,9 +254,11 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
     # 样本只按报工事实评估：明细装载台账时不读当前正式计划的任务映射。
-    for name in ("in_use_task_rows", "archived_task_rows"):
-        monkeypatch.setattr(WorkbenchExecutionRepository, name,
-                            lambda *_: pytest.fail("calibration samples never need the current plan's tasks"))
+    monkeypatch.setattr(
+        WorkbenchExecutionRepository,
+        "in_use_task_rows",
+        lambda *_: pytest.fail("calibration samples never need the current plan's tasks"),
+    )
     with cal.read_snapshot() as ledger_scope:
         detail = cal.read_detail(
             ledger_scope,
@@ -339,6 +365,7 @@ def test_export_without_selected_samples_uses_only_the_first_read(lineage_case, 
 
     from core.services.workbench.calibration.facts import CalibrationFacts
     from data.repositories.workbench_calibration_query_repo import WorkbenchCalibrationQueryRepository
+    from web.read_cache import get_read_cache
 
     case = lineage_case
     client, token = _calibration_client(case)
@@ -350,6 +377,10 @@ def test_export_without_selected_samples_uses_only_the_first_read(lineage_case, 
     assert exported.status_code == 200, exported.get_json()
     header, *rows = list(csv.reader(io.StringIO(exported.data.decode("utf-8-sig"))))
     assert [row[header.index("完工记录版本")] for row in rows] == ["[]"]
+    assert snapshots == []
+    get_read_cache(client.application).clear()
+    exported_cold = client.get("/api/workbench/v1/calibration/export", query_string={"snapshot_ref": token, "format": "csv"})
+    assert exported_cold.status_code == 200, exported_cold.get_json()
     assert snapshots == [1]
 
 
@@ -536,7 +567,10 @@ def test_calibration_first_read_failures_issue_no_orphan_tokens_and_deduplicate_
     assert r413_bytes.status_code == 413
     assert set(read_tokens) == before_tokens
 
-    # 3) 同一零件 10 道模板在 candidate_instance_rows 只传 1 个去重后的 'P1'。
+    # 3) 同一零件 10 道模板在冷读 candidate_instance_rows 只传 1 个去重后的 'P1'。
+    from web.read_cache import get_read_cache
+
+    get_read_cache(client.application).clear()
     seen_part_lists = []
     orig_candidates = WorkbenchCalibrationQueryRepository.candidate_instance_rows
     with monkeypatch.context() as mp_dedup:

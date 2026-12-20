@@ -110,12 +110,12 @@ def _completed_unregistered_gaps(result, rows):
     return completed_refs
 
 
-def _due_unregistered_items(facts, now, registered_op_refs, completed_refs):
-    if facts.plan_state != "loaded":
+def _due_unregistered_items(plan_state, analysis_batch_refs, planned_task_rows, now, registered_op_refs, completed_refs):
+    if plan_state != "loaded":
         return []
-    batch_refs = facts.raw["analysis_batch_refs"]
+    batch_refs = analysis_batch_refs
     due = []
-    for raw_task in facts.planned_task_rows:
+    for raw_task in planned_task_rows:
         if raw_task["source"] != "external":
             continue
         op_ref = raw_task["operation_ref"]
@@ -143,7 +143,7 @@ def _due_unregistered_items(facts, now, registered_op_refs, completed_refs):
     return bounded(due)
 
 
-def load_external(conn, now, facts):
+def load_external_from_plan(conn, now, *, plan_state, analysis_batch_refs, planned_task_rows):
     """Capture receipt facts, completed-without-receipt gaps and current-plan due dispatches once."""
     reader = WorkbenchOutsourcingService(conn)
     result = summary()
@@ -164,7 +164,9 @@ def load_external(conn, now, facts):
     }
     completed_rows = bounded(reader.sources.repo.completed_unregistered_external_rows(MAX_ROWS))
     completed_refs = _completed_unregistered_gaps(result, completed_rows)
-    due_items = _due_unregistered_items(facts, now, registered_op_refs, completed_refs)
+    due_items = _due_unregistered_items(
+        plan_state, analysis_batch_refs, planned_task_rows, now, registered_op_refs, completed_refs
+    )
     result["unregistered_due_items"] = due_items
     result["unregistered_due_count"] = len(due_items)
     result["known_risk_count"] += result["unregistered_due_count"]
@@ -181,6 +183,17 @@ def load_external(conn, now, facts):
     if not result["receipt_count"] and not result["unregistered_due_count"] and not gaps:
         result["state"] = "no_data"
     return result, captured
+
+
+def load_external(conn, now, facts):
+    """Capture receipt facts, completed-without-receipt gaps and current-plan due dispatches once."""
+    return load_external_from_plan(
+        conn,
+        now,
+        plan_state=facts.plan_state,
+        analysis_batch_refs=facts.raw.get("analysis_batch_refs", {}),
+        planned_task_rows=facts.planned_task_rows,
+    )
 
 
 def load_external_item(conn, now, outsourcing_ref):

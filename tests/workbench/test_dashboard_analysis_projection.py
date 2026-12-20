@@ -5,6 +5,7 @@ import copy
 import pytest
 
 from core.models.workbench_dashboard import DashboardAnalysisQuery
+from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
 from core.services.workbench.dashboard.execution import actual
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from tests._support.gantt_current_js import run_current_js
@@ -21,7 +22,7 @@ def source_and_analysis(case):
         sources = reader.load(NOW)
     reader.project(sources)
     original = copy.deepcopy(actual(sources.facts)[0][0]["source"])
-    compact = reader.analysis(sources, DashboardAnalysisQuery("actual"))
+    compact = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("actual"))
     assert actual(sources.facts)[0][0]["source"] == original
     return original, compact
 

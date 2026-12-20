@@ -6,7 +6,6 @@ from datetime import datetime
 
 from .columns import REPORT_TOPICS
 from .exports import ensure_export_size
-from .facts import project_report_facts
 from .review_projection import (
     cohort_records,
     cohort_reports,
@@ -32,7 +31,7 @@ def _operations(facts, cohort, topic: str):
     if topic == "delivery":
         directory = facts["resource_directory"]
         for entry in cohort:
-            display_operation(entry.operation, entry.reports, directory, all_reports=entry.projection["reports"])
+            display_operation(entry.operation, entry.reports, directory, all_reports=entry.projection.reports)
     return [entry.operation for entry in cohort]
 
 
@@ -61,11 +60,11 @@ def _scope_labels(facts, operations):
     return labels
 
 
-def report_workspace(read, as_of: datetime, topic: str, page, *, include_analytics: bool = True):
-    """读事务外：``read`` 是 ``WorkbenchReportFacts.read`` 在读事务里装好的事实，这里投影并组装工作区可见页与分页信封。
-    正式执行复盘目录只消费工序页、摘要与缺口，传 ``include_analytics=False`` 跳过不消费的整窗选项、趋势图与资源副表。"""
+def report_workspace(facts, as_of: datetime, topic: str, page, *, include_analytics: bool = True):
+    """槽外纯内存投影：``facts`` 是 ``project_report_facts`` 产出的时间无关只读事实，按本次 ``as_of``、``topic``
+    与 ``page`` 组装工作区可见页与分页信封，绝不原地修改 ``facts``。正式执行复盘目录只消费工序页、摘要与缺口，
+    传 ``include_analytics=False`` 跳过不消费的整窗选项、趋势图与资源副表。"""
     spec = REPORT_TOPICS[topic]
-    facts = project_report_facts(read)
     cohort = project_cohort(facts, as_of)
     operations = _operations(facts, cohort, topic)
     if include_analytics:
@@ -82,7 +81,7 @@ def report_workspace(read, as_of: datetime, topic: str, page, *, include_analyti
         if spec.row_source == "records":
             records = cohort_records(cohort, directory)
             visible, pagination = page.apply(records)
-            summary_data = summary(operations, records)
+            summary_data = summary(operations, cohort_reports(cohort))
             chart_insights = insights_from_summary(summary_data)
         elif active_resource_projection is not None:
             visible, pagination = page.apply(active_resource_projection.rows)
@@ -96,7 +95,7 @@ def report_workspace(read, as_of: datetime, topic: str, page, *, include_analyti
         visible, pagination = page.apply(operations)
         summary_data = summary(operations, cohort_reports(cohort))
     result = {
-        "plan": facts["plan"],
+        "plan": dict(facts["plan"]),
         "scope": facts["scope"].scope(),
         "topic": topic,
         "provenance": PROVENANCE,
@@ -113,15 +112,17 @@ def report_workspace(read, as_of: datetime, topic: str, page, *, include_analyti
         choices = facts["choices"]
         result["charts"] = charts(operations, as_of, chart_insights)
         result["resources"] = resources
-        result["choices"] = {kind: sorted(values.values(), key=lambda row: row["label"]) for kind, values in choices.items()}
+        result["choices"] = {
+            kind: [dict(row) for row in sorted(values.values(), key=lambda row: row["label"])]
+            for kind, values in choices.items()
+        }
     return result
 
 
-def report_export_cohort(read, as_of: datetime, topic: str, page, *, include_summary: bool):
+def report_export_cohort(facts, as_of: datetime, topic: str, page, *, include_summary: bool):
     """读事务外：复用页码校验与全量排序产出导出集合与导出元数据（不切片可见页、不组装分页信封）。
     只装配这个专题导出列要用的内容：以工序为行的专题不构造逐次报工展示行，资源 CSV 导出不构造冗余的工序/报工汇总集合。"""
     spec = REPORT_TOPICS[topic]
-    facts = project_report_facts(read)
     cohort = project_cohort(facts, as_of)
     operations = _operations(facts, cohort, topic)
     records = None
@@ -150,7 +151,7 @@ def report_export_cohort(read, as_of: datetime, topic: str, page, *, include_sum
     decision = prechecked if prechecked is not None else (ensure_export_size(len(rows)) if rows else None)
     ordered = page.order(rows)
     export_meta = {
-        "plan": facts["plan"],
+        "plan": dict(facts["plan"]),
         "scope": facts["scope"].scope(),
         "topic": topic,
         "provenance": PROVENANCE,
@@ -158,17 +159,16 @@ def report_export_cohort(read, as_of: datetime, topic: str, page, *, include_sum
         "scope_labels": _scope_labels(facts, operations),
     }
     if include_summary:
-        # 资源工时专题消费同源资源轴覆盖的自制工序与入选桶报工；报工专题直接复用展示行；工序专题取筛选工序的有效报工。
+        # 资源工时专题消费同源资源轴覆盖的自制工序与入选桶报工；其余专题取筛选工序的有效报工。
         if resource_projection is not None:
             summary_operations, summary_reports = resource_projection.operations, resource_projection.reports
         else:
             summary_operations = operations
-            summary_reports = cohort_reports(cohort) if records is None else records
+            summary_reports = cohort_reports(cohort)
         export_meta["summary"] = summary(summary_operations, summary_reports)
     return export_meta, ordered, decision
 
 
-def report_detail(read, as_of: datetime):
-    """``read`` 是按一道工序读出的事实（``WorkbenchReportFacts.read`` 传了 ``operation_ref``），在读事务外投影。"""
-    facts = project_report_facts(read)
-    return {"plan": facts["plan"], "detail": project_detail(facts, as_of)}
+def report_detail(facts, as_of: datetime):
+    """``facts`` 是按一道工序投影出的只读事实（``WorkbenchReportFacts.read`` 传了 ``operation_ref``）。"""
+    return {"plan": dict(facts["plan"]), "detail": project_detail(facts, as_of)}

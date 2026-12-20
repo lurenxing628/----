@@ -17,13 +17,18 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.facts.trial_policy import load_draft_admission_head
 from core.services.workbench.history.metrics import materialize_history_metrics, project_history_metrics
 from core.services.workbench.history.reading import HistoryReader
 from core.services.workbench.history_entries.catalog import read_history_snapshot_context
 from core.services.workbench.history_entries.conditions_source import ConditionSource
 from core.services.workbench.history_entries.packets import TrialPacket
-from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
+from core.services.workbench.run.candidates import (
+    WorkbenchRunCandidateQueryService,
+    build_candidate_workspace_base,
+    project_candidate_workspace_from_base,
+)
 from core.services.workbench.run.decision_queries import load_decision_details, normalize_filters
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.preflight import PreflightService
@@ -433,8 +438,10 @@ def test_trial_before_effort_preserves_archived_remaining_after_void_and_externa
         )["run_ref"], admit_claim=nullcontext(True)
     )["candidates"][0]["candidate_ref"]
     # 公开工作区按公开键命名这条缺口（存储键 external_cycle_us 只在出口换一次）。
-    old_workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-        RunCandidateReadScope(old_cand), bind_snapshot=lambda scope, state: state, continuation=False)
+    with candidate_read_snapshot(case.conn):
+        source, candidate_dto = WorkbenchRunCandidateQueryService(case.conn).load_workspace_source(old_cand)
+    old_base, _ = build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+    old_workspace = project_candidate_workspace_from_base(old_base, RunCandidateReadScope(old_cand))
     b3_effort = next(row["operation_effort"] for row in old_workspace["unplanned_operations"]
                      if row["operation_ref"] == b3_ext_ref)
     assert [(gap["field"], gap["code"]) for gap in b3_effort["data_gaps"]] == [

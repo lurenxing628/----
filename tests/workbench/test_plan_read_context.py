@@ -889,9 +889,37 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
                     "end_time": (t0 + timedelta(minutes=20)).isoformat(),
                 }
             )
-        # B-CRIT 在独立资源上连续运行 10 小时（全部在窄窗 [08:00, 08:30) 之外），构成整份计划唯一关键链。
+        # B-BRIDGE 的首道在 CRIT-M1 上衔接 B-CRIT（属关键链），第二道在 PRIVATE-M1 上早完工（非关键旁观节点）。
         conn.execute("INSERT INTO Machines(machine_id, name) VALUES ('CRIT-M1', 'Critical Machine')")
         conn.execute("INSERT INTO Operators(operator_id, name) VALUES ('CRIT-O1', 'Critical Operator')")
+        conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B-BRIDGE', 'PART-A', 1)")
+        bridge_crit_op_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+            "VALUES ('OP-BRIDGE-1', 'B-BRIDGE', 1, '车削', 0, 3600000000)"
+        ).lastrowid
+        bridge_bystander_op_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+            "VALUES ('OP-BRIDGE-2', 'B-BRIDGE', 2, '车削', 0, 600000000)"
+        ).lastrowid
+        rows_spec.append(
+            {
+                "op_id": bridge_crit_op_id,
+                "machine_id": "CRIT-M1",
+                "operator_id": "CRIT-O1",
+                "start_time": (base + timedelta(minutes=30)).isoformat(),
+                "end_time": (base + timedelta(minutes=90)).isoformat(),
+            }
+        )
+        rows_spec.append(
+            {
+                "op_id": bridge_bystander_op_id,
+                "machine_id": "PRIVATE-M1",
+                "operator_id": "PRIVATE-O1",
+                "start_time": (base + timedelta(minutes=100)).isoformat(),
+                "end_time": (base + timedelta(minutes=110)).isoformat(),
+            }
+        )
+        # B-CRIT 在独立资源上连续运行 10 小时（全部在窄窗 [08:00, 08:30) 之外），衔接 OP-BRIDGE-1 构成整份计划唯一关键链。
         conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B-CRIT', 'PART-A', 1)")
         for seq in range(1, 6):
             op_id = conn.execute(
@@ -899,7 +927,7 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
                 "VALUES (?, 'B-CRIT', ?, '车削', 0, 7200000000)",
                 (f"OP-CRIT-{seq}", seq),
             ).lastrowid
-            t0 = base + timedelta(minutes=30, hours=(seq - 1) * 2)
+            t0 = base + timedelta(minutes=90, hours=(seq - 1) * 2)
             rows_spec.append(
                 {
                     "op_id": op_id,
@@ -909,12 +937,13 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
                     "end_time": (t0 + timedelta(hours=2)).isoformat(),
                 }
             )
-        # 其余 7 个批次共 42 道窗外短工序（10:00..12:06，远早于关键链 18:30 结束），总计 3 + 5 + 42 = 50 道工序。
+        # 其余 7 个批次共 40 道窗外短工序（10:00..12:00，远早于关键链 19:30 结束），总计 3 + 2 + 5 + 40 = 50 道工序。
         other_idx = 0
         for b_idx in range(1, 8):
             batch_id = f"B-OTHER-{b_idx}"
             conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES (?, 'PART-A', 1)", (batch_id,))
-            for seq in range(1, 7):
+            seq_count = 4 if b_idx == 7 else 6
+            for seq in range(1, seq_count + 1):
                 op_id = conn.execute(
                     "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
                     "VALUES (?, ?, ?, '车削', 0, 720000000)",
@@ -933,6 +962,12 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
                 )
         assert len(rows_spec) == 50
         v4_ref = publish_official_plan(conn, 4, rows_spec)
+        bridge_crit_task_ref = conn.execute(
+            "SELECT task_ref FROM Schedule WHERE version=4 AND op_id=?", (bridge_crit_op_id,)
+        ).fetchone()[0]
+        bridge_bystander_task_ref = conn.execute(
+            "SELECT task_ref FROM Schedule WHERE version=4 AND op_id=?", (bridge_bystander_op_id,)
+        ).fetchone()[0]
 
     narrow_query = {
         "range_start": base.isoformat(),
@@ -955,8 +990,8 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
     ws_graph = ws_res["data"]["gantt_graph"]
     assert ws_graph["nodes"] == []
     assert ws_graph["nodes_complete"] is False
-    # B-WIN 全批 3 道 + 跨批关键链 B-CRIT 全批 5 道 = 8 道节点。
-    assert ws_graph["node_count"] == 8
+    # B-WIN 全批 3 道 + 关键链节点（B-BRIDGE 首道 1 道 + B-CRIT 5 道）= 9 道节点；B-BRIDGE 非关键旁观节点已裁除。
+    assert ws_graph["node_count"] == 9
 
     full_graph_res = plan_api.read(
         "/" + v4_ref + "/gantt-graph",
@@ -964,31 +999,37 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
         **narrow_query,
     )
     full_graph = full_graph_res["data"]["gantt_graph"]
-    assert len(full_graph["nodes"]) == ws_graph["node_count"] == 8
-    assert {node["batch_id"] for node in full_graph["nodes"]} == {"B-WIN", "B-CRIT"}
+    assert len(full_graph["nodes"]) == ws_graph["node_count"] == 9
+    node_refs = {node["task_ref"] for node in full_graph["nodes"]}
+    assert bridge_crit_task_ref in node_refs
+    assert bridge_bystander_task_ref not in node_refs
+    assert {node["batch_id"] for node in full_graph["nodes"]} == {"B-WIN", "B-BRIDGE", "B-CRIT"}
 
-    # R5-OD-9a + R5-OD-9b + R5-MIN-4 ④：cached_gantt_graph 死分支已移除；
-    # 基准越界页照报总数、返回空页；工作区首读超字节上限 413 零签发孤儿票。
-    assert "cached_gantt_graph" not in PlanReadContext.__dict__
-
+    # 基准越界页照报总数、返回空页；工作区首读正常签发读票、超字节上限 413 零签发孤儿票。
     with plan_api.db() as conn:
         total, paged, b_map, a_map = SchedulePlanQueryRepository(conn).page_baseline_pairs(
             base_version=3, selected_version=4, window=None, offset=9999, limit=50
         )
     assert total > 0 and paged == [] and b_map == {} and a_map == {}
 
-    import inspect
-
-    from core.services.workbench.facts.gantt_graph import project_scoped_gantt_graph
-    from web.public_token_registry import _EXTENSION_KEY
     from web.routes.workbench import plan_reads as plan_reads_route
 
-    assert tuple(inspect.signature(project_scoped_gantt_graph).parameters) == ("full_graph", "scoped_batch_ids")
+    issued_calls = []
+    orig_issue = plan_reads_route.issue_read_facts_text
 
-    read_tokens = plan_api.client.application.extensions[_EXTENSION_KEY]["workbench-read-v1"]["tokens"]
-    before_tokens = set(read_tokens)
-    with monkeypatch.context() as mp_cap:
-        mp_cap.setattr(plan_reads_route, "MAX_WINDOW_RESPONSE_BYTES", 64)
+    def spy_issue(*args, **kwargs):
+        result = orig_issue(*args, **kwargs)
+        issued_calls.append(result["snapshot_ref"])
+        return result
+
+    with monkeypatch.context() as mp_issue:
+        mp_issue.setattr(plan_reads_route, "issue_read_facts_text", spy_issue)
+        ok_ws = plan_api.client.get(f"/api/workbench/v1/plans/{v4_ref}/workspace", query_string=narrow_query)
+        assert ok_ws.status_code == 200
+        assert len(issued_calls) == 1
+        assert ok_ws.get_json()["meta"]["snapshot_ref"] == issued_calls[0]
+        issued_calls.clear()
+        mp_issue.setattr(plan_reads_route, "MAX_WINDOW_RESPONSE_BYTES", 64)
         over_ws = plan_api.client.get(f"/api/workbench/v1/plans/{v4_ref}/workspace", query_string=narrow_query)
-    assert over_ws.status_code == 413
-    assert set(read_tokens) == before_tokens
+        assert over_ws.status_code == 413
+        assert issued_calls == []

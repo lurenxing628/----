@@ -9,9 +9,23 @@ the calendar sources (over a read limit) every resource is read against one ``Un
 measures one cell per resource and lists no natural day it is not asked for.
 """
 
+import threading
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from core.models.workbench_capacity_issues import issue
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES, MAX_OCCUPANCY_FRAME_CELLS
@@ -20,7 +34,12 @@ from core.services.workbench.facts.calendar_facts import CalendarFacts, Projecti
 from core.services.workbench.facts.current_resource_calendar import calendar_from_sources
 from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.facts.resource_calendar import ResourceCalendar, natural_day_page
-from core.services.workbench.facts.resource_frames import FrameCalendar, UnreadCalendar, natural_day_count
+from core.services.workbench.facts.resource_frames import (
+    CompactOccupancyRow,
+    FrameCalendar,
+    UnreadCalendar,
+    natural_day_count,
+)
 from core.services.workbench.facts.resource_intervals import OccupancyKey, resource_cohort, resource_identity_issues
 from core.services.workbench.facts.resource_pressure import pressure_from_index
 from core.services.workbench.facts.resource_projection import DayCalendar, ResourceTaskIndex
@@ -34,6 +53,8 @@ from core.services.workbench.plan.occupancy import (
 )
 from core.services.workbench.plan.occupancy_constraints import RowConstraints, recorded_op_type_refs
 from core.shared.local_datetime import datetime_to_us, row_interval
+
+_RESOURCE_DAYS_LOCK = threading.Lock()
 
 
 def _state(states):
@@ -73,6 +94,59 @@ def _calendar_chunks(resources, start: datetime, end: datetime):
     """``resources`` split so each frame's natural-day calendar rows stay within the frame budget."""
     size = max(1, MAX_OCCUPANCY_FRAME_CELLS // natural_day_count(datetime_to_us(start), datetime_to_us(end)))
     return [resources[offset:offset + size] for offset in range(0, len(resources), size)]
+
+
+def _project_resource_calendars(
+    calendar: FrameCalendar,
+    resources: Sequence[Mapping[str, Any]],
+    start: datetime,
+    end: datetime,
+) -> Iterator[Tuple[Mapping[str, Any], DayCalendar]]:
+    if isinstance(calendar, UnreadCalendar):
+        yield from ((resource, calendar) for resource in resources)
+        return
+    specs = [dict(row, saved_id=calendar.bindings.get((row["kind"], row["ref"]))) for row in resources]
+    for chunk in _calendar_chunks(specs, start, end):
+        for resource, projected in calendar.project(chunk, start, end, need_pieces=False).resources:
+            yield resource, ResourceCalendar(projected["days"])
+
+
+@dataclass(frozen=True)
+class DashboardResourceDays:
+    """Compact immutable resident state for on-demand ``section="resource_days"`` page measurement.
+
+    Retains only window bounds, frozen calendar context, cohort resource descriptors, and per-resource
+    compact 7-tuple occupancy rows; each ``resource_days`` request builds a request-local
+    ``ResourceTaskIndex`` so no mutable cell cache or heavy task dicts stay resident in LRU."""
+
+    start: datetime
+    end: datetime
+    calendar: FrameCalendar
+    resources_by_key: Dict[Tuple[str, str], Dict[str, Any]]
+    rows_by_resource: Dict[Tuple[str, str], Tuple[CompactOccupancyRow, ...]]
+
+    @property
+    def day_count(self) -> int:
+        return natural_day_count(datetime_to_us(self.start), datetime_to_us(self.end))
+
+    def resource_days(self, kind: str, ref: str, first: int, last: int) -> List[Dict[str, Any]]:
+        low, high = natural_day_page(self.start, self.end, first, last)
+        key = (kind, ref)
+        resource_base = self.resources_by_key[key]
+        rows = self.rows_by_resource.get(key, ())
+        with _RESOURCE_DAYS_LOCK:
+            ((resource, day_calendar),) = _project_resource_calendars(self.calendar, [resource_base], low, high)
+            index = ResourceTaskIndex.from_compact_rows(
+                {key: rows},
+                self.start,
+                self.end,
+                calendar=self.calendar,
+            )
+            (days,) = measure_streamed(
+                [(index, resource, index.day_cells_needs(resource, day_calendar, start=low, end=high), day_calendar)],
+                lambda idx, res, cal: idx.day_cells(res, cal, start=low, end=high),
+            )
+        return [dict(day, label=resource["label"]) for day in days]
 
 
 class ResourcePressureMetrics:
@@ -178,14 +252,7 @@ class ResourcePressureMetrics:
     def _calendars(self, resources, start: datetime, end: datetime) -> Iterator[Tuple[Mapping[str, Any], DayCalendar]]:
         """``resources`` over ``[start, end]`` with their calendars, a frame budget of calendar days at a time: with
         the archived id the captured sources project their day states by, or each with the one unread calendar."""
-        calendar = self.calendar
-        if isinstance(calendar, UnreadCalendar):
-            yield from ((resource, calendar) for resource in resources)
-            return
-        specs = [dict(row, saved_id=calendar.bindings.get((row["kind"], row["ref"]))) for row in resources]
-        for chunk in _calendar_chunks(specs, start, end):
-            for resource, projected in calendar.project(chunk, start, end, need_pieces=False).resources:
-                yield resource, ResourceCalendar(projected["days"])
+        return _project_resource_calendars(self.calendar, resources, start, end)
 
     def _measure(self, calendars: Iterable[Tuple[Mapping[str, Any], DayCalendar]]) -> None:
         """Keep every resource's compact metrics of ``calendars``, measured and folded in streamed batches."""
@@ -216,6 +283,49 @@ class ResourcePressureMetrics:
     def day_count(self) -> int:
         """The window's natural days, each resource's day rows."""
         return natural_day_count(datetime_to_us(self.start), datetime_to_us(self.end))
+
+    def to_resource_days(
+        self,
+        intern: Callable[[Optional[str]], Optional[str]],
+    ) -> DashboardResourceDays:
+        """Distill the compact resident ``DashboardResourceDays`` index and release build-time task dicts."""
+        index = self.index
+        compact_by_key: Dict[OccupancyKey, CompactOccupancyRow] = {}
+        rows_by_resource: Dict[Tuple[str, str], Tuple[CompactOccupancyRow, ...]] = {}
+        for resource_key, entries in index.rows.items():
+            grouped: List[CompactOccupancyRow] = []
+            for task, span, actual in entries:
+                occ_key = (task["row_ref"], task["segment_index"])
+                compact = compact_by_key.get(occ_key)
+                if compact is None:
+                    machine = task["machine"]
+                    operator = task["operator"]
+                    interned_row = intern(task["row_ref"])
+                    assert interned_row is not None
+                    interned_op = intern(task["operation_ref"])
+                    assert interned_op is not None
+                    m_ref: Optional[str] = None if machine is None else intern(machine["ref"])
+                    o_ref: Optional[str] = None if operator is None else intern(operator["ref"])
+                    compact = CompactOccupancyRow(
+                        row_ref=interned_row,
+                        segment_index=task["segment_index"],
+                        operation_ref=interned_op,
+                        machine_ref=m_ref,
+                        operator_ref=o_ref,
+                        span=span,
+                        actual=actual,
+                    )
+                    compact_by_key[occ_key] = compact
+                grouped.append(compact)
+            rows_by_resource[resource_key] = tuple(grouped)
+        resources_by_key = {key: dict(resource) for key, resource in self._cohort_members()[1].items()}
+        return DashboardResourceDays(
+            start=self.start,
+            end=self.end,
+            calendar=self.calendar,
+            resources_by_key=resources_by_key,
+            rows_by_resource=rows_by_resource,
+        )
 
     def resource_days(self, kind, ref, first: int, last: int) -> List[Dict[str, Any]]:
         """Cohort resource ``(kind, ref)``'s natural-day cells ``first``..``last`` (0-based, ``last`` exclusive) of the

@@ -1,8 +1,13 @@
 """Self-contained permanent candidate catalog and full-scope workspace service."""
 
-from core.models.workbench_run_candidate import blocked_reasons, reference, reject
+from collections import defaultdict
+from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
+from core.models.workbench_run_candidate import RunCandidateReadScope, blocked_reasons, reference, reject
 from core.models.workbench_run_effort import public_operation_effort
-from core.services.workbench.facts.candidate_delivery import candidate_delivery_risks
+from core.services.workbench.facts.candidate_delivery import candidate_full_delivery
 from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
     baseline_capture,
@@ -20,14 +25,40 @@ from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.candidate_tasks import (
     candidate_interval_span,
     scope_export_tasks,
-    scope_workspace_tasks,
-    task_span,
+    sort_scoped_tasks_and_unplanned,
     validate_candidate_tasks,
 )
+from core.services.workbench.facts.delivery_projection import delivery_summary, empty_delivery_summary
 from core.services.workbench.facts.run_history_projection import scope_input_values
 from core.shared.pagination import page_dict
 
 from .decision_source import DecisionSource
+from .workspace_rows import (
+    CandidateTaskRow,
+    WorkspaceRowInterner,
+    WorkspaceUnplannedRow,
+    compact_task_span,
+)
+
+
+@dataclass(frozen=True)
+class CandidateWorkspaceBase:
+    """终态候选方案的不可变共享事实底盘（零数据库连接，跨 batch_ref/range/sort/order 共享）。"""
+
+    run_ref: str
+    candidate_ref: str
+    candidate_dto: Dict[str, Any]
+    generation: Dict[str, Any]
+    candidate_task_count: int
+    candidate_span: Optional[Dict[str, str]]
+    admitted_batch_refs: FrozenSet[str]
+    all_tasks: Tuple[CandidateTaskRow, ...]
+    tasks_by_batch: Mapping[str, Tuple[CandidateTaskRow, ...]]
+    all_unplanned: Tuple[WorkspaceUnplannedRow, ...]
+    unplanned_by_batch: Mapping[str, Tuple[WorkspaceUnplannedRow, ...]]
+    delivery_items_by_batch_ref: Mapping[str, Dict[str, Any]]
+    delivery_batch_order: Tuple[str, ...]
+    full_delivery_summary: Dict[str, Any]
 
 
 def load_scoped_candidate(store, scope, *, bind_snapshot, continuation: bool):
@@ -86,39 +117,28 @@ class WorkbenchRunCandidateQueryService:
             data = self.store.candidate_identity(candidate_ref)
             return data, bind_snapshot(read_scope, {"read_contract_version": 1, **data})
 
-    def _load_scoped_candidate(self, scope, *, bind_snapshot, continuation: bool):
-        saved, candidate, snapshot = load_scoped_candidate(
-            self.store, scope, bind_snapshot=bind_snapshot, continuation=continuation
+    def load_workspace_source(self, candidate_ref: str) -> Tuple[CandidateReadSource, Dict[str, Any]]:
+        """在调用方已持有的只读快照内读取单个候选的完整工作区源数据（不含投影与内核调用）。"""
+        saved, candidate = load_saved_candidate(self.store, candidate_ref)
+        source = CandidateReadSource.of(
+            saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
         )
-        if scope.batch_ref is not None and scope.batch_ref not in saved.capture["input"].settings["batch_refs"]:
-            reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
-        return saved, candidate, snapshot
-
-    def workspace(self, scope, *, bind_snapshot, continuation: bool):
-        """No UI paging: every persisted task in the exact requested scope is returned. The read snapshot takes out
-        everything stored the workspace shows; the projection, the kernel's critical chain included, runs after it
-        closes (``_workspace``)."""
-        with self.store.snapshot():
-            saved, candidate, snapshot = self._load_scoped_candidate(
-                scope, bind_snapshot=bind_snapshot, continuation=continuation
-            )
-            source = CandidateReadSource.of(
-                saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
-            )
-            candidate_dto = saved_candidate_catalog(self.store, candidate)
-        return _workspace(source, scope, candidate_dto=candidate_dto), snapshot
+        candidate_dto = saved_candidate_catalog(self.store, candidate)
+        return source, candidate_dto
 
     def export_workspace(self, scope, *, bind_snapshot):
         """Lightweight candidate export read: bind snapshot first, push single-batch and/or narrow-window filters to SQLite."""
         with self.store.snapshot():
-            saved, candidate, snapshot = self._load_scoped_candidate(
-                scope, bind_snapshot=bind_snapshot, continuation=True
+            saved, candidate, snapshot = load_scoped_candidate(
+                self.store, scope, bind_snapshot=bind_snapshot, continuation=True
             )
+            if scope.batch_ref is not None and scope.batch_ref not in saved.capture["input"].settings["batch_refs"]:
+                reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
             if scope.batch_ref is None and scope.window is None:
                 source = CandidateReadSource.of(
                     saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
                 )
-                tasks, unplanned = scope_workspace_tasks(source, scope)
+                tasks, unplanned = sort_scoped_tasks_and_unplanned(source.tasks, source.unplanned, scope)
                 disposition = source.disposition
                 scheduled_op_ids = source.scheduled_op_ids
                 closed_out_ids = source.closed_out_op_ids
@@ -156,33 +176,182 @@ class WorkbenchRunCandidateQueryService:
             return data, snapshot
 
 
-def _workspace(source, scope, *, candidate_dto):
-    """The candidate workspace projected from a source read in a closed snapshot, with no store at hand."""
-    tasks, unplanned = scope_workspace_tasks(source, scope)
-    if tasks or unplanned:
+def _delivery_actual_basis(summary: Mapping[str, Any]) -> str:
+    has_closed_out = summary["closed_out_batch_count"] > 0
+    has_completed_actual = summary["completed_actual_batch_count"] > 0
+    if has_closed_out and has_completed_actual:
+        return "closed_out_and_completed_batches"
+    if has_closed_out:
+        return "closed_out_batches"
+    if has_completed_actual:
+        return "completed_actual_batches"
+    return "not_evaluated"
+
+
+def build_candidate_workspace_base(
+    source: CandidateReadSource,
+    *,
+    candidate_dto: Dict[str, Any],
+) -> Tuple[CandidateWorkspaceBase, Dict[str, Any]]:
+    """从关闭的读快照产物构建候选紧凑共享底盘与待编码原始甘特图（含全量甘特关键链与逐批交期）。"""
+    all_tasks_raw = source.tasks
+    all_unplanned_raw = source.unplanned
+    facts = source.facts
+    intervals = source.task_intervals
+    interner = WorkspaceRowInterner()
+    if all_tasks_raw or all_unplanned_raw:
         effort = source.operation_effort_projection
-        tasks = [dict(row, operation_effort=public_operation_effort(effort[row["operation_ref"]])) for row in tasks]
-        unplanned = [dict(row, operation_effort=public_operation_effort(effort[row["operation_ref"]])) for row in unplanned]
-    delivery = candidate_delivery_risks(source.candidate, source.facts, source.tasks, scope,
-                                        source.capture["input"].settings, tasks, unplanned,
-                                        intervals=source.task_intervals,
-                                        closed_out_ids=source.closed_out_op_ids,
-                                        deferred_reasons=source.material_deferred_reasons)
+        all_tasks: Tuple[CandidateTaskRow, ...] = tuple(
+            interner.pack_candidate_task(
+                row,
+                public_operation_effort(effort[row["operation_ref"]]),
+                interval=intervals[row["row_ref"]],
+                history_bounds=(
+                    tuple((seg.start, seg.end) for seg in facts.execution_history_segments(row["operation_ref"]))
+                    if row["source"] == "internal"
+                    else ()
+                ),
+            )
+            for row in all_tasks_raw
+        )
+        all_unplanned: Tuple[WorkspaceUnplannedRow, ...] = tuple(
+            interner.pack_unplanned(row, public_operation_effort(effort[row["operation_ref"]]))
+            for row in all_unplanned_raw
+        )
+    else:
+        all_tasks = ()
+        all_unplanned = ()
+
+    tasks_grouped: Dict[str, List[CandidateTaskRow]] = defaultdict(list)
+    for row in all_tasks:
+        tasks_grouped[row.batch_ref].append(row)
+    tasks_by_batch = {ref: tuple(items) for ref, items in tasks_grouped.items()}
+
+    unplanned_grouped: Dict[str, List[WorkspaceUnplannedRow]] = defaultdict(list)
+    for row in all_unplanned:
+        unplanned_grouped[row.batch_ref].append(row)
+    unplanned_by_batch = {ref: tuple(items) for ref, items in unplanned_grouped.items()}
+
+    candidate_ref = source.candidate["candidate_ref"]
+    delivery_items, full_delivery_summary = candidate_full_delivery(
+        source.candidate,
+        facts,
+        all_tasks_raw,
+        source.capture["input"].settings,
+        intervals=intervals,
+        closed_out_ids=source.closed_out_op_ids,
+        deferred_reasons=source.material_deferred_reasons,
+    )
+    delivery_items_by_batch_ref = {item["batch_ref"]: item for item in delivery_items}
+    delivery_batch_order = tuple(item["batch_ref"] for item in delivery_items)
     business_fields = business_candidate_fields(source.candidate["artifact"])
-    return {"candidate": candidate_dto,
-            "generation": _generation(source, business_fields=business_fields),
-            "tasks": tasks, "task_count": len(tasks),
-            "gantt_graph": source.gantt_graph,
-            "tasks_complete": True, "candidate_task_count": source.candidate["task_count"],
-            "candidate_span": candidate_interval_span(source.raw_tasks, source.task_intervals, source.facts),
-            "task_span": task_span(tasks),
-            "unplanned_operations": unplanned,
-            "unplanned_operation_count": len(unplanned),
-            "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end,
-                           "interval": "half_open_overlap", "time_basis": "factory_local",
-                           "unplanned_policy": "included_without_time_interval"},
-            "batch_ref": scope.batch_ref,
-            "blocked_reasons": blocked_reasons(), "delivery_risks": delivery}
+    base = CandidateWorkspaceBase(
+        run_ref=source.run["run_ref"],
+        candidate_ref=candidate_ref,
+        candidate_dto=candidate_dto,
+        generation=_generation(source, business_fields=business_fields),
+        candidate_task_count=source.candidate["task_count"],
+        candidate_span=candidate_interval_span(source.raw_tasks, intervals, facts),
+        admitted_batch_refs=frozenset(source.capture["input"].settings["batch_refs"]),
+        all_tasks=all_tasks,
+        tasks_by_batch=tasks_by_batch,
+        all_unplanned=all_unplanned,
+        unplanned_by_batch=unplanned_by_batch,
+        delivery_items_by_batch_ref=delivery_items_by_batch_ref,
+        delivery_batch_order=delivery_batch_order,
+        full_delivery_summary=full_delivery_summary,
+    )
+    return base, source.gantt_graph
+
+
+def project_candidate_workspace_from_base(
+    base: CandidateWorkspaceBase,
+    scope: RunCandidateReadScope,
+) -> Dict[str, Any]:
+    """按本次请求 ``(batch_ref, window, sort, order)`` 从紧凑底盘拼装候选工作区（不含 ``gantt_graph``，由出口字节拼入）。"""
+    if scope.batch_ref is not None and scope.batch_ref not in base.admitted_batch_refs:
+        reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
+    tasks = list(base.all_tasks if scope.batch_ref is None else base.tasks_by_batch.get(scope.batch_ref, ()))
+    if scope.window is not None:
+        start, end = scope.window.start, scope.window.end
+        tasks = [row for row in tasks if row.overlaps_window(start, end)]
+    unplanned = list(
+        base.all_unplanned if scope.batch_ref is None else base.unplanned_by_batch.get(scope.batch_ref, ())
+    )
+
+    reverse = scope.order == "desc"
+    sort_field = scope.sort
+    tasks.sort(key=lambda row: row.sort_key(sort_field), reverse=reverse)
+    unplanned.sort(key=WorkspaceUnplannedRow.sequence_order, reverse=reverse)
+
+    if scope.batch_ref is None and scope.range_start is None:
+        delivery_items = [deepcopy(base.delivery_items_by_batch_ref[ref]) for ref in base.delivery_batch_order]
+        summary = dict(base.full_delivery_summary)
+    elif scope.batch_ref is not None:
+        delivery_items = [deepcopy(base.delivery_items_by_batch_ref[scope.batch_ref])]
+        summary = (
+            dict(base.full_delivery_summary)
+            if len(base.delivery_batch_order) == 1
+            else delivery_summary(delivery_items)
+        )
+    else:
+        selected_refs = {row.batch_ref for row in tasks} | {row.batch_ref for row in unplanned}
+        delivery_items = [
+            deepcopy(base.delivery_items_by_batch_ref[ref])
+            for ref in base.delivery_batch_order
+            if ref in selected_refs
+        ]
+        if not delivery_items:
+            summary = empty_delivery_summary()
+        elif len(delivery_items) == len(base.delivery_batch_order):
+            summary = dict(base.full_delivery_summary)
+        else:
+            summary = delivery_summary(delivery_items)
+
+    actual_basis = _delivery_actual_basis(summary)
+    delivery = {
+        "candidate_ref": base.candidate_ref,
+        "scope": scope.scope(),
+        "state": "available",
+        "items": delivery_items,
+        "items_complete": True,
+        "batch_count": len(delivery_items),
+        "issues": [],
+        "summary": summary,
+        "basis": {
+            "kind": "planned_delivery",
+            "metadata_basis": "captured_at_run_admission",
+            "operation_scope": "captured_batch_operations",
+            "completion_scope": "full_candidate",
+            "time_basis": "factory_local",
+            "due_boundary": "next_day_exclusive",
+            "actual_completion": actual_basis,
+            "actual_delivery": actual_basis,
+            "root_causes": "not_evaluated",
+        },
+    }
+    return {
+        "candidate": deepcopy(base.candidate_dto),
+        "generation": deepcopy(base.generation),
+        "tasks": [row.to_dict() for row in tasks],
+        "task_count": len(tasks),
+        "tasks_complete": True,
+        "candidate_task_count": base.candidate_task_count,
+        "candidate_span": None if base.candidate_span is None else dict(base.candidate_span),
+        "task_span": compact_task_span(tasks),
+        "unplanned_operations": [row.to_dict() for row in unplanned],
+        "unplanned_operation_count": len(unplanned),
+        "time_scope": {
+            "range_start": scope.range_start,
+            "range_end": scope.range_end,
+            "interval": "half_open_overlap",
+            "time_basis": "factory_local",
+            "unplanned_policy": "included_without_time_interval",
+        },
+        "batch_ref": scope.batch_ref,
+        "blocked_reasons": blocked_reasons(),
+        "delivery_risks": delivery,
+    }
 
 
 def _generation(source, *, business_fields):

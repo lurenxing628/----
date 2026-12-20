@@ -4,10 +4,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import fsum
-from typing import Dict, Iterator, Optional
+from typing import Dict, Iterator, Mapping, Optional
 
 from core.models.content import content_text
-from core.models.enums import RetentionReason, ScheduleBasisKind
 from core.models.hours import exact_hours_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_REPORTS
@@ -18,6 +17,10 @@ from core.services.execution.ledger_reader import (
 )
 from core.services.workbench.facts.execution_values import execution_deviation
 from core.services.workbench.facts.gantt_graph import project_actual_gantt_graph
+from core.services.workbench.facts.history_documents import (
+    OfficialVersionGraphArtifact,
+    frozen_segment_labels,
+)
 from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.plan.projection import (
     project_plan,
@@ -27,7 +30,6 @@ from core.services.workbench.plan.projection import (
 )
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.plan.read_context import PlanReadContext
-from data.repositories.schedule_lineage_sql import is_planned_basis_row
 from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
 from .ledger import ExecutionLedgerService, resource_collections
@@ -76,21 +78,12 @@ def _execution_summary(data):
     }
 
 
-def _frozen_segment_labels(frozen_segments) -> Dict[str, str]:
-    labels: Dict[str, str] = {}
-    for segments in frozen_segments.values():
-        for seg in segments:
-            labels.setdefault(seg["machine_ref"], seg["machine_label"])
-            labels.setdefault(seg["operator_ref"], seg["operator_label"])
-    return labels
-
-
 def _merge_resources(
     planned,
     actual,
     *,
     version_labels_loader,
-    frozen_segments_loader,
+    frozen_segment_labels_loader,
     live_resources_loader,
 ):
     entries = {row["ref"]: row for row in planned}
@@ -115,7 +108,7 @@ def _merge_resources(
         frozen_labels = version_labels_loader(machine_refs=machine_refs, operator_refs=operator_refs)
         all_refs = (*machine_refs, *operator_refs)
         if any(ref not in frozen_labels for ref in all_refs):
-            for ref, label in _frozen_segment_labels(frozen_segments_loader()).items():
+            for ref, label in frozen_segment_labels_loader().items():
                 frozen_labels.setdefault(ref, label)
             missing_refs = [ref for ref in all_refs if ref not in frozen_labels and ref not in actual_labels]
             if missing_refs:
@@ -142,16 +135,6 @@ def _merge_resources(
             }
         )
     return result
-
-
-def _row_reservation(row):
-    return {
-        "start": row["start_time"],
-        "end": row["end_time"],
-        "machine_ref": row["machine_ref"],
-        "operator_ref": row["operator_ref"],
-        "retention_reason": row["retention_reason"],
-    }
 
 
 @contextmanager
@@ -237,8 +220,12 @@ class ActualGanttService:
         self.planned_basis = SchedulePlannedBasisRepository(conn, logger)
 
     @contextmanager
-    def read_snapshot(self) -> Iterator[ActualGanttReadScope]:
-        with self.plans.read_snapshot() as plan_context:
+    def read_snapshot(
+        self,
+        *,
+        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
+    ) -> Iterator[ActualGanttReadScope]:
+        with self.plans.read_snapshot(version_graphs=version_graphs) as plan_context:
             with self.ledger.read_snapshot(plan_catalog=plan_context.catalog) as ledger_scope:
                 yield ActualGanttReadScope(plan_context=plan_context, ledger_scope=ledger_scope)
 
@@ -281,41 +268,7 @@ class ActualGanttService:
         refs = self.ledger.repo.actual_resource_refs(row_refs)
         return _projection(facts, self.ledger.resources(ledger_scope, refs), selected)
 
-    def _graph_reservations(self, version, selected, full_graph):
-        """从版本 ``version`` 自身排程行构造正时长计划预约映射（按 ``task_ref``）：
-        - ``selected`` 中本身就是计划基准行（普通计划、暂停余段）的直接复用已读行，零额外 SQL；
-        - ``selected`` 中在制续占行（计划基准行来自旧版 ``p``）按 ``task_ref`` 唯一索引点查本版 ``s``；
-        - 范围外关键链正时长计划节点一并点查，保证关键链详情条显示完整本版预约信息。"""
-        reservations = {}
-        lookup_refs = []
-        seen_selected = set()
-        for row in selected:
-            task_ref = row["task_ref"]
-            seen_selected.add(task_ref)
-            if is_planned_basis_row(row):
-                if not row["is_point_event"]:
-                    reservations[task_ref] = _row_reservation(row)
-            elif (
-                row["basis_kind"] == ScheduleBasisKind.PLANNED.value
-                and row["retention_reason"] == RetentionReason.WIP_CONTINUATION.value
-            ):
-                lookup_refs.append(task_ref)
-        critical_refs = set(full_graph["critical_task_refs"])
-        if critical_refs:
-            for node in full_graph["nodes"]:
-                task_ref = node["task_ref"]
-                if (
-                    task_ref in critical_refs
-                    and task_ref not in seen_selected
-                    and node["basis_kind"] == ScheduleBasisKind.PLANNED.value
-                    and node["start"] != node["end"]
-                ):
-                    lookup_refs.append(task_ref)
-        if lookup_refs:
-            reservations.update(self.planned_basis.list_task_reservations(version, lookup_refs))
-        return reservations
-
-    def workspace(self, gantt_scope: ActualGanttReadScope, scope, *, full_workspace):
+    def _load_scoped_projection(self, gantt_scope: ActualGanttReadScope, scope, *, include_window_resources: bool):
         context = gantt_scope.plan_context
         entry, span = context.selected(scope.plan_ref)
         version = entry.version
@@ -331,56 +284,87 @@ class ActualGanttService:
         # 三条路径装进台账的都是 ``selected``。投影只从工序行读身份是否有效，工作量取 V 的任务行冻结的列
         # （``_projection``），所以先按轻量身份行预置这次读取的台账快照，台账不再连批次工序与活表批次读工序行。
         self.ledger.seed_operations(ledger_scope, self.ledger.repo.operation_identities(selected_refs))
-        if scope.resource_ref is not None and full_workspace:
+        if scope.resource_ref is not None and include_window_resources:
             projection = self._resource_execution(ledger_scope, row_refs, selected, selected_refs)
         else:
             projection = self._execution(ledger_scope, selected, selected_refs)
         state = self.snapshot_state(gantt_scope)
+        return entry, span, rows, selected, projection, state
+
+    def _merge_version_resources(
+        self,
+        gantt_scope: ActualGanttReadScope,
+        version: int,
+        planned_resources,
+        actual_resources,
+        *,
+        artifact: Optional[OfficialVersionGraphArtifact],
+    ):
+        context = gantt_scope.plan_context
+        ledger_scope = gantt_scope.ledger_scope
+
         def version_labels_loader(*, machine_refs, operator_refs):
             return self.planned_basis.frozen_resource_labels(
                 version, machine_refs=machine_refs, operator_refs=operator_refs
             )
 
-        def frozen_segments_loader():
-            return context.history_documents(version).frozen_segments
+        def frozen_segment_labels_loader():
+            if artifact is not None:
+                return artifact.frozen_segment_labels
+            return frozen_segment_labels(context.history_documents(version).frozen_segments)
 
         def live_resources_loader(refs):
             return self.ledger.resources(ledger_scope, refs)
 
-        if not full_workspace:
-            tasks = project_tasks(scope.plan_ref, selected, None)
-            planned_resources = resource_directory(row_resource_entries(selected))
-            return {
-                "scope": scope.scope(),
-                "items": _items(tasks, projection),
-                "resources": _merge_resources(
-                    planned_resources,
-                    projection["resources"],
-                    version_labels_loader=version_labels_loader,
-                    frozen_segments_loader=frozen_segments_loader,
-                    live_resources_loader=live_resources_loader,
-                ),
-            }, state
+        return _merge_resources(
+            planned_resources,
+            actual_resources,
+            version_labels_loader=version_labels_loader,
+            frozen_segment_labels_loader=frozen_segment_labels_loader,
+            live_resources_loader=live_resources_loader,
+        )
+
+    def export_workspace(self, gantt_scope: ActualGanttReadScope, scope):
+        """CSV 导出只读当前筛选范围的计划基准与执行投影，不强制加载整份版本甘特图制品。"""
+        entry, _, _, selected, projection, state = self._load_scoped_projection(
+            gantt_scope, scope, include_window_resources=False
+        )
+        tasks = project_tasks(scope.plan_ref, selected, None)
+        planned_resources = resource_directory(row_resource_entries(selected))
+        artifact = gantt_scope.plan_context.version_graph(entry.version)
+        return {
+            "scope": scope.scope(),
+            "items": _items(tasks, projection),
+            "resources": self._merge_version_resources(
+                gantt_scope, entry.version, planned_resources, projection["resources"], artifact=artifact
+            ),
+        }, state
+
+    def workspace(
+        self,
+        gantt_scope: ActualGanttReadScope,
+        scope,
+        *,
+        artifact: OfficialVersionGraphArtifact,
+    ):
+        """完整现场实际甘特工作区：直接复用槽外预载的 ``OfficialVersionGraphArtifact`` 制品。"""
+        entry, span, rows, selected, projection, state = self._load_scoped_projection(
+            gantt_scope, scope, include_window_resources=True
+        )
         # 报工上限已在台账装载时核过：之后才投影计划任务和工序图，超限拒绝时不白算。
         # 任务按计划基准行投影，不进读上下文按任务行缓存的计划任务；计划基准行按原计划安排，只占自己这一行（无实占段）。
         tasks = project_tasks(scope.plan_ref, selected, None)
         planned_resources = resource_directory(row_resource_entries(rows))
         items = _items(tasks, projection)
-        resources_directory = _merge_resources(
-            planned_resources,
-            projection["resources"],
-            version_labels_loader=version_labels_loader,
-            frozen_segments_loader=frozen_segments_loader,
-            live_resources_loader=live_resources_loader,
+        resources_directory = self._merge_version_resources(
+            gantt_scope, entry.version, planned_resources, projection["resources"], artifact=artifact
         )
         _add_exact_hours(items)
         graph_batches = {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
-        full_graph = context.history_documents(version).gantt_graph
-        reservations = self._graph_reservations(version, selected, full_graph)
         gantt_graph = project_actual_gantt_graph(
-            full_graph,
+            artifact.gantt_graph,
             graph_batches,
-            reservations_by_task_ref=reservations,
+            reservations_by_task_ref=artifact.reservations_by_task_ref,
         )
         data = {"plan": project_plan(entry, scope.plan_ref), "scope": scope.scope(), "plan_span": span,
                 "axis_span": _span(span, items),

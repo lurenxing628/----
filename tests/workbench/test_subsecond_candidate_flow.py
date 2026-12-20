@@ -6,9 +6,14 @@ from datetime import datetime
 from core.models.duration import HOUR_US
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_run_candidate import RunCandidateReadScope
+from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
-from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
+from core.services.workbench.run.candidates import (
+    WorkbenchRunCandidateQueryService,
+    build_candidate_workspace_base,
+    project_candidate_workspace_from_base,
+)
 from core.shared.local_datetime import us_to_iso
 from tests.workbench.ea_zero_duration_support import adoption_service
 from tests.workbench.run_candidate_adoption_support import INTENT
@@ -39,9 +44,10 @@ def test_fractional_chain_all_candidates_adopt_reopen_and_delivery(candidate_cas
     for ref in refs:
         preview = svc.preview(ref)
         assert preview["validation"]["can_adopt"], preview
-        workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-            RunCandidateReadScope(ref), bind_snapshot=lambda scope, state: state, continuation=False
-        )
+        with candidate_read_snapshot(case.conn):
+            source, candidate_dto = WorkbenchRunCandidateQueryService(case.conn).load_workspace_source(ref)
+        base, _ = build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+        workspace = project_candidate_workspace_from_base(base, RunCandidateReadScope(ref))
         tasks = sorted(workspace["tasks"], key=lambda row: row["sequence"])
         assert len(tasks) == 3
         assert tasks[1]["start"] == tasks[1]["end"] == tasks[0]["end"]

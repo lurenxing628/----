@@ -218,38 +218,63 @@ class SchedulePlanQueryRepository(BaseRepository):
         return row[column]
 
     def count_scoped_gantt_nodes(self, version: int, scoped_batch_ids: Collection[str]) -> int:
-        """窄时间窗工作区首屏节点计数：仅展开 ``critical_task_refs`` 走 ``Schedule(task_ref)`` 唯一索引并入关键链批次，
-        与 ``scoped_batch_ids`` 做 ``UNION`` 去重后，按 ``Schedule(version, batch_id)`` 覆盖索引直接数这一版排在这些批次上
-        的排程行（工序图每个节点就是这一版的一条排程行），不经活表批次工序，免拉取并解码整列 ``gantt_graph_json``。"""
+        """窄时间窗工作区首屏节点计数：按 ``scoped_batch_ids`` 覆盖索引计数并与 ``critical_task_refs`` 节点任务号取并集去重，
+        与 ``project_scoped_gantt_graph`` 裁剪谓词完全一致，免拉取并解码整列 ``gantt_graph_json``。"""
         ver = int(version)
         row = self.conn.execute(
             """
-            WITH target_batches(batch_id) AS (
+            WITH scoped_batches(batch_id) AS (
                 SELECT value FROM json_each(?)
-                UNION
-                SELECT s.batch_id
+            ),
+            critical_tasks(task_ref) AS (
+                SELECT c.value
                 FROM ScheduleHistory h
                 CROSS JOIN json_each(h.gantt_graph_json, '$.critical_task_refs') AS c
-                CROSS JOIN Schedule s ON s.task_ref = c.value AND s.version = h.version
                 WHERE h.version = ?
             )
             SELECT COUNT(*)
-            FROM Schedule s
-            WHERE s.version = ? AND s.batch_id IN (SELECT batch_id FROM target_batches)
+            FROM (
+                SELECT s.task_ref
+                FROM Schedule s
+                WHERE s.version = ? AND s.batch_id IN (SELECT batch_id FROM scoped_batches)
+                UNION
+                SELECT s.task_ref
+                FROM critical_tasks ct
+                CROSS JOIN Schedule s ON s.task_ref = ct.task_ref AND s.version = ?
+            )
             """,
-            (json.dumps(list(scoped_batch_ids)), ver, ver),
+            (json.dumps(list(scoped_batch_ids)), ver, ver, ver),
         ).fetchone()
         return int(row[0])
+
+    def list_version_reservations(self, version: int) -> Dict[str, Dict[str, Any]]:
+        """读取正式版本 ``version`` 全部正时长计划预约行（按 ``task_ref``），供版本级不可变甘特图制品跨请求复用。"""
+        rows = self.conn.execute(
+            "SELECT task_ref, start_time, end_time, machine_ref, operator_ref, retention_reason "
+            "FROM Schedule "
+            "WHERE version = ? AND basis_kind = 'planned' AND is_point_event = 0",
+            (int(version),),
+        ).fetchall()
+        return {
+            row[0]: {
+                "start": row[1],
+                "end": row[2],
+                "machine_ref": row[3],
+                "operator_ref": row[4],
+                "retention_reason": row[5],
+            }
+            for row in rows
+        }
 
     def list_schedule_window_seed_rows(
         self,
         *,
         version: int,
-        window: Optional[LocalWindow],
+        window: LocalWindow,
         extra_operation_refs: Collection[str] = (),
     ) -> List[Dict[str, Any]]:
         """窗口内计划行仅需计总数、起止跨度与续页游标的 6 个窄列，不联设备与人员表。"""
-        if window is not None and extra_operation_refs:
+        if extra_operation_refs:
             cte_sql, cte_params = _window_matched_ops_cte(version, window, extra_operation_refs)
             return self.fetchall(
                 f"{cte_sql} SELECT {_WINDOW_SEED_COLUMNS} FROM matched_ops mo "
@@ -297,6 +322,21 @@ class SchedulePlanQueryRepository(BaseRepository):
             f"WHERE {where_sql} ORDER BY s.start_us ASC, s.id ASC {limit_sql}",
             tuple(params),
         )
+
+    def get_schedule_page_anchor(
+        self,
+        *,
+        version: int,
+        offset: int,
+    ) -> Tuple[int, int]:
+        """无时间窗整版分页：沿覆盖索引 idx_schedule_version_page(version, start_us, id) 单行定位当页锚点。"""
+        row = self.conn.execute(
+            "SELECT start_us, id FROM Schedule "
+            "WHERE version = ? ORDER BY start_us ASC, id ASC LIMIT 1 OFFSET ?",
+            (int(version), int(offset)),
+        ).fetchone()
+        assert row is not None
+        return (int(row[0]), int(row[1]))
 
     def list_schedule_resource_labels(self, *, version: int) -> List[Dict[str, Any]]:
         """正式版本 ``version`` 每条排程行的任务身份与这一版记下的设备、人员名称，只读 Schedule 三列，不联活表。"""

@@ -3,7 +3,7 @@
 import csv
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO, StringIO
 
 import pytest
@@ -34,24 +34,45 @@ def test_calibration_captures_current_clock_in_snapshot_and_reuses_token_clock(l
     def database():
         g.db = case.conn
 
-    clocks = []
+    time_a = NOW
+    time_b = NOW + timedelta(seconds=5)
+    time_a_text = time_a.isoformat(timespec="seconds")
+    time_b_text = time_b.isoformat(timespec="seconds")
+    clock_state = {"now": time_a, "reads": 0}
 
     def current_clock():
-        clocks.append(case.conn.in_transaction)
-        return NOW
+        clock_state["reads"] += 1
+        return clock_state["now"]
 
     install_wall_clock(app, current_clock)
     client, path = app.test_client(), "/api/workbench/v1/calibration" + suffix
-    initial = client.get(path)
-    assert initial.status_code == 200, initial.get_json()
-    body = initial.get_json()
-    assert body["meta"]["as_of"] == NOW.isoformat(timespec="seconds")
-    assert clocks == [True]
-    repeated = client.get(path, query_string={"snapshot_ref": body["meta"]["snapshot_ref"]})
-    assert repeated.status_code == 200, repeated.get_json()
-    assert repeated.get_json()["data"] == body["data"]
-    assert repeated.get_json()["meta"]["as_of"] == body["meta"]["as_of"]
-    assert clocks == [True]
+    first = client.get(path)
+    assert first.status_code == 200, first.get_json()
+    body_a = first.get_json()
+    assert body_a["meta"]["as_of"] == time_a_text
+    assert clock_state["reads"] == 1
+    if suffix == "":
+        assert len(body_a["data"]["items"]) >= 1
+        assert all(item["generated_at"] == time_a_text for item in body_a["data"]["items"])
+
+    clock_state["now"] = time_b
+    second = client.get(path)
+    assert second.status_code == 200, second.get_json()
+    body_b = second.get_json()
+    assert body_b["meta"]["as_of"] == time_b_text
+    assert clock_state["reads"] == 2
+    if suffix == "":
+        assert len(body_b["data"]["items"]) >= 1
+        assert all(item["generated_at"] == time_b_text for item in body_b["data"]["items"])
+
+    replayed = client.get(path, query_string={"snapshot_ref": body_a["meta"]["snapshot_ref"]})
+    assert replayed.status_code == 200, replayed.get_json()
+    body_replay = replayed.get_json()
+    assert body_replay["data"] == body_a["data"]
+    assert body_replay["meta"]["as_of"] == time_a_text
+    assert clock_state["reads"] == 2
+    if suffix == "":
+        assert all(item["generated_at"] == time_a_text for item in body_replay["data"]["items"])
 
 
 def test_calibration_restores_page_once_and_keeps_scope_source_and_expiry(lineage_case, monkeypatch, record_property):
@@ -536,14 +557,12 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
         "operation_rows",
         lambda repo, refs: (op_calls.append(list(refs)), orig_ops(repo, refs))[1],
     )
-    for name in ("in_use_task_rows", "archived_task_rows"):
-        orig_tasks = getattr(WorkbenchExecutionRepository, name)
-        monkeypatch.setattr(
-            WorkbenchExecutionRepository,
-            name,
-            lambda repo, refs, plan_ref, orig_tasks=orig_tasks: (
-                task_calls.append(list(refs)), orig_tasks(repo, refs, plan_ref))[1],
-        )
+    orig_tasks = WorkbenchExecutionRepository.in_use_task_rows
+    monkeypatch.setattr(
+        WorkbenchExecutionRepository,
+        "in_use_task_rows",
+        lambda repo, refs, plan_ref: (task_calls.append(list(refs)), orig_tasks(repo, refs, plan_ref))[1],
+    )
     monkeypatch.setattr(
         WorkbenchCalibrationQueryRepository,
         "selected_report_refs",
@@ -560,8 +579,16 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
         read = service.read(CalibrationQuery())
         assert op_calls == [] and task_calls == []
         assert selected_ref_calls == [] and rev_calls == []
+    from core.services.workbench.calibration.table import cells as calibration_cells
+
+    evaluated = evaluate_calibration(read, as_of=NOW)
     list_data = calibration_workspace(
-        evaluate_calibration(read, as_of=NOW), CalibrationQuery(), clamp_page=True, check_suggestion_ref=None
+        evaluated,
+        CalibrationQuery(),
+        clamp_page=True,
+        check_suggestion_ref=None,
+        cell_cache={row["suggestion_ref"]: calibration_cells(row) for row in evaluated["rows"]},
+        generated_at=NOW.isoformat(timespec="seconds"),
     )
     assert op_calls == [] and task_calls == []
     assert selected_ref_calls == [] and rev_calls == []

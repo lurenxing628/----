@@ -256,8 +256,10 @@ def test_dashboard_keeps_v1_planned_basis_for_execution_seed_in_list_detail_and_
     assert detail["source"]["finish_deviation_minutes"] == 90.0
     assert detail["source"]["risk_codes"] == ["finish_late"]
 
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
     # 分析页签 actual 的 task 起止与原计划一致，timeline 仍保留 v2 真实排程（实绩起止）。
-    actual_analysis = reader.analysis(sources, DashboardAnalysisQuery("actual"))
+    actual_analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("actual"))
     (actual_task,) = [row for row in actual_analysis["tasks"] if row["task_ref"] == task_ref]
     (actual_exec,) = [row for row in actual_analysis["execution"] if row["source"]["task_ref"] == task_ref]
     assert (actual_task["start"], actual_task["end"], actual_task["machine_ref"]) == (
@@ -268,7 +270,7 @@ def test_dashboard_keeps_v1_planned_basis_for_execution_seed_in_list_detail_and_
     assert actual_exec["source"]["finish_deviation_minutes"] == 90.0
     assert actual_exec["source"]["risk_codes"] == ["finish_late"]
 
-    timeline_analysis = reader.analysis(sources, DashboardAnalysisQuery("timeline"))
+    timeline_analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("timeline"))
     (timeline_task,) = [row for row in timeline_analysis["tasks"] if row["task_ref"] == task_ref]
     assert (timeline_task["start"], timeline_task["end"], timeline_task["machine_ref"]) == (
         ACTUAL_START,
@@ -333,7 +335,9 @@ def test_execution_seed_exempt_from_constraints_and_dashboard_downtime_risk(ledg
     data = reader.project(sources)
     downtime_items = [item for item in data["items"] if item["category"] == "downtime"]
     assert downtime_items == []
-    downtime_analysis = reader.analysis(sources, DashboardAnalysisQuery("downtime"))
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
+    downtime_analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("downtime"))
     assert downtime_analysis["overlaps"] == []
 
     # 单条停机项加载遇到 execution_seed 直接跳过（不产生停机告警）。
@@ -451,11 +455,13 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
     (b1_task,) = [t for t in ws["tasks"] if t["batch_id"] == "B1"]
     assert (b1_task["start"], b1_task["end"]) == ("2026-09-09T08:00:00", "2026-09-09T11:00:00")
 
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
     # 2. 值班台压力分析同样按分段展开，4 个资源均无冲突且占用 2.0h。
     dash = WorkbenchDashboardService(case.conn)
     with dash.read_snapshot():
         sources = dash.load(NOW)
-    pressure = dash.analysis(sources, DashboardAnalysisQuery("pressure"))
+    pressure = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure"))
     by_pressure = {(row["kind"], row["resource_ref"]): row for row in pressure["resources"]}
     assert set(by_pressure) == {(kind, ref) for (kind, _), ref in refs.items()}
     for key, ref in refs.items():
@@ -572,7 +578,7 @@ def test_multisegment_execution_seed_expands_actual_segments_without_false_overl
 
     with dash.read_snapshot():
         sources4 = dash.load(NOW)
-    pressure4 = dash.analysis(sources4, DashboardAnalysisQuery("pressure"))
+    pressure4 = project_dashboard_analysis(sources4.facts, query=DashboardAnalysisQuery("pressure"))
     o1_pressure = next(
         row["window_metrics"]
         for row in pressure4["resources"]
@@ -842,8 +848,10 @@ def test_unprovable_execution_seed_reports_unavailable_and_zero_duration_seed_oc
     dash = WorkbenchDashboardService(case.conn)
     with dash.read_snapshot():
         sources = dash.load(NOW)
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
     assert sources.facts.pressure["calendar_state"] == "available"
-    analysis = dash.analysis(sources, DashboardAnalysisQuery("pressure"))
+    analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure"))
     assert analysis["pressure"]["state"] != "unavailable"
 
 

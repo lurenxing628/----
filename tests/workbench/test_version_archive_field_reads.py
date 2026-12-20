@@ -135,7 +135,8 @@ def test_dashboard_reviews_v1_from_its_own_archive_after_b1_is_deleted_and_recre
     v1_heads = {batch_id: (case.v1_refs[batch_id], *head) for batch_id, head in V1_HEADS.items()}
     # 交付按 V1 的批次头：B1 仍是发布时的身份、零件名与交期，不串到同号新建的 B1。
     assert _delivery_heads(sources.facts.delivery_items) == v1_heads
-    assert sources.facts.has_plan_batch_ref(case.v1_refs["B1"]) and not sources.facts.has_plan_batch_ref(new_b1_ref)
+    plan_batch_refs = set(sources.facts.raw["analysis_batch_refs"].values())
+    assert case.v1_refs["B1"] in plan_batch_refs and new_b1_ref not in plan_batch_refs
     assert data["plan"]["plan_ref"] == case.plan_ref(1)
     # 待排池按当前在用底盘：同号新建的 B1 是另一个身份，没有排进 V1，就是待排批次。
     assert [row["ref"] for row in sources.facts.pending_batches()] == [new_b1_ref]

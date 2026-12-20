@@ -45,14 +45,15 @@ def test_bounded_cohort_matches_single_load_with_revisions_voids_and_legacy(ledg
     monkeypatch.setattr(WorkbenchExecutionRepository, "reports", reports)
     monkeypatch.setattr(case.ledger, "current_plan_provider", current)
     monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", 2)
+    comparison_refs = {headers[task]["operation_ref"]: task for task in tasks}
     with case.ledger.read_snapshot() as scope:
-        facts = case.ledger.load(scope, refs + refs[:1], comparison_plan_ref=case.plan_ref(2))
+        facts = case.ledger.load(scope, refs + refs[:1], comparison_task_refs=comparison_refs)
         projected = list(project_loaded_fact_map(facts).by_ref.values())
         assert list(facts["operations"]) == refs
         assert [len(group) for group in reads] == [2, 1]
         assert len(clocks) == 1
     with case.ledger.read_snapshot() as scope:
-        window = case.ledger.workspace_window(scope, refs, comparison_plan_ref=case.plan_ref(2), include_history=True,
+        window = case.ledger.workspace_window(scope, refs, comparison_task_refs=comparison_refs, include_history=True,
                                               event_limit=ReportEventLimit(100, "too many", effective_reports=False))
     # 读快照里只装事实和资源身份；投影在快照外做，只投有效报工和它们的更正链，不构造已撤销报工。
     workspace = window.project()
@@ -62,7 +63,7 @@ def test_bounded_cohort_matches_single_load_with_revisions_voids_and_legacy(ledg
     assert [len(group) for group in reads[2:]] == [2, 1]
     monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", 10000)
     with case.ledger.read_snapshot() as scope:
-        single = case.ledger.load(scope, refs, comparison_plan_ref=case.plan_ref(2))
+        single = case.ledger.load(scope, refs, comparison_task_refs=comparison_refs)
         expected = list(project_loaded_fact_map(single).by_ref.values())
     # 带历史的装载与只读有效报工的装载同形：全量装载的 active_loaded 是空集、active_reports 是空表。
     assert facts["active_loaded"] == single["active_loaded"] == set() and facts["active_reports"] == {}
@@ -105,7 +106,7 @@ def test_window_event_budget_counts_revisions_and_void_events_before_projecting(
     def window(include_history, limit, *, effective_reports=False):
         with case.ledger.read_snapshot() as scope:
             loaded = case.ledger.workspace_window(
-                scope, refs, comparison_plan_ref=case.plan_ref(2), include_history=include_history,
+                scope, refs, include_history=include_history,
                 event_limit=ReportEventLimit(limit, _TOO_MANY, effective_reports=effective_reports))
         return loaded.project()
 
@@ -144,8 +145,8 @@ def test_chunked_cohort_stops_at_the_chunk_that_passes_the_event_limit(ledger_ca
     # 每块一道工序：第一块 1 条修订，第二块只剩 1 条额度，读到第 2 条修订就停下拒绝，第三块（含撤销）不再读。
     with case.ledger.read_snapshot() as scope:
         with pytest.raises(WorkbenchCommandRejected) as error:
-            case.ledger.load(scope, refs, comparison_plan_ref=case.plan_ref(2),
-                                  event_limit=ReportEventLimit(2, _TOO_MANY, effective_reports=False))
+            case.ledger.load(scope, refs,
+                             event_limit=ReportEventLimit(2, _TOO_MANY, effective_reports=False))
     assert (error.value.code, error.value.status, str(error.value)) == ("query_too_large", 413, _TOO_MANY)
     assert reads == [refs[:1], refs[1:2]]
     # 每块的读取上限是前面各块用剩的额度，不是整块的 50000 行。
@@ -201,38 +202,66 @@ def test_chunked_active_cohort_reads_each_chunk_within_the_remaining_report_budg
 
 def test_large_cohort_plan_task_map_reads_do_not_grow_with_chunks(ledger_case, monkeypatch):
     from core.services.execution import ledger_reader
+    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+    from tests.workbench.execution_ledger_support import publish_official_plan
 
     case = ledger_case
     selected = list(three_operations(case)) + [case.op(f"OP{seq}", seq=seq) for seq in range(4, 8)]
     other = case.op("UNSELECTED", seq=8)
-    case.plan(3, selected + [other])
-    tasks = [case.task(3, op) for op in selected + [other]]
+    all_ops = selected + [other]
+    publish_official_plan(
+        case.conn,
+        3,
+        [
+            {
+                "op_id": op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": f"2026-09-09T{8 + idx:02d}:00:00",
+                "end_time": f"2026-09-09T{9 + idx:02d}:00:00",
+            }
+            for idx, op_id in enumerate(all_ops)
+        ],
+    )
+    case.conn.commit()
+    tasks = [case.task(3, op) for op in all_ops]
     headers = case.ledger.repo.task_headers(tasks)
     refs = [headers[task]["operation_ref"] for task in tasks[:-1]]
-    plan_ref = case.plan_ref(3)
-    statements = []
     monkeypatch.setattr(ledger_reader, "MAX_OPERATIONS", 2)
 
-    def plan_task_reads(cohort):
-        statements.clear()
-        with case.ledger.read_snapshot() as scope:
-            loaded = case.ledger.load(scope, cohort, comparison_plan_ref=plan_ref)
-            assert set(loaded["current_tasks"]) == set(loaded["comparison_tasks"]) == set(cohort)
-            # 只为请求的工序建在用与归档任务表，不带上未选工序。
-            assert set(scope.in_use_tasks[plan_ref]) == set(scope.archived_tasks[plan_ref]) == set(cohort)
-        return [stmt for stmt in statements if "FROM Schedule s" in stmt]
+    comparison_map = {headers[task]["operation_ref"]: task for task in tasks[:-1]}
+    orig_in_use = WorkbenchExecutionRepository.in_use_task_rows
+    in_use_calls = []
 
-    case.conn.set_trace_callback(statements.append)
-    try:
-        # 3 道工序分 2 块、7 道工序分 4 块：在用与归档任务表按整批预读，读取条数不随分块数增长。
-        small, large = plan_task_reads(refs[:3]), plan_task_reads(refs)
-    finally:
-        case.conn.set_trace_callback(None)
-    assert small and len(large) == len(small)
-    # 不传对照计划时没有对照任务。
-    with case.ledger.read_snapshot() as scope:
-        fresh = case.ledger.load(scope, refs[:2])
-    assert set(fresh["current_tasks"]) == set(refs[:2]) and fresh["comparison_tasks"] == {}
+    def tracked_in_use(repo, missing_refs, plan_ref):
+        rows = orig_in_use(repo, missing_refs, plan_ref)
+        in_use_calls.append((list(missing_refs), [row["operation_ref"] for row in rows]))
+        return rows
+
+    monkeypatch.setattr(WorkbenchExecutionRepository, "in_use_task_rows", tracked_in_use)
+
+    def read_cohort(cohort, *, comparison=None):
+        in_use_calls.clear()
+        with case.ledger.read_snapshot() as scope:
+            loaded = case.ledger.load(scope, cohort, comparison_task_refs=comparison)
+        return loaded, list(in_use_calls)
+
+    # 3 道工序分 2 块、7 道工序分 4 块：整组预取只查 1 次仓储，且仓储精确只返回本次未命中工序（不混入第 8 道未选工序）。
+    small_loaded, small_calls = read_cohort(refs[:3], comparison=comparison_map)
+    assert set(small_loaded["current_tasks"]) == set(small_loaded["comparison_tasks"]) == set(refs[:3])
+    assert len(small_calls) == 1
+    assert set(small_calls[0][0]) == set(small_calls[0][1]) == set(refs[:3]) and len(small_calls[0][1]) == 3
+
+    large_loaded, large_calls = read_cohort(refs, comparison=comparison_map)
+    assert set(large_loaded["current_tasks"]) == set(large_loaded["comparison_tasks"]) == set(refs)
+    assert len(large_calls) == 1
+    assert set(large_calls[0][0]) == set(large_calls[0][1]) == set(refs) and len(large_calls[0][1]) == 7
+
+    # 不传对照计划时没有对照任务，同样只返回所请求的 2 道工序。
+    fresh_loaded, fresh_calls = read_cohort(refs[:2])
+    assert set(fresh_loaded["current_tasks"]) == set(refs[:2]) and fresh_loaded["comparison_tasks"] == {}
+    assert len(fresh_calls) == 1
+    assert set(fresh_calls[0][0]) == set(fresh_calls[0][1]) == set(refs[:2]) and len(fresh_calls[0][1]) == 2
 
 
 def test_field_visible_finish_dates_narrow_before_ledger_and_keep_inclusive_days(ledger_case, monkeypatch):

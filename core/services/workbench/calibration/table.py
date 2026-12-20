@@ -36,9 +36,8 @@ def filter_rows(rows, rules, *, cell_cache):
     filters = [(key, rule["mode"], set(rule["values"])) for key, rule in rules.items()]
     selected = []
     for row in rows:
-        values = cells(row)
-        if cell_cache is not None:
-            cell_cache[row["suggestion_ref"]] = values
+        ref = row["suggestion_ref"]
+        values = cells(row) if cell_cache is None else cell_cache[ref]
         if all((values[key].key in keys) == (mode == "include") for key, mode, keys in filters):
             selected.append(row)
     return selected
@@ -54,6 +53,5 @@ def validate_facet(column, search, number, size):
 def facet_data(rows, column, search, number, size, *, selection, cell_cache):
     """``rows`` already pass every other column's filter; facets count them."""
     indexed = {row["suggestion_ref"]: row for row in rows}
-    indexed_cells = {ref: cell_cache[ref] for ref in indexed} if cell_cache else {ref: cells(row) for ref, row in indexed.items()}
-    index = ResourceTableIndex(indexed, indexed_cells)
+    index = ResourceTableIndex(indexed, cell_cache)
     return index.facet_selection(column, search) if selection else index.facets(column, search, number, size)

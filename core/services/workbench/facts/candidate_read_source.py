@@ -172,20 +172,6 @@ class CandidateReadSource:
                 self._task_by_row_ref[task["row_ref"]] = task
         return [self._task_by_row_ref[row["row_ref"]] for row in rows]
 
-    def project_unplanned_for_batch(self, batch_ref):
-        batch_disposition = {
-            ref: row
-            for ref, row in self.disposition.items()
-            if self.facts.operation_batch_ref(ref) == batch_ref
-        }
-        return unplanned_projection(
-            batch_disposition,
-            self.facts,
-            closed_out_ids=self.closed_out_op_ids,
-            scheduled_op_ids=self.scheduled_op_ids,
-            failure_reasons=self.failure_reasons,
-        )
-
     @cached_property
     def gantt_graph(self):
         resource_keys = {

@@ -1,5 +1,7 @@
 """Field namespace registration. Caller owns blueprint, app startup and schema."""
 
+from contextlib import nullcontext
+
 from flask import current_app, g
 
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
@@ -9,7 +11,7 @@ from core.services.workbench.execution.production_report import WorkbenchProduct
 from core.shared.key_sets import keys_conform
 from web.api_responses import json_response, query_success
 from web.routes.workbench.api_responses import api_endpoint
-from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+from web.routes.workbench.read_budget import FIELD_READ_SLOTS
 from web.routes.workbench.read_context import (
     bind_read_snapshot,
     current_snapshot_time,
@@ -38,7 +40,9 @@ def field_query(task_ref=None):
     token = args.get('snapshot_ref')
     as_of, binding = read_snapshot_time(token)
     reader = FieldWorkspaceService(g.db)
-    with PLAN_READ_SLOTS.slot():
+    # 单条任务详情按 task_ref 唯一索引点查，脱槽直读；列表/搜索走独立有界池 FIELD_READ_SLOTS，响应 JSON 在槽外编码。
+    slot_cm = nullcontext() if task_ref else FIELD_READ_SLOTS.slot()
+    with slot_cm:
         with reader.read_snapshot() as ws_scope:
             read_state = reader.prepare_read(ws_scope, scope)
             snapshot = bind_read_snapshot({'kind': 'field', **read_state.scope.filters}, read_state.state, token,

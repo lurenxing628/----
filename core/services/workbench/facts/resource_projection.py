@@ -41,11 +41,12 @@ from core.shared.local_datetime import datetime_to_us, us_to_datetime
 from .calendar_days import epoch_date
 from .resource_calendar import CalendarDay, ResourceCalendar, resource_period_bounds
 from .resource_frames import (
+    CompactOccupancyRow,
     FrameCalendar,
-    IndexRow,
     Measured,
     Need,
     ReadCells,
+    ResourceKey,
     UnreadCalendar,
     frame_cost,
     horizon_extension,
@@ -149,8 +150,9 @@ class ResourceTaskIndex:
         self.work_issues = [] if work_available else [
             _issue("arrangements_unavailable", "比较对象的安排归档缺项，占用和负荷未知。")]
         self.identity_issues = []
+        self.compact: bool = False
         # 每个资源的占用行：(行, 完整区间微秒, 是否实绩)。
-        self.rows: Dict[Tuple[str, str], List[IndexRow]] = defaultdict(list)
+        self.rows: Dict[Tuple[str, str], Any] = defaultdict(list)
         planned = []
         for task, interval in occupying_tasks(tasks, self.low, self.high, task_intervals=task_intervals):
             entry = task, (datetime_to_us(interval[0]), datetime_to_us(interval[1])), occupancy_key(task) in actual_occupancy_refs
@@ -178,6 +180,36 @@ class ResourceTaskIndex:
         self.measured: Dict[Tuple[str, str], Measured] = defaultdict(Measured)
         self.budget = OccupancyBudget() if budget is None else budget
         self.budget.register(self)
+
+    @classmethod
+    def from_compact_rows(
+        cls,
+        rows_by_resource: Mapping[ResourceKey, Tuple[CompactOccupancyRow, ...]],
+        start: datetime,
+        end: datetime,
+        *,
+        calendar: FrameCalendar,
+    ) -> "ResourceTaskIndex":
+        """Build a request-local measurement index directly from pre-grouped compact occupancy rows."""
+        self = cls.__new__(cls)
+        self.low, self.high = start, end
+        self.bounds = (datetime_to_us(start), datetime_to_us(end))
+        self.calendar = calendar
+        self.cross_window = False
+        self.work_available, self.source = True, "current_transaction_snapshot"
+        self.work_state = "complete"
+        self.work_issues = []
+        self.identity_issues = []
+        self.compact = True
+        self.rows = dict(rows_by_resource)
+        low_us, high_us = self.bounds
+        self.extension = None
+        self._horizon = (low_us // DAY_US - 1, max(high_us - 1, low_us) // DAY_US)
+        self._horizon_truncated = False
+        self.measured = defaultdict(Measured)
+        self.budget = OccupancyBudget()
+        self.budget.register(self)
+        return self
 
     # 测量 ---------------------------------------------------------------------------------------------------------
 

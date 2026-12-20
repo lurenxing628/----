@@ -80,7 +80,12 @@ _FACTORY_ONCE_FLAGS_KEY = "aps.factory.once_flags"
 _ENSURE_REQUEST_DB_EXTENSION = "aps.ensure_request_db"
 _CHECK_MAINTENANCE_GATE_EXTENSION = "aps.check_maintenance_gate"
 # 路由在完成纯内存准入后再按需打开正式库连接；全局维护锁门禁仍在 before_request 先执行。
-_DEFERRED_DB_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/scheduling/runs/preview")})
+_DEFERRED_DB_ENDPOINTS = frozenset(
+    {
+        ("POST", "/api/workbench/v1/scheduling/runs/preview"),
+        ("GET", "/api/workbench/v1/dashboard"),
+    }
+)
 # 路由在完成纯内存准入后自行执行维护锁门禁与按需开库；挂 g.app_logger 并保留 after_request 空闲维护。
 _SELF_GATED_ENDPOINTS = frozenset({("POST", "/api/workbench/v1/system/config/save")})
 # 纯内存释放端点：保留 WSGI 请求排空屏障与 g.app_logger，跳过文件维护锁、开库与空闲维护触发。

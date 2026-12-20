@@ -1,5 +1,10 @@
 """Read the admission's original official timeline for comparison drill-down."""
 
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+
 from core.models.enums import DeferredOperationReason
 from core.models.workbench_run_candidate import reject
 from core.models.workbench_run_effort import public_operation_effort
@@ -11,6 +16,87 @@ from core.services.workbench.facts.gantt_graph import official_gantt_graph
 from .candidate_metrics import scoped_rows
 from .decision_session import DecisionLoad, decision_source, sealed_load
 from .decision_source import AdmittedDecisionQuery
+from .workspace_rows import (
+    ReferenceTaskRow,
+    WorkspaceRowInterner,
+    WorkspaceUnplannedRow,
+    compact_task_span,
+)
+
+
+@dataclass(frozen=True)
+class ReferenceWorkspaceBase:
+    """终态运行的受理时正式基准不可变共享底盘（零数据库连接，按 ``(run_version, resource_view)`` 跨 ``batch_ref``/窗口共享）。"""
+
+    resource_view: str
+    run: Dict[str, Any]
+    baseline: Dict[str, Any]
+    input_settings: Dict[str, Any]
+    valid_candidate_refs: FrozenSet[str]
+    scope_template: Dict[str, Any]
+    default_range_start: str
+    default_range_end: str
+    default_window_bounds: Tuple[datetime, datetime]
+    state_dict: Dict[str, Any]
+    batch_refs: Tuple[str, ...]
+    batch_ref_set: FrozenSet[str]
+    operation_refs_union: Tuple[str, ...]
+    all_tasks: Tuple[ReferenceTaskRow, ...]
+    tasks_by_batch: Mapping[str, Tuple[ReferenceTaskRow, ...]]
+    all_unplanned: Tuple[WorkspaceUnplannedRow, ...]
+    unplanned_by_batch: Mapping[str, Tuple[WorkspaceUnplannedRow, ...]]
+    candidate_span: Optional[Dict[str, str]]
+    delivery_by_batch_ref: Mapping[str, Dict[str, Any]]
+    full_deliveries: Tuple[Dict[str, Any], ...]
+    full_delivery_summary: Dict[str, Any]
+
+
+def load_reference_workspace_base(
+    conn,
+    run_ref: str,
+    *,
+    resource_view: str,
+) -> DecisionLoad:
+    """在调用方只读快照内加载受理时正式基准底盘所需归档，密封后由 ``project()`` 构建不可变 ``ReferenceWorkspaceBase``。"""
+    admitted_query = AdmittedDecisionQuery(
+        comparison_mode="admission_official",
+        reference_candidate_ref=None,
+        selected_candidate_ref=None,
+        window=None,
+        resource_view=resource_view,
+    )
+    source = decision_source(conn, run_ref, admitted_query=admitted_query)
+    if source.baseline["state"] != "available":
+        reject("entity_not_found", "这次排产受理时没有正式计划，所选候选仍可查看。", 404)
+    full_view = source.resource_view == "full_candidate"
+    if not full_view:
+        source.preload_official()
+    state_dict = source.state()
+    base_scope = source.scope
+    scope_template = {
+        key: value
+        for key, value in base_scope.items()
+        if key not in ("selected_candidate_ref", "range_start", "range_end")
+    }
+    default_range_start = base_scope["range_start"]
+    default_range_end = base_scope["range_end"]
+    default_window_bounds = source.window_bounds
+    valid_candidate_refs = frozenset(row["candidate_ref"] for row in source.rows)
+    _ = source.saved_run
+    source.task_intervals("reference")
+    saved_deliveries = _saved_deliveries(source, None)
+    return sealed_load(
+        source,
+        None,
+        _build_reference_workspace_base,
+        valid_candidate_refs,
+        scope_template,
+        default_range_start,
+        default_range_end,
+        default_window_bounds,
+        state_dict,
+        saved_deliveries,
+    )
 
 
 def load_reference_workspace(
@@ -90,6 +176,189 @@ def _delivery_risks(source, batch_ref, batch_refs, all_tasks, saved_deliveries):
     group = request.summary(indices)
     projected = request.project()
     return projected.rows(indices), projected.summary(group)
+
+
+def _build_reference_workspace_base(
+    source,
+    valid_candidate_refs: FrozenSet[str],
+    scope_template: Dict[str, Any],
+    default_range_start: str,
+    default_range_end: str,
+    default_window_bounds: Tuple[datetime, datetime],
+    state_dict: Dict[str, Any],
+    saved_deliveries,
+) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any]]:
+    facts = source.facts
+    full_view = source.resource_view == "full_candidate"
+    deferred = facts.baseline_archive.deferred
+    if full_view:
+        all_tasks_raw = source.official_details["tasks"]
+        batch_refs = sorted(set(source.batch_refs) | facts.baseline_batch_refs)
+        operation_refs = set(source.admitted_operation_refs) | set(deferred)
+    else:
+        all_tasks_raw = source.before_tasks
+        batch_refs = list(source.batch_refs)
+        operation_refs = set(source.admitted_operation_refs)
+    arranged = {row["operation_ref"] for row in all_tasks_raw}
+    unplanned_raw = []
+    for ref in operation_refs - arranged - source.closed_out_operation_refs:
+        row = deferred.get(ref)
+        if row is not None:
+            unplanned_raw.append(
+                _unplanned(
+                    facts.baseline_operation_labels(row),
+                    "skipped",
+                    "material_deferred",
+                    _DEFERRED_MESSAGES[row["reason"]],
+                )
+            )
+        else:
+            unplanned_raw.append(
+                _unplanned(
+                    operation_labels(facts, ref)[0],
+                    "unscheduled",
+                    "official_operation_unscheduled",
+                    "受理时的正式安排尚未覆盖这道工序。",
+                )
+            )
+
+    task_intervals = source.task_intervals("reference")
+    interner = WorkspaceRowInterner()
+    sorted_raw_tasks = sorted(all_tasks_raw, key=lambda row: (row["start"], row["operation_ref"], row["row_ref"]))
+    all_tasks: Tuple[ReferenceTaskRow, ...] = tuple(
+        interner.pack_reference_task(
+            row,
+            public_operation_effort(source.preparation.compact("reference", row["operation_ref"])),
+            interval=task_intervals[row["row_ref"]],
+        )
+        for row in sorted_raw_tasks
+    )
+    unplanned_raw.sort(key=operation_sequence_order)
+    all_unplanned: Tuple[WorkspaceUnplannedRow, ...] = tuple(
+        interner.pack_unplanned(
+            row,
+            public_operation_effort(source.preparation.compact("reference", row["operation_ref"])),
+        )
+        for row in unplanned_raw
+    )
+    tasks_grouped: Dict[str, List[ReferenceTaskRow]] = {}
+    for row in all_tasks:
+        tasks_grouped.setdefault(row.batch_ref, []).append(row)
+    unplanned_grouped: Dict[str, List[WorkspaceUnplannedRow]] = {}
+    for row in all_unplanned:
+        unplanned_grouped.setdefault(row.batch_ref, []).append(row)
+
+    deliveries, summary = _delivery_risks(source, None, batch_refs, all_tasks_raw, saved_deliveries)
+    graph = official_gantt_graph(all_tasks_raw, facts, task_intervals=task_intervals)
+    base = ReferenceWorkspaceBase(
+        resource_view=source.resource_view,
+        run=source.run,
+        baseline=source.baseline,
+        input_settings=source.capture["input"].settings,
+        valid_candidate_refs=valid_candidate_refs,
+        scope_template=scope_template,
+        default_range_start=default_range_start,
+        default_range_end=default_range_end,
+        default_window_bounds=default_window_bounds,
+        state_dict=state_dict,
+        batch_refs=tuple(batch_refs),
+        batch_ref_set=frozenset(batch_refs),
+        operation_refs_union=tuple(sorted(arranged | operation_refs)),
+        all_tasks=all_tasks,
+        tasks_by_batch={ref: tuple(items) for ref, items in tasks_grouped.items()},
+        all_unplanned=all_unplanned,
+        unplanned_by_batch={ref: tuple(items) for ref, items in unplanned_grouped.items()},
+        candidate_span=compact_task_span(all_tasks),
+        delivery_by_batch_ref={row["batch_ref"]: row for row in deliveries},
+        full_deliveries=tuple(deliveries),
+        full_delivery_summary=summary,
+    )
+    return base, graph
+
+
+def project_reference_workspace_from_base(
+    base: ReferenceWorkspaceBase,
+    *,
+    scope: Dict[str, Any],
+    window_bounds: Tuple[datetime, datetime],
+    selected_ref: str,
+    batch_ref: Optional[str],
+) -> Dict[str, Any]:
+    """按本次请求 ``(selected_ref, window_bounds, batch_ref)`` 从紧凑底盘拼装正式参考工作区（不含 ``gantt_graph``）。"""
+    if batch_ref is not None:
+        candidate_tasks = base.tasks_by_batch.get(batch_ref, ())
+        unplanned_rows = base.unplanned_by_batch.get(batch_ref, ())
+        deliveries = [deepcopy(base.delivery_by_batch_ref[batch_ref])]
+        summary = (
+            dict(base.full_delivery_summary)
+            if len(base.batch_refs) == 1
+            else delivery_summary(deliveries)
+        )
+    else:
+        candidate_tasks = base.all_tasks
+        unplanned_rows = base.all_unplanned
+        deliveries = [deepcopy(row) for row in base.full_deliveries]
+        summary = dict(base.full_delivery_summary)
+
+    low, high = window_bounds
+    tasks = [row for row in candidate_tasks if row.overlaps_window(low, high)]
+    gaps = [gap.to_dict() for row in tasks for gap in row.data_gaps]
+    candidate = {
+        "candidate_ref": selected_ref,
+        "run_ref": base.run["run_ref"],
+        "label": base.baseline["label"],
+        "kind": "admission_official",
+        "status": "completed" if summary["incomplete_batch_count"] == 0 else "partial",
+        "task_count": len(base.all_tasks),
+        "completeness": "complete" if summary["incomplete_batch_count"] == 0 else "partial",
+        "metrics": {},
+        "data_gaps": gaps,
+    }
+    return {
+        "candidate": candidate,
+        "reference": deepcopy(base.baseline),
+        "plan_ref": base.baseline["plan_ref"],
+        "scope": scope,
+        "workspace_scope": {
+            "resource_view": base.resource_view,
+            "batch_refs": list(base.batch_refs),
+            "operation_refs": list(base.operation_refs_union),
+        },
+        "generation": {
+            "run_ref": base.run["run_ref"],
+            "accepted_at": base.run["accepted_at"],
+            "finished_at": base.run["finished_at"],
+            "input": deepcopy(base.input_settings),
+            "baseline": deepcopy(base.baseline),
+            "algorithm": None,
+            "metadata_basis": "captured_at_run_admission",
+            "execution_basis": "captured_at_run_admission",
+            "data_gaps": gaps,
+        },
+        "tasks": [row.to_dict() for row in tasks],
+        "task_count": len(tasks),
+        "candidate_task_count": len(base.all_tasks),
+        "tasks_complete": True,
+        "task_span": compact_task_span(tasks),
+        "candidate_span": None if base.candidate_span is None else dict(base.candidate_span),
+        "unplanned_operations": [row.to_dict() for row in unplanned_rows],
+        "unplanned_operation_count": len(unplanned_rows),
+        "batch_ref": batch_ref,
+        "time_scope": {
+            "range_start": scope["range_start"],
+            "range_end": scope["range_end"],
+            "interval": "half_open_overlap",
+            "time_basis": "factory_local",
+            "unplanned_policy": "included_without_time_interval",
+        },
+        "data_gaps": gaps,
+        "delivery_risks": {
+            "items": deliveries,
+            "summary": summary,
+            "state": summary["state"],
+            "batch_count": len(deliveries),
+        },
+    }
 
 
 def _reference_workspace(source, batch_ref, saved_deliveries):

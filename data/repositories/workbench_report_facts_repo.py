@@ -15,13 +15,13 @@
 from __future__ import annotations
 
 import json
-from typing import AbstractSet, Any, FrozenSet, List, Optional, Tuple
+from typing import AbstractSet, Any, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .base_repo import BaseRepository
 from .schedule_detail_query import build_schedule_detail_sql
 from .schedule_lineage_sql import last_appearance_row_id_sql, latest_planned_row_id_sql
 from .schedule_version_archive_repo import withdrawn_schedule_row_sql
-from .workbench_execution_repo import closed_out_batches_sql
+from .workbench_execution_repo import ACTUAL_RESOURCE_COLUMNS, closed_out_batches_sql
 
 # 有未撤销报工的有效工序所属的批次：整批台账完工的批次每道工序都有报工，结案退出的批次只在这里面。
 # CROSS JOIN 固定从执行状态出发按工序点查身份，不按身份表逐行扫全部工序。
@@ -215,3 +215,44 @@ class WorkbenchReportFactsRepository(BaseRepository):
             params,
         )
         return {ref for row in rows for ref in (row["actual_machine_ref"], row["actual_operator_ref"]) if ref is not None}
+
+    def operations_with_actual_resource(
+        self, kind: str, resource_ref: str, operation_refs: Sequence[str]
+    ) -> Set[str]:
+        """``operation_refs`` 中存在未撤销报工记录了 ``resource_ref``（或 ``unassigned`` 时为 NULL）的工序永久编号。
+        具名资源走 ``actual_{kind}_ref`` 部分索引；``unassigned`` 走 ``operation_ref`` 索引并判 ``IS NULL``。"""
+        column = ACTUAL_RESOURCE_COLUMNS[kind]
+        if resource_ref == "unassigned":
+            rows = self.fetchall(
+                f"""SELECT DISTINCT p.operation_ref
+                FROM json_each(?) j
+                JOIN WorkbenchProductionReports p ON p.operation_ref = j.value
+                WHERE p.voided = 0 AND p.{column} IS NULL""",
+                (json.dumps(list(operation_refs)),),
+            )
+            return {row["operation_ref"] for row in rows}
+        rows = self.fetchall(
+            f"""SELECT DISTINCT p.operation_ref
+            FROM WorkbenchProductionReports p
+            WHERE p.voided = 0 AND p.{column} = ?""",
+            (resource_ref,),
+        )
+        candidates = set(operation_refs)
+        return {row["operation_ref"] for row in rows if row["operation_ref"] in candidates}
+
+    def report_event_count(self, operation_refs: Sequence[str], *, include_history: bool) -> int:
+        """与 ``ReportEventLimit(effective_reports=False)`` 同口径的报工事件总数轻量聚合。"""
+        if include_history:
+            sql = (
+                "SELECT COALESCE(SUM(p.revision_count + CASE WHEN p.voided = 1 THEN 1 ELSE 0 END), 0) AS cnt"
+                " FROM json_each(?) j"
+                " JOIN WorkbenchProductionReports p ON p.operation_ref = j.value"
+            )
+        else:
+            sql = (
+                "SELECT COALESCE(SUM(p.revision_count), 0) AS cnt"
+                " FROM json_each(?) j"
+                " JOIN WorkbenchProductionReports p ON p.operation_ref = j.value"
+                " WHERE p.voided = 0"
+            )
+        return int(self.fetchvalue(sql, (json.dumps(list(operation_refs)),)))

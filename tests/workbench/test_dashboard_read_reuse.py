@@ -489,24 +489,25 @@ def test_reported_batches_look_up_each_reported_operation_identity_by_primary_ke
 
 
 def test_stale_snapshot_rejects_before_loading_sources_and_projects_outside_transaction(dashboard_case, monkeypatch):
-    from core.services.workbench.dashboard import analysis as analysis_module
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
+    from core.infrastructure.transaction import has_active_transaction_on_current_thread
     from tests.workbench.dashboard_support import api, connect
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import dashboard_analysis as analysis_route
 
     case, sql, in_tx = dashboard_case, [], []
-    original_service_project = WorkbenchDashboardService.project
-    original_analysis_project = analysis_module.project_dashboard_analysis
+    original_board_project = dashboard_route.build_dashboard_board
+    original_analysis_project = analysis_route.project_dashboard_analysis_from_chassis
 
-    def tracked_service_project(service, sources):
-        in_tx.append(("list", sources.facts.conn.in_transaction))
-        return original_service_project(service, sources)
+    def tracked_board_project(*args, **kwargs):
+        in_tx.append(("list", has_active_transaction_on_current_thread()))
+        return original_board_project(*args, **kwargs)
 
-    def tracked_analysis_project(facts, *, query):
-        in_tx.append(("analysis", facts.conn.in_transaction))
-        return original_analysis_project(facts, query=query)
+    def tracked_analysis_project(*args, **kwargs):
+        in_tx.append(("analysis", has_active_transaction_on_current_thread()))
+        return original_analysis_project(*args, **kwargs)
 
-    monkeypatch.setattr(WorkbenchDashboardService, "project", tracked_service_project)
-    monkeypatch.setattr(analysis_module, "project_dashboard_analysis", tracked_analysis_project)
+    monkeypatch.setattr(dashboard_route, "build_dashboard_board", tracked_board_project)
+    monkeypatch.setattr(analysis_route, "project_dashboard_analysis_from_chassis", tracked_analysis_project)
 
     def traced_connect(path):
         conn = connect(path)
@@ -762,8 +763,9 @@ def test_single_delivery_item_matches_the_list_revision_order(dashboard_case):
     delivery_item = next(row for row in projected["items"] if row["category"] == "delivery")
     material_item = next(row for row in projected["items"] if row["category"] == "material")
     batch_ref = delivery_item["anchor_ref"]
-    assert sources.facts.has_plan_batch_ref(batch_ref) is True
-    assert sources.facts.has_plan_batch_ref("f" * 48) is False
+    plan_batch_refs = set(sources.facts.raw["analysis_batch_refs"].values())
+    assert batch_ref in plan_batch_refs
+    assert ("f" * 48) not in plan_batch_refs
 
     # 单条交付与整页列表的 _delivery_revisions 任务序列 100% 一致。
     with reader.read_snapshot():
@@ -778,3 +780,281 @@ def test_single_delivery_item_matches_the_list_revision_order(dashboard_case):
     with reader.read_snapshot():
         single_mat = material_facts.load_material_item(material_item["anchor_ref"])
     assert len(single_mat) == 1 and single_mat[0]["_guard"]["source_revision"] == material_item["_guard"]["source_revision"]
+
+
+def test_dashboard_chassis_reuses_plan_materializes_only_page_and_locks_concurrent_resource_days(
+    dashboard_case, monkeypatch
+):
+    """共享 DashboardPlanChassis 在列表与全部分析分区间只构一次；列表续页复用板缓存且写命令 5 列身份全等；
+    actual 分区仅加载当页工序报工；并发 resource_days 安全返回一致结果。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from core.services.workbench.execution.ledger import ExecutionLedgerService
+    from tests.workbench.dashboard_support import api, follow
+    from tests.workbench.test_dashboard_analysis_pages import add_batch
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import dashboard_analysis as analysis_route
+
+    case = dashboard_case
+    add_batch(case, 2)
+    add_batch(case, 3)
+    case.conn.commit()
+
+    chassis_builds = []
+    orig_build_chassis = analysis_route.build_plan_chassis
+
+    def tracked_chassis(*args, **kwargs):
+        chassis_builds.append(True)
+        return orig_build_chassis(*args, **kwargs)
+
+    board_builds = []
+    orig_build_board = dashboard_route.build_dashboard_board
+
+    def tracked_board(*args, **kwargs):
+        board_builds.append(True)
+        return orig_build_board(*args, **kwargs)
+
+    ledger_ref_counts = []
+    orig_ledger_load = ExecutionLedgerService.load
+
+    def tracked_ledger_load(self, scope, refs, **kwargs):
+        ledger_ref_counts.append(len(refs))
+        return orig_ledger_load(self, scope, refs, **kwargs)
+
+    monkeypatch.setattr(analysis_route, "build_plan_chassis", tracked_chassis)
+    monkeypatch.setattr(dashboard_route, "build_dashboard_board", tracked_board)
+    monkeypatch.setattr(ExecutionLedgerService, "load", tracked_ledger_load)
+
+    client = api(case)
+    # 1. 首屏仅取 size=1：建 1 次底盘与 1 次板缓存。
+    listed = client.get("/api/workbench/v1/dashboard", query_string={"page": 1, "size": 1})
+    assert listed.status_code == 200, listed.get_json()
+    listed_payload = listed.get_json()
+    body = listed_payload["data"]
+    token = listed_payload["meta"]["snapshot_ref"]
+    assert body["page"]["total"] > 1 and len(body["items"]) == 1
+    assert len(chassis_builds) == 1
+    assert len(board_builds) == 1
+
+    # 2. 固定时钟下第 2 页续第 1 页读票：命中板缓存（0 次重建底盘、0 次重建板），返回不同条目。
+    page2 = client.get(
+        "/api/workbench/v1/dashboard",
+        query_string={"page": 2, "size": 1, "snapshot_ref": token},
+    )
+    assert page2.status_code == 200, page2.get_json()
+    page2_items = page2.get_json()["data"]["items"]
+    assert len(page2_items) == 1 and page2_items[0]["item_ref"] != body["items"][0]["item_ref"]
+    assert len(chassis_builds) == 1 and len(board_builds) == 1
+
+    # 3. 复用同一底盘跑全部 8 个分析分区（0 次重建底盘）；actual(size=1) 仅装载 1 道工序的台账！
+    ledger_ref_counts.clear()
+    pressure_resp = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "pressure"})
+    assert pressure_resp.status_code == 200
+    resource_ref = pressure_resp.get_json()["data"]["resources"][0]["resource_ref"]
+    for section in ("overview", "delivery", "timeline", "material", "downtime", "actual"):
+        resp = client.get(
+            "/api/workbench/v1/dashboard/analysis",
+            query_string={"section": section, "page": 1, "size": 1},
+        )
+        assert resp.status_code == 200, (section, resp.get_json())
+    assert len(chassis_builds) == 1
+    assert ledger_ref_counts == [1]
+
+    # 4. 并发多线程读同一共享底盘的 resource_days，结果 100% 一致且零竞争异常。
+    baseline_days = client.get(
+        "/api/workbench/v1/dashboard/analysis",
+        query_string={"section": "resource_days", "resource_ref": resource_ref, "page": 1, "size": 2},
+    ).get_json()["data"]["resources"][0]["days"]
+    assert baseline_days
+
+    def fetch_days(_idx):
+        local_client = client.application.test_client()
+        resp = local_client.get(
+            "/api/workbench/v1/dashboard/analysis",
+            query_string={"section": "resource_days", "resource_ref": resource_ref, "page": 1, "size": 2},
+        )
+        assert resp.status_code == 200, resp.get_json()
+        return resp.get_json()["data"]["resources"][0]["days"]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        concurrent_results = list(pool.map(fetch_days, range(8)))
+    assert all(days == baseline_days for days in concurrent_results)
+    assert len(chassis_builds) == 1
+
+    # 5. 列表签出的写票据可成功提交处置（验证 5 列 identity 与 _guard 100% 匹配单条写命令）。
+    first_item = body["items"][0]
+    tran = client.post(
+        f"/api/workbench/v1/dashboard/items/{first_item['item_ref']}/transition",
+        json={
+            "request_key": "chassis-guard-identity-01",
+            "write_token": first_item["write_context"]["write_token"],
+            "input": follow(),
+        },
+    )
+    assert tran.status_code == 200, tran.get_json()
+
+
+def test_dashboard_list_defers_db_until_after_admission_and_lane_registration(dashboard_case, monkeypatch):
+    """M-01 / M-07 / M-09：在真实生产 _register_request_db_hooks 下验证非法参数（400）与坏票/同应用真实有效异域票（409）
+    零真实 SQLite 开库、不推进 lane_seq；合法列表先登记 lane_seq 再按需调用 get_connection 开库。"""
+    from flask import Blueprint, Flask
+
+    from tests.workbench.dashboard_support import NOW
+    from web.bootstrap import factory as factory_mod
+    from web.routes.workbench.dashboard import register_dashboard_routes
+    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+    from web.routes.workbench.read_context import issue_read_facts, resolve_read_snapshot
+    from web.runtime_host import install_wall_clock
+
+    prod_app = Flask(__name__)
+    prod_app.config["DATABASE_PATH"] = str(dashboard_case.path)
+    install_wall_clock(prod_app, lambda: NOW)
+    bp = Blueprint("workbench", __name__)
+    register_dashboard_routes(bp)
+    prod_app.register_blueprint(bp)
+    factory_mod.install_workbench_request_lifecycle(prod_app)
+    factory_mod._register_request_db_hooks(prod_app)
+
+    events = []
+    orig_get_connection = factory_mod.get_connection
+
+    def tracked_get_connection(path):
+        events.append("get_connection")
+        return orig_get_connection(path)
+
+    monkeypatch.setattr(factory_mod, "get_connection", tracked_get_connection)
+
+    orig_register = PLAN_READ_SLOTS.register_lane
+
+    def tracked_register(lane):
+        events.append(("register_lane", lane))
+        return orig_register(lane)
+
+    monkeypatch.setattr(PLAN_READ_SLOTS, "register_lane", tracked_register)
+    client = prod_app.test_client()
+
+    bad_arg = client.get(
+        "/api/workbench/v1/dashboard",
+        query_string={"size": "999"},
+        headers={"X-Workbench-Read-Lane": "lane-m01"},
+    )
+    assert bad_arg.status_code == 400 and events == []
+
+    bad_token = client.get(
+        "/api/workbench/v1/dashboard",
+        query_string={"snapshot_ref": "not-a-valid-snapshot-token"},
+        headers={"X-Workbench-Read-Lane": "lane-m01"},
+    )
+    assert bad_token.status_code == 409 and events == []
+
+    # 在接收请求的同一个 Flask 应用上下文签发真实有效异域读票，先证明可解票，再验证被 dashboard binding.scope 拒绝。
+    with prod_app.app_context():
+        wrong_scope_token = issue_read_facts(
+            {"kind": "other_scope"},
+            "fp-other-domain",
+            as_of="2026-09-10T12:00:00",
+        )["snapshot_ref"]
+        resolved = resolve_read_snapshot(wrong_scope_token)
+        assert resolved.as_of == "2026-09-10T12:00:00"
+    wrong_scope = client.get(
+        "/api/workbench/v1/dashboard",
+        query_string={"snapshot_ref": wrong_scope_token},
+        headers={"X-Workbench-Read-Lane": "lane-m01"},
+    )
+    assert wrong_scope.status_code == 409 and events == []
+
+    ok = client.get(
+        "/api/workbench/v1/dashboard",
+        headers={"X-Workbench-Read-Lane": "lane-m01"},
+    )
+    assert ok.status_code == 200, ok.get_json()
+    assert events == [("register_lane", "lane-m01"), "get_connection"]
+
+
+def test_dashboard_board_decoupled_from_chassis_gc_and_cross_version_recovery(dashboard_case, monkeypatch):
+    """M-02 & M-04 & M-07：DashboardBoard 不强引用 DashboardPlanChassis；单跳发布新计划 V2 配对返回 V2
+    且详情同票 200；连续双跳（V2→V3）触发 _read_paired_board_fallback 退事务调 Go 投影返回 200 且槽位恢复。"""
+    import gc
+    import weakref
+
+    from tests.workbench.dashboard_support import api
+    from web.read_cache import get_read_cache
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+
+    client = api(dashboard_case)
+    cache = get_read_cache(client.application)
+    resp = client.get("/api/workbench/v1/dashboard")
+    assert resp.status_code == 200, resp.get_json()
+
+    chassis_key = next(k for k in cache._entries if isinstance(k, tuple) and k[0] == "dashboard_plan_chassis")
+    board_key = next(k for k in cache._entries if isinstance(k, tuple) and k[0] == "dashboard_board")
+    chassis_ref = weakref.ref(cache._entries[chassis_key].payload)
+    board_obj = cache._entries[board_key].payload
+    assert not hasattr(board_obj, "chassis")
+
+    # 仅淘汰 chassis（保留 board 在 LRU）：底盘无强引用钉住，GC 后立即归 None。
+    cache._entries.pop(chassis_key)
+    gc.collect()
+    assert chassis_ref() is None
+
+    # 1. 单次跳变：Step 1 后真实发布正式计划 V2 -> 重取配对返回 V2，且携返回 snapshot_ref 查详情必 200。
+    cache.clear()
+    orig_get_chassis = dashboard_route.get_dashboard_plan_chassis
+    single_hop = []
+
+    def bump_to_v2_once(conn, **kwargs):
+        result = orig_get_chassis(conn, **kwargs)
+        if not single_hop:
+            single_hop.append(True)
+            dashboard_case.plan(2)
+            dashboard_case.conn.commit()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_route, "get_dashboard_plan_chassis", bump_to_v2_once)
+        recovered = client.get("/api/workbench/v1/dashboard")
+    assert recovered.status_code == 200, recovered.get_json()
+    assert len(single_hop) == 1
+    v2_ref = dashboard_case.conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version = 2").fetchone()[0]
+    rec_body = recovered.get_json()
+    assert rec_body["data"]["plan"]["plan_ref"] == v2_ref
+    assert rec_body["data"]["analysis"]["plan"]["plan_ref"] == v2_ref
+    first_item_ref = rec_body["data"]["items"][0]["item_ref"]
+    detail = client.get(
+        f"/api/workbench/v1/dashboard/items/{first_item_ref}",
+        query_string={"snapshot_ref": rec_body["meta"]["snapshot_ref"]},
+    )
+    assert detail.status_code == 200, detail.get_json()
+
+    # 2. 连续双跳：Step 1 后发布 V3、重试 Step 1 后再发布 V4 -> 进入 _read_paired_board_fallback 正常返回 200。
+    cache.clear()
+    double_hops = []
+
+    def bump_twice(conn, **kwargs):
+        result = orig_get_chassis(conn, **kwargs)
+        if len(double_hops) == 0:
+            double_hops.append(3)
+            dashboard_case.plan(3)
+            dashboard_case.conn.commit()
+        elif len(double_hops) == 1:
+            double_hops.append(4)
+            dashboard_case.plan(4)
+            dashboard_case.conn.commit()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_route, "get_dashboard_plan_chassis", bump_twice)
+        fallback_resp = client.get("/api/workbench/v1/dashboard")
+    assert fallback_resp.status_code == 200, fallback_resp.get_json()
+    assert double_hops == [3, 4]
+    v4_ref = dashboard_case.conn.execute("SELECT plan_ref FROM ScheduleHistory WHERE version = 4").fetchone()[0]
+    fb_body = fallback_resp.get_json()
+    assert fb_body["data"]["plan"]["plan_ref"] == v4_ref
+    assert fb_body["data"]["analysis"]["plan"]["plan_ref"] == v4_ref
+    fb_detail = client.get(
+        f"/api/workbench/v1/dashboard/items/{fb_body['data']['items'][0]['item_ref']}",
+        query_string={"snapshot_ref": fb_body["meta"]["snapshot_ref"]},
+    )
+    assert fb_detail.status_code == 200, fb_detail.get_json()
+    assert PLAN_READ_SLOTS._available == 2

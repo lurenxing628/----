@@ -14,11 +14,6 @@ def mapped_anchors(loaded, refs):
     return result
 
 
-def read_receipt_mappings(repo, refs):
-    loaded = {row["outsourcing_ref"]: row for row in bounded(repo.external_items(MAX_ROWS))}
-    return mapped_anchors(loaded, refs)
-
-
 def read_stored(repo):
     """Decode every stored handling state."""
     result, identities, count = {}, {}, 0

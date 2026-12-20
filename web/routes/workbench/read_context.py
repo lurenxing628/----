@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, cast
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 from flask import current_app
 
@@ -133,13 +133,6 @@ def precheck_read_facts(
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
 
-def rebind_prechecked_scope(scope: Any, token: str, binding: ReadBinding):
-    """Complete rebinding after ``precheck_read_facts`` already verified ``binding.fingerprint``."""
-    if binding.scope != content_text(scope):
-        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
-    return {"snapshot_ref": token, "as_of": binding.as_of}
-
-
 def rebind_bound_facts(facts: Tuple[str, bytes], token: str, binding: ReadBinding, *, stale_message=messages.STALE):
     """Rebind ``token`` whose resolved ``binding`` already names this read's scope: only the ``fact_value`` digest
     ``facts`` read now is compared. The snapshot keeps the token and its as_of and never reads the clock."""
@@ -231,7 +224,6 @@ class DeferredReadSnapshot:
         self.as_of_text = self.as_of.isoformat(timespec="seconds")
         self.rebound: Optional[Dict[str, str]] = None
         self._pending: Optional[Tuple[Any, Tuple[str, bytes]]] = None
-        self._prechecked = False
 
     def require_scope(self, requested: Mapping[str, Any], *, allowed_extra: Tuple[str, ...] = ()) -> None:
         """A continuation's early check, once its permanent object is found and before any archive loads: the token
@@ -241,20 +233,16 @@ class DeferredReadSnapshot:
             self.binding.require_scope_fields(requested, filters=None, allowed_extra=allowed_extra)
 
     def precheck(self, partial_scope: Dict[str, Any], fingerprint: Any) -> None:
-        """A continuation's early check of the scope fields resolved so far and of the facts (``precheck_read_facts``),
-        before the read's expensive queries; ``bind`` then compares only the complete scope."""
+        """A continuation's stateless early check of resolved scope fields and facts before expensive queries."""
         if self.binding is not None:
             precheck_read_facts(partial_scope, fact_value(fingerprint), self.binding)
-            self._prechecked = True
 
     def bind(self, scope: Any, fingerprint: Any, *, stale_message=messages.STALE) -> Optional[Dict[str, str]]:
         """Rebind the continuation to ``scope`` and ``fingerprint`` (``stale_message`` when the facts changed) and
         return its snapshot, or hold them for the first read's ``issue`` (None)."""
         if self.token is not None:
-            self.rebound = (
-                rebind_prechecked_scope(scope, self.token, cast(ReadBinding, self.binding))
-                if self._prechecked
-                else rebind_read_snapshot(scope, fingerprint, self.token, binding=self.binding, stale_message=stale_message)
+            self.rebound = rebind_read_snapshot(
+                scope, fingerprint, self.token, binding=self.binding, stale_message=stale_message
             )
             return self.rebound
         self._pending = (scope, fact_value(fingerprint))

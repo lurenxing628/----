@@ -32,7 +32,7 @@ def _matches_status(row, status: str) -> bool:
     return row["status"] == status
 
 
-def _base_suggestions(rows, query, *, cell_cache=None):
+def _base_suggestions(rows, query, *, cell_cache):
     """应用除 status 以外的全部内存筛选条件（偏差、列筛选；搜索词/来源/零件已在读模板时应用）。"""
     selected = rows if query.deviation == "all" else [row for row in rows if row["over_20_percent"]]
     return filter_rows(selected, query.column_filters, cell_cache=cell_cache)
@@ -48,18 +48,26 @@ def _sort_suggestions(rows, query):
     return known + unknown
 
 
-def filtered_suggestions(rows, query, *, cell_cache=None):
+def filtered_suggestions(rows, query, *, cell_cache):
     matched = rows if query.status == "all" else [row for row in rows if _matches_status(row, query.status)]
     return _base_suggestions(matched, query, cell_cache=cell_cache)
 
 
-def calibration_workspace(facts, query, *, clamp_page: bool, check_suggestion_ref: Optional[str]):
+def calibration_workspace(
+    facts,
+    query,
+    *,
+    clamp_page: bool,
+    check_suggestion_ref: Optional[str],
+    cell_cache,
+    generated_at: str,
+):
     """One list page of the filtered, sorted suggestions and the base-set summary.
 
     Summary card counts are computed over the base set (all filters except ``status``) so clicking a status card
     filters the table without zeroing the other cards. ``check_suggestion_ref`` asks whether that suggestion is in the
     complete filtered result (any page); the answer is ``checked_suggestion``, and an unknown ref is simply not in it."""
-    base_rows = _base_suggestions(facts["rows"], query)
+    base_rows = _base_suggestions(facts["rows"], query, cell_cache=cell_cache)
     matched_rows = base_rows if query.status == "all" else [row for row in base_rows if _matches_status(row, query.status)]
     rows = _sort_suggestions(matched_rows, query)
     total = len(rows)
@@ -72,14 +80,22 @@ def calibration_workspace(facts, query, *, clamp_page: bool, check_suggestion_re
         number = query.number
     start = (number - 1) * query.size
     items = [
-        {key: value for key, value in row.items() if key not in _LIST_OMITTED_FIELDS}
+        {
+            key: (
+                generated_at
+                if key == "generated_at"
+                else ([dict(reason) for reason in value] if key == "blocked_reasons" else value)
+            )
+            for key, value in row.items()
+            if key not in _LIST_OMITTED_FIELDS
+        }
         for row in rows[start : start + query.size]
     ]
     result = {
         "scope": query.scope(),
         "method_version": METHOD_VERSION,
         "method": calibration_method_spec(),
-        "source_constraints": facts["source_constraints"],
+        "source_constraints": [dict(item) for item in facts["source_constraints"]],
         "summary": {
             "total": len(base_rows),
             "suggested": sum(row["status"] == "suggested" for row in base_rows),
@@ -101,10 +117,10 @@ def calibration_workspace(facts, query, *, clamp_page: bool, check_suggestion_re
     return result
 
 
-def export_suggestions(facts, query):
+def export_suggestions(facts, query, *, cell_cache):
     """Every filtered suggestion an export writes, in list order; an empty filter is refused before any report
     version is read."""
-    rows = filtered_suggestions(facts["rows"], query)
+    rows = filtered_suggestions(facts["rows"], query, cell_cache=cell_cache)
     if not rows:
         raise WorkbenchCommandRejected("empty_export", "当前筛选范围没有可导出的建议行。", 422)
     return _sort_suggestions(rows, query)
@@ -120,7 +136,7 @@ def suggestion_detail(detail, query, *, as_of: datetime):
     """One suggestion and its samples projected from ``detail``, report DTOs and correction histories included."""
     projected = project_single_template(detail["loaded"], as_of=as_of)
     row = public_suggestion(projected["row"])
-    if not filtered_suggestions([row], query):
+    if not filtered_suggestions([row], query, cell_cache=None):
         raise WorkbenchCommandRejected("entity_not_found", _NOT_IN_FILTER_MESSAGE, 404)
     samples = [
         public_sample(ensure_sample_reports(sample, report_histories=projected["report_histories"]))

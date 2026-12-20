@@ -9,7 +9,7 @@ from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_report import reference
 from core.services.workbench.report.columns import public_columns
 from core.services.workbench.report.exports import export_table
-from core.services.workbench.report.facts import WorkbenchReportFacts
+from core.services.workbench.report.facts import WorkbenchReportFacts, project_report_facts
 from core.services.workbench.report.queries import (
     report_detail,
     report_export_cohort,
@@ -21,7 +21,7 @@ from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import DeferredReadSnapshot
 from .report_request import arguments, download_response
-from .reports_catalog import register_report_catalog_routes
+from .reports_catalog import cached_report_facts, register_report_catalog_routes
 
 
 def _read(export=False, operation_ref=None):
@@ -34,36 +34,48 @@ def _read(export=False, operation_ref=None):
             raise WorkbenchCommandRejected("invalid_input", "只能导出 CSV 或 XLSX，没有开始下载。请重新选择格式。", 400)
     reader = WorkbenchReportFacts(g.db, current_app.logger)
     snap = DeferredReadSnapshot(token)
-    with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot() as plan_context:
+    if operation_ref is not None:
+        with reader.read_snapshot() as snapshot:
             read = reader.read(
-                plan_context,
+                snapshot.plan_context,
                 scope,
                 bind_snapshot=snap.bind,
-                include_choices=not export and operation_ref is None,
-                # 单道工序详情要带完整更正记录；列表只有导出报工记录时才要。
-                include_history=operation_ref is not None or export and topic == "records",
-                check_records_export_limit=export and topic == "records",
+                include_choices=False,
+                revisions=snapshot.revisions,
+                include_history=True,
+                check_records_export_limit=False,
                 operation_ref=operation_ref,
             )
-        # 读事务已释放：下面只在内存里投影已读出的结果，仍占着读额度。
-        if export:
+        data = report_detail(project_report_facts(read), snap.as_of)
+    elif export:
+        with PLAN_READ_SLOTS.slot():
+            with reader.read_snapshot() as snapshot:
+                read = reader.read(
+                    snapshot.plan_context,
+                    scope,
+                    bind_snapshot=snap.bind,
+                    include_choices=False,
+                    revisions=snapshot.revisions,
+                    include_history=topic == "records",
+                    check_records_export_limit=topic == "records",
+                    operation_ref=None,
+                )
+            # 读事务已释放：下面只在内存里投影已读出的结果，仍占着读额度。
             data, rows, decision = report_export_cohort(
-                read, snap.as_of, topic, page, include_summary=format_name == "xlsx"
+                project_report_facts(read), snap.as_of, topic, page, include_summary=format_name == "xlsx"
             )
             data["columns"] = public_columns(topic)
-        elif operation_ref is not None:
-            data = report_detail(read, snap.as_of)
-        else:
-            data = report_workspace(read, snap.as_of, topic, page)
-            data["columns"] = public_columns(topic)
-            data["exports"] = {"url": "/api/workbench/v1/analytics/export", "formats": ["csv", "xlsx"], "scope": "all_filtered_rows"}
-    if export:
         snapshot = snap.export_snapshot()
         # 读事务和读额度都已释放：文件只用已读出的结果生成；CSV 在发送时边编码边输出，不挡别人提交写入。
         return download_response(
             export_table(reader.engine, data, rows, snapshot, format_name, decision), snapshot
         )
+    else:
+        facts, resolved_scope = cached_report_facts(reader, scope, snap, include_choices=True)
+        scoped_facts = {**facts, "scope": resolved_scope}
+        data = report_workspace(scoped_facts, snap.as_of, topic, page)
+        data["columns"] = public_columns(topic)
+        data["exports"] = {"url": "/api/workbench/v1/analytics/export", "formats": ["csv", "xlsx"], "scope": "all_filtered_rows"}
     return query_success_issued_bytes(
         encode_json_bytes(data),
         snapshot=snap.rebound,

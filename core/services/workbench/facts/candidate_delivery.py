@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, AbstractSet, FrozenSet, Mapping, Tuple
+from typing import TYPE_CHECKING, AbstractSet, Any, Dict, FrozenSet, List, Mapping, Tuple
 
 from core.shared.local_datetime import datetime_to_us
 
@@ -71,22 +71,6 @@ def captured_delivery_batch(
     )
 
 
-def _selected_keys(settings, facts: GenerationFacts, by_batch, visible, unplanned, scope):
-    """The archived batches a delivery view covers. Every requested ref is an archived batch's: the admitted input's
-    (``AdmissionBaseline``), the scope's (one of the candidate's batches, ``scope_workspace_tasks``), or a task's or
-    unplanned operation's, whose labels come from the archive."""
-    batch_ref, range_start = scope.batch_ref, scope.range_start
-    if batch_ref:
-        requested = [batch_ref]
-    elif range_start:
-        requested = [row["batch_ref"] for row in visible + unplanned]
-    else:
-        requested = settings["batch_refs"]
-    keys = set(by_batch) if batch_ref is None and range_start is None else set()
-    keys.update(facts.batch_id(ref) for ref in requested)
-    return sorted(keys)
-
-
 def last_operations(item, tasks):
     """The tied last operations of one batch's delivery ``item``: those of its arranged ``tasks`` (the side's task
     views of that batch, in saved order) finishing at the batch's latest end, while its schedule is complete."""
@@ -99,51 +83,45 @@ def last_operations(item, tasks):
             if task["end"] == finish]
 
 
-def candidate_delivery_risks(candidate, facts: GenerationFacts, tasks, scope, settings, visible, unplanned, *,
-                             intervals, closed_out_ids: AbstractSet[int], deferred_reasons: Mapping[int, str]):
-    """Select by display scope (``settings`` names the admitted batches), but calculate every selected batch in full.
-    ``closed_out_ids`` are the run's closed-out operation ids (``SavedRun.closed_out_op_ids``), ``deferred_reasons``
-    its material-deferred operations by op id (``CandidateReadSource.material_deferred_reasons``)."""
+def candidate_full_delivery(
+    candidate,
+    facts: GenerationFacts,
+    tasks,
+    settings,
+    *,
+    intervals,
+    closed_out_ids: AbstractSet[int],
+    deferred_reasons: Mapping[int, str],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Compute every admitted batch's full delivery row and summary for one candidate workspace base."""
     refs = facts.operation_refs
     closed_out = closed_out_delivery(facts, frozenset(refs[op_id] for op_id in closed_out_ids))
     groups = captured_delivery_groups(tasks, facts, intervals, closed_out=closed_out)
     deferred = frozenset(refs[op_id] for op_id in deferred_reasons)
     incomplete = set(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"])
     actual_refs = captured_actual_operation_refs(facts)
-    keys = _selected_keys(settings, facts, groups, visible, unplanned, scope)
+    keys = sorted(set(groups) | {facts.batch_id(ref) for ref in settings["batch_refs"]})
     request = DeliveryRequest()
     indices = [
         request.batch(
-            captured_delivery_batch(facts, facts.related("Batches", key), facts.entity_ref("batch", key), groups[key],
-                                    incomplete=key in incomplete, closed_out_refs=closed_out.refs,
-                                    actual_refs=actual_refs),
+            captured_delivery_batch(
+                facts,
+                facts.related("Batches", key),
+                facts.entity_ref("batch", key),
+                groups[key],
+                incomplete=key in incomplete,
+                closed_out_refs=closed_out.refs,
+                actual_refs=actual_refs,
+            ),
             deferred_operation_refs=deferred,
         )
         for key in keys
     ]
     group = request.summary(indices)
     projection = request.project()
-    items = []
+    items: List[Dict[str, Any]] = []
     for key, index in zip(keys, indices):
         item = projection.row(index)
         item["last_operations"] = last_operations(item, [task for task, _ in groups[key] if task is not None])
         items.append(item)
-    summary = projection.summary(group)
-    has_closed_out = summary["closed_out_batch_count"] > 0
-    has_completed_actual = summary["completed_actual_batch_count"] > 0
-    if has_closed_out and has_completed_actual:
-        actual_basis = "closed_out_and_completed_batches"
-    elif has_closed_out:
-        actual_basis = "closed_out_batches"
-    elif has_completed_actual:
-        actual_basis = "completed_actual_batches"
-    else:
-        actual_basis = "not_evaluated"
-    return {"candidate_ref": candidate["candidate_ref"], "scope": scope.scope(),
-            "state": "available", "items": items, "items_complete": True, "batch_count": len(items), "issues": [],
-            "summary": summary,
-            "basis": {"kind": "planned_delivery", "metadata_basis": "captured_at_run_admission",
-                      "operation_scope": "captured_batch_operations", "completion_scope": "full_candidate",
-                      "time_basis": "factory_local", "due_boundary": "next_day_exclusive",
-                      "actual_completion": actual_basis, "actual_delivery": actual_basis,
-                      "root_causes": "not_evaluated"}}
+    return items, projection.summary(group)

@@ -16,10 +16,15 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.materials import WorkbenchBatchMaterialService
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
+from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.plan.export import HEADERS, write_plan_export
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
-from core.services.workbench.run.candidates import WorkbenchRunCandidateQueryService
+from core.services.workbench.run.candidates import (
+    WorkbenchRunCandidateQueryService,
+    build_candidate_workspace_base,
+    project_candidate_workspace_from_base,
+)
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.dashboard_support import dashboard_case as _dashboard_case  # noqa: F401
 from tests.workbench.run_candidate_adoption_support import INTENT, service
@@ -50,9 +55,10 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
     _, refs = compute(case)
     candidate = refs[0]
     saved = case.conn.execute("SELECT artifact_json FROM WorkbenchRunCandidates WHERE candidate_ref=?", (candidate,)).fetchone()[0]
-    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-        RunCandidateReadScope(candidate), bind_snapshot=lambda scope, state: state, continuation=False
-    )
+    with candidate_read_snapshot(case.conn):
+        source, candidate_dto = WorkbenchRunCandidateQueryService(case.conn).load_workspace_source(candidate)
+    base, _ = build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+    workspace = project_candidate_workspace_from_base(base, RunCandidateReadScope(candidate))
     assert workspace["delivery_risks"]["items"][0]["risk"] == "not_applicable"
     assert workspace["delivery_risks"]["summary"]["state"] == "not_applicable"
     analysis, _ = read_candidate_analysis(case.conn, candidate, **FIRST_READ)
@@ -115,9 +121,10 @@ def test_stage_adoption_keeps_deferred_operation_evidence(candidate_case):
                 "available_quantity": 0, "operation_ref": operation_ref, "arrivals": []}]}))
     _, refs = compute(case, case.settings(material_strategy="stage", batch_refs=[case.ref("batch", "B1"), case.ref("batch", "B2")]))
     assert refs
-    workspace, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-        RunCandidateReadScope(refs[0]), bind_snapshot=lambda scope, state: state, continuation=False
-    )
+    with candidate_read_snapshot(case.conn):
+        source, candidate_dto = WorkbenchRunCandidateQueryService(case.conn).load_workspace_source(refs[0])
+    base, _ = build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+    workspace = project_candidate_workspace_from_base(base, RunCandidateReadScope(refs[0]))
     assert len(workspace["delivery_risks"]["items"]) == 2
     assert all(batch["completion_state"] == "deferred" and batch["ordinary_unscheduled_operation_count"] == 0
                for batch in workspace["delivery_risks"]["items"])

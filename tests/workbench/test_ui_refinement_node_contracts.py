@@ -14,6 +14,7 @@ from core.models.duration import DAY_US, HOUR_US
 from core.models.objective import OBJECTIVE_SPECS, best_score_schema_for_spec
 from core.services.report.plan_labels import NOT_APPLICABLE_LABEL, UNSPECIFIED_SUPPLIER_LABEL, planned_review_labels
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
+from core.services.workbench.report.compact_facts import ReportPlanRow
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from tests._support.node_runtime_support import run_node
@@ -156,12 +157,25 @@ def arrangement_executor_labels():
     start, end = "2026-10-09T08:00:00", "2026-10-11T08:00:00"
 
     def external_row(supplier_ref, supplier_label):
-        return {"task_ref": "t" * 48, "task_plan_ref": "p" * 48, "op_id": 1, "operation_ref": "o" * 48,
-                "start_time": start, "end_time": end, "is_point_event": 0,
-                "start_us": datetime_to_us(datetime.fromisoformat(start)), "end_us": datetime_to_us(datetime.fromisoformat(end)),
-                "op_code": "B1_10", "batch_id": "B1", "op_type_name": "电镀", "source": "external",
-                "machine_id": None, "operator_id": None, "supplier_ref": supplier_ref, "supplier_label": supplier_label,
-                "machine_name": None, "operator_name": None}
+        return ReportPlanRow(
+            operation_ref="o" * 48,
+            task_ref="t" * 48,
+            task_plan_ref="p" * 48,
+            batch_id="B1",
+            op_code="B1_10",
+            op_type_name="电镀",
+            source="external",
+            supplier_ref=supplier_ref,
+            supplier_label=supplier_label,
+            start_us=datetime_to_us(datetime.fromisoformat(start)),
+            end_us=datetime_to_us(datetime.fromisoformat(end)),
+            start_time=start,
+            end_time=end,
+            machine_id=None,
+            operator_id=None,
+            machine_name=None,
+            operator_name=None,
+        )
     return {"not_applicable": NOT_APPLICABLE_LABEL, "unassigned_supplier": UNSPECIFIED_SUPPLIER_LABEL,
             "planned_resource": [
                 {"supplier_label": label, "planned_resource_label": planned_review_labels(external_row(ref, label))["planned_resource_label"]}

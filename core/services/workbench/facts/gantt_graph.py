@@ -151,23 +151,33 @@ def gantt_graph_summary(scope, node_count, *, nodes_complete):
     }
 
 
+def _clone_graph_node(node):
+    cloned = {**node, "predecessor_operation_refs": list(node["predecessor_operation_refs"])}
+    if "segments" in node:
+        cloned["segments"] = [dict(seg) for seg in node["segments"]]
+    return cloned
+
+
 def project_scoped_gantt_graph(full_graph, scoped_batch_ids):
     """An official plan's stored graph (``build_gantt_graph`` output, always available) scoped to
-    ``scoped_batch_ids`` plus the critical chain's batches; None keeps the full plan."""
-    batches = None
-    if scoped_batch_ids is not None:
+    ``scoped_batch_ids`` plus the critical chain's tasks; None keeps the full plan."""
+    if scoped_batch_ids is None:
+        scoped = [_clone_graph_node(node) for node in full_graph["nodes"]]
+    else:
+        batches = set(scoped_batch_ids)
         critical_refs = set(full_graph["critical_task_refs"])
-        batches = set(scoped_batch_ids) | {
-            node["batch_id"] for node in full_graph["nodes"] if node["task_ref"] in critical_refs
-        }
-    scoped = [node for node in full_graph["nodes"] if batches is None or node["batch_id"] in batches]
+        scoped = [
+            _clone_graph_node(node)
+            for node in full_graph["nodes"]
+            if node["batch_id"] in batches or node["task_ref"] in critical_refs
+        ]
     return {
         "state": "available",
         "reason": None,
         "scope": full_graph["scope"],
         "nodes": scoped,
-        "critical_task_refs": full_graph["critical_task_refs"],
-        "critical_edges": full_graph["critical_edges"],
+        "critical_task_refs": list(full_graph["critical_task_refs"]),
+        "critical_edges": [dict(edge) for edge in full_graph["critical_edges"]],
     }
 
 
@@ -179,13 +189,11 @@ def project_actual_gantt_graph(full_graph, scoped_batch_ids, *, reservations_by_
     scoped = project_scoped_gantt_graph(full_graph, scoped_batch_ids)
     if not reservations_by_task_ref:
         return scoped
-    nodes = [
-        {**node, "reservation": reservations_by_task_ref[node["task_ref"]]}
-        if node["task_ref"] in reservations_by_task_ref
-        else node
-        for node in scoped["nodes"]
-    ]
-    return {**scoped, "nodes": nodes}
+    for node in scoped["nodes"]:
+        reservation = reservations_by_task_ref.get(node["task_ref"])
+        if reservation is not None:
+            node["reservation"] = dict(reservation)
+    return scoped
 
 
 def _graph_node(task, batch_id, piece_id, resource_segments):

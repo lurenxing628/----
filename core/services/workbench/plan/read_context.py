@@ -11,7 +11,11 @@ from core.infrastructure.connection_guards import query_only
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.services.common.plan_catalog import PlanCatalog, PlanIdentityBindings
 from core.services.common.plan_query import SchedulePlanQueryService
-from core.services.workbench.facts.history_documents import FrozenSegment, HistoryDocuments
+from core.services.workbench.facts.history_documents import (
+    FrozenSegment,
+    HistoryDocuments,
+    OfficialVersionGraphArtifact,
+)
 from core.services.workbench.facts.source_revisions import PLAN_SOURCE_KEYS, read_source_revisions
 from core.shared.local_datetime import LocalWindow, us_to_iso
 from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
@@ -60,7 +64,15 @@ class _HistoryColumns:
 
 
 class PlanReadContext:
-    def __init__(self, conn, logger=None, *, references=None, entities=None):
+    def __init__(
+        self,
+        conn,
+        logger=None,
+        *,
+        references=None,
+        entities=None,
+        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
+    ):
         self.catalog = PlanCatalog(conn, logger=logger, references=references)
         self.conn, self.logger = conn, logger
         self.references = self.catalog.references
@@ -74,6 +86,9 @@ class PlanReadContext:
         self._entity_by_ref: Dict[str, Any] = {}
         self._calendar_selections: Dict[Tuple[str, Optional[LocalWindow]], SelectedPlanContext] = {}
         self._history_documents: Dict[int, HistoryDocuments] = {}
+        self._version_graphs: Dict[int, OfficialVersionGraphArtifact] = (
+            dict(version_graphs) if version_graphs else {}
+        )
         self._history_columns = _HistoryColumns(self.repo)
         self._frozen_window_ops: Dict[Tuple[int, LocalWindow], FrozenSet[str]] = {}
         self.archive = ScheduleVersionArchiveRepository(conn, logger=logger)
@@ -148,15 +163,25 @@ class PlanReadContext:
         """这一版的计划头行；仓储按版本缓存，同一读作用域每个版本只查一次。"""
         return self.repo.get_history_row(version)
 
+    def version_graph(self, version: int) -> Optional[OfficialVersionGraphArtifact]:
+        """返回槽外预载的正式版本不可变甘特图制品（未预载时为 None）。"""
+        return self._version_graphs.get(version)
+
     def history_documents(self, version: int) -> HistoryDocuments:
         """已选中版本的 History 文档：同一读作用域每个版本一份，按需仅查所读单列，每份文档最多解码一次。"""
         if version not in self._history_documents:
-            self._history_documents[version] = HistoryDocuments(partial(self._history_columns.read, version))
+            self._history_documents[version] = HistoryDocuments(
+                partial(self._history_columns.read, version),
+                graph_artifact=self._version_graphs.get(version),
+            )
         return self._history_documents[version]
 
     def materialize_history_documents(self, version: int, columns: Iterable[str]) -> HistoryDocuments:
         """读快照内先取出投影要解码的文档原文，解码留给读快照外的投影。"""
+        has_graph_artifact = version in self._version_graphs
         for column in columns:
+            if column == "gantt_graph_json" and has_graph_artifact:
+                continue
             self._history_columns.read(version, column)
         return self.history_documents(version)
 
@@ -229,23 +254,21 @@ class PlanReadContext:
                     )
         return self._scoped[key]
 
-    def scoped_window_seed_rows(self, entry, scope) -> List[Dict[str, Any]]:
-        """窗口内用于计数、起止跨度与续页游标的窄行（含因冻结历史段命中的工序）。"""
-        extra_ops = self.frozen_window_ops(entry.version, scope.window)
-        return self.repo.list_schedule_window_seed_rows(
-            version=entry.version, window=scope.window, extra_operation_refs=extra_ops
-        )
-
     def scoped_page_rows(
-        self, entry, scope, *, from_key: Tuple[int, int], limit: int
+        self,
+        entry,
+        scope,
+        *,
+        from_key: Tuple[int, int],
+        limit: int,
+        extra_operation_refs: FrozenSet[str],
     ) -> List[Dict[str, Any]]:
         """窗口内从 ``from_key=(start_us, id)`` 索引游标起跳的单页宽行联查。"""
-        extra_ops = self.frozen_window_ops(entry.version, scope.window)
         return self.repo.list_schedule_rows(
             version=entry.version,
             window=scope.window,
             page=(from_key, limit),
-            extra_operation_refs=extra_ops,
+            extra_operation_refs=extra_operation_refs,
         )
 
     def active_map(self, kind, keys):

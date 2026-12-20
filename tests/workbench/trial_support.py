@@ -266,13 +266,22 @@ def api(case, factory=sqlite3.Connection):
     register_trial_routes(bp)
     case.app.register_blueprint(bp)
 
+    def ensure_db():
+        if "db" not in g:
+            g.db = connect(case.path, factory)
+        return g.db
+
+    case.app.extensions["aps.ensure_request_db"] = ensure_db
+
     @case.app.before_request
     def bind():
-        g.db = connect(case.path, factory)
+        ensure_db()
 
     @case.app.teardown_request
     def close(error):
-        g.db.close()
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
 
     return case.app.test_client()
 

@@ -14,7 +14,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NoReturn, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.enums import ScheduleBasisKind, SourceType
@@ -113,12 +113,101 @@ def project_frozen_node_execution(
     )
 
 
+def parse_frozen_segments(
+    frozen_segments: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> Dict[str, Tuple[FrozenSegment, ...]]:
+    """把冻结历史报工分段字典解析为强类型元组，供版本制品与 ``HistoryDocuments`` 共用。"""
+    return {
+        operation_ref: tuple(
+            FrozenSegment(
+                start=datetime.fromisoformat(seg["start"]),
+                end=datetime.fromisoformat(seg["end"]),
+                start_iso=seg["start"],
+                end_iso=seg["end"],
+                machine_ref=seg["machine_ref"],
+                machine_label=seg["machine_label"],
+                operator_ref=seg["operator_ref"],
+                operator_label=seg["operator_label"],
+                report_ref=seg["report_ref"],
+            )
+            for seg in segments
+        )
+        for operation_ref, segments in frozen_segments.items()
+    }
+
+
+def frozen_segment_labels(
+    frozen_segments: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> Dict[str, str]:
+    """从冻结历史报工分段提取永久设备与人员在发布时冻结的名称。"""
+    labels: Dict[str, str] = {}
+    for segments in frozen_segments.values():
+        for seg in segments:
+            labels.setdefault(seg["machine_ref"], seg["machine_label"])
+            labels.setdefault(seg["operator_ref"], seg["operator_label"])
+    return labels
+
+
+def frozen_segments_overlap_window_ops(
+    parsed_frozen_segments: Mapping[str, Tuple[FrozenSegment, ...]],
+    start: datetime,
+    end: datetime,
+) -> FrozenSet[str]:
+    """在内存中求至少有一条冻结历史段与半开时间窗 ``[start, end)`` 相交的工序永久编号集合。"""
+    return frozenset(
+        operation_ref
+        for operation_ref, segments in parsed_frozen_segments.items()
+        if any(seg.start < end and seg.end > start for seg in segments)
+    )
+
+
+@dataclass(frozen=True)
+class OfficialVersionGraphArtifact:
+    """已发布正式版本的不可变甘特关系图、冻结分段、冻结资源标签与正时长预约制品（零数据库连接）。"""
+
+    version: int
+    gantt_graph: Dict[str, Any]
+    frozen_segments: Dict[str, List[Dict[str, Any]]]
+    parsed_frozen_segments: Dict[str, Tuple[FrozenSegment, ...]]
+    frozen_segment_labels: Dict[str, str]
+    reservations_by_task_ref: Dict[str, Dict[str, Any]]
+
+    def frozen_segment_window_ops(self, start: datetime, end: datetime) -> FrozenSet[str]:
+        return frozen_segments_overlap_window_ops(self.parsed_frozen_segments, start, end)
+
+
+def build_official_version_graph_artifact(
+    version: int,
+    raw_graph: Optional[str],
+    reservations_by_task_ref: Dict[str, Dict[str, Any]],
+) -> OfficialVersionGraphArtifact:
+    """从单次读出的 ``gantt_graph_json`` 原文与本版正时长预约行构建不可变版本图制品。"""
+    gantt_graph = decode_gantt_graph(raw_graph)
+    frozen = gantt_graph_frozen_segments(gantt_graph)
+    parsed = parse_frozen_segments(frozen)
+    labels = frozen_segment_labels(frozen)
+    return OfficialVersionGraphArtifact(
+        version=int(version),
+        gantt_graph=gantt_graph,
+        frozen_segments=frozen,
+        parsed_frozen_segments=parsed,
+        frozen_segment_labels=labels,
+        reservations_by_task_ref=reservations_by_task_ref,
+    )
+
+
 class HistoryDocuments:
     """一版计划头行的文档，经 ``read_column`` 按列名取原文：已读到的头行传 ``row.__getitem__``；只知道版本号的读者传按需
     取单列原文的读取函数，它只持有读取所需的连接与封存态，不持有缓存这份文档的读源本身。"""
 
-    def __init__(self, read_column: Callable[[str], Optional[str]]) -> None:
+    def __init__(
+        self,
+        read_column: Callable[[str], Optional[str]],
+        *,
+        graph_artifact: Optional[OfficialVersionGraphArtifact] = None,
+    ) -> None:
         self._read = read_column
+        self._graph_artifact: Optional[OfficialVersionGraphArtifact] = graph_artifact
 
     @cached_property
     def operation_effort(self) -> Optional[Dict[str, Dict[str, Any]]]:
@@ -142,11 +231,15 @@ class HistoryDocuments:
     @cached_property
     def gantt_graph(self) -> Dict[str, Any]:
         """这一版发布时冻结的甘特关系图：每个节点的工序永久编号、前道工序与冻结执行依据（``frozen_node_executions``）。"""
+        if self._graph_artifact is not None:
+            return self._graph_artifact.gantt_graph
         return decode_gantt_graph(self._read("gantt_graph_json"))
 
     @cached_property
     def frozen_segments(self) -> Dict[str, List[Dict[str, Any]]]:
         """这一版的冻结历史报工分段（``gantt_graph_frozen_segments``），取自已解码的 ``gantt_graph``。"""
+        if self._graph_artifact is not None:
+            return self._graph_artifact.frozen_segments
         return gantt_graph_frozen_segments(self.gantt_graph)
 
     @cached_property
@@ -166,23 +259,9 @@ class HistoryDocuments:
     @cached_property
     def parsed_frozen_segments(self) -> Dict[str, Tuple[FrozenSegment, ...]]:
         """``frozen_segments`` 的已解析强类型视图，同一版本文档只解析一次。"""
-        return {
-            operation_ref: tuple(
-                FrozenSegment(
-                    start=datetime.fromisoformat(seg["start"]),
-                    end=datetime.fromisoformat(seg["end"]),
-                    start_iso=seg["start"],
-                    end_iso=seg["end"],
-                    machine_ref=seg["machine_ref"],
-                    machine_label=seg["machine_label"],
-                    operator_ref=seg["operator_ref"],
-                    operator_label=seg["operator_label"],
-                    report_ref=seg["report_ref"],
-                )
-                for seg in segments
-            )
-            for operation_ref, segments in self.frozen_segments.items()
-        }
+        if self._graph_artifact is not None:
+            return self._graph_artifact.parsed_frozen_segments
+        return parse_frozen_segments(self.frozen_segments)
 
     @cached_property
     def frozen_node_executions(self) -> Dict[str, FrozenNodeExecution]:
@@ -206,8 +285,4 @@ class HistoryDocuments:
 
     def frozen_segment_window_ops(self, start: datetime, end: datetime) -> FrozenSet[str]:
         """在内存中求至少有一条冻结历史段与半开时间窗 ``[start, end)`` 相交的工序永久编号集合。"""
-        return frozenset(
-            operation_ref
-            for operation_ref, segments in self.parsed_frozen_segments.items()
-            if any(seg.start < end and seg.end > start for seg in segments)
-        )
+        return frozen_segments_overlap_window_ops(self.parsed_frozen_segments, start, end)

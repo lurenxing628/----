@@ -104,13 +104,11 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
         sources = reader.load(NOW)
     complete = len(execution.actual(sources.facts)[0])
     assert complete == 3
-    built, projected, active_report_reads = [], [], []
-    operation = execution._operation
+    projected, active_report_reads = [], []
     project_op = execution.project_loaded_operation
     from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 
     orig_active = WorkbenchExecutionRepository.active_reports
-    monkeypatch.setattr(execution, "_operation", lambda *args: built.append(args[1]["task_ref"]) or operation(*args))
     monkeypatch.setattr(
         execution,
         "project_loaded_operation",
@@ -127,12 +125,11 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
             "operation_rows",
             lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账工序"),
         )
-        for name in ("in_use_task_rows", "archived_task_rows"):
-            narrow_patch.setattr(
-                WorkbenchExecutionRepository,
-                name,
-                lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账任务"),
-            )
+        narrow_patch.setattr(
+            WorkbenchExecutionRepository,
+            "in_use_task_rows",
+            lambda *args, **kwargs: pytest.fail("非报工分区直接由同快照 Schedule 行建立任务绑定，不查台账任务"),
+        )
         non_material_states = []
         material_state = None
         for section in ("overview", "delivery", "timeline", "material", "pressure", "downtime"):
@@ -146,7 +143,7 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
             else:
                 non_material_states.append((as_of_iso, revisions))
             assert data["pagination"]["totals"]["execution"] == complete, section
-            assert data["execution"] == [] and built == [] and projected == [] and active_report_reads == [], section
+            assert data["execution"] == [] and projected == [] and active_report_reads == [], section
     actual, as_of_iso, revisions = read_dashboard_analysis(
         case.conn,
         query=DashboardAnalysisQuery("actual"),
@@ -154,7 +151,7 @@ def test_non_execution_sections_count_execution_without_building_report_rows(das
     )
     non_material_states.append((as_of_iso, revisions))
     assert actual["pagination"]["totals"]["execution"] == actual["pagination"]["total"] == complete
-    assert len(built) == complete and len(set(built)) == complete and len(projected) == complete
+    assert len(projected) == complete and len(set(projected)) == complete
     assert len(active_report_reads) == 1
     base_keys = dashboard_analysis_source_keys("delivery")
     material_keys = dashboard_analysis_source_keys("material")
@@ -237,7 +234,7 @@ def test_resource_day_pages_preserve_half_open_window_and_full_window_metrics(da
     assert response.status_code == 200, response.get_json()
     pressure = response.get_json()["data"]
     resource = pressure["resources"][0]
-    dates, snapshot = [], None
+    days_seen, snapshot = [], None
     for number in range(1, 4):
         query = {"section": "resource_days", "resource_ref": resource["resource_ref"], "page": number, "size": 1}
         if snapshot:
@@ -249,8 +246,11 @@ def test_resource_day_pages_preserve_half_open_window_and_full_window_metrics(da
         detail = body["data"]["resources"][0]
         assert detail["window_metrics"] == resource["window_metrics"]
         assert body["data"]["pagination"]["total"] == body["data"]["pagination"]["totals"]["resource_days"] == 3
-        dates.extend(day["date"] for day in detail["days"])
-    assert dates == ["2026-09-09", "2026-09-10", "2026-09-11"]
+        days_seen.extend(detail["days"])
+    assert [day["date"] for day in days_seen] == ["2026-09-09", "2026-09-10", "2026-09-11"]
+    occupied_by_day = [day["occupied_hours"] for day in days_seen]
+    assert all(hours is not None and hours > 0 for hours in occupied_by_day), occupied_by_day
+    assert round(sum(occupied_by_day), 4) == round(resource["window_metrics"]["occupied_hours"], 4)
     invalid = client.get(BASE + "/analysis", query_string={"section": "resource_days", "resource_ref": resource["resource_ref"], "page": 4, "size": 1})
     assert invalid.status_code == 400
 
@@ -331,51 +331,59 @@ def test_analysis_rejects_invalid_page_or_resource_scope(dashboard_case, query):
 def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     trial_case, monkeypatch
 ):
-    """含真实完工报工与正式采用生成的 execution_seed 行时：非 actual 分区走覆盖索引窄查得出与 actual 相同的
-    报工计数、跳过宽读与 DTO 构造；完整执行视图不再构造闲置 planned_task_refs。"""
+    """含真实完工种子、在制续占与暂停余段的混合计划：非 actual 分区走覆盖索引窄查得出与 actual 相同的
+    报工计数、跳过宽读与 DTO 构造；timeline 保留冻结 occupied_segments，actual 计划基准已清空且顺序一致。"""
+    from datetime import datetime
+
+    from core.models.duration import HOUR_US
     from core.models.workbench_dashboard import DashboardAnalysisQuery
     from core.services.workbench.dashboard import facts as facts_module
     from core.services.workbench.dashboard import planned_basis as planned_basis_module
     from core.services.workbench.dashboard.analysis import read_dashboard_analysis
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
+    from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
     from core.services.workbench.facts.source_revisions import dashboard_analysis_source_keys
     from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
-    from tests.workbench.dashboard_support import NOW
-    from tests.workbench.test_trial_whole_batch_deferred import _adopt_candidate, _candidate
+    from tests.workbench.dashboard_support import NOW, api
+    from tests.workbench.test_plan_adoption_baseline_api import _adopt, _run
+    from tests.workbench.trial_adoption_support import op_ref
+    from tests.workbench.trial_support import report_internal
 
     case = trial_case
-    second_op = case.operation(batch="B1", seq=2)
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.batch("B2")
+    seed = case.operation("B2", machine_id="M2", operator_id="O2", unit_us=HOUR_US)
+    wip = case.operation("B2", seq=2, machine_id="M3", operator_id="O3", unit_us=HOUR_US)
     case.conn.commit()
-    v1 = _adopt_candidate(
-        case,
-        _candidate(case, "dashboard-seed-v1", "B1", start_date="2026-09-09"),
-        "dashboard-seed-adopt-v1",
-    )["version"]
-    reported = case.command(
-        "create",
-        case.task(v1, case.op_id),
-        case.values(
-            3,
-            actual_start="2026-09-09T08:00:00",
-            actual_end="2026-09-09T10:00:00",
-            effective_processing_hours=2,
-            actual_machine_ref=case.ref("machine", "M2"),
-            actual_operator_ref=case.ref("operator", "O2"),
-        ),
-    )
-    assert reported["result"] == "committed", reported
-    v2 = _adopt_candidate(
-        case,
-        _candidate(case, "dashboard-seed-v2", "B1", start_date="2026-09-09"),
-        "dashboard-seed-adopt-v2",
-    )["version"]
+    v1_at = datetime(2026, 9, 10, 7)
+    v1 = _adopt(case, _run(case, "dash-mixed-v1", v1_at), "dash-mixed-v1", v1_at)["version"]
+    for op_id, quantity, start, end, machine, operator in (
+        (case.op_id, 1, "08", "09", "M1", "O1"),
+        (seed, 3, "08", "09", "M2", "O2"),
+        (wip, 1, "09", "10", "M3", "O3"),
+    ):
+        report_internal(
+            case, v1, op_id, quantity,
+            start=f"2026-09-10T{start}:00:00", end=f"2026-09-10T{end}:00:00",
+            hours=1.0, machine=machine, operator=operator,
+        )
+    paused_ref, seed_ref, wip_ref = (op_ref(case.conn, op_id) for op_id in (case.op_id, seed, wip))
+    progress = WorkbenchExecutionProgressService(case.conn, clock=lambda: datetime(2026, 9, 10, 10))
+    assert progress.register_pause(
+        paused_ref, {"reason": "让机转产", "declared_operator": "班长"}, request_key="dash-mixed-pause-01"
+    )["result"] == "committed"
+    assert WorkbenchExecutionProgressService(case.conn, clock=lambda: NOW).set_finish_estimate(
+        wip_ref, {"estimated_finish_at": "2026-09-10T15:00:00", "declared_operator": "班长"},
+        request_key="dash-mixed-est-01",
+    )["result"] == "committed"
+    v2 = _adopt(case, _run(case, "dash-mixed-v2", NOW), "dash-mixed-v2", NOW)["version"]
     basis_by_op = {
         row["op_id"]: row["basis_kind"]
         for row in case.conn.execute(
             "SELECT op_id, basis_kind FROM Schedule WHERE version = ?", (v2,)
         ).fetchall()
     }
-    assert basis_by_op == {case.op_id: "execution_seed", second_op: "planned"}
+    assert basis_by_op == {case.op_id: "planned", seed: "execution_seed", wip: "planned"}
 
     # 窄查通过关联 EXISTS 点查部分索引 idx_schedule_planned_op_ver 统计可比较安排，不回表重验历史资源身份。
     captured_sql = []
@@ -388,7 +396,7 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     with monkeypatch.context() as trace_patch:
         trace_patch.setattr(SchedulePlannedBasisRepository, "fetchone", capture_sql)
         narrow_count = SchedulePlannedBasisRepository(case.conn).count_non_planned_basis_rows(v2)
-    assert narrow_count == 1 and len(captured_sql) == 1
+    assert narrow_count == 2 and len(captured_sql) == 1
     narrow_sql, narrow_params = captured_sql[0]
     plan_steps = [
         row["detail"]
@@ -397,8 +405,9 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     assert any("idx_schedule_planned_op_ver (operation_ref=? AND version<?)" in step for step in plan_steps), plan_steps
     assert not any("LIST SUBQUERY" in step for step in plan_steps), plan_steps
 
-    wide_calls, narrow_calls, dto_calls = [], [], []
+    wide_calls, incremental_calls, narrow_calls, dto_calls = [], [], [], []
     orig_list_rows = SchedulePlannedBasisRepository.list_rows
+    orig_incremental = SchedulePlannedBasisRepository.list_rows_for_task_refs
     orig_narrow = SchedulePlannedBasisRepository.count_non_planned_basis_rows
     orig_project_tasks = facts_module.project_tasks
 
@@ -409,10 +418,16 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     )
     monkeypatch.setattr(
         SchedulePlannedBasisRepository,
+        "list_rows_for_task_refs",
+        lambda self, *args, **kwargs: incremental_calls.append((args[0], tuple(args[1])))
+        or orig_incremental(self, *args, **kwargs),
+    )
+    monkeypatch.setattr(
+        SchedulePlannedBasisRepository,
         "count_non_planned_basis_rows",
         lambda self, *args, **kwargs: narrow_calls.append(args[0]) or orig_narrow(self, *args, **kwargs),
     )
-    # 物理任务与计划基准任务各投影一次，分别在看板事实与计划基准两处。
+    # 物理任务投影一次，混合计划仅对非计划基准行增量点查并投影补查出的行。
     for module in (facts_module, planned_basis_module):
         monkeypatch.setattr(
             module,
@@ -430,20 +445,32 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
     non_material_states.append((as_of_iso, revisions))
     assert actual["state"] == "available"
     expected_count = actual["pagination"]["totals"]["execution"]
-    assert expected_count == 2
-    assert len(wide_calls) == 1 and narrow_calls == [] and len(dto_calls) == 2
+    assert expected_count == 3
+    assert wide_calls == [] and len(incremental_calls) == 1 and len(incremental_calls[0][1]) == 2
+    assert narrow_calls == [] and dto_calls == [3, 2]
 
-    # 完整执行视图（include_execution=True）不再计算闲置 planned_basis_count。
+    # 完整执行视图（include_execution=True）先证物理任务含真实冻结分段，再证 timeline 原样保留而 actual 已清空且顺序一致。
     reader = WorkbenchDashboardService(case.conn)
     with reader.read_snapshot():
         full_sources = reader.load(NOW)
     assert full_sources.facts.planned_basis_count == 0
+    physical_segs_by_op = {t["operation_ref"]: t["occupied_segments"] for t in full_sources.facts.tasks}
+    assert physical_segs_by_op[paused_ref], "暂停余段物理任务必须携带冻结实占与计划分段"
+    assert physical_segs_by_op[wip_ref], "在制续占物理任务必须携带冻结实占与计划分段"
+    assert physical_segs_by_op[seed_ref], "完工种子物理任务必须携带冻结实占分段"
+    planned_ops = [t["operation_ref"] for t in full_sources.facts.planned_tasks]
+    assert len(planned_ops) == 3 and set(planned_ops) == {paused_ref, seed_ref, wip_ref}
+    assert all(task["occupied_segments"] == [] for task in full_sources.facts.planned_tasks)
+    assert [t["operation_ref"] for t in actual["tasks"]] == planned_ops
+    assert all(task["occupied_segments"] == [] for task in actual["tasks"])
     reader.project(full_sources)
     assert full_sources.facts.execution_count() == expected_count
 
     wide_calls.clear()
+    incremental_calls.clear()
     narrow_calls.clear()
     dto_calls.clear()
+    timeline_data = None
     for section in ("overview", "delivery", "timeline", "material", "pressure", "downtime"):
         data, as_of_iso, revisions = read_dashboard_analysis(
             case.conn,
@@ -454,12 +481,23 @@ def test_non_execution_sections_use_narrow_planned_basis_for_seeds(
             material_state = (as_of_iso, revisions)
         else:
             non_material_states.append((as_of_iso, revisions))
+        if section == "timeline":
+            timeline_data = data
         assert data["state"] == "available", section
         assert data["pagination"]["totals"]["execution"] == expected_count, section
+    assert timeline_data is not None
+    assert {t["operation_ref"]: t["occupied_segments"] for t in timeline_data["tasks"]} == physical_segs_by_op
     # 非 actual 分区不调宽查询、只走窄查，且每次只投影一次物理任务 DTO（不另建计划基准 DTO）。
-    assert wide_calls == []
+    assert wide_calls == [] and incremental_calls == []
     assert narrow_calls == [v2] * 6
     assert len(dto_calls) == 6
+    # HTTP 共享底盘路径同口径验证：timeline 原样保留冻结分段，actual 计划基准已清空且顺序一致。
+    http_client = api(case)
+    http_timeline = http_client.get(BASE + "/analysis", query_string={"section": "timeline"}).get_json()["data"]
+    http_actual = http_client.get(BASE + "/analysis", query_string={"section": "actual"}).get_json()["data"]
+    assert {t["operation_ref"]: t["occupied_segments"] for t in http_timeline["tasks"]} == physical_segs_by_op
+    assert [t["operation_ref"] for t in http_actual["tasks"]] == planned_ops
+    assert all(t["occupied_segments"] == [] for t in http_actual["tasks"])
     base_keys = dashboard_analysis_source_keys("delivery")
     material_keys = dashboard_analysis_source_keys("material")
     assert len(base_keys) == 18 and len(material_keys) == 21

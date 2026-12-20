@@ -11,8 +11,8 @@ from core.models.hours import public_hours, sum_hours
 
 
 def hour_fields(records):
-    """Exact reported hours of a set of records: the total only when every record's hours are known."""
-    hours = sum_hours(row["effective_processing_hours"] for row in records)
+    """Exact reported hours of a set of compact report records: the total only when every record's hours are known."""
+    hours = sum_hours(row.effective_processing_hours for row in records)
     return {"effective_processing_hours": public_hours(hours.total),
             "known_effective_processing_hours": public_hours(hours.known), "unknown_hour_events": hours.unknown}
 
@@ -48,12 +48,12 @@ def _operation_hours(operations, reports):
     hour_operations = {row["operation_ref"] for row in operations if row["processing_hours_applicable"]}
     return {
         "processing_hours_applicable": None if not operations else bool(hour_operations),
-        **hour_fields(report for report in reports if report["operation_ref"] in hour_operations),
+        **hour_fields(report for report in reports if report.operation_ref in hour_operations),
     }
 
 
 def summary(operations, reports):
-    """``reports`` 是这些工序的全部有效报工（原报工，或每笔恰产一行、工时原样的逐次报工展示行）：逐次报工数按它数，
+    """``reports`` 是这些工序的全部有效报工（紧凑 ``ReportRecord`` 序列）：逐次报工数按它数，
     工时合计（未知工时、已知小计）只按其中适用有效工时的工序报工算（外协不计有效工时，``processing_hours_apply``）。
     资源分组行排除外协、可见页只是一段，都不能代替它。"""
     return {"operations": len(operations),

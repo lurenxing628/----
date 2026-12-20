@@ -15,6 +15,7 @@ from core.services.workbench.report.catalog import (
     CATALOG_COLUMNS,
     catalog_export_cohort,
     catalog_workspace,
+    project_catalog_facts,
 )
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
@@ -327,8 +328,15 @@ def test_catalog_search_matches_rows_only_reachable_through_zero_values():
                              _downtime("M-BUSY", day + "09:00:00", day + "09:30:00", "busy")],
            "schedule_rows": [{"machine_id": "M-BUSY", **_times(day + "08:00:00", day + "09:30:00")}],
            "start_dt": datetime(2026, 10, 17), "end_dt_excl": datetime(2026, 10, 18)}
-    facts = {"scope": ReportCatalogScope("downtime", query="0"), "plan": {}, "raw": raw,
-             "identities": {"machine": {"M-IDLE": "a" * 48, "M-BUSY": "b" * 48}}}
+    facts = project_catalog_facts(
+        {
+            "scope": ReportCatalogScope("downtime", query="0"),
+            "plan": {},
+            "raw": raw,
+            "identities": {"machine": {"M-IDLE": "a" * 48, "M-BUSY": "b" * 48}},
+            "fingerprint": {},
+        }
+    )
     page = ReportPage(1, 20, "resource_label", "asc", tuple(key for key, _ in CATALOG_COLUMNS["downtime"]))
     data = catalog_workspace(facts, page, as_of=datetime(2026, 10, 17))
     assert [row["resource_label"] for row in data["rows"]] == ["idle"]

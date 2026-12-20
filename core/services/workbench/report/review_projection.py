@@ -14,6 +14,7 @@ from core.services.workbench.facts.execution_values import execution_deviation
 from core.services.workbench.facts.export_cells import messages_text
 from core.shared.local_datetime import us_to_datetime, us_to_iso
 
+from .compact_facts import ReportGap, ReportPlanRow, ReportProjection, ReportRecord
 from .review_export_labels import export_labels
 from .review_records import NOT_APPLICABLE_RESOURCE, actual_resource, project_records
 from .review_summary import hour_fields
@@ -32,10 +33,10 @@ class ScopedOperation(NamedTuple):
     """一道筛中工序的整道投影、分离后的缺口索引与当前实际资源钻取下生效的报工子集。"""
 
     operation: Dict[str, Any]
-    projection: Dict[str, Any]
-    reports: List[Dict[str, Any]]
-    operation_gaps: Tuple[Dict[str, Any], ...]
-    report_gaps: Dict[str, List[Dict[str, Any]]]
+    projection: ReportProjection
+    reports: Sequence[ReportRecord]
+    operation_gaps: Tuple[ReportGap, ...]
+    report_gaps: Dict[str, List[ReportGap]]
 
 
 def resource(facts, kind, key):
@@ -44,33 +45,39 @@ def resource(facts, kind, key):
     return facts["resources"][kind][key]
 
 
-def _partition_gaps(projection) -> Tuple[Tuple[Dict[str, Any], ...], Dict[str, List[Dict[str, Any]]]]:
+def _partition_gaps(projection: ReportProjection) -> Tuple[Tuple[ReportGap, ...], Dict[str, List[ReportGap]]]:
     """一次分离整道工序级缺口与按 report_ref 索引的报工级缺口。"""
-    operation_gaps: List[Dict[str, Any]] = []
-    report_gaps: Dict[str, List[Dict[str, Any]]] = {}
-    for gap in projection["data_gaps"]:
-        report_ref = gap.get("report_ref")
-        if report_ref is None:
+    operation_gaps: List[ReportGap] = []
+    report_gaps: Dict[str, List[ReportGap]] = {}
+    for gap in projection.data_gaps:
+        if gap.report_ref is None:
             operation_gaps.append(gap)
         else:
-            report_gaps.setdefault(report_ref, []).append(gap)
+            report_gaps.setdefault(gap.report_ref, []).append(gap)
     return tuple(operation_gaps), report_gaps
 
 
-def scoped_completeness(operation_gaps, report_gaps, reports) -> ScopedCompleteness:
+def scoped_completeness(
+    operation_gaps: Sequence[ReportGap],
+    report_gaps: Dict[str, List[ReportGap]],
+    reports: Sequence[ReportRecord],
+) -> ScopedCompleteness:
     """按当前生效报工集 R(o, S) 计算完整性：生效缺口 = 工序级缺口 ∪ R(o, S) 内报工级缺口；
     ``records_complete`` 按当前子集非空且各条均无报工级缺口判定；``data_gaps_text`` 在有报工时写缺口或“无”，
     无报工时留空。"""
-    scoped_gaps = list(operation_gaps)
+    scoped_gaps: List[ReportGap] = list(operation_gaps)
     has_incomplete_report = False
     for report in reports:
-        gaps = report_gaps.get(report["report_ref"])
+        gaps = report_gaps.get(report.report_ref)
         if gaps:
             has_incomplete_report = True
             scoped_gaps.extend(gaps)
-    gap_messages = [gap["message"] for gap in scoped_gaps]
+    gap_messages = [gap.message for gap in scoped_gaps]
     records_complete = bool(reports) and not has_incomplete_report
-    quality = classify_quality(scoped_gaps, has_records=bool(reports))
+    quality = classify_quality(
+        [{"code": gap.code} for gap in scoped_gaps] if scoped_gaps else (),
+        has_records=bool(reports),
+    )
     return ScopedCompleteness(
         records_complete=records_complete,
         data_quality=quality,
@@ -87,46 +94,56 @@ def focus_matches(focus: str, operation, data_quality: str) -> bool:
     return focus == "all" or bool(operation[focus])
 
 
-def _build_operation(row, projection, batch, op_label, machine, operator, as_of, *, reports, completeness: ScopedCompleteness):
+def _build_operation(
+    row: ReportPlanRow,
+    projection: ReportProjection,
+    batch,
+    op_label,
+    machine,
+    operator,
+    as_of,
+    *,
+    reports: Sequence[ReportRecord],
+    completeness: ScopedCompleteness,
+):
     """``row`` 是对照工序的计划基准行：计划起止、计划资源与完工偏差按它算；``task_ref`` / ``task_plan_ref`` 是
     跳转身份（工序仍在当前正式计划里就是当前计划的任务，批次整批结案退出后是它最后排入的那份计划的任务）。
     整道完工状态、累计合格数与剩余量沿用整道投影；报工计数、``records_complete``、``data_quality``、``data_gaps``
     与 ``data_gaps_text`` 一次性按当前生效报工集 ``reports`` 交付。"""
-    planned_end_dt = us_to_datetime(row["end_us"])
-    confirmed_finish = projection["confirmed_finish"]
-    deviation = execution_deviation(planned_end_dt, projection, as_of)
-    status = projection["execution_state"]
+    planned_end_dt = us_to_datetime(row.end_us)
+    confirmed_finish = projection.confirmed_finish
+    status = projection.execution_state
+    deviation = execution_deviation(
+        planned_end_dt,
+        {"execution_state": status, "confirmed_finish": confirmed_finish},
+        as_of,
+    )
     return {
-        "operation_ref": projection["operation_ref"],
-        "task_ref": row["task_ref"],
-        "task_plan_ref": row["task_plan_ref"],
+        "operation_ref": projection.operation_ref,
+        "task_ref": row.task_ref,
+        "task_plan_ref": row.task_plan_ref,
         "batch_ref": batch["ref"],
         "batch_label": batch["label"],
         "operation_label": op_label,
-        "operation_source": row["source"],
-        "processing_hours_applicable": processing_hours_apply(row["source"]),
+        "operation_source": row.source,
+        "processing_hours_applicable": processing_hours_apply(row.source),
         # 外协供应商的永久编号与名称都取这一版计划基准行冻结的值（没记供应商时都是 None）：排产后供应商改名，
         # 这里仍是冻结的旧名。
-        "supplier_ref": row["supplier_ref"],
-        "supplier_label": row["supplier_label"],
-        "planned_start": us_to_iso(row["start_us"]),
-        "planned_end": us_to_iso(row["end_us"]),
-        "actual_start": projection["first_actual_start"],
+        "supplier_ref": row.supplier_ref,
+        "supplier_label": row.supplier_label,
+        "planned_start": us_to_iso(row.start_us),
+        "planned_end": us_to_iso(row.end_us),
+        "actual_start": projection.first_actual_start,
         "confirmed_finish": confirmed_finish,
-        "completion_basis": projection["completion_basis"],
+        "completion_basis": projection.completion_basis,
         "execution_state": status,
         "execution_label": EXECUTION_STATE_TEXT[status],
-        **{
-            key: projection[key]
-            for key in (
-                "target_quantity",
-                "target_basis",
-                "known_completed_quantity",
-                "remaining_quantity",
-                "quantity_complete",
-                "unknown_record_count",
-            )
-        },
+        "target_quantity": projection.target_quantity,
+        "target_basis": projection.target_basis,
+        "known_completed_quantity": projection.known_completed_quantity,
+        "remaining_quantity": projection.remaining_quantity,
+        "quantity_complete": projection.quantity_complete,
+        "unknown_record_count": projection.unknown_record_count,
         "records_complete": completeness.records_complete,
         "data_quality": completeness.data_quality,
         "machine_ref": machine["ref"],
@@ -151,47 +168,63 @@ def _build_operation(row, projection, batch, op_label, machine, operator, as_of,
     }
 
 
-def _resource_selected(scope, source, planned_machine_ref, planned_operator_ref, all_reports):
+def _resource_selected(
+    scope,
+    source: str,
+    planned_machine_ref,
+    planned_operator_ref,
+    all_reports: Sequence[ReportRecord],
+):
     # 外协本来就不占本厂设备和人员：既不算「未填写」，旧记录里误填的设备人员也不算，与资源工时汇总同一口径。
     if source == "external":
         return False
     ref = None if scope.resource_ref == "unassigned" else scope.resource_ref
-    planned_ref = planned_machine_ref if scope.resource_type == "machine" else planned_operator_ref
-    if planned_ref == ref:
+    if scope.resource_type == "machine":
+        if planned_machine_ref == ref:
+            return True
+        return any(report.actual_machine_ref == ref for report in all_reports)
+    if planned_operator_ref == ref:
         return True
-    actual_field = "actual_" + scope.resource_type + "_ref"
-    return any(report[actual_field] == ref for report in all_reports)
+    return any(report.actual_operator_ref == ref for report in all_reports)
 
 
-def _scope_operation(scope, row, projection, facts, as_of, *, needle) -> Optional[ScopedOperation]:
+def _scope_operation(
+    scope,
+    row: ReportPlanRow,
+    projection: ReportProjection,
+    facts,
+    as_of,
+    *,
+    needle,
+) -> Optional[ScopedOperation]:
     """一次完成搜索、关联资源、正交 actual_machine_ref × actual_operator_ref 交集裁剪、
     生效缺口与完整性计算及 focus 判定，确保列表、详情、柱图与导出共享同一报工集与完整性投影。"""
-    batch = resource(facts, "batch", row["batch_id"])
+    batch = resource(facts, "batch", row.batch_id)
     op_label = operation_label(row)
     if needle not in (batch["label"] + " " + op_label).casefold():
         return None
-    all_reports = projection["reports"]
+    all_reports = projection.reports
     if scope.actual_machine_ref is None and scope.actual_operator_ref is None:
-        matched = all_reports
+        matched: Sequence[ReportRecord] = all_reports
     else:
-        if row["source"] == "external":
+        if row.source == "external":
             return None
         matched = all_reports
         if scope.actual_machine_ref is not None:
             machine_target = None if scope.actual_machine_ref == "unassigned" else scope.actual_machine_ref
-            matched = [report for report in matched if report["actual_machine_ref"] == machine_target]
+            matched = [report for report in matched if report.actual_machine_ref == machine_target]
         if scope.actual_operator_ref is not None:
             operator_target = None if scope.actual_operator_ref == "unassigned" else scope.actual_operator_ref
-            matched = [report for report in matched if report["actual_operator_ref"] == operator_target]
+            matched = [report for report in matched if report.actual_operator_ref == operator_target]
         if not matched:
             return None
-    if row["source"] == "external":
+    if row.source == "external":
         machine = operator = NOT_APPLICABLE_RESOURCE
     else:
-        machine = resource(facts, "machine", row["machine_id"])
-        operator = resource(facts, "operator", row["operator_id"])
+        machine = resource(facts, "machine", row.machine_id)
+        operator = resource(facts, "operator", row.operator_id)
     if scope.resource_ref and not _resource_selected(
-        scope, row["source"], machine["ref"], operator["ref"], all_reports
+        scope, row.source, machine["ref"], operator["ref"], all_reports
     ):
         return None
     operation_gaps, report_gaps = _partition_gaps(projection)
@@ -205,7 +238,13 @@ def _scope_operation(scope, row, projection, facts, as_of, *, needle) -> Optiona
     return ScopedOperation(operation, projection, matched, operation_gaps, report_gaps)
 
 
-def display_operation(operation, reports, directory, *, all_reports):
+def display_operation(
+    operation,
+    reports: Sequence[ReportRecord],
+    directory,
+    *,
+    all_reports: Sequence[ReportRecord],
+):
     """工序行自己展示的工时合计与实际设备、人员。自制工序按这道工序当前生效的有效报工 ``reports`` 算：实际设备、
     人员按报工去重保序。外协工序不计有效工时，工时合计为空、没有待补；它也不占本厂设备和人员，实际设备、人员与
     计划资源、逐次报工行同一个“不适用”（没有编号），不按报工算，也不写成“未填写”。钻取裁剪后若生效报工少于整道
@@ -221,8 +260,12 @@ def display_operation(operation, reports, directory, *, all_reports):
         if external:
             refs, resolved, actual = [], [], NOT_APPLICABLE_RESOURCE
         else:
-            refs = list(dict.fromkeys(report["actual_" + kind + "_ref"] for report in reports
-                                      if report["actual_" + kind + "_ref"] is not None))
+            raw_refs = (
+                (report.actual_machine_ref for report in reports)
+                if kind == "machine"
+                else (report.actual_operator_ref for report in reports)
+            )
+            refs = list(dict.fromkeys(ref for ref in raw_refs if ref is not None))
             resolved = [actual_resource(directory, kind, ref) for ref in refs]
             actual = resolved[0] if len(resolved) == 1 else actual_resource(directory, kind, None)
         operation.update({"actual_" + kind + "_ref": actual["ref"], "actual_" + kind + "_refs": refs,
@@ -233,10 +276,10 @@ def project_cohort(facts, as_of: datetime) -> List[ScopedOperation]:
     """筛选命中的工序，各带自己的整道台账投影、分离缺口索引与当前钻取生效的报工子集。工序行的工时合计与实际资源、
     逐次报工展示行都由调用方按专题要用的列另行装配。"""
     needle = facts["scope"].query.strip().casefold()
-    projections = facts["ledger"]["projections"]
+    projections = facts["projections"]
     cohort = []
     for row in facts["rows"]:
-        projection = projections[row["operation_ref"]]
+        projection = projections[row.operation_ref]
         entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
         if entry is not None:
             cohort.append(entry)
@@ -262,20 +305,21 @@ class ResourceProjection(NamedTuple):
 
     rows: List[Dict[str, Any]]
     operations: List[Dict[str, Any]]
-    reports: List[Dict[str, Any]]
+    reports: List[ReportRecord]
 
 
 def _iter_resource_buckets(cohort: Sequence[ScopedOperation], kind: str, *, focus: str):
     """按点击每根实际资源柱后的目标范围同一条规则分桶：外协不占本厂设备和人员；
     对每道自制工序，仅当该资源桶的生效报工子集 R(o, S_k) 在当前 focus 下仍入选时才产出。"""
-    field = "actual_" + kind + "_ref"
+    use_machine = kind == "machine"
     for entry in cohort:
         operation = entry.operation
         if operation["operation_source"] == "external":
             continue
-        by_key: Dict[Optional[str], List[Dict[str, Any]]] = {}
+        by_key: Dict[Optional[str], List[ReportRecord]] = {}
         for report in entry.reports:
-            by_key.setdefault(report[field], []).append(report)
+            key = report.actual_machine_ref if use_machine else report.actual_operator_ref
+            by_key.setdefault(key, []).append(report)
         for key, bucket_reports in by_key.items():
             completeness = scoped_completeness(entry.operation_gaps, entry.report_gaps, bucket_reports)
             if focus_matches(focus, operation, completeness.data_quality):
@@ -330,7 +374,7 @@ def project_resource_topic(
     确保柱图、资源专题页头/表格与 XLSX 摘要和明细逐项相等。"""
     buckets: Dict[Optional[str], Dict[str, Any]] = {}
     included_operations: Dict[str, Dict[str, Any]] = {}
-    included_reports: List[Dict[str, Any]] = []
+    included_reports: List[ReportRecord] = []
     for operation, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
         _accumulate_resource_bucket(buckets, directory, kind, key, operation, bucket_reports)
         included_operations.setdefault(operation["operation_ref"], operation)
@@ -342,9 +386,9 @@ def project_resource_topic(
     )
 
 
-def project_export_rows(operations, plan_rows):
+def project_export_rows(operations, plan_rows: Sequence[ReportPlanRow]):
     """正式执行复盘 XLSX 的整行标签：只给导出命中的工序，按它们的计划行现算。"""
-    by_operation = {row["operation_ref"]: row for row in plan_rows}
+    by_operation = {row.operation_ref: row for row in plan_rows}
     return [export_labels(planned_review_labels(by_operation[operation["operation_ref"]]), operation)
             for operation in operations]
 
@@ -354,11 +398,11 @@ def project_detail(facts, as_of: datetime):
     needle = facts["scope"].query.strip().casefold()
     if facts["rows"]:
         (row,) = facts["rows"]
-        projection = facts["ledger"]["projections"][row["operation_ref"]]
+        projection = facts["projections"][row.operation_ref]
         entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
         if entry is not None:
             directory = facts["resource_directory"]
-            display_operation(entry.operation, entry.reports, directory, all_reports=projection["reports"])
+            display_operation(entry.operation, entry.reports, directory, all_reports=projection.reports)
             return {
                 "operation": entry.operation,
                 "records": project_records(entry.operation, directory, entry.reports, entry.report_gaps),

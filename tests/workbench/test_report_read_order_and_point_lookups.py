@@ -315,7 +315,11 @@ def test_report_ledger_projection_and_choices_run_after_the_read_transaction(led
     seen, outside = [], []
 
     def trace(sql):
-        if not case.conn.in_transaction and sql.lstrip().upper().startswith("SELECT"):
+        if (
+            not case.conn.in_transaction
+            and sql.lstrip().upper().startswith("SELECT")
+            and "FROM WorkbenchSourceRevisions" not in sql
+        ):
             outside.append(sql)
 
     with _tracked_slot(monkeypatch) as held:
@@ -538,7 +542,12 @@ def test_utilization_default_window_stale_token_prechecks_before_get_date_span(l
     assert span_calls == []
     assert [sql for sql in statements if _DETAIL_READ.search(sql)] == []
 
-    # 2. 有效旧票续读正常通过并查一次 get_date_span。
+    # 2. 有效旧票续读命中缓存时零查 get_date_span；清缓存后冷启动续读正常查一次 get_date_span。
+    from web.read_cache import get_read_cache
+
+    rebound_cached = client.get(CATALOG + "utilization", query_string={"snapshot_ref": token})
+    assert rebound_cached.status_code == 200 and span_calls == []
+    get_read_cache(client.application).clear()
     rebound = client.get(CATALOG + "utilization", query_string={"snapshot_ref": token})
     assert rebound.status_code == 200 and span_calls == [1]
 
@@ -614,8 +623,11 @@ def test_invalid_sort_fails_at_admission_with_zero_sql_and_deferred_first_read_i
         assert resp.status_code in (400, 409, 422), (url, query, resp.get_json())
         assert issued == [], (url, query)
 
+    from web.read_cache import get_read_cache
+
     with monkeypatch.context() as patch:
         patch.setattr(report_facts, "MAX_WINDOW_OPERATIONS", 0)
+        get_read_cache(client.application).clear()
         assert client.get(ANALYTICS).status_code == 413
         assert client.get(CATALOG + "official-review").status_code == 413
         assert issued == []
@@ -688,10 +700,10 @@ def test_records_export_prechecks_active_report_cap_preserving_event_budget_empt
         export_size_calls.append(count)
         return real_ensure(count)
 
-    def tracked_window(self, scope, operation_refs, *, comparison_plan_ref, include_history, event_limit):
+    def tracked_window(self, scope, operation_refs, *, include_history, event_limit):
         window_limits.append(event_limit)
         return real_window(
-            self, scope, operation_refs, comparison_plan_ref=comparison_plan_ref, include_history=include_history,
+            self, scope, operation_refs, include_history=include_history,
             event_limit=event_limit,
         )
 

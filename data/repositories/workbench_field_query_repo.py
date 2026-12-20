@@ -23,9 +23,8 @@ from core.models.workbench_execution_input import EXTERNAL_EXCLUDED_FIELDS, requ
 from .base_repo import BaseRepository
 from .schedule_lineage_sql import last_appearance_row_id_sql, planned_basis_join_sql
 from .schedule_plan_query_repo import range_overlap_sql, schedule_batch_in_sql
-from .schedule_version_archive_repo import withdrawn_schedule_row_sql
-from .sqlite_rows import sql_execution_state_expr, sql_target_quantity_expr
-from .workbench_execution_repo import closed_out_batches_sql
+from .schedule_version_archive_repo import ACTIVE_CHASSIS_BATCH_IDS_SQL, withdrawn_schedule_row_sql
+from .sqlite_rows import batch_execution_summary_sql, sql_execution_state_expr, sql_target_quantity_expr
 
 STATES = ("unreported", "started", "partial", "complete")
 _PLANNED_BASIS_JOIN = planned_basis_join_sql()
@@ -59,6 +58,25 @@ _TARGET_MISSING_REPORT_FIELDS_SQL = _missing_report_fields_sql("json_extract(j.v
 # 现场记录的搜索词，与前端 ArrangementExecutor.searchWords 同一口径：计划执行主体按这一行列出的工序来源（``{source}``，
 # 与任务行的 ``source`` 同一列）分支，外协只取计划基准行冻结的供应商名（没记供应商不出词，不把缺省说法写进搜索词），
 # 自制取计划基准行的设备、人员；报工取报工单号与实际设备、人员。
+# 资源搜索词在 CTE 顶部按维表物化一次，并用 active_report_count > 0 短路无报工工序的报工子查询。
+_RESOURCE_SEARCH_CTE_SQL = """machine_search AS MATERIALIZED (
+        SELECT
+            e.ref,
+            aps_resource_search(e.entity_key, CASE WHEN e.active = 1 THEN m.name END) AS search_text
+        FROM WorkbenchEntityRefs e
+        LEFT JOIN Machines m ON e.active = 1 AND m.machine_id = e.entity_key
+        WHERE e.kind = 'machine'
+    ),
+    operator_search AS MATERIALIZED (
+        SELECT
+            e.ref,
+            aps_resource_search(e.entity_key, CASE WHEN e.active = 1 THEN o.name END) AS search_text
+        FROM WorkbenchEntityRefs e
+        LEFT JOIN Operators o ON e.active = 1 AND o.operator_id = e.entity_key
+        WHERE e.kind = 'operator'
+    ),
+    """
+
 _SEARCHABLE_SQL = """instr(
     aps_casefold(
         s.batch_id
@@ -67,25 +85,23 @@ _SEARCHABLE_SQL = """instr(
         || CASE WHEN s.piece_id IS NOT NULL THEN ' ' || s.piece_id ELSE '' END
         || CASE WHEN {source} = 'external'
             THEN CASE WHEN p.supplier_label IS NOT NULL THEN ' ' || p.supplier_label ELSE '' END
-            ELSE CASE WHEN pm_ref.ref IS NOT NULL THEN ' ' || aps_resource_search(p.machine_id, pm.name) ELSE '' END
-                || CASE WHEN po_ref.ref IS NOT NULL THEN ' ' || aps_resource_search(p.operator_id, po.name) ELSE '' END
+            ELSE CASE WHEN pms.ref IS NOT NULL THEN ' ' || pms.search_text ELSE '' END
+                || CASE WHEN pos.ref IS NOT NULL THEN ' ' || pos.search_text ELSE '' END
         END
-        || COALESCE((
+        || CASE WHEN COALESCE(oes.active_report_count, 0) > 0 THEN COALESCE((
             SELECT ' ' || group_concat(r_tok, ' ')
             FROM (
                 SELECT r.report_no
-                    || CASE WHEN am_ref.ref IS NOT NULL THEN ' ' || aps_resource_search(am_ref.entity_key, am.name) ELSE '' END
-                    || CASE WHEN ao_ref.ref IS NOT NULL THEN ' ' || aps_resource_search(ao_ref.entity_key, ao.name) ELSE '' END
+                    || CASE WHEN ams.ref IS NOT NULL THEN ' ' || ams.search_text ELSE '' END
+                    || CASE WHEN aos.ref IS NOT NULL THEN ' ' || aos.search_text ELSE '' END
                     AS r_tok
                 FROM WorkbenchProductionReports r
-                LEFT JOIN WorkbenchEntityRefs am_ref ON am_ref.ref = r.actual_machine_ref
-                LEFT JOIN Machines am ON am_ref.kind = 'machine' AND am_ref.active = 1 AND am.machine_id = am_ref.entity_key
-                LEFT JOIN WorkbenchEntityRefs ao_ref ON ao_ref.ref = r.actual_operator_ref
-                LEFT JOIN Operators ao ON ao_ref.kind = 'operator' AND ao_ref.active = 1 AND ao.operator_id = ao_ref.entity_key
+                LEFT JOIN machine_search ams ON ams.ref = r.actual_machine_ref
+                LEFT JOIN operator_search aos ON aos.ref = r.actual_operator_ref
                 WHERE r.voided = 0 AND r.operation_ref = s.operation_ref
                 ORDER BY r.recorded_at, r.report_no
             )
-        ), '')
+        ), '') ELSE '' END
     ),
     ?
 ) > 0"""
@@ -115,10 +131,14 @@ def _evaluated_cte_sql(
     *,
     archived: bool,
     include_page_columns: bool = False,
+    task_ref: Optional[str] = None,
 ) -> Tuple[str, List[Any]]:
     """``finish_bounds_us`` is the scope's admitted planned-finish closed bounds in microseconds, or None;
     ``archived`` selects the version-archive scope instead of the in-use one."""
     clauses, params = _range_clauses(version, range_bounds_us, archived=archived)
+    if task_ref is not None:
+        clauses.append("s.task_ref = ?")
+        params.append(task_ref)
     if archived:
         task_sources, source_sql, target_sql, part_name_sql, pinned_sql = (
             _ARCHIVED_TASK_SOURCES, "s.source", _ARCHIVED_TARGET_QTY_SQL, "vb.part_name", "0")
@@ -167,15 +187,16 @@ def _evaluated_cte_sql(
     part_joins = (
         "LEFT JOIN Parts pt ON pt.part_no = b.part_no" if not archived and (include_page_columns or has_query) else ""
     )
-    resource_name_joins = (
-        "LEFT JOIN Machines pm ON pm.machine_id = p.machine_id "
-        "LEFT JOIN Operators po ON po.operator_id = p.operator_id"
+    resource_search_joins = (
+        "LEFT JOIN machine_search pms ON pms.ref = pm_ref.ref "
+        "LEFT JOIN operator_search pos ON pos.ref = po_ref.ref"
         if has_query
         else ""
     )
+    search_cte_prefix = _RESOURCE_SEARCH_CTE_SQL if has_query else ""
     where_sql = " AND ".join(clauses)
     cte_sql = f"""
-    WITH raw_tasks AS (
+    WITH {search_cte_prefix}raw_tasks AS (
         SELECT
             s.task_ref,
             s.operation_ref,
@@ -208,7 +229,7 @@ def _evaluated_cte_sql(
           ON pm_ref.kind = 'machine' AND pm_ref.active = 1 AND pm_ref.entity_key = p.machine_id
         LEFT JOIN WorkbenchEntityRefs po_ref
           ON po_ref.kind = 'operator' AND po_ref.active = 1 AND po_ref.entity_key = p.operator_id
-        {resource_name_joins}
+        {resource_search_joins}
         LEFT JOIN OperationExecutionStates oes ON oes.operation_ref = s.operation_ref
         WHERE {where_sql}
     ),
@@ -242,6 +263,73 @@ def empty_field_summary() -> Dict[str, Any]:
         "unknown_hour_reports": 0,
         "processing_hours_applicable": None,
     }
+
+
+def summarize_field_matches(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    selected_state: Optional[str],
+    target_task_ref: Optional[str] = None,
+    target_operation_ref: Optional[str] = None,
+) -> Tuple[Dict[str, Any], List[str], Optional[Tuple[int, str]]]:
+    """对单遍有序窄行做一次 Python 扫描：先统计未按 state 过滤的 ``state_counts``，再统计 ``state`` 过滤后的
+    ``summary``、有序 ``matched_task_refs`` 及定位位置 ``(0-based index, operation_ref)``。"""
+    if not rows:
+        return empty_field_summary(), [], None
+    state_counts = dict.fromkeys(STATES, 0)
+    state_scope_tasks = 0
+    tasks_total = 0
+    report_count = 0
+    complete_count = 0
+    incomplete_count = 0
+    hour_tasks = 0
+    unknown_hour_reports = 0
+    known_texts: List[str] = []
+    matched_task_refs: List[str] = []
+    located: Optional[Tuple[int, str]] = None
+    for row in rows:
+        exec_state = row["exec_state"]
+        state_counts[exec_state] += 1
+        state_scope_tasks += 1
+        if selected_state and exec_state != selected_state:
+            continue
+        pos = tasks_total
+        task_ref = row["task_ref"]
+        operation_ref = row["operation_ref"]
+        if located is None:
+            if target_task_ref is not None:
+                if task_ref == target_task_ref:
+                    located = (pos, operation_ref)
+            elif target_operation_ref is not None and operation_ref == target_operation_ref:
+                located = (pos, operation_ref)
+        tasks_total += 1
+        rep_cnt = row["rep_cnt"]
+        report_count += rep_cnt
+        if exec_state == "complete":
+            complete_count += 1
+        incomplete_count += row["is_quality_incomplete"]
+        if row["source"] != "external":
+            hour_tasks += 1
+            unknown_hour_reports += row["unk_hours"]
+            known_text = row["known_effective_hours_text"]
+            if known_text is not None:
+                known_texts.append(known_text)
+        matched_task_refs.append(task_ref)
+    known = sum_hours(stored_exact_hours(text) for text in known_texts).known
+    hours = HourTotals(known, unknown_hour_reports)
+    summary = {
+        "tasks": tasks_total,
+        "reports": report_count,
+        "complete": complete_count,
+        "incomplete": incomplete_count,
+        "state_counts": state_counts,
+        "state_scope_tasks": state_scope_tasks,
+        "effective_processing_hours": public_hours(hours.total),
+        "known_effective_processing_hours": public_hours(hours.known),
+        "unknown_hour_reports": hours.unknown,
+        "processing_hours_applicable": None if tasks_total == 0 else hour_tasks > 0,
+    }
+    return summary, matched_task_refs, located
 
 
 class WorkbenchFieldQueryRepository(BaseRepository):
@@ -281,92 +369,62 @@ class WorkbenchFieldQueryRepository(BaseRepository):
             )
         return rows
 
-    def field_summary(self, version: int, scope: Mapping[str, Any], *, finish_bounds_us: Optional[Tuple[int, int]],
-                      range_bounds_us: Optional[Tuple[int, int]], archived: bool) -> Dict[str, Any]:
+    def field_page_matches(
+        self,
+        version: int,
+        scope: Mapping[str, Any],
+        *,
+        finish_bounds_us: Optional[Tuple[int, int]],
+        range_bounds_us: Optional[Tuple[int, int]],
+        archived: bool,
+    ) -> List[Dict[str, Any]]:
+        """单遍扫描返回当前范围（不含 state 过滤）的全部有序窄行，供 Python 单趟汇总、定位与分页。"""
         cte_sql, params = _evaluated_cte_sql(version, scope, finish_bounds_us, range_bounds_us, archived=archived)
-        grouped = self.fetchall(
+        return self.fetchall(
             cte_sql
             + """
             SELECT
+                task_ref,
+                operation_ref,
+                source,
+                rep_cnt,
+                known_effective_hours_text,
+                unk_hours,
                 exec_state,
-                COUNT(*) AS task_cnt,
-                SUM(rep_cnt) AS report_cnt,
-                SUM(is_quality_incomplete) AS incomplete_cnt,
-                -- 外协工序不计有效工时（与 processing_hours_apply 同口径）：工时与适用工序数只按自制工序累计。
-                SUM(CASE WHEN source != 'external' THEN 1 ELSE 0 END) AS hour_task_cnt,
-                SUM(CASE WHEN source != 'external' THEN rep_cnt ELSE 0 END) AS hour_report_cnt,
-                SUM(CASE WHEN source != 'external' THEN unk_hours ELSE 0 END) AS unk_hour_cnt
+                is_quality_incomplete
             FROM evaluated_tasks
-            GROUP BY exec_state
+            ORDER BY batch_id ASC, seq ASC, start_us ASC, task_ref ASC
             """,
             params,
         )
-        if not grouped:
-            return empty_field_summary()
-        state_counts = dict.fromkeys(STATES, 0)
-        for row in grouped:
-            state_counts[row["exec_state"]] = row["task_cnt"]
-        state_scope_tasks = sum(state_counts.values())
-        selected_state = scope.get("state")
-        matched = [row for row in grouped if not selected_state or row["exec_state"] == selected_state]
-        tasks_total = sum(row["task_cnt"] for row in matched)
-        report_count = sum(row["report_cnt"] for row in matched)
-        complete_count = sum(row["task_cnt"] for row in matched if row["exec_state"] == "complete")
-        incomplete_count = sum(row["incomplete_cnt"] for row in matched)
-        hour_tasks = sum(row["hour_task_cnt"] for row in matched)
-        hour_reports = sum(row["hour_report_cnt"] for row in matched)
-        unknown_hour_reports = sum(row["unk_hour_cnt"] for row in matched)
-        # Each operation keeps its known hours as one exact total; the second scan runs only when some internal
-        # report in the selected state has known hours. External operations record no hours (``processing_hours_apply``).
-        if hour_reports > unknown_hour_reports:
-            state_clause = ""
-            if selected_state:
-                state_clause = " AND exec_state = ?"
-                params.append(selected_state)
-            known_rows = self.fetchall(
-                cte_sql
-                + f"""
-                SELECT known_effective_hours_text
-                FROM evaluated_tasks
-                WHERE source != 'external' AND known_effective_hours_text IS NOT NULL{state_clause}
-                """,
-                params,
-            )
-        else:
-            known_rows = []
-        hours = HourTotals(
-            sum_hours(stored_exact_hours(row["known_effective_hours_text"]) for row in known_rows).known,
-            unknown_hour_reports,
-        )
-        return {
-            "tasks": tasks_total,
-            "reports": report_count,
-            "complete": complete_count,
-            "incomplete": incomplete_count,
-            "state_counts": state_counts,
-            "state_scope_tasks": state_scope_tasks,
-            "effective_processing_hours": public_hours(hours.total),
-            "known_effective_processing_hours": public_hours(hours.known),
-            "unknown_hour_reports": hours.unknown,
-            "processing_hours_applicable": None if tasks_total == 0 else hour_tasks > 0,
-        }
 
     def closed_out_batches(
         self, version: int, *, batch_ids: Optional[Sequence[str]], query: Optional[str], limit: int
     ) -> List[Dict[str, Any]]:
         """当前正式计划 ``version`` 下已结案退出的批次里，批次号在 ``batch_ids`` 之中、含搜索词 ``query``（不分大小写）
-        的前 ``limit`` 批，按批次号。至少给一个条件；不给的条件和空搜索词不筛。每批带它最后一次排入的正式计划：
-        (batch_id, last_version, last_plan_ref)。"""
-        clauses: List[str] = []
-        params: List[Any] = []
+        的前 ``limit`` 批，按批次号。先用 ``NOT EXISTS`` 排除在用底盘批次再执行 ``aps_casefold`` 与台账聚合。
+        每批带它最后一次排入的正式计划：(batch_id, last_version, last_plan_ref)。"""
+        clauses: List[str] = [
+            "NOT EXISTS (" + ACTIVE_CHASSIS_BATCH_IDS_SQL + " AND v.batch_id = b.batch_id)"
+        ]
+        params: List[Any] = [version]
         if batch_ids is not None:
-            clauses.append("o.batch_id IN (SELECT value FROM json_each(?))")
+            clauses.append("b.batch_id IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(list(batch_ids)))
         if query:
-            clauses.append("instr(aps_casefold(o.batch_id), ?) > 0")
+            clauses.append("instr(aps_casefold(b.batch_id), ?) > 0")
             params.append(query.casefold())
         return self.fetchall(
-            f"""WITH closed AS ({closed_out_batches_sql(" AND ".join(clauses))} ORDER BY sm.batch_id LIMIT ?),
+            f"""WITH candidate_batches(batch_id) AS MATERIALIZED (
+                SELECT b.batch_id FROM Batches b
+                WHERE {" AND ".join(clauses)}
+            ),
+            closed AS (
+                SELECT sm.batch_id
+                FROM ({batch_execution_summary_sql("o.batch_id IN (SELECT batch_id FROM candidate_batches)")}) sm
+                WHERE sm.op_cnt = sm.done_cnt
+                ORDER BY sm.batch_id LIMIT ?
+            ),
             last_versions AS (
                 SELECT bo.batch_id, MAX(s.version) AS last_version
                 FROM closed
@@ -380,43 +438,8 @@ class WorkbenchFieldQueryRepository(BaseRepository):
             FROM last_versions lv
             JOIN ScheduleHistory h ON h.version = lv.last_version
             ORDER BY lv.batch_id""",
-            (*params, version, limit, version),
+            (*params, limit, version),
         )
-
-    def locate_task_index(
-        self, version: int, scope: Mapping[str, Any], *, finish_bounds_us: Optional[Tuple[int, int]],
-        range_bounds_us: Optional[Tuple[int, int]], task_ref: Optional[str], operation_ref: Optional[str],
-        archived: bool,
-    ) -> Optional[Tuple[int, str]]:
-        """(0-based position in this scope's page order, operation_ref) of the task named by ``task_ref``, or
-        without it of ``operation_ref``'s task; None outside the scope. A version schedules an operation at most
-        once (``UNIQUE(version, operation_ref)``), so an operation names at most one task."""
-        cte_sql, params = _evaluated_cte_sql(version, scope, finish_bounds_us, range_bounds_us, archived=archived)
-        state_where = ""
-        if scope.get("state"):
-            state_where = "WHERE exec_state = ?"
-            params.append(scope["state"])
-        locator, ref = ("task_ref", task_ref) if task_ref is not None else ("operation_ref", operation_ref)
-        params.append(ref)
-        row = self.fetchone(
-            cte_sql
-            + f"""
-            SELECT idx, operation_ref
-            FROM (
-                SELECT
-                    ROW_NUMBER() OVER (ORDER BY batch_id ASC, seq ASC, start_us ASC, task_ref ASC) - 1 AS idx,
-                    task_ref,
-                    operation_ref
-                FROM evaluated_tasks
-                {state_where}
-            )
-            WHERE {locator} = ?
-            """,
-            params,
-        )
-        if row is None:
-            return None
-        return row["idx"], row["operation_ref"]
 
     def _export_scope_sql(
         self,
@@ -519,8 +542,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         self, targets: Sequence[Tuple[str, int]]
     ) -> Dict[str, List[Dict[str, Any]]]:
         """按 idx_wb_exec_reports_active_op 精确读回待补齐有效报工，按 (recorded_at, report_no) 升序分组。"""
-        if not targets:
-            return {}
         rows = self.fetchall(
             f"""
             SELECT
@@ -594,6 +615,61 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         )
         return {row["task_ref"]: row for row in rows}
 
+    def field_task_rows_by_refs(
+        self,
+        version: int,
+        task_refs: Sequence[str],
+        *,
+        archived: bool,
+    ) -> List[Dict[str, Any]]:
+        """按 ``Schedule(task_ref)`` 唯一索引点查本页展示列，并严格按传入 ``task_refs`` 顺序返回。"""
+        if archived:
+            task_sources, source_sql, part_name_sql, pinned_sql, part_joins = (
+                _ARCHIVED_TASK_SOURCES, "s.source", "vb.part_name", "0", ""
+            )
+        else:
+            task_sources, source_sql, part_name_sql, pinned_sql, part_joins = (
+                _LIVE_TASK_SOURCES, "bo.source", "pt.part_name", "b.pinned",
+                "LEFT JOIN Parts pt ON pt.part_no = b.part_no",
+            )
+        return self.fetchall(
+            f"""
+            SELECT
+                s.task_ref,
+                s.operation_ref,
+                s.batch_id,
+                s.piece_id,
+                s.seq,
+                s.op_type_name,
+                p.start_us,
+                p.end_us,
+                p.is_point_event,
+                s.quantity,
+                s.batch_quantity,
+                s.quantity_basis,
+                s.quantity_reason,
+                {part_name_sql} AS part_name,
+                {pinned_sql} AS batch_pinned,
+                {source_sql} AS source,
+                pm_ref.ref AS planned_machine_ref,
+                po_ref.ref AS planned_operator_ref,
+                p.supplier_ref AS planned_supplier_ref,
+                p.supplier_label AS planned_supplier_label
+            FROM json_each(?) j
+            CROSS JOIN Schedule s ON s.task_ref = j.value
+            {_PLANNED_BASIS_JOIN}
+            {task_sources}
+            {part_joins}
+            LEFT JOIN WorkbenchEntityRefs pm_ref
+              ON pm_ref.kind = 'machine' AND pm_ref.active = 1 AND pm_ref.entity_key = p.machine_id
+            LEFT JOIN WorkbenchEntityRefs po_ref
+              ON po_ref.kind = 'operator' AND po_ref.active = 1 AND po_ref.entity_key = p.operator_id
+            WHERE s.version = ?
+            ORDER BY j.key
+            """,
+            (json.dumps(list(task_refs)), version, version),
+        )
+
     def field_task_rows(
         self,
         version: int,
@@ -602,25 +678,23 @@ class WorkbenchFieldQueryRepository(BaseRepository):
         finish_bounds_us: Optional[Tuple[int, int]],
         range_bounds_us: Optional[Tuple[int, int]],
         archived: bool,
-        limit: Optional[int] = None,
-        offset: int = 0,
-        task_ref: Optional[str] = None,
+        task_ref: str,
     ) -> List[Dict[str, Any]]:
+        """单任务详情专用点查：按 ``task_ref`` 命中唯一索引并核对当前范围与状态筛选。"""
         cte_sql, params = _evaluated_cte_sql(
-            version, scope, finish_bounds_us, range_bounds_us, archived=archived, include_page_columns=True
+            version,
+            scope,
+            finish_bounds_us,
+            range_bounds_us,
+            archived=archived,
+            include_page_columns=True,
+            task_ref=task_ref,
         )
         outer_clauses: List[str] = []
         if scope.get("state"):
             outer_clauses.append("exec_state = ?")
             params.append(scope["state"])
-        if task_ref is not None:
-            outer_clauses.append("task_ref = ?")
-            params.append(task_ref)
         outer_where = ("WHERE " + " AND ".join(outer_clauses)) if outer_clauses else ""
-        limit_sql = ""
-        if limit is not None:
-            limit_sql = "LIMIT ? OFFSET ?"
-            params.extend([limit, offset])
         return self.fetchall(
             cte_sql
             + f"""
@@ -647,8 +721,6 @@ class WorkbenchFieldQueryRepository(BaseRepository):
                 planned_supplier_label
             FROM evaluated_tasks
             {outer_where}
-            ORDER BY batch_id ASC, seq ASC, start_us ASC, task_ref ASC
-            {limit_sql}
             """,
             params,
         )

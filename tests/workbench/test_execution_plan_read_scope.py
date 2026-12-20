@@ -17,7 +17,6 @@ from data.repositories.schedule_plan_query_repo import SchedulePlanQueryReposito
 from tests._support.gantt_current_js import run_current_js
 from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
 from tests.workbench.field_workspace_support import FieldAPI, _ledger_fixture, success  # noqa: F401
-from tests.workbench.plan_catalog_support import update_schedule_rows
 from tests.workbench.point_downstream_support import ACTUAL, FIELD, app_for, read_body
 
 
@@ -137,87 +136,145 @@ def test_scoped_actual_graph_keeps_full_plan_chain_and_hover_skips_report_reads(
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Parallel operator')")
     case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_SIDE','P1',10)")
+    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B_BRIDGE','P1',10)")
     side_op = case.op('OP_SIDE', seq=1, batch='B_SIDE')
+    bridge_crit = case.op('OP_BRIDGE_CRIT', seq=1, batch='B_BRIDGE')
+    bridge_bystander = case.op('OP_BRIDGE_BYSTANDER', seq=2, batch='B_BRIDGE')
     second, third = case.op('OP2', seq=2), case.op('OP3', seq=3)
     publish_official_plan(
         case.conn,
         2,
         [
+            {'op_id': bridge_crit, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': '2026-09-09T06:00:00', 'end_time': '2026-09-09T08:00:00'},
             {'op_id': case.op_id, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': '2026-09-09T08:00:00', 'end_time': '2026-09-09T10:00:00'},
             {'op_id': second, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': '2026-09-09T10:00:00', 'end_time': '2026-09-09T12:00:00'},
             {'op_id': third, 'machine_id': 'M1', 'operator_id': 'O1', 'start_time': '2026-09-09T12:00:00', 'end_time': '2026-09-09T14:00:00'},
             {'op_id': side_op, 'machine_id': 'M2', 'operator_id': 'O2', 'start_time': '2026-09-09T08:00:00', 'end_time': '2026-09-09T09:00:00'},
+            {'op_id': bridge_bystander, 'machine_id': 'M2', 'operator_id': 'O2', 'start_time': '2026-09-09T09:00:00', 'end_time': '2026-09-09T10:00:00'},
         ],
     )
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
     plan_ref = case.plan_ref(2)
-    refs = [case.task(2, op_id) for op_id in (case.op_id, second, third)]
+    bridge_crit_ref = case.task(2, bridge_crit)
+    bridge_bystander_ref = case.task(2, bridge_bystander)
+    refs = [bridge_crit_ref] + [case.task(2, op_id) for op_id in (case.op_id, second, third)]
+    # 写入 3 条合法可达、时间不重叠的分次报工，并对第一条做一次修正，验证公开契约下的详情切换与悬浮零重查。
+    field_api = FieldAPI(case)
+    third_task = next(row for row in field_api.read(plan_ref=plan_ref)['data']['tasks'] if row['task_ref'] == refs[-1])
+    first_report = field_api.create(
+        case.values(
+            2,
+            actual_start='2026-09-09T12:00:00',
+            actual_end='2026-09-09T12:30:00',
+            effective_processing_hours=0.5,
+        ),
+        third_task,
+    )['data']['rows'][0]
+    third_task = next(row for row in field_api.read(plan_ref=plan_ref)['data']['tasks'] if row['task_ref'] == refs[-1])
+    second_report = field_api.create(
+        case.values(
+            3,
+            actual_start='2026-09-09T12:30:00',
+            actual_end='2026-09-09T13:00:00',
+            effective_processing_hours=0.5,
+        ),
+        third_task,
+    )['data']['rows'][0]
+    third_task = next(row for row in field_api.read(plan_ref=plan_ref)['data']['tasks'] if row['task_ref'] == refs[-1])
+    field_api.create(
+        case.values(
+            2,
+            actual_start='2026-09-09T13:00:00',
+            actual_end='2026-09-09T13:30:00',
+            effective_processing_hours=0.5,
+        ),
+        third_task,
+    )
+    detail_after = field_api.detail(third_task)['execution']
+    first_detail = next(rep for rep in detail_after['reports'] if rep['report_ref'] == first_report['report_ref'])
+    success(
+        field_api.client.post(
+            FIELD + '/reports/' + first_report['report_ref'] + '/correct',
+            json=field_api.body(
+                first_detail['write_context'],
+                {
+                    **case.values(
+                        2,
+                        actual_start='2026-09-09T12:00:00',
+                        actual_end='2026-09-09T12:25:00',
+                        effective_processing_hours=0.4,
+                    ),
+                    'original_revision_ref': first_report['revision_ref'],
+                    'reason': '核对实际加工时长',
+                },
+            ),
+        )
+    )
+    assert second_report['report_ref'] != first_report['report_ref']
     client = app_for(case).test_client()
     scope = dict(plan_ref=plan_ref, range_start='2026-09-09T12:00:00', range_end='2026-09-09T14:00:00')
     actual = read_body(client, ACTUAL, **scope)
     batch_query = dict(plan_ref=plan_ref, batch_ids=['B2', 'B1'])
     batched = read_body(client, ACTUAL, plan_ref=plan_ref, batch_ids=batch_query['batch_ids'])
     assert batched['data']['scope']['batch_ids'] == ['B1', 'B2']
-    # Filtering by B1/B2 trims unselected non-critical B_SIDE from gantt_graph.nodes while keeping critical B1.
-    assert {node['batch_id'] for node in batched['data']['gantt_graph']['nodes']} == {'B1'}
-    assert len(batched['data']['gantt_graph']['nodes']) == 3
-    # Filtering by non-critical B_SIDE keeps both B_SIDE and critical-chain B1.
+    # Filtering by B1/B2 keeps B1 plus critical bridge_crit, while pruning unselected B_SIDE and non-critical B_BRIDGE bystander.
+    batched_refs = {node['task_ref'] for node in batched['data']['gantt_graph']['nodes']}
+    assert batched_refs == set(refs)
+    assert bridge_bystander_ref not in batched_refs
+    # Filtering by non-critical B_SIDE keeps B_SIDE plus critical-chain tasks only (non-critical B_BRIDGE bystander pruned).
     side_batched = read_body(client, ACTUAL, plan_ref=plan_ref, batch_ids=['B_SIDE'])
-    assert {node['batch_id'] for node in side_batched['data']['gantt_graph']['nodes']} == {'B1', 'B_SIDE'}
-    assert len(side_batched['data']['gantt_graph']['nodes']) == 4
+    side_refs = {node['task_ref'] for node in side_batched['data']['gantt_graph']['nodes']}
+    assert side_refs == set(refs) | {case.task(2, side_op)}
+    assert bridge_bystander_ref not in side_refs
     graph = actual['data']['gantt_graph']
     assert actual['data']['task_count'] == 1 and 'items_complete' not in actual['data'] and 'availability' not in actual['data']
     assert graph['state'] == 'available' and graph['scope'] == 'full_plan'
-    assert len(graph['nodes']) == 4 and graph['critical_task_refs'] == refs
+    assert len(graph['nodes']) == 6 and graph['critical_task_refs'] == refs
     assert 'critical_chain' not in actual['data']
-    # The shipped frontend contract accepts the scoped response whose graph keeps the full-plan chain.
+    # The shipped frontend contract accepts the scoped response whose graph keeps the full-plan chain,
+    # and mounting the real workspace via HTTP contract performs zero extra requests on hover/detail selection.
     assert run_current_js(r"""
-const C = h.module('ActualGanttContract.js'), ActualGanttWorkspace = h.module('ActualGanttWorkspace.jsx').default, H = h.module('shared/hours.js'), SessionQuery = h.module('shared/session/query.js');
-h.equal(C.workspace(sourceData.payload, sourceData.query), sourceData.payload);
-h.equal(C.workspace(sourceData.batched, C.scope(sourceData.batchQuery)), sourceData.batched);
-const payload = h.clone(sourceData.payload), item = payload.data.items[0], taskRef = item.task.task_ref;
-let reportNoReads = 0;
-const tenth = H.parseHours('0.1');
-const reports = Array.from({ length: 1000 }, (_, index) => {
-  const ref = (index + 1).toString(16).padStart(48, '0'), no = 'RG-' + String(index + 1).padStart(4, '0');
-  return { report_ref: ref, get report_no() { reportNoReads++; return no; }, actual_start: item.task.start, actual_end: item.task.end,
-    completed_quantity: 1, effective_processing_hours: 0.1, effective_processing_hours_exact: tenth, actual_machine_ref: item.task.machine_ref,
-    actual_operator_ref: item.task.operator_ref, recorded_at: item.task.end, revision_count: 3, remark: '' };
+const C = h.module('ActualGanttContract.js'), ActualGanttWorkspace = h.module('ActualGanttWorkspace.jsx').default;
+const admitted = C.workspace(sourceData.payload, sourceData.query);
+assert.deepStrictEqual(admitted.data.gantt_graph, sourceData.payload.data.gantt_graph);
+const admittedBatched = C.workspace(sourceData.batched, C.scope(sourceData.batchQuery));
+assert.deepStrictEqual(admittedBatched.data.gantt_graph, sourceData.batched.data.gantt_graph);
+const item = admitted.data.items[0], taskRef = item.task.task_ref, reports = item.execution.reports;
+assert.strictEqual(reports.length, 3);
+let actualGanttRequests = 0;
+h.serve({
+  'POST /api/workbench/v1/actual-gantt': () => {
+    actualGanttRequests++;
+    return sourceData.payload;
+  },
 });
-item.execution = { ...item.execution, execution_state: 'partial', known_completed_quantity: 10, remaining_quantity: 0,
-  confirmed_finish: null, data_gaps: [{ report_ref: reports[0].report_ref, message: '待核对数量' }], reports };
-// The page reads this very payload object (post-contract shape), so its report_no getters count every read the page makes;
-// the shipped contract copies reports while parsing, so the read is answered at the query hook instead of the network.
-const origUseQuery = SessionQuery.useQuery;
-SessionQuery.useQuery = () => ({ result: payload, shown: payload, loading: false, error: null, status: 'ready', reload() {} });
-try {
-  const { plan_ref, ...range } = sourceData.query;
-  const page = h.mount(ActualGanttWorkspace, { initialContext: { plan_ref, task_ref: taskRef, scope: range }, onNavigate() {} });
-  const reportSelect = tree => h.walk(tree).find(node => node.type === 'select' && node.props['aria-label'] === '选择报工详情');
-  h.walk(page.tree).find(node => node.type === 'button' && node.props['aria-controls'] === 'actual-gantt-detail').props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
-  const firstTree = page.update();
-  const selectNode = reportSelect(firstTree);
-  assert(selectNode && selectNode.children[1].length === 1000);
-  const readsBeforeHover = reportNoReads;
-  // Hover the selected task's first report mark (keyboard focus reports the mark itself).
-  h.walk(firstTree).find(node => node.props && node.props['data-task-ref'] === taskRef && node.props['data-report-ref'] === reports[0].report_ref && node.props.onFocus)
-    .props.onFocus({ type: 'focus', currentTarget: { getBoundingClientRect: () => ({ right: 180, top: 120 }) } });
-  const hoverTree = page.update();
-  assert(h.walk(hoverTree).some(node => node.props && node.props.role === 'tooltip'), 'The hovered report shows its tooltip');
-  assert.strictEqual(reportNoReads - readsBeforeHover, 0, 'Hovering with 1,000 reports and details open must read report_no 0 extra times');
-  const selectAfter = reportSelect(hoverTree);
-  assert.strictEqual(selectAfter.children[1].length, 1000);
-  selectAfter.props.onChange({ target: { value: reports[0].report_ref } });
-  const reportTree = page.update();
-  const historyNode = h.walk(reportTree).find(node => node.type === 'p' && Array.isArray(node.children) && node.children.join('').includes('历史版本 3 条'));
-  assert(historyNode, 'Selected report detail must display revision_count without reading a correction history');
-  page.unmount();
-} finally {
-  SessionQuery.useQuery = origUseQuery;
-}
+const { plan_ref, ...range } = sourceData.query;
+const page = h.mount(ActualGanttWorkspace, { initialContext: { plan_ref, task_ref: taskRef, scope: range }, onNavigate() {} });
+const readyTree = await page.settle();
+assert.strictEqual(actualGanttRequests, 1, 'Initial mount issues exactly one actual-gantt request');
+const reportSelect = tree => h.walk(tree).find(node => node.type === 'select' && node.props['aria-label'] === '选择报工详情');
+h.walk(readyTree).find(node => node.type === 'button' && node.props['aria-controls'] === 'actual-gantt-detail').props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
+const firstTree = await page.settle();
+const selectNode = reportSelect(firstTree);
+assert(selectNode && selectNode.children[1].length === 3);
+assert.strictEqual(actualGanttRequests, 1, 'Opening details must not trigger extra requests');
+// Hover the selected task's first report mark (keyboard focus reports the mark itself).
+h.walk(firstTree).find(node => node.props && node.props['data-task-ref'] === taskRef && node.props['data-report-ref'] === reports[0].report_ref && node.props.onFocus)
+  .props.onFocus({ type: 'focus', currentTarget: { getBoundingClientRect: () => ({ right: 180, top: 120 }) } });
+const hoverTree = await page.settle();
+assert(h.walk(hoverTree).some(node => node.props && node.props.role === 'tooltip'), 'The hovered report shows its tooltip');
+assert.strictEqual(actualGanttRequests, 1, 'Hovering a report mark must not trigger extra network requests');
+const selectAfter = reportSelect(hoverTree);
+assert.strictEqual(selectAfter.children[1].length, 3);
+selectAfter.props.onChange({ target: { value: reports[0].report_ref } });
+const reportTree = await page.settle();
+const historyNode = h.walk(reportTree).find(node => node.type === 'p' && Array.isArray(node.children) && node.children.join('').includes('历史版本 2 条'));
+assert(historyNode, 'Selected report detail must display revision_count without reading a correction history');
+assert.strictEqual(actualGanttRequests, 1, 'Selecting report detail must not trigger extra network requests');
+page.unmount();
 return true;
-""", {'payload': actual, 'query': scope, 'batched': batched, 'batchQuery': batch_query, 'machineRef': case.ref('machine', 'M1')})['result'] is True
+""", {'payload': actual, 'query': scope, 'batched': batched, 'batchQuery': batch_query})['result'] is True
 
 
 def _hours_text(amount):
@@ -349,8 +406,8 @@ def test_field_scoped_page_write_and_files_keep_same_snapshot(ledger_case, monke
     with monkeypatch.context() as patch:
         patch.setattr(WorkbenchFieldQueryRepository, 'field_task_rows',
                       lambda *a, **kw: pytest.fail('should not query field task rows on stale snapshot'))
-        patch.setattr(WorkbenchFieldQueryRepository, 'field_summary',
-                      lambda *a, **kw: pytest.fail('should not query field summary on stale snapshot'))
+        patch.setattr(WorkbenchFieldQueryRepository, 'field_page_matches',
+                      lambda *a, **kw: pytest.fail('should not query field matches on stale snapshot'))
         patch.setattr(ExecutionLedgerService, 'load',
                       lambda *a, **kw: pytest.fail('should not load ledger on stale snapshot'))
         patch.setattr(field_workspace, 'project_loaded_operation',
@@ -571,15 +628,20 @@ def test_actual_resource_filter_keeps_planned_and_reported_owners(ledger_case):
 def test_actual_export_skips_graph_and_keeps_workspace_snapshot_and_deviations(ledger_case, monkeypatch):
     from core.services.workbench.execution import actual_gantt
     from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
+    from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
+    from core.services.workbench.plan.queries import open_window_seed_snapshot, read_official_version_graph_inputs
 
     case = ledger_case
     plan_ref, _ = _three_tasks(case)
+    with open_window_seed_snapshot(case.conn) as repo:
+        raw_graph, reservations = read_official_version_graph_inputs(repo, 2)
+    artifact = build_official_version_graph_artifact(2, raw_graph, reservations)
     service = actual_gantt.ActualGanttService(case.conn)
     scope = ActualGanttScope.parse({"plan_ref": plan_ref})
+    with service.read_snapshot(version_graphs={2: artifact}) as gantt_scope:
+        full, full_state = service.workspace(gantt_scope, scope, artifact=artifact)
     with service.read_snapshot() as gantt_scope:
-        full, full_state = service.workspace(gantt_scope, scope, full_workspace=True)
-    with service.read_snapshot() as gantt_scope:
-        exported, export_state = service.workspace(gantt_scope, scope, full_workspace=False)
+        exported, export_state = service.export_workspace(gantt_scope, scope)
     assert full["gantt_graph"] is not None
     assert "gantt_graph" not in exported and "calendar" not in exported
     assert full_state == export_state
@@ -681,7 +743,7 @@ def test_actual_gantt_rejects_stale_snapshot_before_projection(ledger_case, monk
     plan_ref, _ = _three_tasks(case)
     client = app_for(case).test_client()
     token = read_body(client, ACTUAL, plan_ref=plan_ref)["meta"]["snapshot_ref"]
-    update_schedule_rows(case.conn, 2, where="op_id = ?", params=(case.op_id,), end_time="2026-09-09T09:30:00", sync_history=False)
+    case.conn.execute("UPDATE Machines SET name = 'Renamed Machine M1' WHERE machine_id = 'M1'")
     case.conn.commit()
     monkeypatch.setattr(actual_gantt, "project_tasks",
                         lambda *a, **kw: pytest.fail("should not project planned tasks on stale snapshot"))

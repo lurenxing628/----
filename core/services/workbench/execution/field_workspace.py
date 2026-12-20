@@ -45,6 +45,7 @@ from core.shared.pagination import page_count
 from data.repositories.workbench_field_query_repo import (
     WorkbenchFieldQueryRepository,
     empty_field_summary,
+    summarize_field_matches,
 )
 
 # 查看当前正式计划时提示的已结案退出批次最多几批；再多请缩小搜索范围。
@@ -261,27 +262,6 @@ class FieldWorkspaceService:
             report['recorded_plan_relation'] = relation
         return self._build_task_row(plan_ref, row, resources, execution, applicable)
 
-    def _locate_task(
-        self,
-        version: int,
-        archived: bool,
-        scope: FieldScope,
-        locate_task_ref: Optional[str],
-        locate_operation_ref: Optional[str],
-    ) -> Optional[int]:
-        """The page-order position of the task named by ``locate_task_ref`` or, without it, of the current
-        task of ``locate_operation_ref`` (an outsourcing receipt knows only its operations); None outside the scope."""
-        found = self.queries.locate_task_index(
-            version, scope.filters, finish_bounds_us=scope.finish_bounds_us, range_bounds_us=scope.range_bounds_us,
-            task_ref=locate_task_ref, operation_ref=locate_operation_ref, archived=archived,
-        )
-        if found is None:
-            return None
-        index, op_ref = found
-        if locate_operation_ref is not None and op_ref != locate_operation_ref:
-            raise _operation_conflict()
-        return index
-
     def _closed_out_batches(
         self, ws_scope: FieldWorkspaceReadScope, read: FieldReadState, version: int, lost_operation_ref: Optional[str]
     ) -> List[Dict[str, Any]]:
@@ -451,25 +431,41 @@ class FieldWorkspaceService:
             return result
         entry, archived = self._selected_plan(ws_scope, read.plan_ref)
         version = entry.version
+        target_task_ref = check_task_ref if check_task_ref is not None else locate_task_ref
+        target_operation_ref = None if check_task_ref is not None else locate_operation_ref
+        match_rows = self.queries.field_page_matches(
+            version, scope, finish_bounds_us=bounds, range_bounds_us=range_us, archived=archived
+        )
+        summary, matched_task_refs, located = summarize_field_matches(
+            match_rows,
+            selected_state=scope.get('state'),
+            target_task_ref=target_task_ref,
+            target_operation_ref=target_operation_ref,
+        )
         checked_task: Optional[Dict[str, Any]] = None
         if check_task_ref is not None:
-            checked_index = self._locate_task(version, archived, read.scope, check_task_ref, None)
+            checked_index = None if located is None else located[0]
             checked_task = {'task_ref': check_task_ref, 'in_scope': checked_index is not None}
             index = checked_index
             lost_operation_ref = None
-        else:
-            index = (self._locate_task(version, archived, read.scope, locate_task_ref, locate_operation_ref)
-                     if locating else None)
-            if locating and index is None and locate_task_ref is not None:
+        elif locating:
+            if located is not None:
+                index, op_ref = located
+                if locate_operation_ref is not None and op_ref != locate_operation_ref:
+                    raise _operation_conflict()
+                lost_operation_ref = None
+            elif locate_task_ref is not None:
                 raise _not_in_scope()
-            # 外协回执只知道工序：它已随批次结案退出本版时，返回本页并指出那批最后排入的正式计划。
-            lost_operation_ref = locate_operation_ref if locating and index is None else None
+            else:
+                index = None
+                # 外协回执只知道工序：它已随批次结案退出本版时，返回本页并指出那批最后排入的正式计划。
+                lost_operation_ref = locate_operation_ref
+        else:
+            index = None
+            lost_operation_ref = None
         closed_out = self._closed_out_batches(ws_scope, read, version, lost_operation_ref)
         if lost_operation_ref is not None and not closed_out:
             raise _not_in_scope()
-        summary = self.queries.field_summary(
-            version, scope, finish_bounds_us=bounds, range_bounds_us=range_us, archived=archived
-        )
         total = summary['tasks']
         pages = page_count(total, size)
         if index is not None:
@@ -478,10 +474,11 @@ class FieldWorkspaceService:
             number = min(max(1, number), pages)
         elif number > pages:
             _reject_stale_page()
+        start = (number - 1) * size
+        page_task_refs = matched_task_refs[start:start + size]
         page_rows = (
-            self.queries.field_task_rows(version, scope, finish_bounds_us=bounds, range_bounds_us=range_us,
-                                         archived=archived, limit=size, offset=(number - 1) * size)
-            if total > 0
+            self.queries.field_task_rows_by_refs(version, page_task_refs, archived=archived)
+            if page_task_refs
             else []
         )
         tasks = self._listed_tasks(ws_scope, read.plan_ref, page_rows, archived)

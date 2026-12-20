@@ -123,7 +123,11 @@ class LedgerCase:
         """按任务所属计划读出该工序的执行投影；生产只按工序批量读投影，没有按任务编号单读的入口。"""
         with self.ledger.read_snapshot() as scope:
             task = self.ledger.repo.task_headers([task_ref])[task_ref]
-            facts = self.ledger.load(scope, [task["operation_ref"]], comparison_plan_ref=task["plan_ref"])
+            facts = self.ledger.load(
+                scope,
+                [task["operation_ref"]],
+                comparison_task_refs={task["operation_ref"]: task_ref},
+            )
             return project_loaded_operation(facts, task["operation_ref"])
 
     def report_projection(self, report_ref):

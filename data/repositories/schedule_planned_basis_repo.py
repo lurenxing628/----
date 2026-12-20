@@ -15,7 +15,7 @@ from core.infrastructure.single_pass_indexes_schema import planned_basis_row_pre
 from core.shared.local_datetime import LocalWindow, datetime_to_us, us_to_datetime
 
 from .base_repo import BaseRepository
-from .schedule_lineage_sql import has_planned_basis_sql, planned_basis_join_sql
+from .schedule_lineage_sql import has_planned_basis_sql, latest_planned_row_id_sql, planned_basis_join_sql
 from .schedule_plan_query_repo import range_overlap_sql, schedule_batch_in_sql, schedule_row_columns
 
 # ``s`` 是 V 的任务行，``p`` 是它的计划基准行：计划基准行按主键自连；其余行按工序反向点查 V 及以前
@@ -121,6 +121,22 @@ class SchedulePlannedBasisRepository(BaseRepository):
         )
         return int(row["cnt"])
 
+    def list_rows_for_task_refs(
+        self,
+        version: int,
+        task_refs: Sequence[str],
+    ) -> List[Dict[str, Any]]:
+        """按 ``Schedule(task_ref)`` 唯一索引批量点查版本 ``version`` 中指定非计划基准行的历史计划基准行
+        （无历史计划基准行的按 INNER JOIN 自然丢弃），列清单与 ``list_rows`` 完全同形（含 ``s.id``）。"""
+        normalized = int(version)
+        return self.fetchall(
+            f"SELECT {_BASIS_COLUMNS} "
+            "FROM json_each(?) AS req "
+            "CROSS JOIN Schedule s ON s.task_ref = req.value AND s.version = ? "
+            f"JOIN Schedule p ON p.id = ({latest_planned_row_id_sql('s.operation_ref')})",
+            (json.dumps(list(task_refs)), normalized, normalized),
+        )
+
     def frozen_resource_labels(
         self,
         version: int,
@@ -160,32 +176,3 @@ class SchedulePlannedBasisRepository(BaseRepository):
             if len(labels) == target_count:
                 break
         return labels
-
-    def list_task_reservations(
-        self,
-        version: int,
-        task_refs: Sequence[str],
-    ) -> Dict[str, Dict[str, Any]]:
-        """按 ``Schedule(task_ref)`` 唯一索引批量点查版本 ``version`` 自身排程行的正时长计划预约（排除执行种子、
-        合并外协派生与零时长点事件），向现场实际甘特图交付本版尾段起止、永久人机与保留依据。"""
-        unique = tuple(dict.fromkeys(task_refs))
-        if not unique:
-            return {}
-        rows = self.conn.execute(
-            "SELECT Schedule.task_ref, Schedule.start_time, Schedule.end_time, "
-            "Schedule.machine_ref, Schedule.operator_ref, Schedule.retention_reason "
-            "FROM json_each(?) AS req "
-            "CROSS JOIN Schedule ON Schedule.task_ref = req.value AND Schedule.version = ? "
-            "WHERE Schedule.basis_kind = 'planned' AND Schedule.is_point_event = 0",
-            (json.dumps(unique), int(version)),
-        ).fetchall()
-        return {
-            row[0]: {
-                "start": row[1],
-                "end": row[2],
-                "machine_ref": row[3],
-                "operator_ref": row[4],
-                "retention_reason": row[5],
-            }
-            for row in rows
-        }

@@ -312,3 +312,92 @@ def test_reference_workspace_reads_an_admitted_operation_the_version_deferred_fr
         assert (row["status"], row["reason"]["code"], row["due_date"]) == ("skipped", "material_deferred", PUBLISHED_DUE)
         assert row["operation_effort"]["allocation_state"] == "deferred"
         assert row["operation_effort"]["standard"]["standard_total_hours"] == 1.25
+
+
+def test_http_workspaces_preserve_standard_evidence_source_tristate(candidate_case):
+    """M-05：紧凑缓存工作区（候选与正式参考）完整保留 standard.evidence_source 三态（缺键 / 显式 None / 非空字典）。"""
+    from core.models.workbench_run_effort import public_operation_effort
+    from core.services.workbench.run.workspace_rows import WorkspaceRowInterner
+    from tests.workbench.run_candidate_support import BASE, api
+
+    # 1. 驻留器三态隔离：缺键与显式 None 不得合流。
+    interner = WorkspaceRowInterner()
+    base_std = {
+        "basis": "frozen_standard",
+        "setup_standard_hours": 0.5,
+        "unit_standard_hours": 0.25,
+        "target_quantity": 4,
+        "remaining_quantity": None,
+        "standard_total_hours": 1.5,
+        "state": "available",
+        "reason": None,
+    }
+    s_absent = interner.intern_standard(base_std)
+    s_none = interner.intern_standard({**base_std, "evidence_source": None})
+    s_dict = interner.intern_standard({**base_std, "evidence_source": {"kind": "official_plan", "version": 1}})
+    assert s_absent is not s_none and s_none is not s_dict
+    assert "evidence_source" not in s_absent.to_dict()
+    assert "evidence_source" in s_none.to_dict() and s_none.to_dict()["evidence_source"] is None
+    assert s_dict.to_dict()["evidence_source"] == {"kind": "official_plan", "version": 1}
+
+    # 2. 真实 HTTP 终态候选与正式参考工作区：待料行外层 evidence_source=None 而 standard.evidence_source 非空，
+    #    未覆盖工序 standard 缺 evidence_source 键，且与非缓存基线 operation_effort 逐键一致。
+    case = candidate_case
+    second = case.operation(seq=2, setup_us=HOUR_US // 2, unit_us=HOUR_US // 4)
+    case.conn.commit()
+    _wait_for_material(case, second)
+    v1_source = _run(case, "m05-v1", "B1", state="partial", material_strategy="stage")
+    v1 = _adopt(case, "m05-v1", v1_source)
+    case.batch("B2")
+    uncovered = case.operation("B2")
+    case.conn.commit()
+    first_ref = _operation_ref(case, case.op_id)
+    second_ref = _operation_ref(case, second)
+    uncovered_ref = _operation_ref(case, uncovered)
+    source = _run(case, "m05-v2", "B1", "B2", state="partial", material_strategy="stage")
+    run_ref, cand_ref = source.run["run_ref"], source.candidate["candidate_ref"]
+
+    expected_ref = _reference_workspace(case, source, "full_candidate")
+    expected_cand_efforts = {
+        op_ref: public_operation_effort(raw) for op_ref, raw in source.operation_effort_projection.items()
+    }
+
+    client = api(case)
+    cand_resp = client.get(f"{BASE}/candidates/{cand_ref}/workspace")
+    assert cand_resp.status_code == 200, cand_resp.get_json()
+    cand_data = cand_resp.get_json()["data"]
+    cand_rows = {row["operation_ref"]: row for row in cand_data["tasks"] + cand_data["unplanned_operations"]}
+    assert set(cand_rows) == {first_ref, second_ref, uncovered_ref}
+    for op_ref, row in cand_rows.items():
+        assert row["operation_effort"] == expected_cand_efforts[op_ref]
+        assert row["operation_effort"]["standard"]["evidence_source"] == {"kind": "admission", "run_ref": run_ref}
+
+    ref_resp = client.get(
+        f"{BASE}/runs/{run_ref}/decision/reference-workspace",
+        query_string={
+            "selected_candidate_ref": cand_ref,
+            "comparison_mode": "admission_official",
+            "resource_view": "full_candidate",
+        },
+    )
+    assert ref_resp.status_code == 200, ref_resp.get_json()
+    ref_data = ref_resp.get_json()["data"]
+    expected_ref_rows = {
+        row["operation_ref"]: row for row in expected_ref["tasks"] + expected_ref["unplanned_operations"]
+    }
+    actual_ref_rows = {row["operation_ref"]: row for row in ref_data["tasks"] + ref_data["unplanned_operations"]}
+    assert set(actual_ref_rows) == {first_ref, second_ref, uncovered_ref}
+    for op_ref, row in actual_ref_rows.items():
+        assert row["operation_effort"] == expected_ref_rows[op_ref]["operation_effort"]
+
+    deferred_effort = actual_ref_rows[second_ref]["operation_effort"]
+    assert deferred_effort["allocation_state"] == "deferred"
+    assert deferred_effort["evidence_source"] is None
+    assert "evidence_source" in deferred_effort["standard"]
+    std_ev = deferred_effort["standard"]["evidence_source"]
+    assert isinstance(std_ev, dict)
+    assert std_ev["plan_ref"] == v1["plan_ref"] and std_ev["version"] == v1["version"]
+    assert std_ev["run_ref"] == v1_source.run["run_ref"] and std_ev["candidate_ref"] == v1_source.candidate["candidate_ref"]
+    uncovered_std = actual_ref_rows[uncovered_ref]["operation_effort"]["standard"]
+    assert "evidence_source" not in uncovered_std
+    assert uncovered_std["reason"]["code"] == "standard_effort_missing"

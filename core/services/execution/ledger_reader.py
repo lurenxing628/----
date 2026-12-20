@@ -156,18 +156,6 @@ def _require_open(scope) -> None:
         )
 
 
-def _fill_tasks(scope, cache, read, refs, plan_ref):
-    """Read with ``read(refs, plan_ref)`` the tasks of ``refs`` the plan's map in ``cache`` has not mapped yet; the
-    request-local map is returned."""
-    stored = cache.setdefault(plan_ref, {})
-    missing = [ref for ref in refs if ref not in stored]
-    if missing:
-        _require_open(scope)
-        result = {row["operation_ref"]: row for row in read(missing, plan_ref)}
-        stored.update((ref, result.get(ref)) for ref in missing)
-    return stored
-
-
 def unvoided_report_count(facts) -> int:
     """Reports of one ledger load (``facts["reports"]``) that its void facts (``facts["voids"]``) have not voided."""
     voids = facts["voids"]
@@ -208,11 +196,9 @@ class ExecutionLedgerReadScope:
     plan: Optional[dict] = None
     plan_read: bool = False
     operations: Dict[str, Any] = field(default_factory=dict)
-    # 两种任务映射各按计划缓存，工序在那一版没有这种任务时记 None：在用任务（工序身份有效、所在批次未在那一版登记撤出，
-    # 当前任务、报工安排与执行范围只认它）和版本归档任务（那一版发布的排程行本身，按计划编号对照时只读它；已持有对照任务号
-    # 的读者不读它）。
+    # 在用任务映射按计划缓存，工序在那一版没有在用任务时记 None：工序身份有效、所在批次未在那一版登记撤出；
+    # 当前任务、报工安排与执行范围只认它。
     in_use_tasks: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = field(default_factory=dict)
-    archived_tasks: Dict[str, Dict[str, Optional[Dict[str, Any]]]] = field(default_factory=dict)
     resources: Dict[str, Any] = field(default_factory=dict)
     #: 读快照结束即封存：之后只读已读进这份缓存的事实，缺的事实不再查库，按调用方没在读事务里预读拒绝。
     sealed: bool = False
@@ -272,21 +258,23 @@ class ExecutionLedgerReader:
             reject("工序关联资料缺失，请刷新重选；仍无法打开时请联系维护人员。", "entity_not_found", 404)
         return result
 
+    def _fill_in_use_tasks(self, scope: ExecutionLedgerReadScope, refs, plan_ref: str):
+        stored = scope.in_use_tasks.setdefault(plan_ref, {})
+        missing = [ref for ref in refs if ref not in stored]
+        if missing:
+            _require_open(scope)
+            result = {row["operation_ref"]: row for row in self.repo.in_use_task_rows(missing, plan_ref)}
+            stored.update((ref, result.get(ref)) for ref in missing)
+        return stored
+
     def current_task_map(self, scope: ExecutionLedgerReadScope, operation_refs):
         """``operation_refs`` 在当前正式计划里仍在用的任务，按工序编号；没有在用任务的工序不在里面，没有当前正式计划时为空。"""
         plan = self.current_plan(scope)
         if plan is None:
             return {}
         refs = list(operation_refs)
-        stored = _fill_tasks(scope, scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
+        stored = self._fill_in_use_tasks(scope, refs, plan["plan_ref"])
         return {ref: stored[ref] for ref in refs if stored[ref] is not None}
-
-    def _archived_task_map(self, scope: ExecutionLedgerReadScope, refs, plan_ref):
-        """``refs`` 在 ``plan_ref`` 这一版发布时的任务；没有对照计划时为空。"""
-        if plan_ref is None:
-            return {}
-        stored = _fill_tasks(scope, scope.archived_tasks, self.repo.archived_task_rows, refs, plan_ref)
-        return {ref: row for ref in refs if (row := stored[ref]) is not None}
 
     def resources(self, scope: ExecutionLedgerReadScope, refs):
         refs = sorted(set(refs))
@@ -353,22 +341,15 @@ class ExecutionLedgerReader:
             scope.plan_read = True
         return scope.plan
 
-    def _bind_plan_tasks(self, scope: ExecutionLedgerReadScope, operations, *, comparison_plan_ref,
-                         comparison_task_refs):
-        """The chunk's in-use tasks in the current plan, its comparison task refs by operation and the current plan.
-
-        Known ``comparison_task_refs`` are taken as given; otherwise the comparison plan's archived tasks are read
-        (none without a comparison plan)."""
+    def _bind_plan_tasks(self, scope: ExecutionLedgerReadScope, operations, *, comparison_task_refs):
+        """The chunk's in-use tasks in the current plan, its comparison task refs by operation and the current plan."""
         plan = self.current_plan(scope)
         current = self.current_task_map(scope, operations)
-        if comparison_task_refs is not None:
-            comparison = {ref: comparison_task_refs[ref] for ref in operations}
-        else:
-            if comparison_plan_ref is not None and (plan is None or comparison_plan_ref != plan["plan_ref"]):
-                # 对照计划按快照的计划目录准入一次：目录按计划编号缓存解析结果，分块装载再来时不再查库。
-                self._plan_catalog(scope).bindings.resolve_plan(comparison_plan_ref)
-            archived = self._archived_task_map(scope, list(operations), comparison_plan_ref)
-            comparison = {ref: row["task_ref"] for ref, row in archived.items()}
+        comparison = (
+            {ref: comparison_task_refs[ref] for ref in operations}
+            if comparison_task_refs is not None
+            else {}
+        )
         return current, comparison, plan
 
     def load(
@@ -376,7 +357,6 @@ class ExecutionLedgerReader:
         scope: ExecutionLedgerReadScope,
         operation_refs,
         *,
-        comparison_plan_ref=None,
         comparison_task_refs: Optional[Mapping[str, str]] = None,
         include_history: bool = True,
         event_limit: Optional[ReportEventLimit] = None,
@@ -391,38 +371,54 @@ class ExecutionLedgerReader:
         charged as soon as it loads, so an oversized cohort stops before the next
         batch is read.
 
-        The comparison side is given at most one way, never both: ``comparison_plan_ref`` names the plan whose
-        archived task of each operation is read, ``comparison_task_refs`` gives each operation's comparison task ref a
-        reader already holds (the task rows it loads the operations for), and nothing is read for it. Without either
-        there is no comparison task. The known refs never enter the in-use task cache: an operation withdrawn from
-        the plan keeps ``current_task_ref`` None and its known ``comparison_task_ref``.
+        ``comparison_task_refs`` gives each operation's comparison task ref a
+        reader already holds (the task rows it loads the operations for), and
+        nothing is read for it. Without it there is no comparison task. The
+        known refs never enter the in-use task cache: an operation withdrawn
+        from the plan keeps ``current_task_ref`` None and its known
+        ``comparison_task_ref``.
         """
         refs = list(dict.fromkeys(public_ref(ref) for ref in operation_refs))
         if len(refs) > MAX_OPERATIONS:
-            # Fill the current plan's in-use and the comparison plan's archived request-local task maps once for the
-            # whole cohort, so the chunked loads below reuse them instead of querying the plans again per chunk;
-            # operation and report facts still use their bounded loads.
+            # Fill the current plan's in-use request-local task map once for the whole cohort so chunked loads below
+            # reuse it instead of querying the plan again per chunk.
             plan = self.current_plan(scope)
             if plan is not None:
-                _fill_tasks(scope, scope.in_use_tasks, self.repo.in_use_task_rows, refs, plan["plan_ref"])
-            if comparison_plan_ref is not None:
-                _fill_tasks(scope, scope.archived_tasks, self.repo.archived_task_rows, refs, comparison_plan_ref)
-        result = self._load(scope, refs[:MAX_OPERATIONS], comparison_plan_ref=comparison_plan_ref,
-                            comparison_task_refs=comparison_task_refs, include_history=include_history,
-                            event_limit=event_limit, used=0)
+                self._fill_in_use_tasks(scope, refs, plan["plan_ref"])
+        result = self._load(
+            scope,
+            refs[:MAX_OPERATIONS],
+            comparison_task_refs=comparison_task_refs,
+            include_history=include_history,
+            event_limit=event_limit,
+            used=0,
+        )
         used = 0 if event_limit is None else event_limit.charge(0, result)
         for start in range(MAX_OPERATIONS, len(refs), MAX_OPERATIONS):
-            batch = self._load(scope, refs[start:start + MAX_OPERATIONS], comparison_plan_ref=comparison_plan_ref,
-                               comparison_task_refs=comparison_task_refs, include_history=include_history,
-                               event_limit=event_limit, used=used)
+            batch = self._load(
+                scope,
+                refs[start:start + MAX_OPERATIONS],
+                comparison_task_refs=comparison_task_refs,
+                include_history=include_history,
+                event_limit=event_limit,
+                used=used,
+            )
             if event_limit is not None:
                 used = event_limit.charge(used, batch)
             for key in _MERGED_FACTS:
                 result[key].update(batch[key])
         return result
 
-    def _load(self, scope: ExecutionLedgerReadScope, refs, *, comparison_plan_ref, comparison_task_refs,
-              include_history: bool, event_limit: Optional[ReportEventLimit], used: int):
+    def _load(
+        self,
+        scope: ExecutionLedgerReadScope,
+        refs,
+        *,
+        comparison_task_refs,
+        include_history: bool,
+        event_limit: Optional[ReportEventLimit],
+        used: int,
+    ):
         """One bounded chunk of admitted ``refs``; its repository reads stop at the cohort's remaining
         ``event_limit`` budget after ``used`` events, and the caller charges the chunk.
 
@@ -430,7 +426,7 @@ class ExecutionLedgerReader:
         operation fully, so its ``active_loaded`` is empty and its ``active_reports`` too."""
         operations = self._operation_rows(scope, refs)
         current_tasks, comparison_tasks, plan = self._bind_plan_tasks(
-            scope, operations, comparison_plan_ref=comparison_plan_ref, comparison_task_refs=comparison_task_refs
+            scope, operations, comparison_task_refs=comparison_task_refs
         )
         stored = scope.facts
         missing_progress = [ref for ref in operations if ref not in stored["progress_loaded"]]

@@ -12,6 +12,7 @@ from core.models.workbench_master_overview import MasterOverviewScope
 from core.models.workbench_process_table_query import ProcessTablePageRequest, normalize_process_column_filters
 from core.models.workbench_resource_table_query import normalize_column_filters
 from core.services.system import runtime_log_reader
+from core.services.workbench.calibration.table import cells as calibration_cells
 from core.services.workbench.calibration.table import facet_data
 from core.services.workbench.facts import table_index
 from core.services.workbench.facts.system_reads import _runtime_rows, backup_records
@@ -171,9 +172,10 @@ def test_process_and_calibration_facets_count_rows_passing_every_other_column_fi
     rows = [{"suggestion_ref": ref, "part_no": "P", "part_name": name, "sequence": 1, "operation_label": "车", "source": "unknown",
              "old_unit_hours": None, "suggested_unit_hours": None, "sample_count": 0, "deviation_percent": None,
              "status": "insufficient_data"} for ref, name in (("s1", "甲"), ("s2", "乙"))]
+    cal_cells = {row["suggestion_ref"]: calibration_cells(row) for row in rows}
     for selection in (
         lambda: table.facet_index(query, "label").facet_selection("label", ""),
-        lambda: facet_data(rows, "part_no", "", 1, 100, selection=True, cell_cache={}),
+        lambda: facet_data(rows, "part_no", "", 1, 100, selection=True, cell_cache=cal_cells),
     ):
         with pytest.raises(WorkbenchCommandRejected) as capped:
             selection()

@@ -21,7 +21,7 @@ from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
     business_candidate_fields,
 )
-from core.services.workbench.facts.candidate_tasks import scope_workspace_tasks
+from core.services.workbench.facts.candidate_tasks import sort_scoped_tasks_and_unplanned
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.decision_queries import load_decision_details, normalize_filters
@@ -118,8 +118,8 @@ def test_full_app_explicit_registration_only_temporary_connections(candidate_cas
         )
         patch.setattr(
             run_candidates_service,
-            "candidate_delivery_risks",
-            lambda *_: pytest.fail("Candidate export must not compute delivery risks"),
+            "candidate_full_delivery",
+            lambda *_, **__: pytest.fail("Candidate export must not compute delivery risks"),
         )
         for fmt in ("csv", "xlsx"):
             response = client.get(BASE + "/candidates/" + refs[0] + "/export", query_string={"format": fmt, "snapshot_ref": token})
@@ -248,25 +248,16 @@ def test_added_removed_and_absent_arrangements_are_known_without_counting_machin
 
 
 def test_arranged_and_unplanned_operations_share_one_sequence_order():
-    from types import SimpleNamespace
-
     def row(ref, sequence):
         return {"operation_ref": ref, "batch_ref": "b" * 48, "sequence": sequence}
 
     tasks = [row("t-max", 9007199254740991), row("t-ten-b", 10), row("t-two", 2), row("t-ten-a", 10)]
     unplanned = [row("u-ten", 10), row("u-one", 1), row("u-two", 2)]
-    source = SimpleNamespace(
-        facts=None,
-        raw_tasks=tasks,
-        disposition={},
-        tasks=tasks,
-        unplanned=unplanned,
-    )
     for order, expected_tasks, expected_unplanned in (
             ("asc", ["t-two", "t-ten-a", "t-ten-b", "t-max"], ["u-one", "u-two", "u-ten"]),
             ("desc", ["t-max", "t-ten-b", "t-ten-a", "t-two"], ["u-ten", "u-two", "u-one"])):
-        arranged, pending = scope_workspace_tasks(
-            source, RunCandidateReadScope("c" * 48, order=order)
+        arranged, pending = sort_scoped_tasks_and_unplanned(
+            tasks, unplanned, RunCandidateReadScope("c" * 48, order=order)
         )
         assert [item["operation_ref"] for item in arranged] == expected_tasks
         assert [item["operation_ref"] for item in pending] == expected_unplanned
@@ -846,7 +837,7 @@ def test_candidate_delivery_marks_closed_out_batch_as_actual_without_counting_sc
 
 
 def test_single_batch_scope_projects_unplanned_operations_only_for_requested_batch(candidate_case, monkeypatch):
-    """单批筛选读取候选工作区时，仅投影所选批次的未排工序，不顺带投影其他批次。"""
+    """单批筛选读取候选工作区时，仅返回所选批次的未排工序，且切换批次复用共享底盘不再重复投影未排工序。"""
     from core.services.workbench.facts import candidate_read_source
 
     case = candidate_case
@@ -869,11 +860,17 @@ def test_single_batch_scope_projects_unplanned_operations_only_for_requested_bat
     monkeypatch.setattr(candidate_read_source, "unplanned_projection", spy_unplanned)
     client = api(case)
     b2_ref = case.ref("batch", "B2")
-    ws = read(client, "/candidates/" + refs[0], batch_ref=b2_ref)["data"]
-    assert len(ws["unplanned_operations"]) == 1
-    assert ws["unplanned_operations"][0]["batch_ref"] == b2_ref
+    b3_ref = case.ref("batch", "B3")
+    ws_b2 = read(client, "/candidates/" + refs[0], batch_ref=b2_ref)["data"]
+    assert len(ws_b2["unplanned_operations"]) == 1
+    assert ws_b2["unplanned_operations"][0]["batch_ref"] == b2_ref
     assert len(seen_dispositions) == 1
-    assert seen_dispositions[0] == {ws["unplanned_operations"][0]["operation_ref"]}
+
+    # 切换至另一批次复用终态候选底盘，零次重复投影未排工序且隔离返回目标批次。
+    ws_b3 = read(client, "/candidates/" + refs[0], batch_ref=b3_ref)["data"]
+    assert len(ws_b3["unplanned_operations"]) == 1
+    assert ws_b3["unplanned_operations"][0]["batch_ref"] == b3_ref
+    assert len(seen_dispositions) == 1
 
 
 def test_bounded_export_stream_seek_and_candidate_export_narrow_pushdown(candidate_case, monkeypatch):
@@ -995,6 +992,23 @@ def test_bounded_export_stream_seek_and_candidate_export_narrow_pushdown(candida
     statements.clear()
     out_ws_resp = client.get(BASE + "/candidates/" + refs[0] + "/workspace", query_string={"batch_ref": b_out_ref})
     assert out_ws_resp.status_code == 404 and out_ws_resp.get_json()["error"]["code"] == "entity_not_found"
+    assert not any("WorkbenchRunCandidateTasks" in s for s in statements)
+    assert len(token_bucket) == before_token_count
+
+    # N-10：清 LRU 后的冷读单批外批 404 走窄标量 $.batch_refs 查询，不解码四份大归档（零 CandidateStore.capture、零任务表 SQL）。
+    from core.services.workbench.facts.candidate_store import CandidateStore
+    from web.read_cache import get_read_cache
+
+    get_read_cache(current_app).clear()
+    statements.clear()
+    with monkeypatch.context() as cold_patch:
+        cold_patch.setattr(
+            CandidateStore,
+            "capture",
+            lambda *a, **kw: pytest.fail("冷读外批 404 不应解码四份运行归档"),
+        )
+        cold_out_ws = client.get(BASE + "/candidates/" + refs[0] + "/workspace", query_string={"batch_ref": b_out_ref})
+    assert cold_out_ws.status_code == 404 and cold_out_ws.get_json()["error"]["code"] == "entity_not_found"
     assert not any("WorkbenchRunCandidateTasks" in s for s in statements)
     assert len(token_bucket) == before_token_count
 

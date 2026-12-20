@@ -43,32 +43,30 @@ def _operation_ref(case):
 
 def _task_reads(monkeypatch):
     calls = []
-    for kind in ("in_use", "archived"):
-        original = getattr(WorkbenchExecutionRepository, kind + "_task_rows")
+    original = WorkbenchExecutionRepository.in_use_task_rows
 
-        def read(repo, operation_refs, plan_ref, kind=kind, original=original):
-            calls.append((kind, plan_ref))
-            return original(repo, operation_refs, plan_ref)
+    def read(repo, operation_refs, plan_ref):
+        calls.append(("in_use", plan_ref))
+        return original(repo, operation_refs, plan_ref)
 
-        monkeypatch.setattr(WorkbenchExecutionRepository, kind + "_task_rows", read)
+    monkeypatch.setattr(WorkbenchExecutionRepository, "in_use_task_rows", read)
     return calls
 
 
 def test_same_plan_load_keeps_partial_report_and_binds_current_and_comparison_tasks(ledger_case, monkeypatch):
     case = ledger_case
     plan_ref = case.plan_ref(1)
-    case.command("create", case.task(1, case.op_id), case.values(4))
+    v1_task = case.task(1, case.op_id)
+    case.command("create", v1_task, case.values(4))
     calls = _task_reads(monkeypatch)
     before = all_rows(case.conn)
+    ref = _operation_ref(case)
     with case.ledger.read_snapshot() as scope:
-        facts = case.ledger.load(scope, [_operation_ref(case)], comparison_plan_ref=plan_ref)
-        # 对照计划就是当前正式计划时，在用任务与版本归档任务仍各读各的映射。
-        assert calls == [("in_use", plan_ref), ("archived", plan_ref)]
-        ref = _operation_ref(case)
-        # 对照任务按工序交出任务编号。
+        facts = case.ledger.load(scope, [ref], comparison_task_refs={ref: v1_task})
+        assert calls == [("in_use", plan_ref)]
         assert {key: row["task_ref"] for key, row in facts["current_tasks"].items()} == facts["comparison_tasks"]
         row = project_loaded_fact_map(facts).by_ref[ref]
-        assert row.current_task_ref == row.comparison_task_ref == case.task(1, case.op_id)
+        assert row.current_task_ref == row.comparison_task_ref == v1_task
         assert (row.known_completed_quantity, row.remaining_quantity, row.execution_state) == (4, 6, "partial")
     assert all_rows(case.conn) == before
 
@@ -80,33 +78,33 @@ def _delete_batch(conn, batch_id):
 
 
 @pytest.mark.parametrize("retire", [withdraw_batch, _delete_batch], ids=["withdrawn", "deleted"])
-def test_retired_batch_keeps_its_archived_task_but_has_no_current_task(ledger_case, retire):
+def test_retired_batch_keeps_its_comparison_task_but_has_no_current_task(ledger_case, retire):
     case = ledger_case
     ref, v1_task = _operation_ref(case), case.task(1, case.op_id)
     retire(case.conn, "B1")
     case.conn.commit()
     with case.ledger.read_snapshot() as scope:
-        facts = case.ledger.load(scope, [ref], comparison_plan_ref=case.plan_ref(1))
+        facts = case.ledger.load(scope, [ref], comparison_task_refs={ref: v1_task})
         row = project_loaded_fact_map(facts).by_ref[ref]
-        # 回看 V1 仍对照它发布时的任务；B1 已退出当前在用底盘，没有可登记的当前任务。
+        # 回看 V1 仍对照调用方持有的发布任务；B1 已退出当前在用底盘，没有可登记的当前任务。
         assert (row.current_task_ref, row.comparison_task_ref) == (None, v1_task)
         assert case.ledger.current_task_map(scope, [ref]) == {}
 
 
 def test_different_plan_load_keeps_both_historical_task_mappings(ledger_case, monkeypatch):
     case = ledger_case
-    old = case.plan_ref(1)
+    v1_task = case.task(1, case.op_id)
     case.plan(2, [case.op_id], start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
     current = case.plan_ref(2)
     calls = _task_reads(monkeypatch)
     before = all_rows(case.conn)
+    op_ref = _operation_ref(case)
     with case.ledger.read_snapshot() as scope:
-        facts = case.ledger.load(scope, [_operation_ref(case)], comparison_plan_ref=old)
+        facts = case.ledger.load(scope, [op_ref], comparison_task_refs={op_ref: v1_task})
         ref = next(iter(facts["operations"]))
-        assert calls == [("in_use", current), ("archived", old)]
+        assert calls == [("in_use", current)]
         assert facts["current_tasks"][ref]["task_ref"] == case.task(2, case.op_id)
-        assert facts["comparison_tasks"][ref] == case.task(1, case.op_id)
-        assert facts["current_tasks"][ref]["start_time"] != scope.archived_tasks[old][ref]["start_time"]
+        assert facts["comparison_tasks"][ref] == v1_task
     assert all_rows(case.conn) == before
 
 

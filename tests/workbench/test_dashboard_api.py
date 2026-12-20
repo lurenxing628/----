@@ -180,7 +180,7 @@ def test_first_screen_list_and_analysis_share_one_fact_read(dashboard_case, monk
     response = client.get(ROOT)
     assert response.status_code == 200, response.get_json()
     body = response.get_json()
-    assert len(calls) == 1
+    assert len(calls) == 0
     assert body["data"]["analysis_error"] is None
     assert body["data"]["analysis"]["plan"] == body["data"]["plan"]
     assert body["data"]["analysis"]["as_of"] == body["meta"]["as_of"]
@@ -237,12 +237,12 @@ def test_first_screen_projects_delivery_and_pressure_only_after_its_read_snapsho
 
 def test_analysis_failure_does_not_hide_the_readable_list(dashboard_case, monkeypatch):
     from core.models.workbench_command import WorkbenchCommandRejected
-    from core.services.workbench.dashboard.service import WorkbenchDashboardService
+    from core.services.workbench.dashboard import chassis as chassis_module
 
-    def unavailable(*args):
+    def unavailable(*args, **kwargs):
         raise WorkbenchCommandRejected("query_too_large", "分析超过读取上限。", 413)
 
-    monkeypatch.setattr(WorkbenchDashboardService, "analysis", unavailable)
+    monkeypatch.setattr(chassis_module, "project_dashboard_analysis_from_chassis", unavailable)
     response = api(dashboard_case).get(ROOT)
     assert response.status_code == 200
     data = response.get_json()["data"]
@@ -483,12 +483,13 @@ def test_dashboard_read_lane_is_used_only_for_list_admission(dashboard_case, mon
 
     from web.routes.workbench.read_budget import PLAN_READ_SLOTS
 
-    original, lanes = PLAN_READ_SLOTS.slot, []
+    original, lanes, seqs = PLAN_READ_SLOTS.slot, [], []
 
     @contextmanager
-    def slot(lane=None):
+    def slot(lane=None, *, lane_seq=None):
         lanes.append(lane)
-        with original(lane=lane):
+        seqs.append(lane_seq)
+        with original(lane=lane, lane_seq=lane_seq):
             yield
 
     monkeypatch.setattr(PLAN_READ_SLOTS, "slot", slot)
@@ -496,19 +497,22 @@ def test_dashboard_read_lane_is_used_only_for_list_admission(dashboard_case, mon
     listed = client.get(ROOT, headers={"X-Workbench-Read-Lane": "dashboard-page-a"})
     assert listed.status_code == 200
     body = listed.get_json()
+    list_slots = len(lanes)
+    assert list_slots == 2 and all(lane == "dashboard-page-a" for lane in lanes)
+    assert seqs[0] is not None and seqs[0] == seqs[1]
     item = body["data"]["items"][0]
     path = ROOT + "/items/" + item["item_ref"]
     detail = client.get(path, query_string={"snapshot_ref": body["meta"]["snapshot_ref"]},
                         headers={"X-Workbench-Read-Lane": "dashboard-page-a"})
-    assert detail.status_code == 200 and lanes == ["dashboard-page-a", None]
+    assert detail.status_code == 200 and lanes[list_slots:] == [None]
     response = client.post(path + "/transition", json={"request_key": "dashboard-lane-command-01",
         "write_token": item["write_context"]["write_token"], "input": follow()},
         headers={"X-Workbench-Read-Lane": "dashboard-page-a"})
     assert response.status_code == 200, response.get_json()
-    assert len(lanes) > 2 and all(lane is None for lane in lanes[2:])
+    assert len(lanes) > list_slots + 1 and all(lane is None for lane in lanes[list_slots + 1:])
 
 
-def test_dashboard_materializes_only_page_and_detail_facts_without_changing_snapshot(dashboard_case, monkeypatch):
+def test_dashboard_materializes_only_page_and_detail_facts_without_changing_snapshot(dashboard_case):
     from core.models.workbench_dashboard import DashboardQuery
     from core.services.workbench.dashboard import service
     from tests.workbench.dashboard_support import NOW
@@ -522,19 +526,10 @@ def test_dashboard_materializes_only_page_and_detail_facts_without_changing_snap
     reader = service.WorkbenchDashboardService(dashboard_case.conn, context_factory=context_factory)
     with reader.read_snapshot():
         sources = reader.load(NOW)
-    guard_keys = []
-    original_decorate = service.WorkbenchDashboardService._decorate
-
-    def decorate(self, item, saved, identity, now):
-        result = original_decorate(self, item, saved, identity, now)
-        guard_keys.append(set(result["_guard"]))
-        return result
-
-    monkeypatch.setattr(service.WorkbenchDashboardService, "_decorate", decorate)
     data = reader.project(sources)
     assert len(data["items"]) > 1 and all("_facts" not in item for item in data["items"])
-    assert len(guard_keys) == len(data["items"]) and all("facts" not in value and "source_revision" in value for value in guard_keys)
     for item in data["items"]:
+        assert set(item["_guard"]["identity"]) == {"item_ref", "category", "batch_ref", "task_ref", "outsourcing_ref"}
         expected = {
             "source_state": item["source_state"],
             "source_revision": item["_guard"]["source_revision"],
@@ -555,6 +550,20 @@ def test_dashboard_materializes_only_page_and_detail_facts_without_changing_snap
         captured_detail = reader.load_detail_item(untouched["item_ref"], NOW, DashboardQuery())
     detail = reader.project_detail_item(captured_detail, DashboardQuery())
     assert detail["item_ref"] == untouched["item_ref"] and detail["_guard"] == untouched["_guard"]
+    # 公开列表接口与写命令闭环：仅物化当页条目且签出的 5 列身份写票可直接提交处置。
+    client = api(dashboard_case)
+    listed = client.get(ROOT, query_string={"size": 1})
+    assert listed.status_code == 200, listed.get_json()
+    first = listed.get_json()["data"]["items"][0]
+    transition = client.post(
+        ROOT + "/items/" + first["item_ref"] + "/transition",
+        json={
+            "request_key": "page-materialized-write-closure-01",
+            "write_token": first["write_context"]["write_token"],
+            "input": follow(),
+        },
+    )
+    assert transition.status_code == 200, transition.get_json()
 
 
 def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_geometry(dashboard_case, monkeypatch):
@@ -619,14 +628,16 @@ def test_dashboard_analysis_reuses_streamed_pressure_without_retaining_calendar_
             for nested in value:
                 no_geometry(nested)
 
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
     no_geometry(metrics.summaries)
-    overview = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+    overview = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
     assert set(calls.values()) == {1}
     # 单资源逐日明细与概览同一窗口口径。
     assert {row["resource_ref"] for row in overview["resources"]} == {ref for _kind, ref in metrics.summaries}
     resource = overview["resources"][0]
-    detailed = reader.analysis(
-        sources, DashboardAnalysisQuery("resource_days", resource_ref=resource["resource_ref"], size=100))
+    detailed = project_dashboard_analysis(
+        sources.facts, query=DashboardAnalysisQuery("resource_days", resource_ref=resource["resource_ref"], size=100))
     assert detailed["resources"][0]["window_metrics"] == resource["window_metrics"]
     assert detailed["resources"][0]["days"]
     assert len(indexes) == 1 and indexes[0] is metrics.index
@@ -665,7 +676,9 @@ def test_plan_without_resource_cohort_beyond_calendar_window_keeps_analysis_read
     assert sources.facts.pressure["calendar_state"] == "unavailable"
     assert sources.facts.pressure_metrics is not None
     assert isinstance(sources.facts.pressure_metrics.calendar, UnreadCalendar)
-    first = reader.analysis(sources, DashboardAnalysisQuery("overview"))
+    from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
+
+    first = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("overview"))
     # The over-wide window only bounds per-resource calendar geometry. Without a resource
     # cohort nothing is projected, yet an internal task missing both identities still counts.
     assert first["state"] == "available" and first["resource_common"]["cohort"] == []
@@ -673,7 +686,7 @@ def test_plan_without_resource_cohort_beyond_calendar_window_keeps_analysis_read
     gaps = 1 if early_source == "internal" else 0
     for kind in ("machine", "operator"):
         assert first["resource_common"][kind]["unknown_workload_count"] == gaps
-    assert reader.analysis(sources, DashboardAnalysisQuery("overview")) == first
+    assert project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("overview")) == first
 
 
 def test_reviewed_batch_quantity_change_and_partial_review_keep_reviewed_row_status(dashboard_case):
@@ -1650,3 +1663,137 @@ def test_partially_returned_receipt_still_counts_as_awaiting_return(external_cas
 
     assert arrive(4, "2026-09-08T10:00:00") == (1, 0)
     assert arrive(6, "2026-09-09T10:00:00") == (0, 1)
+
+
+def test_dashboard_board_skips_ledger_load_for_future_unreported_unhandled_operations(
+    dashboard_case, monkeypatch
+):
+    """S52-3: capture_dashboard_board loads ExecutionLedgerService ONLY for operations that have started
+    (start_us <= as_of), have active reports (voided = 0), or have stored handling records — skipping
+    unreported future unhandled operations (and skipping ledger.load completely when none qualify)."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from core.services.workbench.execution.ledger import ExecutionLedgerService
+    from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+    from tests.workbench.dashboard_support import NOW
+    from tests.workbench.execution_ledger_support import publish_official_plan
+    from web.read_cache import get_read_cache
+    from web.runtime_host import install_wall_clock
+
+    conn = dashboard_case.conn
+    extra_ops = []
+    for seq, code in ((2, "DOP2"), (3, "DOP3"), (4, "DOP4")):
+        op_id = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES (?,'DB1',?,'DT1','Turning','internal',1800000000,0)",
+            (code, seq),
+        ).lastrowid
+        assert op_id is not None
+        extra_ops.append(op_id)
+    op_past, op_future_rep, op_future_handled, op_future_idle = (
+        dashboard_case.op,
+        extra_ops[0],
+        extra_ops[1],
+        extra_ops[2],
+    )
+    publish_official_plan(
+        conn,
+        2,
+        [
+            {"op_id": op_past, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+            {"op_id": op_future_rep, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-12T08:00:00", "end_time": "2026-09-12T10:00:00"},
+            {"op_id": op_future_handled, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-12T10:00:00", "end_time": "2026-09-12T12:00:00"},
+            {"op_id": op_future_idle, "machine_id": "DM1", "operator_id": "DO1",
+             "start_time": "2026-09-12T12:00:00", "end_time": "2026-09-12T14:00:00"},
+        ],
+        adopted_at="2026-09-08T18:00:00",
+    )
+    conn.commit()
+    rows_v2 = {
+        row[0]: (row[1], row[2])
+        for row in conn.execute("SELECT op_id, operation_ref, task_ref FROM Schedule WHERE version = 2")
+    }
+    op_past_ref, _ = rows_v2[op_past]
+    op_future_rep_ref, task_future_rep = rows_v2[op_future_rep]
+    op_future_handled_ref, task_future_handled = rows_v2[op_future_handled]
+    op_future_idle_ref, _ = rows_v2[op_future_idle]
+
+    client = api(dashboard_case)
+    app = client.application
+    current_clock = [datetime(2026, 9, 8, 20, 0, 0)]
+    install_wall_clock(app, lambda: current_clock[0])
+
+    loaded_batches = []
+    orig_load = ExecutionLedgerService.load
+
+    def tracked_load(self, scope, operation_refs, **kwargs):
+        loaded_batches.append(list(operation_refs))
+        return orig_load(self, scope, operation_refs, **kwargs)
+
+    # 1. All 4 ops are in the future, unreported, and unhandled -> 0 ledger.load calls, assessed == 4, risk_count == 0.
+    with monkeypatch.context() as patch:
+        patch.setattr(ExecutionLedgerService, "load", tracked_load)
+        resp_all_future = client.get(ROOT)
+    assert resp_all_future.status_code == 200, resp_all_future.get_json()
+    actual_cat_0 = resp_all_future.get_json()["data"]["categories"]["actual"]
+    assert actual_cat_0["state"] == "loaded"
+    assert actual_cat_0["assessed_count"] == 4
+    assert actual_cat_0["risk_count"] == 0
+    assert loaded_batches == []
+
+    # 2. Record an active report on op_future_rep and handle op_future_handled via real API (at 2026-09-12T11:00:00).
+    machine_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='machine' AND active=1"
+    ).fetchone()[0]
+    operator_ref = conn.execute(
+        "SELECT ref FROM WorkbenchEntityRefs WHERE kind='operator' AND active=1"
+    ).fetchone()[0]
+    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
+    WorkbenchProductionReportService(conn, clock=lambda: NOW).execute(
+        "create",
+        task_future_rep,
+        {
+            "actual_start": "2026-09-10T08:00:00",
+            "actual_end": "2026-09-10T11:30:00",
+            "completed_quantity": 2,
+            "effective_processing_hours": 3.0,
+            "actual_machine_ref": machine_ref,
+            "actual_operator_ref": operator_ref,
+            "remark": "early-reported-hours-overrun",
+        },
+        request_key="s52-3-future-report-01",
+        admit_context=lambda *_: noop,
+    )
+    current_clock[0] = datetime(2026, 9, 12, 11, 0, 0)
+    future_items = client.get(ROOT, query_string={"category": "actual", "size": 20}).get_json()["data"]["items"]
+    handled_item = next(item for item in future_items if item["source"]["task_ref"] == task_future_handled)
+    trans = client.post(
+        ROOT + "/items/" + handled_item["item_ref"] + "/transition",
+        json={
+            "request_key": "s52-3-handle-future-01",
+            "write_token": handled_item["write_context"]["write_token"],
+            "input": follow(),
+        },
+    )
+    assert trans.status_code == 200, trans.get_json()
+
+    # 3. At NOW (2026-09-10T12:00:00), only past + reported + stored ops are loaded; future idle op is skipped!
+    current_clock[0] = NOW
+    get_read_cache(app).clear()
+    loaded_batches.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(ExecutionLedgerService, "load", tracked_load)
+        resp_mixed = client.get(ROOT, query_string={"category": "actual", "size": 20})
+    assert resp_mixed.status_code == 200, resp_mixed.get_json()
+    assert len(loaded_batches) == 1
+    assert set(loaded_batches[0]) == {op_past_ref, op_future_rep_ref, op_future_handled_ref}
+    assert op_future_idle_ref not in loaded_batches[0]
+    mixed_data = resp_mixed.get_json()["data"]
+    assert mixed_data["categories"]["actual"]["assessed_count"] == 4
+    listed_ops = {item["source"]["operation_ref"] for item in mixed_data["items"]}
+    assert listed_ops == {op_past_ref, op_future_rep_ref, op_future_handled_ref}
+    assert op_future_idle_ref not in listed_ops

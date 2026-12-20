@@ -1974,3 +1974,98 @@ m2.unmount();
 
 return true;
 """)["result"] is True
+
+
+def test_field_slot_isolation_single_pass_casefold_and_detail_point_lookup(ledger_case):
+    """分片 2 契约：现场列表走独立 FIELD_READ_SLOTS 不被 PLAN_READ_SLOTS 阻塞，单条详情脱槽直读并走 task_ref 唯一索引点查，
+    且全文搜索保留 100% 精确 aps_casefold（Maße 搜 MASSE 必命中）。"""
+    import threading
+    import time
+
+    from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
+    from web.routes.workbench.read_budget import FIELD_READ_SLOTS, PLAN_READ_SLOTS
+
+    case = ledger_case
+    case.conn.execute("UPDATE Machines SET name = 'Maße-车床' WHERE machine_id = 'M1'")
+    case.conn.commit()
+    api = FieldAPI(case)
+
+    # 1. 精确 aps_casefold：Maße 搜 MASSE 必命中（拒绝有反例的 lower() 特判）。
+    searched = api.read(query="MASSE")["data"]
+    assert len(searched["tasks"]) == 1
+    task_ref = searched["tasks"][0]["task_ref"]
+
+    # 2. 单条详情 task_ref 下推至 raw_tasks 且无 ORDER BY，命中 Schedule(task_ref) 唯一索引。
+    repo = WorkbenchFieldQueryRepository(case.conn)
+    statements = []
+    case.conn.set_trace_callback(statements.append)
+    try:
+        rows = repo.field_task_rows(
+            1, {}, finish_bounds_us=None, range_bounds_us=None, archived=False, task_ref=task_ref
+        )
+    finally:
+        case.conn.set_trace_callback(None)
+    assert [row["task_ref"] for row in rows] == [task_ref]
+    detail_sql = next(sql for sql in statements if "FROM Schedule" in sql)
+    assert "ORDER BY batch_id" not in detail_sql
+    plan_steps = [
+        row[3]
+        for row in case.conn.execute("EXPLAIN QUERY PLAN " + detail_sql).fetchall()
+    ]
+    assert any("USING INDEX" in step and "task_ref" in step for step in plan_steps), plan_steps
+    assert not any("USE TEMP B-TREE FOR ORDER BY" in step for step in plan_steps), plan_steps
+
+    # 3. 槽位隔离：占满 PLAN_READ_SLOTS(2) 时现场列表与单条详情均不阻塞；
+    #    占满 FIELD_READ_SLOTS(2) 时现场列表真实阻塞直到释槽，而单条详情仍脱槽直读。
+    from concurrent.futures import ThreadPoolExecutor
+
+    release_plan = threading.Event()
+    release_field = threading.Event()
+    plan_ready = []
+    field_ready = []
+
+    def _hold_slot(budget, ready: threading.Event, release: threading.Event):
+        with budget.slot():
+            ready.set()
+            release.wait()
+
+    threads = []
+    pool = ThreadPoolExecutor(max_workers=4)
+    try:
+        for _ in range(2):
+            ready = threading.Event()
+            plan_ready.append(ready)
+            t = threading.Thread(target=_hold_slot, args=(PLAN_READ_SLOTS, ready, release_plan), daemon=True)
+            t.start()
+            threads.append(t)
+        assert all(ev.wait(timeout=2) for ev in plan_ready)
+        # PLAN_READ_SLOTS 全满时，field_tasks 列表和 field_task 详情均在限时内直接完成（不依赖 PLAN 槽）。
+        assert pool.submit(api.read).result(timeout=2)["data"]["summary"]["tasks"] == 1
+        assert pool.submit(api.read, "/tasks/" + task_ref).result(timeout=2)["data"]["task"]["task_ref"] == task_ref
+
+        for _ in range(2):
+            ready = threading.Event()
+            field_ready.append(ready)
+            t = threading.Thread(target=_hold_slot, args=(FIELD_READ_SLOTS, ready, release_field), daemon=True)
+            t.start()
+            threads.append(t)
+        assert all(ev.wait(timeout=2) for ev in field_ready)
+        # 双槽全满时，单条详情仍立即脱槽直读完成。
+        detail = pool.submit(api.read, "/tasks/" + task_ref).result(timeout=2)
+        assert detail["data"]["task"]["task_ref"] == task_ref
+        # FIELD_READ_SLOTS 全满时，field_tasks 列表必须真实阻塞等待 FIELD 槽。
+        blocked_list = pool.submit(api.read)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and not FIELD_READ_SLOTS._waiting:
+            time.sleep(0.01)
+        assert FIELD_READ_SLOTS._waiting, "field_tasks list did not queue on FIELD_READ_SLOTS"
+        assert not blocked_list.done(), "field_tasks list bypassed full FIELD_READ_SLOTS"
+
+        release_field.set()
+        assert blocked_list.result(timeout=2)["data"]["summary"]["tasks"] == 1
+    finally:
+        release_field.set()
+        release_plan.set()
+        pool.shutdown(wait=True)
+        for t in threads:
+            t.join(timeout=2)

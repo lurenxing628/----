@@ -44,7 +44,7 @@ class DowntimeHits(NamedTuple):
     response: ProjectResponse
 
 
-def _assessed(raw_task, exited) -> bool:
+def is_downtime_assessed(raw_task, exited) -> bool:
     """停机评估的资格：本厂计划任务、仍在用（未退出当前正式计划）。"""
     return raw_task["source"] == "internal" and raw_task["basis_kind"] == "planned" and raw_task["task_ref"] not in exited
 
@@ -91,19 +91,22 @@ def _scan(facts, raw_tasks, *, need_hit_details) -> ProjectResponse:
 
 def scan_downtime_hits(facts) -> DowntimeHits:
     exited = facts.exited_tasks
-    tasks = [(task, raw_task) for task, raw_task in zip(facts.tasks, facts.task_rows) if _assessed(raw_task, exited)]
+    tasks = [
+        (task, raw_task)
+        for task, raw_task in zip(facts.tasks, facts.task_rows)
+        if is_downtime_assessed(raw_task, exited)
+    ]
     return DowntimeHits(tasks, _scan(facts, [raw_task for _, raw_task in tasks], need_hit_details=True))
 
 
 def count_downtime_overlaps(facts) -> int:
     """只数与停机有重叠的在用本厂计划任务，不要明细，也不配对任务投影。"""
     exited = facts.exited_tasks
-    raw_tasks = [raw_task for raw_task in facts.task_rows if _assessed(raw_task, exited)]
+    raw_tasks = [raw_task for raw_task in facts.task_rows if is_downtime_assessed(raw_task, exited)]
     return _scan(facts, raw_tasks, need_hit_details=False).overlapped_task_count
 
 
-def _hit(facts, downtimes, hit: TaskDowntimeHitRow):
-    row = downtimes[hit.downtime_idx]
+def _hit_row(row, hit: TaskDowntimeHitRow, recorded_at: str):
     return {
         "downtime_ref": row["ref"],
         "start": us_to_iso(row["start_us"]),
@@ -112,11 +115,28 @@ def _hit(facts, downtimes, hit: TaskDowntimeHitRow):
         "overlap_end": us_to_iso(hit.overlap_end_us),
         "reason_code": row["reason_code"],
         "reason": row["reason_detail"],
-        "recorded_at": facts.recorded_downtime_time(row),
+        "recorded_at": recorded_at,
     }
 
 
-def _task(facts, task, raw_task, resource_rows, overlap: TaskDowntimeOverlapRow, details):
+def build_downtime_observation(
+    task,
+    raw_task,
+    resource_rows,
+    downtimes,
+    task_hits,
+    overlap: TaskDowntimeOverlapRow,
+    machine_downtime_revisions,
+    recorded_time,
+):
+    details = [
+        _hit_row(
+            downtimes[task_hits[idx].downtime_idx],
+            task_hits[idx],
+            recorded_time(downtimes[task_hits[idx].downtime_idx]),
+        )
+        for idx in range(overlap.hit_offset, overlap.hit_offset + overlap.hit_count)
+    ]
     key = raw_task["machine_id"]
     resource = resource_rows.get(key)
     bad = resource is None
@@ -145,7 +165,7 @@ def _task(facts, task, raw_task, resource_rows, overlap: TaskDowntimeOverlapRow,
         "machine_id": key,
         "has_resource": resource is not None,
         "task_source": raw_task["source"],
-        "downtime_revisions": facts.raw["machine_downtime_revisions"].get(key, _EMPTY_DOWNTIME_REVISION),
+        "downtime_revisions": machine_downtime_revisions.get(key, _EMPTY_DOWNTIME_REVISION),
     }
     result = observation(
         "downtime",
@@ -167,12 +187,18 @@ def downtime(facts):
         resource_rows = {row["machine_id"]: row for row in facts.raw["Machines"]}
         downtimes = facts.raw["MachineDowntimes"]
         task_hits = hits.response.task_hits
+        revisions = facts.raw["machine_downtime_revisions"]
         for (task, raw_task), overlap in zip(hits.tasks, hits.response.task_overlaps):
-            details = [
-                _hit(facts, downtimes, task_hits[idx])
-                for idx in range(overlap.hit_offset, overlap.hit_offset + overlap.hit_count)
-            ]
-            item, bad = _task(facts, task, raw_task, resource_rows, overlap, details)
+            item, bad = build_downtime_observation(
+                task,
+                raw_task,
+                resource_rows,
+                downtimes,
+                task_hits,
+                overlap,
+                revisions,
+                facts.recorded_downtime_time,
+            )
             result.append(item)
             unknown += bad
     if facts.plan_state != "loaded":

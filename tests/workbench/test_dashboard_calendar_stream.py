@@ -8,6 +8,7 @@ import pytest
 from core.models.workbench_dashboard import DashboardAnalysisQuery
 from core.models.workbench_load_limits import MAX_OCCUPANCY_FRAME_CELLS
 from core.services.workbench.dashboard import calendar_capture
+from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.facts import resource_projection
 from core.services.workbench.facts.archived_calendar import ArchivedCalendar
@@ -92,7 +93,7 @@ def test_over_40000_resource_dates_keep_complete_sources_and_current_resource_ca
     # SQL read is needed to recover capacity from this complete capture.
     case.conn.set_authorizer(lambda *_: 1)
     try:
-        analysis = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+        analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
         resource = analysis["resources"][0]
         kind, ref = resource["kind"], resource["resource_ref"]
         (_resource, projected), = calendar_factory.project([{"kind": kind, "ref": ref,
@@ -142,9 +143,9 @@ def test_frame_budget_streams_resource_windows_in_batches_with_the_same_facts(da
             reader, sources = _capture(case)
             kept = dict(sources.facts.pressure_metrics.index.measured)
             captured = len(frames)
-            pages = [reader.analysis(sources, DashboardAnalysisQuery("pressure", number=number, size=100))
+            pages = [project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", number=number, size=100))
                      for number in range(1, 6)]
-            days = [reader.analysis(sources, DashboardAnalysisQuery("resource_days", resource_ref=ref, number=2, size=50))
+            days = [project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("resource_days", resource_ref=ref, number=2, size=50))
                     for ref in day_refs(batches)]
         return pages + days, frames[captured:], (frames[:captured], resident[:captured], batches[:captured], kept)
 
@@ -180,12 +181,12 @@ def test_unread_calendar_measures_one_cell_per_resource_however_long_the_window(
     frames = _occupancy_cells(monkeypatch)
     reader, sources = _capture(case)
     assert sources.facts.pressure["issues"][0]["code"] == "calendar_range_limit"
-    pressure = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+    pressure = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
     rows = pressure["resources"]
     assert sorted(row["kind"] for row in rows) == ["machine", "operator"] and frames == [(2, 0)]
     assert all(row["window_metrics"]["unknown_days"] == (date(2026, 9, 9) - date(2010, 1, 4)).days + 1
                and row["window_metrics"]["span_occupied_hours"] > 0 for row in rows)
-    page = reader.analysis(sources, DashboardAnalysisQuery("resource_days", resource_ref=rows[0]["resource_ref"],
+    page = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("resource_days", resource_ref=rows[0]["resource_ref"],
                                                            number=3, size=7))
     days = page["resources"][0]["days"]
     assert page["pagination"]["total"] == page["pagination"]["totals"]["resource_days"] == (
@@ -237,7 +238,7 @@ def test_capture_retains_real_calendar_date_and_source_fact_limits(dashboard_cas
     assert {item["code"] for item in facts.pressure["issues"]} == {failure, "assignment_calendar_unavailable"}
     # 两种原因同一种降级：没有日历原料时首屏不测资源，分析按需测占用、把各资源的日历折成未知。
     assert facts.pressure_metrics._index is None and facts.pressure_metrics.summaries == {}
-    analysis = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+    analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
     assert analysis["issues"][0]["code"] == failure
     assert analysis["resources"]
     for row in analysis["resources"]:
@@ -249,7 +250,7 @@ def test_capture_retains_real_calendar_date_and_source_fact_limits(dashboard_cas
         # 日历未知不让占用未知：两种原因下安排跨度照常测出，只有落在班内的部分算不出。
         assert row["window_metrics"]["span_occupied_hours"] > 0 and row["window_metrics"]["occupied_hours"] is None
     first_ref = analysis["resources"][0]["resource_ref"]
-    days_doc = reader.analysis(sources, DashboardAnalysisQuery("resource_days", resource_ref=first_ref, size=100))
+    days_doc = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("resource_days", resource_ref=first_ref, size=100))
     day_resource = days_doc["resources"][0]
     day_rows = day_resource["days"]
     assert day_rows and all([item["code"] for item in day["issues"]] == [failure] for day in day_rows)
@@ -273,7 +274,7 @@ def test_an_unconfirmed_shift_day_leaves_only_its_own_day_unknown(dashboard_case
     case.conn.commit()
     reader, sources = _capture(case)
     assert sources.facts.pressure["calendar_state"] == "partial"
-    rows = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))["resources"]
+    rows = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))["resources"]
     assert sorted((row["kind"], row["unknown_days"]) for row in rows) == [("machine", 0), ("operator", 1)]
 
 
@@ -297,11 +298,11 @@ def test_unstreamed_pressure_builds_one_index_and_repeats_identity_gaps(dashboar
     assert sources.facts.pressure_metrics is not None
     assert isinstance(sources.facts.pressure_metrics.calendar, UnreadCalendar)
     assert indexes == [] and sources.facts.pressure_metrics.summaries == {}
-    first = reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100))
+    first = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
     # Analysis projects the uncaptured cohort once; a later read reuses those
     # summaries and still reports the same missing machine identity.
     assert first["resource_common"]["machine"]["unknown_workload_count"] == 1
-    assert reader.analysis(sources, DashboardAnalysisQuery("pressure", size=100)) == first
+    assert project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100)) == first
     assert len(indexes) == 1 and indexes[0] is sources.facts.pressure_metrics.index
 
 

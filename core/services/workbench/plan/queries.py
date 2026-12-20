@@ -8,16 +8,37 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Mapping, Optional, Protocol, Set, Tuple, Union, cast
+from typing import (
+    Any,
+    Collection,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Protocol,
+    Set,
+    Tuple,
+    Union,
+    cast,
+)
 
+from core.infrastructure.connection_guards import query_only
 from core.infrastructure.transaction import TransactionManager
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
 from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
 from core.models.workbench_plan_scope import PlanReadScope
-from core.services.workbench.facts.history_documents import FrozenSegment, HistoryDocuments
+from core.services.workbench.facts.history_documents import (
+    FrozenSegment,
+    HistoryDocuments,
+    OfficialVersionGraphArtifact,
+)
+from core.shared.local_datetime import LocalWindow
 from core.shared.pagination import page_count
+from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
@@ -125,28 +146,84 @@ class PlanWorkspaceLoad:
 
 
 @dataclass(frozen=True)
+class PlanWindowIndex:
+    """不可变时间窗有序行锚点、全窗起止跨度与冻结历史段命中工序（零数据库连接，跨同版本同窗翻页共享）。"""
+
+    anchors: Tuple[Tuple[int, int], ...]
+    task_span: Optional[Dict[str, str]]
+    extra_operation_refs: FrozenSet[str]
+
+
+def resolve_plan_versions(conn: Any, plan_ref: str, *, logger: Any = None) -> Tuple[int, Optional[int]]:
+    """按永久计划编号解析正式版本号与其基线版本号（不存在时抛 404）。"""
+    try:
+        row = WorkbenchPlanIdentityRepository(conn, logger=logger).fetch_plan_history_row(plan_ref)
+    except WorkbenchPlanReferenceError as exc:
+        raise WorkbenchCommandRejected("entity_not_found", str(exc), 404) from exc
+    baseline_version = row["baseline_version"]
+    return int(row["version"]), (None if baseline_version is None else int(baseline_version))
+
+
+@contextmanager
+def open_window_seed_snapshot(conn: Any, *, logger: Any = None) -> Iterator[SchedulePlanQueryRepository]:
+    """开启仅读 SchedulePlanQueryRepository 的只读事务，供槽外窗口索引缓存加载种子行。"""
+    with TransactionManager(conn).transaction():
+        with query_only(conn):
+            yield SchedulePlanQueryRepository(conn, logger=logger)
+
+
+def read_window_index_seed_rows(
+    repo: SchedulePlanQueryRepository,
+    *,
+    version: int,
+    window: LocalWindow,
+    extra_operation_refs: Collection[str],
+) -> List[Dict[str, Any]]:
+    """在只读快照内读取时间窗有序种子行并执行窗口工序上限校验。"""
+    seed_rows = repo.list_schedule_window_seed_rows(
+        version=int(version),
+        window=window,
+        extra_operation_refs=extra_operation_refs,
+    )
+    _bound_window(len(seed_rows))
+    return seed_rows
+
+
+def read_official_version_graph_inputs(
+    repo: SchedulePlanQueryRepository,
+    version: int,
+) -> Tuple[Optional[str], Dict[str, Dict[str, Any]]]:
+    """在只读快照内读取已发布正式版本的 ``gantt_graph_json`` 原文与本版正时长计划预约行。"""
+    ver = int(version)
+    return (
+        repo.get_history_document_column(ver, "gantt_graph_json"),
+        repo.list_version_reservations(ver),
+    )
+
+
+@dataclass(frozen=True)
 class PlanTasksPageLoad:
     entry: SchedulePlanResolution
     span: _Span
     scope: PlanReadScope
-    window_rows: List[Dict[str, Any]]
+    total: int
+    task_span: Optional[Dict[str, str]]
     page_rows: List[Dict[str, Any]]
     occupancy: VersionOccupancy
     efforts: _Efforts
-    frozen_by_op: Mapping[str, Tuple[FrozenSegment, ...]]
     page: int
     size: int
     pages: int
 
     def project(self) -> Dict[str, Any]:
-        scope, total = self.scope, len(self.window_rows)
+        scope, total = self.scope, self.total
         sliced = project_tasks(scope.plan_ref, self.page_rows, self.occupancy, efforts=paused_efforts(self.efforts))
         return {
             "plan": project_plan(self.entry, scope.plan_ref),
             "scope": scope.scope(),
             "time_scope": scope.time_scope(self.span),
             "plan_span": self.span,
-            "task_span": PlanReadContext.rows_span(self.window_rows, self.frozen_by_op),
+            "task_span": None if self.task_span is None else dict(self.task_span),
             "tasks": sliced,
             "task_count": total,
             "tasks_complete": len(sliced) == total,
@@ -223,15 +300,27 @@ class PlanExportLoad:
 
 
 class WorkbenchPlanQueryService:
-    def __init__(self, conn, logger=None):
+    def __init__(
+        self,
+        conn,
+        logger=None,
+        *,
+        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
+    ):
         self.conn = conn
         self.logger = logger
         self.references = WorkbenchPlanIdentityRepository(conn, logger=logger)
         self.entities = WorkbenchIdentityRepository(conn, logger=logger)
+        self._version_graphs = version_graphs
 
     @contextmanager
-    def read_snapshot(self) -> Iterator[PlanReadContext]:
+    def read_snapshot(
+        self,
+        *,
+        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
+    ) -> Iterator[PlanReadContext]:
         """The context is sealed when the snapshot closes: a projection reads only what its read step materialized."""
+        graphs = self._version_graphs if version_graphs is None else version_graphs
         try:
             scope = nullcontext() if self.conn.in_transaction else TransactionManager(self.conn).transaction()
             with scope:
@@ -240,6 +329,7 @@ class WorkbenchPlanQueryService:
                     self.logger,
                     references=self.references,
                     entities=self.entities,
+                    version_graphs=graphs,
                 )
                 with context.read_scope():
                     yield context
@@ -301,32 +391,67 @@ class WorkbenchPlanQueryService:
         return load_plan_baseline_page(entry=entry, scope=scope, context=context, page=page, size=size)
 
     def tasks_page(
-        self, context: PlanReadContext, scope: PlanReadScope, *, page=1, size=TASK_PAGE_SIZE,
+        self,
+        context: PlanReadContext,
+        scope: PlanReadScope,
+        *,
+        page=1,
+        size=TASK_PAGE_SIZE,
+        window_index: Optional[PlanWindowIndex],
     ) -> PlanTasksPageLoad:
         entry, span = context.selected(scope.plan_ref)
-        window_rows = context.scoped_window_seed_rows(entry, scope)
-        total = len(window_rows)
-        _bound_window(total)
-        pages = page_count(total, size)
-        if page > pages:
-            raise WorkbenchCommandRejected("invalid_input", "工序安排页码超出范围，请刷新后重试。", 400)
-        if total:
-            anchor = window_rows[(page - 1) * size]
-            page_rows = context.scoped_page_rows(
-                entry, scope, from_key=(anchor["start_us"], anchor["id"]), limit=size
-            )
+        if scope.window is None:
+            history = cast(Dict[str, Any], context.history(entry.version))
+            total = history["op_count"]
+            _bound_window(total)
+            pages = page_count(total, size)
+            if page > pages:
+                raise WorkbenchCommandRejected("invalid_input", "工序安排页码超出范围，请刷新后重试。", 400)
+            if total:
+                anchor = context.repo.get_schedule_page_anchor(version=entry.version, offset=(page - 1) * size)
+                page_rows = context.scoped_page_rows(
+                    entry,
+                    scope,
+                    from_key=anchor,
+                    limit=size,
+                    extra_operation_refs=frozenset(),
+                )
+                task_span: Optional[Dict[str, str]] = {
+                    "start": history["plan_start_time"],
+                    "end": history["plan_end_time"],
+                }
+            else:
+                page_rows = []
+                task_span = None
         else:
-            page_rows = []
+            assert window_index is not None
+            anchors = window_index.anchors
+            task_span = window_index.task_span
+            total = len(anchors)
+            pages = page_count(total, size)
+            if page > pages:
+                raise WorkbenchCommandRejected("invalid_input", "工序安排页码超出范围，请刷新后重试。", 400)
+            page_rows = (
+                context.scoped_page_rows(
+                    entry,
+                    scope,
+                    from_key=anchors[(page - 1) * size],
+                    limit=size,
+                    extra_operation_refs=window_index.extra_operation_refs,
+                )
+                if total
+                else []
+            )
         occupancy = context.version_occupancy(entry.version, page_rows)
         return PlanTasksPageLoad(
             entry,
             span,
             scope,
-            window_rows,
+            total,
+            task_span,
             page_rows,
             occupancy,
             context.paused_remainder_efforts(entry.version, page_rows, occupancy),
-            context.history_documents(entry.version).parsed_frozen_segments,
             page,
             size,
             pages,

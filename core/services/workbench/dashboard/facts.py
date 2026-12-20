@@ -96,6 +96,7 @@ class DashboardFacts:
         include_candidates: bool = True,
         include_execution: bool = True,
         include_downtime_revisions: bool = True,
+        include_planned_basis: bool = False,
     ):
         """Read sources under the caller's snapshot; downstream projections work on them without SQLite."""
         with query_only(self.conn):
@@ -105,9 +106,17 @@ class DashboardFacts:
                 include_candidates=include_candidates,
                 include_execution=include_execution,
                 include_downtime_revisions=include_downtime_revisions,
+                include_planned_basis=include_planned_basis,
             )
 
-    def _load_sources(self, *, include_candidates, include_execution, include_downtime_revisions):
+    def _load_sources(
+        self,
+        *,
+        include_candidates,
+        include_execution,
+        include_downtime_revisions,
+        include_planned_basis=False,
+    ):
         for table in ("SchemaVersion", "Batches"):
             self.raw[table] = self.repo.table(table)
         with self.context.read_scope():
@@ -115,6 +124,7 @@ class DashboardFacts:
                 self.context,
                 include_execution=include_execution,
                 include_downtime_revisions=include_downtime_revisions,
+                include_planned_basis=include_planned_basis,
             )
         # 待排池按这份集合剔除当前正式计划在用底盘的批次（含整批待料）或已有报工的批次。
         if self._plan_batch_ids is not None:
@@ -227,12 +237,6 @@ class DashboardFacts:
             self._downtime_recorded_at[key] = stored_time(row["created_at"])
         return self._downtime_recorded_at[key]
 
-    def has_plan_batch_ref(self, batch_ref: str) -> bool:
-        """``batch_ref`` 是否属于当前快照正式计划覆盖的批次（含已排程与整批待料批次）。"""
-        return self.plan_state == "loaded" and any(
-            ref == batch_ref for ref in self.raw["analysis_batch_refs"].values()
-        )
-
     def _set_planned_basis(
         self,
         version: int,
@@ -241,13 +245,13 @@ class DashboardFacts:
         tasks: List[Dict[str, Any]],
         *,
         include_execution: bool,
-        task_ref: Optional[str] = None,
+        include_planned_basis: bool = False,
     ) -> None:
         """装配在用任务的计划基准供报工评估，或只数它们供非执行视图计数；已退出在用的任务不评估。"""
         exited = self.exited_tasks
-        if include_execution:
+        if include_execution or include_planned_basis:
             planned_rows, planned_tasks = resolve_planned_basis(
-                self.conn, version, plan_ref, task_rows, tasks, task_ref=task_ref
+                self.conn, version, plan_ref, task_rows, tasks
             )
             if not exited:
                 self.planned_task_rows = planned_rows
@@ -259,7 +263,7 @@ class DashboardFacts:
             return
         self.planned_basis_count = count_planned_basis(self.conn, version, task_rows) - sum(exited.values())
 
-    def _captured_plan(self, context, *, include_execution, include_downtime_revisions):
+    def _captured_plan(self, context, *, include_execution, include_downtime_revisions, include_planned_basis=False):
         history = context.repo.latest_history_row()
         if history is None:
             self.plan_issues = [source_issue("no_official_plan", "当前没有正式计划，未改读候选结果。")]
@@ -290,6 +294,7 @@ class DashboardFacts:
             identities,
             include_execution=include_execution,
             include_downtime_revisions=include_downtime_revisions,
+            include_planned_basis=include_planned_basis,
         )
 
     def _load_plan(
@@ -304,6 +309,7 @@ class DashboardFacts:
         *,
         include_execution,
         include_downtime_revisions,
+        include_planned_basis=False,
     ):
         self.task_rows = original_rows
         self._project_tasks(scope.plan_ref, entry.version, original_rows)
@@ -347,6 +353,7 @@ class DashboardFacts:
             original_rows,
             self.tasks,
             include_execution=include_execution,
+            include_planned_basis=include_planned_basis,
         )
         # 仅收录这一版的批次头（含整批待料批次），不混入 Batches 全表待排批次。
         self.raw["analysis_batch_refs"] = {
@@ -374,18 +381,15 @@ class DashboardFacts:
         self.tasks = project_tasks(plan_ref, rows, self.occupancy)
 
     def _load_execution(self):
-        plan_ref = cast(str, self.item_plan_ref)
         exited = self.exited_tasks
         refs = (
             [row["operation_ref"] for row in self.task_rows if row["task_ref"] not in exited]
             if exited
             else [row["operation_ref"] for row in self.task_rows]
         )
-        ledger = ExecutionLedgerService(self.conn)
+        ledger = ExecutionLedgerService(self.conn, current_plan_provider=None)
         with ledger.read_snapshot(plan_catalog=self.context.catalog) as scope:
-            self.execution_facts = ledger.load(
-                scope, refs, comparison_plan_ref=plan_ref, include_history=False
-            )
+            self.execution_facts = ledger.load(scope, refs, include_history=False)
 
     def load_material_item(self, batch_ref):
         """Read only the single batch's readiness closure under the caller's snapshot."""
@@ -463,7 +467,6 @@ class DashboardFacts:
                 rows,
                 self.tasks,
                 include_execution=True,
-                task_ref=task_ref,
             )
             return
         machine_id = raw_row["machine_id"]

@@ -47,17 +47,17 @@ def project_records(operation, directory, reports, report_gaps):
     records = []
     for report in reports:
         row = {
-            **report,
+            **report.to_dict(),
             **common,
             "projection_index": len(records),
             "record_kind": "production_report",
             "record_kind_label": "逐次报工",
-            "event_time": report["actual_end"] or report["actual_start"],
+            "event_time": report.actual_end or report.actual_start,
             "recorded_at_time_basis": "factory_local",
-            "data_quality": "incomplete" if report["report_ref"] in report_gaps else "complete",
+            "data_quality": "incomplete" if report.report_ref in report_gaps else "complete",
         }
-        for kind in ("machine", "operator"):
-            resource = NOT_APPLICABLE_RESOURCE if external else actual_resource(directory, kind, row["actual_" + kind + "_ref"])
+        for kind, actual_ref in (("machine", report.actual_machine_ref), ("operator", report.actual_operator_ref)):
+            resource = NOT_APPLICABLE_RESOURCE if external else actual_resource(directory, kind, actual_ref)
             row.update({kind + "_ref": resource["ref"], kind + "_label": resource["label"]})
         records.append(row)
     return records

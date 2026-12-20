@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from flask import Blueprint, Flask, g
+from flask import Blueprint, Flask, g, request
 
 from core.models.workbench_dashboard import DashboardQuery
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
@@ -123,12 +123,23 @@ def api(case, *, connect_factory=connect):
     register_dashboard_routes(bp)
     app.register_blueprint(bp)
 
+    def ensure_db():
+        if "db" not in g:
+            g.db = connect_factory(case.path)
+        return g.db
+
+    app.extensions["aps.ensure_request_db"] = ensure_db
+
     @app.before_request
     def bind():
-        g.db = connect_factory(case.path)
+        if (request.method, request.path) == ("GET", "/api/workbench/v1/dashboard"):
+            return
+        ensure_db()
 
     @app.teardown_request
     def close(error):
-        g.db.close()
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
 
     return app.test_client()

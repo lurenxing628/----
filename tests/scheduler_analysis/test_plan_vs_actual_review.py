@@ -166,9 +166,9 @@ def test_workbench_report_bounds_finish_cohort_before_detail_admission(ledger_ca
     assert stale.status_code == 409 and stale.get_json()['error']['code'] == 'snapshot_stale'
     reused = report_facts.WorkbenchReportFacts(case.conn)
     scope = ReportScope(**dates)
-    with reused.read_snapshot() as plan_context:
-        assert len(reused.read(plan_context, scope, bind_snapshot=lambda _scope, _fp: None,
-                               include_choices=False)['rows']) == 1
+    with reused.read_snapshot() as snapshot:
+        assert len(reused.read(snapshot.plan_context, scope, bind_snapshot=lambda _scope, _fp: None,
+                               include_choices=False, revisions=snapshot.revisions)['rows']) == 1
 
 def test_workbench_report_restores_second_page_once_and_keeps_export_binding(ledger_case, monkeypatch, record_property):
     from flask import Blueprint, Flask, g
@@ -521,8 +521,11 @@ def test_report_workspace_uses_lightweight_ledger_while_detail_and_records_expor
     assert len(other_detail.get_json()["data"]["detail"]["records"][0]["correction_history"]) == 2
 
     # 详情只读目标工序自己：整个范围超额时列表仍拒绝，健康工序的详情照常打开，自己超额的工序才被拒绝。
+    from web.read_cache import get_read_cache
+
     with monkeypatch.context() as patch:
         patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 1)
+        get_read_cache(client.application).clear()
         too_many_list = client.get(url)
         healthy_under_cap = client.get(f"{url}/operations/{healthy_ref}", query_string={"snapshot_ref": token})
         own_too_many = client.get(f"{url}/operations/{other_ref}", query_string={"snapshot_ref": token})

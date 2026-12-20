@@ -3,7 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 
 from core.infrastructure.connection_guards import query_only
 from core.infrastructure.transaction import TransactionManager
@@ -12,16 +12,28 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import (
     CATEGORIES,
     MAX_FACT_ROWS,
-    DashboardAnalysisQuery,
+    DashboardQuery,
     empty_handling,
     page,
     reference,
 )
 from core.models.workbench_dashboard_input import transition_rules
 from core.services.material.stage_availability import MaterialReadiness
+from core.shared.strict_json import clone_json
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
-from .analysis_projection import project_dashboard_analysis
+from .chassis import DashboardBoard, DashboardPlanChassis, stored_by_anchor_map
+from .compact_rows import (
+    EMPTY_HANDLING_VIEW,
+    DashboardListEntry,
+    entry_identity,
+    single_op_execution_facts,
+    task_actual_dicts,
+    task_delivery_row,
+    task_downtime_dicts,
+)
+from .downtime import build_downtime_observation
+from .execution import project_actual_operation
 from .external import load_external, load_external_item
 from .external_handling import DashboardExternalHandling, handling_counts, project_external_item
 from .facts import DashboardFacts, source_issue
@@ -29,7 +41,7 @@ from .policy import (
     mapped_anchors,
     read_stored,
 )
-from .projection import category, delivery, safe_material
+from .projection import build_delivery_observation, category, delivery, material_batch_observation, safe_material
 
 # 每类风险的目的页与一组定位键（目的页键名, 来源键名）：正式计划甘特用自己的焦点字段 selected_*，
 # 现场执行（实际甘特与现场记录）和批次页保留各自的协议；当前未评估的来源不带定位，直接打开目的页概览。
@@ -61,6 +73,28 @@ def navigation(item, *, current=True):
         {"view": view, "context": {target: source[key] for target, key in keys}, "enabled": True, "reason": None}
         for view in views
     ]
+
+
+def matches(
+    category_name: str,
+    subject: str,
+    handling: Mapping[str, Any],
+    query: DashboardQuery,
+    term: str,
+) -> bool:
+    """Single filter predicate shared by board entries, list items and single-item detail checks."""
+    if query.category != "all" and category_name != query.category:
+        return False
+    if (
+        query.status == "open"
+        and handling["status"] == "closed"
+        or query.status not in ("all", "open", handling["status"])
+    ):
+        return False
+    if not term:
+        return True
+    text = " ".join([subject] + [handling[key] or "" for key in ("owner", "action", "remark")])
+    return term in text.casefold()
 
 
 def _handling_view(stored, now):
@@ -212,7 +246,7 @@ class WorkbenchDashboardService:
             raise self._not_found()
         return self.load_command_item(item_ref, identity, as_of)
 
-    def project_command_item(self, captured: CommandItemCapture):
+    def project_command_item(self, captured: CommandItemCapture) -> Dict[str, Any]:
         """Project a single captured command item with the exact list-side decoration and guard."""
         identity, saved, now = captured.identity, captured.saved, captured.now
         if isinstance(captured, ExternalItemCapture):
@@ -245,7 +279,7 @@ class WorkbenchDashboardService:
     def project_detail_item(self, captured: CommandItemCapture, query):
         """Project one detail item and verify it matches ``query``'s status and search filters."""
         item = self.project_command_item(captured)
-        if not self._matches(item, query, query.query.strip().casefold()):
+        if not matches(item["category"], item["subject"], item["handling"], query, query.query.strip().casefold()):
             raise self._not_found()
         return item
 
@@ -299,7 +333,7 @@ class WorkbenchDashboardService:
         # 齐套要按批次查来源编号，留在读快照里判断；交期、报工、停机在 project() 里只用已读出的事实。
         material = self._load_material(facts, handled_material_refs)
         external_summary, receipts = load_external(self.conn, as_of, facts)
-        external_items, handling = self.external_handling.read(receipts, stored)
+        external_items, handling = self.external_handling.read(receipts, stored, stored_by_anchor_map(identities))
         return DashboardSources(
             facts,
             material,
@@ -353,7 +387,7 @@ class WorkbenchDashboardService:
     @staticmethod
     def _not_currently_evaluated(saved):
         item: Dict[str, Any] = dict(
-            saved["origin"],
+            clone_json(saved["origin"]),
             source_state="not_currently_evaluated",
             risk={
                 "active": None,
@@ -422,25 +456,13 @@ class WorkbenchDashboardService:
         return public
 
     @staticmethod
-    def _matches(item, query, term: str) -> bool:
-        handling = item["handling"]
-        if query.category != "all" and item["category"] != query.category:
-            return False
-        if (
-            query.status == "open"
-            and handling["status"] == "closed"
-            or query.status not in ("all", "open", handling["status"])
-        ):
-            return False
-        if not term:
-            return True
-        text = " ".join([item["subject"]] + [handling[key] or "" for key in ("owner", "action", "remark")])
-        return term in text.casefold()
-
-    @staticmethod
     def selected(data, query):
         term = query.query.strip().casefold()
-        selected = [item for item in data["items"] if WorkbenchDashboardService._matches(item, query, term)]
+        selected = [
+            item
+            for item in data["items"]
+            if matches(item["category"], item["subject"], item["handling"], query, term)
+        ]
 
         def key(item):
             value = item[query.sort] if query.sort in ("subject", "category") else item["handling"][query.sort]
@@ -448,32 +470,125 @@ class WorkbenchDashboardService:
 
         return sorted(selected, key=key, reverse=query.direction == "desc")
 
-    def prepare_workspace(self, data, query, *, check_item_ref: Optional[str] = None):
+    def _materialize_board_entry(
+        self,
+        board: DashboardBoard,
+        chassis: DashboardPlanChassis,
+        entry: DashboardListEntry,
+    ) -> Dict[str, Any]:
+        identity = entry_identity(entry)
+        if entry.source_state == "not_currently_evaluated" and entry.category != "external":
+            assert entry.saved is not None
+            return self._decorate(self._not_currently_evaluated(entry.saved), entry.saved, identity, board.as_of)
+        if entry.category == "delivery":
+            row = chassis.delivery_items[entry.payload_key]
+            batch_id = row["batch_id"]
+            batch_rows = [task_delivery_row(chassis.tasks[i]) for i in chassis.schedule_rows_by_batch.get(batch_id, ())]
+            obs = build_delivery_observation(
+                chassis.item_plan_ref, chassis.version_batches[batch_id], batch_rows, clone_json(row)
+            )
+        elif entry.category == "downtime":
+            hits = chassis.downtime_hits
+            assert hits is not None and chassis.item_plan_ref is not None
+            task = chassis.tasks[hits.task_indices[entry.payload_key]]
+            obs, _ = build_downtime_observation(
+                *task_downtime_dicts(task, chassis.item_plan_ref),
+                chassis.machine_by_id,
+                chassis.machine_downtimes,
+                hits.response.task_hits,
+                hits.response.task_overlaps[entry.payload_key],
+                chassis.machine_downtime_revisions,
+                chassis.recorded_downtime_time,
+            )
+        elif entry.category == "actual":
+            assert board.execution_facts is not None
+            task = chassis.planned_tasks[entry.payload_key]
+            op_facts = single_op_execution_facts(board.execution_facts, task.operation_ref)
+            obs, _ = project_actual_operation(op_facts, board.as_of, *task_actual_dicts(task, chassis.item_plan_ref))
+        elif entry.category == "material":
+            batch, diagnosis = board.material_selected[entry.payload_key]
+            obs = material_batch_observation(batch, board.material_availability, diagnosis, board.material_by_id)
+        else:
+            obs = project_external_item(
+                entry.item_ref, entry.payload_key, board.external_receipts[entry.payload_key], entry.saved
+            )
+            assert obs is not None
+            return self._decorate(obs, entry.saved, identity, board.as_of)
+        item = dict(obs, item_ref=entry.item_ref, navigation=navigation(obs), source_state="current")
+        return self._decorate(item, entry.saved, identity, board.as_of)
+
+    def _prepare_board_workspace(
+        self,
+        board: DashboardBoard,
+        chassis: DashboardPlanChassis,
+        query: DashboardQuery,
+        *,
+        check_item_ref: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        """Filter, sort, paginate lightweight board entries and materialize ONLY the current page (<= query.size)."""
+        term = query.query.strip().casefold()
+        selected = [
+            entry
+            for entry in board.entries
+            if matches(entry.category, entry.subject, entry.handling or EMPTY_HANDLING_VIEW, query, term)
+        ]
+
+        def sort_key(entry: DashboardListEntry):
+            handling = entry.handling or EMPTY_HANDLING_VIEW
+            value = (
+                entry.subject
+                if query.sort == "subject"
+                else entry.category
+                if query.sort == "category"
+                else handling[query.sort]
+            )
+            return value is None, value, entry.item_ref
+
+        selected.sort(key=sort_key, reverse=query.direction == "desc")
+        page_entries, pagination = page(
+            selected, query.number, query.size, [{"field": query.sort, "direction": query.direction}]
+        )
+        page_items = [self._materialize_board_entry(board, chassis, entry) for entry in page_entries]
+        return self._workspace_result(
+            clone_json(chassis.plan),
+            board.as_of_text,
+            clone_json(board.categories),
+            clone_json(board.candidate_catalog),
+            page_items,
+            pagination,
+            query,
+            check_item_ref,
+            in_scope=any(entry.item_ref == check_item_ref for entry in selected) if check_item_ref is not None else False,
+        )
+
+    def prepare_workspace(
+        self,
+        data,
+        query: DashboardQuery,
+        *,
+        chassis: Optional[DashboardPlanChassis] = None,
+        check_item_ref: Optional[str] = None,
+    ):
+        if isinstance(data, DashboardBoard):
+            assert chassis is not None
+            return self._prepare_board_workspace(data, chassis, query, check_item_ref=check_item_ref)
         selected = self.selected(data, query)
         items, pagination = page(
-            selected,
-            query.number,
-            query.size,
-            [{"field": query.sort, "direction": query.direction}],
+            selected, query.number, query.size, [{"field": query.sort, "direction": query.direction}]
         )
+        return self._workspace_result(
+            data["plan"], data["as_of"], data["categories"], data["candidate_catalog"],
+            items, pagination, query, check_item_ref,
+            in_scope=any(item["item_ref"] == check_item_ref for item in selected) if check_item_ref is not None else False,
+        )
+
+    def _workspace_result(
+        self, plan, as_of_text, categories, catalog, page_items, pagination, query, check_item_ref, *, in_scope: bool
+    ):
         result: Dict[str, Any] = {
-            "plan": data["plan"],
-            "as_of": data["as_of"],
-            "categories": data["categories"],
-            "candidate_catalog": data["candidate_catalog"],
-            "items": [self.public_item(item) for item in items],
-            "page": pagination,
-            "scope": query.scope(),
+            "plan": plan, "as_of": as_of_text, "categories": categories, "candidate_catalog": catalog,
+            "items": [self.public_item(item) for item in page_items], "page": pagination, "scope": query.scope(),
         }
         if check_item_ref is not None:
-            result["checked_item"] = {
-                "item_ref": check_item_ref,
-                "in_scope": any(item["item_ref"] == check_item_ref for item in selected),
-            }
-        return result, items
-
-    def analysis(self, sources, query: DashboardAnalysisQuery):
-        return project_dashboard_analysis(
-            sources.facts,
-            query=query,
-        )
+            result["checked_item"] = {"item_ref": check_item_ref, "in_scope": in_scope}
+        return result, page_items

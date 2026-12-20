@@ -27,6 +27,7 @@ from core.shared.local_datetime import datetime_to_us
 from tests.workbench.execution_ledger_support import publish_official_plan
 from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
 from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
+from web.read_cache import get_read_cache
 from web.routes.workbench import reports, reports_catalog
 from web.routes.workbench.calibration import register_calibration_routes
 from web.routes.workbench.master_overview import register_master_overview_routes
@@ -102,10 +103,12 @@ def test_catalog_default_plan_window_may_exceed_62_days_but_typed_windows_may_no
 
     # 停机记录和计划工序都多读一行判断超限，整份计划的长范围也不会无界读取。
     monkeypatch.setattr(report_engine, "MAX_WINDOW_DOWNTIMES", 0)
+    get_read_cache(client.application).clear()
     too_many = client.get(CATALOG + "downtime")
     assert too_many.status_code == 413 and too_many.get_json()["error"]["message"].startswith("这个统计范围里的停机记录太多")
     monkeypatch.setattr(report_engine, "MAX_WINDOW_DOWNTIMES", 1)
     monkeypatch.setattr(report_engine, "MAX_WINDOW_OPERATIONS", 1)
+    get_read_cache(client.application).clear()
     for kind in ("utilization", "downtime"):
         too_many = client.get(CATALOG + kind)
         assert too_many.status_code == 413 and too_many.get_json()["error"]["message"].startswith("这个统计范围里的正式计划工序太多")
@@ -140,26 +143,45 @@ def test_operation_detail_reads_only_its_operation_and_resource_filters_skip_who
     target = next(row["operation_ref"] for row in listing.get_json()["data"]["rows"] if row["planned_end"].startswith("2026-11-04"))
     with monkeypatch.context() as patch:
         patch.setattr(report_facts, "MAX_WINDOW_OPERATIONS", 1)
+        get_read_cache(client.application).clear()
         whole = client.get(ANALYTICS)
         detail = client.get(ANALYTICS + "/operations/" + target, query_string={"snapshot_ref": token})
     assert whole.status_code == 413 and whole.get_json()["error"]["code"] == "query_too_large"
     assert detail.status_code == 200, detail.get_json()
     assert detail.get_json()["data"]["detail"]["operation"]["operation_ref"] == target
 
-    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Active lathe'), ('M3','Never used lathe')")
-    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
-    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2')")
+    case.conn.execute(
+        "INSERT INTO Machines(machine_id,name) VALUES ('M2','Active lathe'), ('M3','Never used lathe'), ('M4','Actual only lathe')"
+    )
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Actual only operator')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1'), ('M4','T1')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M2'), ('O2','M4')")
     case.conn.commit()
     active_machine, unused = case.ref("machine", "M2"), case.ref("machine", "M3")
+    actual_only_machine, actual_only_operator = case.ref("machine", "M4"), case.ref("operator", "O2")
+    # 未命中筛选的工序（case.op_id）使用仅在实际报工中出现的专属设备 M4 与专属人员 O2。
+    case.command(
+        "create",
+        case.task(2, case.op_id),
+        case.values(1, actual_machine_ref=actual_only_machine, actual_operator_ref=actual_only_operator),
+    )
     case.command("create", case.task(2, second), case.values(1, actual_machine_ref=active_machine))
     case.conn.execute("DELETE FROM Machines WHERE machine_id = 'M3'")
     case.conn.commit()
-    with monkeypatch.context() as patch:
-        patch.setattr(report_facts.WorkbenchReportFactsRepository, "actual_resource_refs",
-                      lambda *_: pytest.fail("whole-plan choices are not needed without date or batch filters"))
-        used = client.get(ANALYTICS, query_string={"resource_type": "machine", "resource_ref": active_machine})
+    # 前置过滤按关联资源收窄只装载命中工序的台账，同时保真护栏 B 补全整版实际资源目录，下拉框不丢失未命中工序的实际专属资源。
+    used = client.get(ANALYTICS, query_string={"resource_type": "machine", "resource_ref": active_machine})
     assert used.status_code == 200, used.get_json()
-    assert [row["operation_ref"] for row in used.get_json()["data"]["rows"]] == [target]
+    used_data = used.get_json()["data"]
+    assert [row["operation_ref"] for row in used_data["rows"]] == [target]
+    assert {item["ref"] for item in used_data["choices"]["machine"]} == {
+        case.ref("machine", "M1"),
+        active_machine,
+        actual_only_machine,
+    }
+    assert {item["ref"] for item in used_data["choices"]["operator"]} == {
+        case.ref("operator", "O1"),
+        actual_only_operator,
+    }
     with monkeypatch.context() as patch:
         patch.setattr(report_facts.WorkbenchReportFactsRepository, "actual_resource_refs",
                       lambda *_: pytest.fail("deleted resource filter must fail before reading whole-plan choices"))
@@ -189,6 +211,8 @@ def test_report_projections_run_after_the_read_transaction_inside_the_read_slot(
         return projection
 
     monkeypatch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
+    monkeypatch.setattr(reports_catalog, "project_report_facts", tracked("report_facts", reports_catalog.project_report_facts))
+    monkeypatch.setattr(reports_catalog, "project_catalog_facts", tracked("catalog_facts", reports_catalog.project_catalog_facts))
     monkeypatch.setattr(reports, "report_workspace", tracked("analytics", reports.report_workspace))
     monkeypatch.setattr(reports, "report_detail", tracked("detail", reports.report_detail))
     monkeypatch.setattr(reports_catalog, "report_workspace", tracked("official", reports_catalog.report_workspace))
@@ -198,7 +222,16 @@ def test_report_projections_run_after_the_read_transaction_inside_the_read_slot(
     responses = [client.get(ANALYTICS + "/operations/" + operation_ref, query_string={"snapshot_ref": token}),
                  client.get(CATALOG + "utilization"), client.get(CATALOG + "official-review")]
     assert all(response.status_code == 200 for response in responses), [response.get_json() for response in responses]
-    assert seen == [(name, False, True) for name in ("analytics", "detail", "catalog", "official")]
+    # 缓存底盘的台账/内核投影在读事务外、读槽内完成；单工序详情脱槽直读；工作区按 as_of/topic/page 切片在槽外执行。
+    assert seen == [
+        ("report_facts", False, True),
+        ("analytics", False, False),
+        ("detail", False, False),
+        ("catalog_facts", False, True),
+        ("catalog", False, False),
+        ("report_facts", False, True),
+        ("official", False, False),
+    ]
 
 
 def test_review_full_labels_are_built_only_for_exported_operations(ledger_case, monkeypatch):
@@ -208,7 +241,7 @@ def test_review_full_labels_are_built_only_for_exported_operations(ledger_case, 
     client = _client(case, register_report_routes)
     calls, original = [], review_projection.planned_review_labels
     monkeypatch.setattr(review_projection, "planned_review_labels",
-                        lambda row: (calls.append(row["operation_ref"]), original(row))[1])
+                        lambda row: (calls.append(row.operation_ref), original(row))[1])
     listing = client.get(ANALYTICS).get_json()
     token, operation_ref = listing["meta"]["snapshot_ref"], listing["data"]["rows"][0]["operation_ref"]
     detail = client.get(ANALYTICS + "/operations/" + operation_ref, query_string={"snapshot_ref": token})
@@ -489,17 +522,18 @@ def test_calibration_reads_in_the_transaction_projects_in_the_read_slot_and_enco
         events.clear()
         return recorded
 
-    evaluated = ["slot", ("read", True), ("evaluate", False), ("project", False), "released"]
+    evaluated_cold = ["slot", ("read", True), ("evaluate", False), "released", ("project", False)]
     listing = client.get("/api/workbench/v1/calibration")
-    assert lifecycle(listing) == evaluated
+    assert lifecycle(listing) == evaluated_cold
     token = listing.get_json()["meta"]["snapshot_ref"]
     (suggestion,) = [row for row in listing.get_json()["data"]["items"] if row["status"] == "suggested"]
     detail = client.get("/api/workbench/v1/calibration/" + suggestion["suggestion_ref"], query_string={"snapshot_ref": token})
     assert lifecycle(detail) == ["slot", ("read", True), ("project", False), "released"]
-    assert lifecycle(client.get("/api/workbench/v1/calibration/facets/operation_label")) == evaluated
+    # 同修订共享前置底盘：列筛选项命中热底盘，不重占槽、不重读库也不重评估，仅在槽外投影。
+    assert lifecycle(client.get("/api/workbench/v1/calibration/facets/operation_label")) == [("project", False)]
+    # 导出第一段复用同一热底盘，仅在槽内为命中样本点查报工版本，并在槽外投影和编码导出文件。
     exported = client.get("/api/workbench/v1/calibration/export", query_string={"snapshot_ref": token, "format": "csv"})
-    assert lifecycle(exported) == ["slot", ("read", True), ("evaluate", False), ("report_refs", True),
-                                   ("project", False), "released", ("encode", False)]
+    assert lifecycle(exported) == ["slot", ("report_refs", True), "released", ("project", False), ("encode", False)]
     # 导出行里的报工版本来自续读里只为筛选命中样本点查的结果，和明细看到的是同一份。
     header, *rows = list(csv.reader(io.StringIO(exported.data.decode("utf-8-sig"))))
     detailed = detail.get_json()["data"]["suggestion"]
@@ -508,25 +542,25 @@ def test_calibration_reads_in_the_transaction_projects_in_the_read_slot_and_enco
     assert len(expected) == 5 and all(item["report_revision_refs"] for item in expected)
     assert exported_row[header.index("完工记录版本")] == canonical_json(expected)
 
-    # 筛选为空：评估后当场拒绝，不再开续读、不查任何报工版本。
+    # 筛选为空：首次查询已缓存该前置范围底盘；导出命中底盘后当场拒绝，不再开续读、不查任何报工版本。
     empty = {"snapshot_ref": token, "format": "csv", "query": "no-such-part"}
     empty_token = client.get("/api/workbench/v1/calibration", query_string={"query": "no-such-part"}).get_json()["meta"]["snapshot_ref"]
     events.clear()
     refused = client.get("/api/workbench/v1/calibration/export", query_string={**empty, "snapshot_ref": empty_token})
     assert refused.get_json()["error"]["code"] == "empty_export"
-    assert lifecycle(refused, 422) == ["slot", ("read", True), ("evaluate", False), "released"]
+    assert lifecycle(refused, 422) == []
 
     # 两次读取之间有人报工：续读按同一快照编号核对来源版本，报快照过期，不拿新报工拼旧建议。
     original_export_suggestions = calibration_routes.export_suggestions
 
-    def report_between_reads(facts, query):
+    def report_between_reads(facts, query, **kwargs):
         completed(case, [4], prefix="CAL-BETWEEN", version=3)
-        return original_export_suggestions(facts, query)
+        return original_export_suggestions(facts, query, **kwargs)
 
     monkeypatch.setattr(calibration_routes, "export_suggestions", report_between_reads)
     stale = client.get("/api/workbench/v1/calibration/export", query_string={"snapshot_ref": token, "format": "csv"})
     assert stale.get_json()["error"]["code"] == "snapshot_stale"
-    assert lifecycle(stale, 409) == ["slot", ("read", True), ("evaluate", False), "released"]
+    assert lifecycle(stale, 409) == ["slot", "released"]
 
 
 def test_table_export_streams_csv_with_one_bom_and_rows_from_the_start():
@@ -1082,7 +1116,149 @@ def test_two_axis_drilldown_pushes_index_filter_before_limit_and_scopes_report_l
 
     # 3) 前推索引过滤：即使总工序数（2）> 收紧的 MAX_WINDOW_OPERATIONS（1），钻取命中 1 道工序仍 200 成功
     monkeypatch.setattr(report_facts_mod, "MAX_WINDOW_OPERATIONS", 1)
+    get_read_cache(client.application).clear()
     assert client.get(ANALYTICS, query_string={"topic": "delivery"}).status_code == 413
     narrowed = client.get(ANALYTICS, query_string={"topic": "delivery", "actual_machine_ref": m1_ref, "actual_operator_ref": o1_ref})
     assert narrowed.status_code == 200
     assert [row["operation_ref"] for row in narrowed.get_json()["data"]["rows"]] == [op1_ref]
+
+
+def test_report_prefilter_preserves_event_limit_unassigned_null_lookup_choices_and_cache_isolation(
+    ledger_case, monkeypatch
+):
+    """分片 2 契约：前置过滤覆盖 unassigned IS NULL 与外协排除，保真护栏 A（413 事件边界）与 B（整版 choices），
+    且 WorkbenchReadCache 跨 topic/focus 共享只读事实并保持零原地改写与旧票 409。"""
+    case = ledger_case
+    case.conn.executescript(
+        """
+        INSERT INTO Machines(machine_id, name) VALUES ('M2', '二号车床'), ('M-EX', '实际专属车床');
+        INSERT INTO Operators(operator_id, name) VALUES ('O-EX', '实际专属技师');
+        INSERT INTO MachineOpTypes(machine_id, op_type_id) VALUES ('M2', 'T1'), ('M-EX', 'T1');
+        INSERT INTO OperatorMachine(operator_id, machine_id) VALUES ('O1', 'M2'), ('O-EX', 'M-EX');
+        INSERT INTO OpTypes(op_type_id, name, category) VALUES ('T-EXT', '热处理', 'external');
+        INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B2', 'P1', 5), ('B3', 'P1', 5);
+        """
+    )
+    op2_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+        "VALUES ('B2-OP1', 'B2', 1, 'T1', 'Turning', 'internal', 1800000000, 1800000000)"
+    ).lastrowid
+    op3_id = case.conn.execute(
+        "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+        "VALUES ('B3-OP1', 'B3', 1, 'T-EXT', '热处理', 'external', 0, 0)"
+    ).lastrowid
+    publish_official_plan(
+        case.conn,
+        2,
+        [
+            {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+             "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+            {"op_id": op2_id, "machine_id": "M2", "operator_id": "O1",
+             "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
+            {"op_id": op3_id, "machine_id": None, "operator_id": None,
+             "start_time": "2026-09-09T12:00:00", "end_time": "2026-09-09T14:00:00"},
+        ],
+    )
+    case.conn.commit()
+    m1_ref, m2_ref = case.ref("machine", "M1"), case.ref("machine", "M2")
+    m_ex_ref, o_ex_ref = case.ref("machine", "M-EX"), case.ref("operator", "O-EX")
+    o1_ref = case.ref("operator", "O1")
+    op1_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+    # OP1 报 1 条 actual_machine_ref=NULL（未填写设备），验证 unassigned 走 IS NULL 命中 OP1 且排除外协 OP3。
+    case.command("create", case.task(2, case.op_id), case.values(2, actual_machine_ref=None))
+    # OP2 报 1 条（使用未出现在计划中的专属设备 M-EX 与专属人员 O-EX）并更正 1 次（有效修订 2）+ 1 条被撤销报工（撤销修订 1 + 撤销事件 1）。
+    r2 = case.command(
+        "create", case.task(2, op2_id),
+        case.values(
+            2,
+            actual_machine_ref=m_ex_ref,
+            actual_operator_ref=o_ex_ref,
+            actual_start="2026-09-09T10:00:00",
+            actual_end="2026-09-09T11:00:00",
+            effective_processing_hours=0.5,
+        ),
+    )["data"]["rows"][0]
+    case.command(
+        "correct", r2["report_ref"],
+        {"original_revision_ref": r2["revision_ref"], "reason": "核对数量", "completed_quantity": 3},
+    )
+    r2_void = case.command(
+        "create", case.task(2, op2_id),
+        case.values(
+            1,
+            actual_machine_ref=m2_ref,
+            actual_start="2026-09-09T11:00:00",
+            actual_end="2026-09-09T11:30:00",
+            effective_processing_hours=0.25,
+        ),
+    )["data"]["rows"][0]
+    case.command(
+        "report_void", r2_void["report_ref"],
+        {"original_revision_ref": r2_void["revision_ref"], "reason": "误录撤销", "declared_operator": "班长"},
+    )
+    case.command(
+        "create", case.task(2, op3_id),
+        case.external_values(5, actual_start="2026-09-09T12:00:00", actual_end="2026-09-09T14:00:00"),
+    )
+    client = _client(case, register_report_routes)
+
+    # 1. unassigned 走 actual_machine_ref IS NULL 命中 OP1，排除外协 OP3，且保真护栏 B 保留未命中工序 OP2 实际使用的专属资源 M-EX/O-EX。
+    unassigned = client.get(ANALYTICS, query_string={"resource_type": "machine", "resource_ref": "unassigned"})
+    assert unassigned.status_code == 200, unassigned.get_json()
+    unassigned_data = unassigned.get_json()["data"]
+    assert [row["operation_ref"] for row in unassigned_data["rows"]] == [op1_ref]
+    assert {item["ref"] for item in unassigned_data["choices"]["machine"]} == {m1_ref, m2_ref, m_ex_ref}
+    assert {item["ref"] for item in unassigned_data["choices"]["operator"]} == {o1_ref, o_ex_ref}
+
+    # 2. 保真护栏 A：query 将 rows 收窄为 1 行，原 all_rows 有效修订 4、撤销修订 1、撤销事件 1（合计历史 6 条）。
+    b1_snap = client.get(ANALYTICS, query_string={"topic": "records", "query": "B1"}).get_json()["meta"]["snapshot_ref"]
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 3)
+        get_read_cache(client.application).clear()
+        too_many_list = client.get(ANALYTICS, query_string={"query": "B1"})
+        assert too_many_list.status_code == 413 and too_many_list.get_json()["error"]["code"] == "query_too_large"
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 4)
+        get_read_cache(client.application).clear()
+        ok_list = client.get(ANALYTICS, query_string={"query": "B1"})
+        assert ok_list.status_code == 200, ok_list.get_json()
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 5)
+        get_read_cache(client.application).clear()
+        too_many_export = client.get(
+            ANALYTICS + "/export",
+            query_string={"topic": "records", "query": "B1", "format": "csv", "snapshot_ref": b1_snap},
+        )
+        assert too_many_export.status_code == 413 and too_many_export.get_json()["error"]["code"] == "query_too_large"
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts, "MAX_WINDOW_REPORTS", 6)
+        get_read_cache(client.application).clear()
+        ok_export = client.get(
+            ANALYTICS + "/export",
+            query_string={"topic": "records", "query": "B1", "format": "csv", "snapshot_ref": b1_snap},
+        )
+        assert ok_export.status_code == 200
+    get_read_cache(client.application).clear()
+
+    # 3. 缓存跨 topic/focus 共享只读 facts，零重复 read，零原地改写，换 focus 旧票必 409。
+    read_calls, orig_read = [], report_facts.WorkbenchReportFacts.read
+
+    def counted_read(self, *args, **kwargs):
+        read_calls.append(kwargs.get("include_choices"))
+        return orig_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(report_facts.WorkbenchReportFacts, "read", counted_read)
+    first_delivery = client.get(ANALYTICS, query_string={"topic": "delivery"})
+    assert first_delivery.status_code == 200
+    token = first_delivery.get_json()["meta"]["snapshot_ref"]
+    quality = client.get(ANALYTICS, query_string={"topic": "quality", "snapshot_ref": token})
+    focused = client.get(ANALYTICS, query_string={"topic": "delivery", "focus": "data_gaps"})
+    second_delivery = client.get(ANALYTICS, query_string={"topic": "delivery", "snapshot_ref": token})
+    assert quality.status_code == focused.status_code == second_delivery.status_code == 200
+    assert read_calls == [True]
+    assert "actual_machine_label" not in quality.get_json()["data"]["rows"][0]
+    assert second_delivery.get_json()["data"] == first_delivery.get_json()["data"]
+    stale_focus = client.get(ANALYTICS, query_string={"topic": "delivery", "focus": "data_gaps", "snapshot_ref": token})
+    assert stale_focus.status_code == 409 and stale_focus.get_json()["error"]["code"] == "snapshot_stale"

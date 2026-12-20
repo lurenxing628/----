@@ -8,7 +8,10 @@ import pytest
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.execution.field_workspace_scope import normalize_scope
 from core.shared.local_datetime import datetime_to_us
-from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
+from data.repositories.workbench_field_query_repo import (
+    WorkbenchFieldQueryRepository,
+    summarize_field_matches,
+)
 from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
 from tests.workbench.schedule_batch_support import (
     assert_schedule_read_by_version_index,
@@ -33,10 +36,12 @@ def test_field_rows_match_batches_exactly_and_finish_days_inclusively(ledger_cas
     case = ledger_case
     publish_batch_plan(case)
     repo = WorkbenchFieldQueryRepository(case.conn)
-    # 与现场读取同一条链路：先准入（完工日在准入时算成闭区间），再按准入后的范围读。
+    # 与现场读取同一条链路：先准入（完工日在准入时算成闭区间），再经生产两步入口读。
     admitted = normalize_scope(scope)
-    rows = repo.field_task_rows(2, admitted.filters, finish_bounds_us=admitted.finish_bounds_us,
-                                range_bounds_us=admitted.range_bounds_us, archived=False)
+    matches = repo.field_page_matches(2, admitted.filters, finish_bounds_us=admitted.finish_bounds_us,
+                                      range_bounds_us=admitted.range_bounds_us, archived=False)
+    _, matched_refs, _ = summarize_field_matches(matches, selected_state=admitted.filters.get("state"))
+    rows = repo.field_task_rows_by_refs(2, matched_refs, archived=False) if matched_refs else []
     # 现场记录按批次编号排序。
     assert [row["batch_id"] for row in rows] == sorted(expected)
 
@@ -48,11 +53,26 @@ def test_field_batch_scope_reads_schedule_through_its_version_index(ledger_case,
     statements = capture_statements(monkeypatch, repo)
     scope = normalize_scope({"plan_finish_date_from": "2026-09-10", "plan_finish_date_to": "2026-09-12",
                              "batch_ids": ["B2", "B3"]})
-    rows = repo.field_task_rows(2, scope.filters, finish_bounds_us=scope.finish_bounds_us,
-                                range_bounds_us=scope.range_bounds_us, archived=False)
+    matches = repo.field_page_matches(2, scope.filters, finish_bounds_us=scope.finish_bounds_us,
+                                      range_bounds_us=scope.range_bounds_us, archived=False)
+    _, matched_refs, _ = summarize_field_matches(matches, selected_state=scope.filters.get("state"))
+    rows = repo.field_task_rows_by_refs(2, matched_refs, archived=False)
     assert [row["batch_id"] for row in rows] == ["B2", "B3"]
     sql, params = statements[0]
     assert_schedule_read_by_version_index(case.conn, sql, params)
+    # 宽行点查通过 json_each CROSS JOIN 命中 Schedule(task_ref) 唯一索引并按传入顺序返回。
+    by_refs_sql, by_refs_params = statements[1]
+    plan_steps = [
+        row[3]
+        for row in case.conn.execute("EXPLAIN QUERY PLAN " + by_refs_sql, by_refs_params).fetchall()
+    ]
+    assert any(
+        ("SEARCH" in step or "USING INDEX" in step) and "(task_ref=?)" in step
+        for step in plan_steps
+    ), plan_steps
+    assert not any("idx_schedule_version_batch" in step for step in plan_steps), plan_steps
+    reversed_rows = repo.field_task_rows_by_refs(2, list(reversed(matched_refs)), archived=False)
+    assert [row["task_ref"] for row in reversed_rows] == list(reversed(matched_refs))
 
 
 def test_field_batch_ids_containing_nul_are_rejected_at_the_scope_boundary():

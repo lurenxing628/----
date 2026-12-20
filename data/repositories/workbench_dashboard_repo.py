@@ -65,14 +65,6 @@ class WorkbenchDashboardRepository:
         )
         return {row[column]: row for row in selected}
 
-    def external_items(self, limit):
-        """All external item identities ordered by item_ref; reads limit+1 rows."""
-        return rows(
-            self.conn,
-            "SELECT * FROM WorkbenchDashboardItems WHERE category='external' ORDER BY item_ref LIMIT ?",
-            (limit + 1,),
-        )
-
     def stored_rows(self, limit):
         """Stream identity and raw state bodies in one read."""
         cursor = self.conn.execute(

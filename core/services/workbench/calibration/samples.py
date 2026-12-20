@@ -324,6 +324,7 @@ def populate_selected_revisions(rows, samples_by_ref, revision_refs_by_sample, *
         hydrated.append(
             {
                 **row,
+                "generated_at": snapshot["as_of"],
                 "template_snapshot": template_snapshot_text(
                     row["template_operation_ref"], row["template_revision"]
                 ),

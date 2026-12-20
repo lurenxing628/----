@@ -365,15 +365,20 @@ def test_large_archived_sequences_sort_numerically_across_workspace_baseline_ref
     cand_ref = current.candidate["candidate_ref"]
     noop_bind = lambda scope, state: state  # noqa: E731
 
-    ws_asc, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-        RunCandidateReadScope(cand_ref, sort="sequence", order="asc"),
-        bind_snapshot=noop_bind,
-        continuation=False,
+    from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
+    from core.services.workbench.run.candidates import (
+        build_candidate_workspace_base,
+        project_candidate_workspace_from_base,
     )
-    ws_desc, _ = WorkbenchRunCandidateQueryService(case.conn).workspace(
-        RunCandidateReadScope(cand_ref, sort="sequence", order="desc"),
-        bind_snapshot=noop_bind,
-        continuation=False,
+
+    with candidate_read_snapshot(case.conn):
+        source, candidate_dto = WorkbenchRunCandidateQueryService(case.conn).load_workspace_source(cand_ref)
+    cand_base, _ = build_candidate_workspace_base(source, candidate_dto=candidate_dto)
+    ws_asc = project_candidate_workspace_from_base(
+        cand_base, RunCandidateReadScope(cand_ref, sort="sequence", order="asc")
+    )
+    ws_desc = project_candidate_workspace_from_base(
+        cand_base, RunCandidateReadScope(cand_ref, sort="sequence", order="desc")
     )
     assert [row["sequence"] for row in ws_asc["tasks"]] == [2, 10]
     assert [row["sequence"] for row in ws_desc["tasks"]] == [10, 2]

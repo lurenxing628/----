@@ -1,16 +1,28 @@
 """Exclusive route hook. Mainline owns registration, receipt endpoint and schema."""
 
-from typing import Any, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Tuple
 
 from flask import current_app, g, request
 
+from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.models.workbench_dashboard import MAX_BYTES, DashboardAnalysisQuery, DashboardQuery
+from core.models.workbench_dashboard import MAX_BYTES, DashboardQuery
 from core.services.workbench import messages
+from core.services.workbench.dashboard.chassis import (
+    BASE_SOURCE_KEYS,
+    DashboardBoard,
+    DashboardPlanChassis,
+    build_dashboard_board,
+    build_plan_chassis,
+    capture_dashboard_board,
+    capture_dashboard_board_from_facts,
+    capture_plan_chassis_facts,
+)
 from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
 from core.services.workbench.dashboard.facts import DashboardFacts
 from core.services.workbench.dashboard.policy import read_history
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
+from core.services.workbench.facts.source_revisions import DASHBOARD_SOURCE_KEYS, read_source_revisions
 from core.shared.refs import is_ref
 from web.api_responses import (
     checked_query_response,
@@ -19,10 +31,15 @@ from web.api_responses import (
     json_response,
     query_envelope_tail,
 )
+from web.read_cache import CachedValue, PrivateRequestAbort, get_read_cache
 from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
-from .dashboard_analysis import dashboard_analysis, dashboard_candidate_comparison
+from .dashboard_analysis import (
+    dashboard_analysis,
+    dashboard_candidate_comparison,
+    get_dashboard_plan_chassis,
+)
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import bind_revision_snapshot, page_integer, provisional_snapshot_ref, read_snapshot_time
 from .request_json import BodyTexts, command_body, rejecter, single_value_arguments
@@ -89,30 +106,177 @@ def _encode_dashboard_slices(result: Mapping[str, Any], field_name: str) -> Tupl
     return prefix, suffix
 
 
+class _ChassisMismatch(Exception):
+    """Step 2 observed newer base revisions than Step 1's chassis; abort private to retry outside slot."""
+
+    def __init__(self, actual_revs: Dict[str, int]) -> None:
+        super().__init__()
+        self.actual_revs = actual_revs
+
+
+def _get_dashboard_board(
+    reader: WorkbenchDashboardService,
+    cache,
+    chassis: DashboardPlanChassis,
+    probe_revs: Mapping[str, int],
+    *,
+    as_of,
+    as_of_text: str,
+    binding,
+    lane,
+    lane_seq,
+) -> DashboardBoard:
+    board_probe_key = (
+        "dashboard_board",
+        tuple(probe_revs[key] for key in DASHBOARD_SOURCE_KEYS),
+        as_of_text,
+    )
+    actual_revs: Dict[str, int] = {}
+
+    def read_actual_key(_ctx):
+        actual_revs.clear()
+        actual_revs.update(read_source_revisions(g.db, DASHBOARD_SOURCE_KEYS))
+        return (
+            "dashboard_board",
+            tuple(actual_revs[key] for key in DASHBOARD_SOURCE_KEYS),
+            as_of_text,
+        )
+
+    def load(_ctx, _publish_binding):
+        if binding is not None and binding.revisions != actual_revs:
+            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+        if {key: actual_revs[key] for key in BASE_SOURCE_KEYS} != chassis.base_revisions:
+            raise PrivateRequestAbort(_ChassisMismatch(dict(actual_revs)))
+        return capture_dashboard_board(g.db, chassis, as_of, dict(actual_revs))
+
+    def project(capture):
+        return build_dashboard_board(capture, chassis)
+
+    def encode(board: DashboardBoard) -> CachedValue[DashboardBoard]:
+        return CachedValue(payload=board, allow_lru=not board.analysis_error_5xx)
+
+    return cache.get_or_compute(
+        board_probe_key,
+        slot_budget=PLAN_READ_SLOTS,
+        open_snapshot=reader.read_snapshot,
+        read_actual_key=read_actual_key,
+        load=load,
+        project=project,
+        encode=encode,
+        lane=lane,
+        lane_seq=lane_seq,
+    )
+
+
+def _read_paired_board_fallback(
+    reader: WorkbenchDashboardService,
+    *,
+    as_of,
+    binding,
+    lane,
+    lane_seq,
+) -> Tuple[DashboardPlanChassis, DashboardBoard]:
+    """Bounded single-slot single-snapshot fallback when base revisions jump across both cached attempts."""
+    slot_cm = PLAN_READ_SLOTS.slot(lane=lane, lane_seq=lane_seq) if lane else PLAN_READ_SLOTS.slot()
+    with slot_cm:
+        with reader.read_snapshot():
+            revs = read_source_revisions(g.db, DASHBOARD_SOURCE_KEYS)
+            if binding is not None and binding.revisions != revs:
+                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+            base_revs = {key: revs[key] for key in BASE_SOURCE_KEYS}
+            facts = capture_plan_chassis_facts(g.db)
+            capture = capture_dashboard_board_from_facts(g.db, facts, as_of, revs)
+        chassis = build_plan_chassis(facts, base_revs)
+        board = build_dashboard_board(capture, chassis)
+    return chassis, board
+
+
 def _read_list():
+    # Step 0a: pure in-memory admission (zero DB, zero lane registration).
     query, token, _, check_item_ref, check_batch_ref = _arguments(False, False)
     as_of, binding = read_snapshot_time(token)
+    scope = query.scope()
+    if binding is not None and binding.scope != content_text(scope):
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    # Step 0b: register lane generation BEFORE opening SQLite so lock backoff cannot invert sequence order.
+    lane = request.headers.get("X-Workbench-Read-Lane")
+    lane_seq = PLAN_READ_SLOTS.register_lane(lane) if lane else None
+
+    # Step 0c: demand-open request DB after lane registration, then check revisions.
+    current_app.extensions["aps.ensure_request_db"]()
+    probe_revs = read_source_revisions(g.db, DASHBOARD_SOURCE_KEYS)
+    if binding is not None and binding.revisions != probe_revs:
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
     reader = WorkbenchDashboardService(g.db, context_factory=_provisional_write_context)
-    with PLAN_READ_SLOTS.slot(lane=request.headers.get("X-Workbench-Read-Lane")):
-        with reader.read_snapshot():
-            revisions = DashboardFacts.precheck_binding(g.db, query.scope(), binding)
-            sources = reader.load(as_of)
-        # 读事务到此结束：整份看板的投影和指纹只用已读出的事实，算多久都不挡别人提交写入。
-        data = reader.project(sources)
-        analysis, analysis_error = None, None
+    as_of_text = as_of.isoformat(timespec="seconds")
+    cache = get_read_cache(current_app)
+
+    # Step 1: shared version-invariant plan chassis (slot released before Step 2).
+    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs, lane=lane, lane_seq=lane_seq)
+    if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
+        raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499)
+
+    # Step 2: decoupled board keyed by (full 40 source revisions, as_of_text) with request-local chassis pairing.
+    board = None
+    step_probe_revs: Mapping[str, int] = probe_revs
+    for attempt in range(2):
         try:
-            analysis = reader.analysis(sources, DashboardAnalysisQuery("overview"))
-        except WorkbenchCommandRejected as exc:
-            analysis_error = str(exc)
-    result, page_items = reader.prepare_workspace(data, query, check_item_ref=check_item_ref)
+            board = _get_dashboard_board(
+                reader,
+                cache,
+                chassis,
+                step_probe_revs,
+                as_of=as_of,
+                as_of_text=as_of_text,
+                binding=binding,
+                lane=lane,
+                lane_seq=lane_seq,
+            )
+        except _ChassisMismatch as mismatch:
+            if attempt == 1:
+                board = None
+                break
+            step_probe_revs = mismatch.actual_revs
+            chassis = get_dashboard_plan_chassis(
+                g.db, probe_revisions=step_probe_revs, lane=lane, lane_seq=lane_seq
+            )
+            if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
+                raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499) from None
+            continue
+
+        if binding is not None and binding.revisions != board.revisions:
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+        if board.plan_source_revisions == chassis.base_revisions:
+            break
+        if attempt == 0:
+            chassis = get_dashboard_plan_chassis(
+                g.db, probe_revisions=board.plan_source_revisions, lane=lane, lane_seq=lane_seq
+            )
+            if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
+                raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499)
+            if board.plan_source_revisions == chassis.base_revisions:
+                break
+            step_probe_revs = read_source_revisions(g.db, DASHBOARD_SOURCE_KEYS)
+        else:
+            board = None
+
+    if board is None:
+        chassis, board = _read_paired_board_fallback(
+            reader, as_of=as_of, binding=binding, lane=lane, lane_seq=lane_seq
+        )
+    revisions = board.revisions
+
+    result, page_items = reader.prepare_workspace(board, query, chassis=chassis, check_item_ref=check_item_ref)
     if check_batch_ref is not None:
         result["checked_batch"] = {
             "batch_ref": check_batch_ref,
-            "in_plan": sources.facts.has_plan_batch_ref(check_batch_ref),
+            "in_plan": check_batch_ref in chassis.plan_batch_refs,
         }
-    result["analysis"] = analysis
-    result["analysis_error"] = analysis_error
-    as_of_text = sources.facts.now.isoformat(timespec="seconds")
+    result["analysis"] = board.analysis
+    result["analysis_error"] = board.analysis_error
+    as_of_text = board.as_of_text
     prefix_bytes, suffix_bytes = _encode_dashboard_slices(result, "items")
     provisional_items_bytes = encode_json_bytes(result["items"])
     if binding is not None:

@@ -10,7 +10,6 @@ from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.shared.local_datetime import row_interval
 
 from .arrangement_segments import (
-    arrangement_overlaps_window,
     arrangement_segments,
     occupied_resource_refs,
     occupied_segment_dtos,
@@ -211,37 +210,7 @@ def unplanned_projection(
     return result
 
 
-def scope_workspace_tasks(source, scope):
-    facts = source.facts
-    raw_tasks = source.raw_tasks
-    if scope.batch_ref is not None:
-        raw_tasks = [row for row in raw_tasks if facts.operation_batch_ref(row["operation_ref"]) == scope.batch_ref]
-    if scope.window is not None:
-        start, end = scope.window.start, scope.window.end
-        raw_tasks = [
-            row
-            for row in raw_tasks
-            if arrangement_overlaps_window(
-                source.task_intervals[row["row_ref"]],
-                facts.execution_history_segments(row["operation_ref"]) if row["source"] == "internal" else (),
-                start,
-                end,
-            )
-        ]
-    tasks = (
-        source.tasks
-        if len(raw_tasks) == len(source.raw_tasks)
-        else source.project_tasks(raw_tasks)
-    )
-    unplanned = (
-        source.unplanned
-        if scope.batch_ref is None
-        else source.project_unplanned_for_batch(scope.batch_ref)
-    )
-    return _sort_scoped_tasks_and_unplanned(tasks, unplanned, scope)
-
-
-def _sort_scoped_tasks_and_unplanned(tasks: List[Dict[str, Any]], unplanned: List[Dict[str, Any]], scope):
+def sort_scoped_tasks_and_unplanned(tasks: List[Dict[str, Any]], unplanned: List[Dict[str, Any]], scope):
     def order(row):
         if scope.sort == "sequence":
             return operation_sequence_order(row)
@@ -326,7 +295,7 @@ def scope_export_tasks(store, saved, candidate, scope, *, scheduled_op_ids, clos
         scheduled_op_ids=scheduled_op_ids,
         failure_reasons=failure_reasons_by_op_id(candidate["artifact"]["summary"]["failure_details"]),
     )
-    return _sort_scoped_tasks_and_unplanned(tasks, unplanned, scope)
+    return sort_scoped_tasks_and_unplanned(tasks, unplanned, scope)
 
 
 def operation_sequence_order(row):

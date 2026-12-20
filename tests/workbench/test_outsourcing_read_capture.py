@@ -6,6 +6,7 @@ from collections import Counter
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.workbench.dashboard.chassis import stored_by_anchor_map
 from core.services.workbench.dashboard.external import load_external
 from core.services.workbench.dashboard.external_handling import DashboardExternalHandling
 from core.services.workbench.dashboard.facts import DashboardFacts
@@ -143,8 +144,8 @@ def test_snapshot_capture_preserves_instance_rules_and_single_registered_evaluat
         facts = DashboardFacts(conn, NOW).load()
         changed = conn.total_changes
         result, receipts = load_external(conn, NOW, facts)
-        stored, _ = read_stored(WorkbenchDashboardRepository(conn))
-        DashboardExternalHandling(conn).read(receipts, stored)
+        stored, identities = read_stored(WorkbenchDashboardRepository(conn))
+        DashboardExternalHandling(conn).read(receipts, stored, stored_by_anchor_map(identities))
         assert conn.total_changes == changed
         assert validate_calls[tuple(registered["operation_refs"])] == 1
         assert scoped_calls[tuple(registered["operation_refs"])] == 1
@@ -328,8 +329,8 @@ def test_dashboard_deferred_scoped_projection_skips_unretained_returned_receipts
         conn.set_trace_callback(dashboard_queries.append)
         try:
             summary, receipts = load_external(conn, NOW, facts)
-            stored, _ = read_stored(WorkbenchDashboardRepository(conn))
-            observations, _ = DashboardExternalHandling(conn).read(receipts, stored)
+            stored, identities = read_stored(WorkbenchDashboardRepository(conn))
+            observations, _ = DashboardExternalHandling(conn).read(receipts, stored, stored_by_anchor_map(identities))
         finally:
             conn.set_trace_callback(None)
 

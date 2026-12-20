@@ -1,6 +1,7 @@
 """Risk classification consumes the execution ledger, never another report store."""
 
 from fractions import Fraction
+from typing import Any, Dict, List, NamedTuple, Optional
 
 from core.models.duration import HOUR_US, us_to_hours
 from core.models.hours import public_hours, sum_hours
@@ -139,20 +140,38 @@ def _message(codes, gap, projection: ExecutionProjection):
     return "已读取报工记录，这次检查没发现偏差。"
 
 
-def _operation(facts, task, raw_task, p: ExecutionProjection):
-    operation = facts.execution_facts["operations"][task["operation_ref"]]
+class ActualEvaluation(NamedTuple):
+    projection: ExecutionProjection
+    subject: str
+    hours: Dict[str, Any]
+    codes: List[str]
+    late: Optional[int]
+    gap: Optional[Dict[str, Any]]
+    active: Optional[bool]
+
+
+def evaluate_actual_operation(execution_facts, now, task, raw_task) -> ActualEvaluation:
+    """Single primitive for actual-execution risk evaluation shared by board listing and full projection."""
+    projection = project_loaded_operation(execution_facts, task["operation_ref"])
     subject = task["batch_id"] + " · " + task["process_label"]
-    hours = _hours(p, raw_task)
+    hours = _hours(projection, raw_task)
     codes, late = _risk_codes(
         us_to_datetime(raw_task["start_us"]),
         us_to_datetime(raw_task["end_us"]),
-        p,
+        projection,
         hours,
-        facts.now,
+        now,
     )
-    gap = _evaluation_gap(task, subject, p)
+    gap = _evaluation_gap(task, subject, projection)
     active = True if codes else None if gap is not None else False
-    source = _source(task, p, hours, codes, late)
+    return ActualEvaluation(projection, subject, hours, codes, late, gap, active)
+
+
+def project_actual_operation(execution_facts, now, task, raw_task):
+    ev = evaluate_actual_operation(execution_facts, now, task, raw_task)
+    p = ev.projection
+    operation = execution_facts["operations"][task["operation_ref"]]
+    source = _source(task, p, ev.hours, ev.codes, ev.late)
     source_revision = {
         "operation": [
             operation["id"],
@@ -172,15 +191,15 @@ def _operation(facts, task, raw_task, p: ExecutionProjection):
     item = observation(
         "actual",
         task["task_ref"],
-        subject,
+        ev.subject,
         source,
-        active,
-        codes[0] if codes else gap["code"] if gap is not None else "no_deviation",
-        _message(codes, gap, p),
+        ev.active,
+        ev.codes[0] if ev.codes else ev.gap["code"] if ev.gap is not None else "no_deviation",
+        _message(ev.codes, ev.gap, p),
         source_revision,
-        evaluation_gap=gap,
+        evaluation_gap=ev.gap,
     )
-    return item, active is None
+    return item, ev.active is None
 
 
 def assessed_count(facts):
@@ -197,8 +216,7 @@ def actual(facts):
     items, unknown = [], 0
     if facts.execution_facts is not None:
         for task, raw_task in zip(facts.planned_tasks, facts.planned_task_rows):
-            projection = project_loaded_operation(facts.execution_facts, task["operation_ref"])
-            item, undetermined = _operation(facts, task, raw_task, projection)
+            item, undetermined = project_actual_operation(facts.execution_facts, facts.now, task, raw_task)
             items.append(item)
             unknown += undetermined
     if facts.plan_state != "loaded":

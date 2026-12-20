@@ -18,7 +18,6 @@ from core.services.workbench.facts.source_revisions import (
     DOWNTIME_CATALOG_SOURCE_KEYS,
     OVERDUE_CATALOG_SOURCE_KEYS,
     UTILIZATION_CATALOG_SOURCE_KEYS,
-    read_source_revisions,
 )
 
 from .columns import export_title
@@ -54,7 +53,7 @@ RESOURCE_COLLECTIONS = {"utilization": (("machine", "machines"), ("operator", "o
                         "downtime": (("machine", "machines"),)}
 
 
-def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapshot):
+def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapshot, revisions):
     """读事务内：定范围、续绑快照，再只读有界的原始事实和这些批次、资源的身份。
 
     超期分组、利用率的日历投影和停机的区间统计都是纯内存计算，留给读事务外的 ``catalog_workspace``。"""
@@ -62,7 +61,6 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
     # 只有手填的统计起止日受 62 天限制；没填就按整份正式计划的起止日统计（利用率按计划基准起止日）。
     typed_days = scope.window_days
     # 指纹只绑计划编号与这类报表实际读取的来源修订。
-    revisions = read_source_revisions(reader.conn, CATALOG_SOURCE_KEYS[scope.kind])
     fingerprint = {"plan_ref": plan["plan_ref"], "revisions": revisions}
     if scope.kind == "overdue" or typed_days is not None:
         scope = scope.with_resolved(plan_ref=plan["plan_ref"])
@@ -77,7 +75,7 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
         scope = scope.with_resolved(
             plan_ref=plan["plan_ref"], window_days=plan_context.selected_window_days(plan["plan_ref"])
         )
-    bind_snapshot(scope.scope(), fingerprint)
+    bind_snapshot(scope, fingerprint)
     # 续绑核对在前：旧票换了计划版本或改了范围一律先报数据已更新；再核对是不是当前正式计划，
     # 手填范围超过 62 天再拒绝，都在读明细之前。
     require_current_official(plan)
@@ -103,7 +101,13 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
         if set(mapping) != values:
             raise WorkbenchCommandRejected("identity_missing", "这张报表里有批次或资源的编号读不到，报表没有生成。请到资料总览核对后再打开。")
         identities[kind] = {key: value.ref for key, value in mapping.items()}
-    return {"scope": scope, "plan": plan, "raw": raw, "identities": identities}
+    return {
+        "scope": scope,
+        "plan": plan,
+        "raw": raw,
+        "identities": identities,
+        "fingerprint": fingerprint,
+    }
 
 
 def _identity(facts, kind, key):
@@ -122,7 +126,7 @@ def _overdue_rows(facts, *, as_of: datetime, include_sources: bool):
     return rows, source_by_key
 
 
-def _resource_rows(facts, report, *, include_sources: bool):
+def _resource_rows(facts, report):
     scope = facts["scope"]
     rows, source_by_key = [], {}
     for kind, collection in RESOURCE_COLLECTIONS[scope.kind]:
@@ -134,33 +138,57 @@ def _resource_rows(facts, report, *, include_sources: bool):
                 "resource_kind_label": DISPLAY_NAMES[kind]}
             public.update((key, row[key]) for key, _ in CATALOG_COLUMNS[scope.kind] if key not in public)
             rows.append(public)
-            if include_sources:
-                source_by_key[resource_ref] = row
+            source_by_key[resource_ref] = row
     return rows, source_by_key
+
+
+def _project_resource_catalog(facts):
+    scope = facts["scope"]
+    provenance, gap = CATALOG_CONTEXT[scope.kind]
+    metric_scope, data_gaps = {}, [gap]
+    if scope.kind == "utilization" and facts["raw"] is None:
+        report = {
+            "metric_version": METRIC_VERSION,
+            "metric_source": "planned",
+            "machines": [],
+            "operators": [],
+            "report_degraded": False,
+        }
+    else:
+        report = (utilization_report if scope.kind == "utilization" else downtime_report)(facts["raw"])
+    rows, source_by_key = _resource_rows(facts, report)
+    if scope.kind == "utilization":
+        metric_scope = {"metric_source": report["metric_source"], "metric_version": report["metric_version"]}
+        if report["report_degraded"]:
+            data_gaps.append("有一部分原始数据不可用，没有参与本表计算，请核对原始记录。")
+    return rows, source_by_key, metric_scope, provenance, data_gaps
+
+
+def project_catalog_facts(facts):
+    """读事务外、读额度内：对时间无关的利用率/停机报表一次性完成内核投影并定型行集，供跨查询/翻页/导出缓存共享。
+    超期清单依赖 ``as_of``，留到槽外按本次请求时刻投影。"""
+    scope = facts["scope"]
+    if scope.kind == "overdue":
+        return facts
+    rows, source_by_key, metric_scope, provenance, data_gaps = _project_resource_catalog(facts)
+    return {
+        "scope": scope,
+        "plan": facts["plan"],
+        "fingerprint": facts["fingerprint"],
+        "projected": (tuple(rows), source_by_key, metric_scope, provenance, tuple(data_gaps)),
+    }
 
 
 def _catalog_filtered_rows(facts, *, as_of: datetime, include_sources: bool):
     scope = facts["scope"]
-    provenance, gap = CATALOG_CONTEXT[scope.kind]
-    metric_scope, data_gaps = {}, [gap]
     if scope.kind == "overdue":
+        provenance, gap = CATALOG_CONTEXT["overdue"]
+        metric_scope, data_gaps = {}, [gap]
         rows, source_by_key = _overdue_rows(facts, as_of=as_of, include_sources=include_sources)
     else:
-        if scope.kind == "utilization" and facts["raw"] is None:
-            report = {
-                "metric_version": METRIC_VERSION,
-                "metric_source": "planned",
-                "machines": [],
-                "operators": [],
-                "report_degraded": False,
-            }
-        else:
-            report = (utilization_report if scope.kind == "utilization" else downtime_report)(facts["raw"])
-        rows, source_by_key = _resource_rows(facts, report, include_sources=include_sources)
-        if scope.kind == "utilization":
-            metric_scope = {"metric_source": report["metric_source"], "metric_version": report["metric_version"]}
-            if report["report_degraded"]:
-                data_gaps.append("有一部分原始数据不可用，没有参与本表计算，请核对原始记录。")
+        base_rows, source_by_key, metric_scope, provenance, base_gaps = facts["projected"]
+        rows = base_rows
+        data_gaps = list(base_gaps)
     query = scope.query.strip().casefold()
     columns = [key for key, _ in CATALOG_COLUMNS[scope.kind]]
     if query:
@@ -178,10 +206,10 @@ def catalog_workspace(facts, page, *, as_of: datetime):
     )
     visible, pagination = page.apply(rows)
     return {
-        "plan": facts["plan"],
+        "plan": dict(facts["plan"]),
         "scope": {**scope.scope(), **metric_scope},
         "topic": scope.kind,
-        "rows": visible,
+        "rows": visible if scope.kind == "overdue" else [dict(row) for row in visible],
         "columns": [{"key": key, "label": label} for key, label in CATALOG_COLUMNS[scope.kind]],
         "summary": {"rows": len(rows)},
         "page": pagination,
@@ -201,7 +229,7 @@ def catalog_export_cohort(facts, page, *, as_of: datetime, include_sources: bool
     key_field = "batch_ref" if scope.kind == "overdue" else "resource_ref"
     selected = [source_by_key[row[key_field]] for row in ordered] if include_sources else []
     export_meta = {
-        "plan": facts["plan"],
+        "plan": dict(facts["plan"]),
         "scope": {**scope.scope(), **metric_scope},
         "topic": scope.kind,
         "columns": [{"key": key, "label": label} for key, label in CATALOG_COLUMNS[scope.kind]],

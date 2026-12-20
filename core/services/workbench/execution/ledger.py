@@ -82,18 +82,18 @@ class ExecutionLedgerService(ExecutionLedgerReader):
         scope: ExecutionLedgerReadScope,
         operation_refs,
         *,
-        comparison_plan_ref=None,
         comparison_task_refs: Optional[Mapping[str, str]] = None,
         include_history: bool,
         event_limit: Optional[ReportEventLimit],
     ) -> LedgerWindow:
         """Inside the ledger snapshot: the window's stored facts, charged to ``event_limit`` while they load and
-        before any resource read, and the resources their effective reports record. Nothing is projected.
-
-        The comparison side is ``load``'s: a plan whose archived tasks are read, or the task refs the caller already
-        holds, never both."""
-        facts = self.load(scope, operation_refs, comparison_plan_ref=comparison_plan_ref,
-                          comparison_task_refs=comparison_task_refs, include_history=include_history,
-                          event_limit=event_limit)
+        before any resource read, and the resources their effective reports record. Nothing is projected."""
+        facts = self.load(
+            scope,
+            operation_refs,
+            comparison_task_refs=comparison_task_refs,
+            include_history=include_history,
+            event_limit=event_limit,
+        )
         refs = _effective_resource_refs(facts)
         return LedgerWindow(facts, include_history, self.resources(scope, refs))

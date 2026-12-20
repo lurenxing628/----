@@ -29,16 +29,6 @@ class PlanIdentityBindings:
         if not self.conn.in_transaction or self.conn.total_changes != self._changes:
             raise RuntimeError("Plan binding read snapshot changed")
 
-    def resolve_plan(self, ref: str) -> int:
-        """``ref`` 是请求边界已准入的计划编号或本库存储的计划编号。"""
-        self.check_snapshot()
-        cached_version = self._repo.cached_version_by_ref(ref)
-        if cached_version is not None:
-            return cached_version
-        version = self.references.fetch_plan_version(ref)
-        self._repo.cache_version_by_ref(ref, version)
-        return version
-
     def resolve_plans(self, plan_refs: Iterable[str]) -> Dict[str, int]:
         self.check_snapshot()
         refs = list(dict.fromkeys(plan_refs))

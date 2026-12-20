@@ -45,75 +45,69 @@ def observation(
     }
 
 
-def _delivery_revisions(facts):
-    """Per-batch lightweight source revision without cloning full schedule/operation trees: the batch head fields the
-    version published (``VERSION_HEAD_FIELDS`` of ``ScheduleVersionBatches``) and the version's tasks of the batch."""
-    tasks_by_batch = defaultdict(list)
-    for row in facts.raw["Schedule"]:
-        tasks_by_batch[row["batch_id"]].append(
+def delivery_source_revision(head, batch_schedule_rows):
+    """Single-batch lightweight source revision from version batch head and that batch's schedule rows."""
+    return {
+        "batch": [head[field] for field in VERSION_HEAD_FIELDS],
+        "tasks": [
             [row["task_ref"], us_to_iso(row["start_us"]), us_to_iso(row["end_us"])]
-        )
-    heads = facts.raw["version_batches"]
-    result = {}
-    for row in facts.delivery_items:
-        key = row["batch_id"]
-        head = heads[key]
-        result[key] = {
-            "batch": [head[field] for field in VERSION_HEAD_FIELDS],
-            "tasks": tasks_by_batch[key],
-        }
-    return result
+            for row in batch_schedule_rows
+        ],
+    }
 
 
-def delivery(facts):
-    items = []
-    if facts.delivery_items:
-        revisions = _delivery_revisions(facts)
-        for row in facts.delivery_items:
-            active = row["is_overdue"]
-            unspecified = row["due_state"] == DueState.UNSPECIFIED.value
-            source = {
-                "kind": "planned_delivery",
-                "batch_ref": row["batch_ref"],
-                "plan_ref": facts.item_plan_ref,
-                "delivery_source": row["delivery_source"],
-                "evaluation": row,
-                "time_basis": "factory_local",
-                "due_boundary": "next_day_exclusive",
-            }
-            actual_delivery = row["delivery_source"] != "planned"
-            items.append(
-                observation(
-                    "delivery",
-                    row["batch_ref"],
-                    row["batch_id"] + " · " + (row["part_label"] or "未填写名称"),
-                    source,
-                    active,
-                    (
-                        "due_not_applicable"
-                        if unspecified
-                        else "planned_overdue"
-                        if active
-                        else "delivery_unknown"
-                        if active is None
-                        else "on_time"
-                    ),
-                    (
-                        "未指定交期，交期评价不适用。"
-                        if unspecified
-                        else ("报工确认完工实际超期。" if actual_delivery else "正式计划预计超期。")
-                        if active
-                        else "交期或排产数据不够，还判断不了。"
-                        if active is None
-                        else ("报工确认完工按期完成。" if actual_delivery else "正式计划预计按期完成。")
-                    ),
-                    revisions[row["batch_id"]],
-                )
-            )
-    if facts.plan_state != "loaded":
-        return items, category(facts.plan_state, issues=facts.plan_issues)
-    summary = facts.delivery["summary"]
-    state = "not_applicable" if items and summary["state"] == "not_applicable" else "loaded" if items else "no_data"
+def build_delivery_observation(item_plan_ref, head, batch_schedule_rows, row):
+    active = row["is_overdue"]
+    unspecified = row["due_state"] == DueState.UNSPECIFIED.value
+    source = {
+        "kind": "planned_delivery",
+        "batch_ref": row["batch_ref"],
+        "plan_ref": item_plan_ref,
+        "delivery_source": row["delivery_source"],
+        "evaluation": row,
+        "time_basis": "factory_local",
+        "due_boundary": "next_day_exclusive",
+    }
+    actual_delivery = row["delivery_source"] != "planned"
+    return observation(
+        "delivery",
+        row["batch_ref"],
+        row["batch_id"] + " · " + (row["part_label"] or "未填写名称"),
+        source,
+        active,
+        (
+            "due_not_applicable"
+            if unspecified
+            else "planned_overdue"
+            if active
+            else "delivery_unknown"
+            if active is None
+            else "on_time"
+        ),
+        (
+            "未指定交期，交期评价不适用。"
+            if unspecified
+            else ("报工确认完工实际超期。" if actual_delivery else "正式计划预计超期。")
+            if active
+            else "交期或排产数据不够，还判断不了。"
+            if active is None
+            else ("报工确认完工按期完成。" if actual_delivery else "正式计划预计按期完成。")
+        ),
+        delivery_source_revision(head, batch_schedule_rows),
+    )
+
+
+def delivery_category_summary(plan_state, plan_issues, delivery_items, delivery_view):
+    if plan_state != "loaded":
+        return category(plan_state, issues=list(plan_issues))
+    summary = delivery_view["summary"]
+    state = (
+        "not_applicable"
+        if delivery_items and summary["state"] == "not_applicable"
+        else "loaded"
+        if delivery_items
+        else "no_data"
+    )
     result = category(state, assessed=summary["known_due_count"], unknown=summary["unknown_due_count"])
     for key in (
         "due_eligible_count",
@@ -124,7 +118,32 @@ def delivery(facts):
         "completed_actual_batch_count",
     ):
         result[key] = summary[key]
-    return items, result
+    return result
+
+
+def delivery(facts):
+    items = []
+    if facts.delivery_items:
+        tasks_by_batch = defaultdict(list)
+        for row in facts.raw["Schedule"]:
+            tasks_by_batch[row["batch_id"]].append(row)
+        heads = facts.raw["version_batches"]
+        for row in facts.delivery_items:
+            batch_id = row["batch_id"]
+            items.append(
+                build_delivery_observation(
+                    facts.item_plan_ref,
+                    heads[batch_id],
+                    tasks_by_batch[batch_id],
+                    row,
+                )
+            )
+    return items, delivery_category_summary(
+        facts.plan_state,
+        facts.plan_issues,
+        facts.delivery_items,
+        facts.delivery,
+    )
 
 
 def project_material_source(stored_batch, status, requirements, availability, diagnosis):
@@ -211,17 +230,21 @@ def _material_batch(stored_batch, status, requirements, availability, diagnosis,
     )
 
 
-def project_material_batch_observation(stored_batch, availability, mat_rows, day):
-    by_material = {row["material_id"]: row for row in mat_rows}
-    diagnosis = availability.readiness_diagnostics(stored_batch, day)
+def material_batch_observation(stored_batch, availability, diagnosis, by_material):
     status, batch_reqs = project_batch_material_view(stored_batch, availability, by_material, diagnosis)
     return _material_batch(stored_batch, status, batch_reqs, availability, diagnosis, by_material)
 
 
+def project_material_batch_observation(stored_batch, availability, mat_rows, day):
+    by_material = {row["material_id"]: row for row in mat_rows}
+    diagnosis = availability.readiness_diagnostics(stored_batch, day)
+    return material_batch_observation(stored_batch, availability, diagnosis, by_material)
+
+
 def safe_material(batches, selected_batches, availability, mat_rows, *, unknown):
     by_material = {row["material_id"]: row for row in mat_rows}
-    items = []
-    for stored_batch, diagnosis in selected_batches:
-        status, batch_reqs = project_batch_material_view(stored_batch, availability, by_material, diagnosis)
-        items.append(_material_batch(stored_batch, status, batch_reqs, availability, diagnosis, by_material))
+    items = [
+        material_batch_observation(stored_batch, availability, diagnosis, by_material)
+        for stored_batch, diagnosis in selected_batches
+    ]
     return items, category("loaded" if batches else "no_data", assessed=len(batches) - unknown, unknown=unknown)

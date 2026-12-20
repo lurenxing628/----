@@ -173,13 +173,13 @@ def test_ledger_snapshot_reuses_loaded_facts_and_next_snapshot_refreshes(ledger_
 
     monkeypatch.setattr(WorkbenchExecutionRepository, "reports", reports)
     with case.ledger.read_snapshot() as scope:
-        first = case.ledger.load(scope, [saved["operation_ref"]], comparison_plan_ref=case.plan_ref(1))
-        second = case.ledger.load(scope, [saved["operation_ref"]], comparison_plan_ref=case.plan_ref(1))
+        first = case.ledger.load(scope, [saved["operation_ref"]])
+        second = case.ledger.load(scope, [saved["operation_ref"]])
         assert first["plan"] is second["plan"]
         assert first["reports"][saved["operation_ref"]] is second["reports"][saved["operation_ref"]]
         assert len(reads) == 1
     with case.ledger.read_snapshot() as scope:
-        case.ledger.load(scope, [saved["operation_ref"]], comparison_plan_ref=case.plan_ref(1))
+        case.ledger.load(scope, [saved["operation_ref"]])
     assert len(reads) == 2
 
 
@@ -246,7 +246,7 @@ def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledg
     saved = case.command('create', case.task(1, case.op_id), case.values(1))['data']['rows'][0]
     rows = plan_rows(case.conn, 1)
     operations = operation_rows(case.conn)
-    calls = {'plan': 0, 'tasks': 0, 'archived': 0, 'resources': 0}
+    calls = {'plan': 0, 'tasks': 0, 'resources': 0}
     original_plan = case.ledger.current_plan_provider
 
     def plan(conn):
@@ -255,7 +255,6 @@ def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledg
 
     monkeypatch.setattr(case.ledger, 'current_plan_provider', plan)
     for cls, name, counter in [(WorkbenchExecutionRepository, 'in_use_task_rows', 'tasks'),
-            (WorkbenchExecutionRepository, 'archived_task_rows', 'archived'),
             (WorkbenchExecutionRepository, 'resources', 'resources')]:
         original = getattr(cls, name)
 
@@ -275,7 +274,7 @@ def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledg
             evaluated_at=datetime(2026, 9, 10, 12),
         )
         assert first == second and first[case.op_id].ledger_operation_ref == saved['operation_ref']
-    assert calls == {'plan': 1, 'tasks': 1, 'archived': 0, 'resources': 1}
+    assert calls == {'plan': 1, 'tasks': 1, 'resources': 1}
 
 
 def test_correct_remark_preserves_actual_operator_after_skills_stop_covering_the_work_type(ledger_case):
@@ -514,8 +513,12 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
         assert created["result"] == "committed"
     operation_ref = case.conn.execute("SELECT operation_ref FROM Schedule WHERE task_ref = ?", (task,)).fetchone()[0]
 
-    field = WorkbenchFieldQueryRepository(case.conn).field_summary(
-        2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False)
+    from data.repositories.workbench_field_query_repo import summarize_field_matches
+
+    field_matches = WorkbenchFieldQueryRepository(case.conn).field_page_matches(
+        2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False
+    )
+    field, _, _ = summarize_field_matches(field_matches, selected_state=None)
     assert (
         field["effective_processing_hours"], field["known_effective_processing_hours"], field["unknown_hour_reports"]
     ) == (total, known, unknown)
@@ -587,8 +590,12 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     projection = case.task_projection(case.task(2, external_id))
     assert (projection.execution_state, projection.records_complete, projection.data_quality) == (
         "complete", True, "complete")
-    field = WorkbenchFieldQueryRepository(conn).field_summary(
-        2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False)
+    from data.repositories.workbench_field_query_repo import summarize_field_matches
+
+    field_matches = WorkbenchFieldQueryRepository(conn).field_page_matches(
+        2, {}, finish_bounds_us=None, range_bounds_us=None, archived=False
+    )
+    field, _, _ = summarize_field_matches(field_matches, selected_state=None)
     assert (field["state_counts"]["complete"], field["reports"]) == (2, 3)
     assert (
         field["effective_processing_hours"], field["known_effective_processing_hours"], field["unknown_hour_reports"]

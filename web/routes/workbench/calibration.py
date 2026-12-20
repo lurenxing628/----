@@ -9,7 +9,6 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution_input import public_ref
 from core.services.workbench import messages
 from core.services.workbench.calibration.export import export_calibration
-from core.services.workbench.calibration.facts import evaluate_calibration
 from core.services.workbench.calibration.service import (
     WorkbenchCalibrationService,
     calibration_workspace,
@@ -21,11 +20,10 @@ from core.shared.strict_json import load_strict_json
 from web.api_responses import encode_json_bytes, query_success, query_success_issued_bytes
 
 from .api_responses import api_endpoint
-from .calibration_table import register_calibration_table_routes
+from .calibration_table import read_calibration_evaluated, register_calibration_table_routes
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import (
     current_snapshot_time,
-    fact_value,
     issue_read_facts,
     page_integer,
     rebind_read_snapshot,
@@ -83,48 +81,32 @@ def _arguments(*, export, detail):
 
 def _list():
     query, token, check_suggestion_ref = _arguments(export=False, detail=False)
-    service = WorkbenchCalibrationService(g.db)
-    if token is not None:
-        binding = resolve_read_snapshot(token)
-        with PLAN_READ_SLOTS.slot():
-            with service.read_snapshot():
-                as_of = binding.as_of_time
-                snapshot, read = service.read_bound(
-                    query,
-                    bind_snapshot=lambda content: rebind_read_snapshot(
-                        query.scope(), content, token, binding=binding
-                    ),
-                )
-            data = calibration_workspace(
-                evaluate_calibration(read, as_of=as_of),
-                query,
-                clamp_page=False,
-                check_suggestion_ref=check_suggestion_ref,
-            )
-        return query_success(data, snapshot, byte_limit=MAX_RESPONSE_BYTES, too_large_message=_TOO_LARGE)
-
-    with PLAN_READ_SLOTS.slot():
-        with service.read_snapshot():
-            # 新读取在读快照里取这一次的“现在”和来源内容；待零件、投影与响应字节限额全部通过后再签发新快照票。
-            as_of = current_snapshot_time()
-            content = service.source_content()
-            read = service.read(query)
-        # 读事务已释放：样本评估、筛选、排序和分页只在内存里用已读出的事实做，仍占着读额度。
-        data = calibration_workspace(
-            evaluate_calibration(read, as_of=as_of),
-            query,
-            clamp_page=True,
-            check_suggestion_ref=check_suggestion_ref,
-        )
-        as_of_text = as_of.isoformat(timespec="seconds")
-        return query_success_issued_bytes(
-            encode_json_bytes(data),
-            snapshot=None,
-            as_of_text=as_of_text,
-            issue_snapshot=lambda: issue_read_facts(query.scope(), fact_value(content), as_of=as_of_text),
-            byte_limit=MAX_RESPONSE_BYTES,
-            too_large_message=_TOO_LARGE,
-        )
+    binding = resolve_read_snapshot(token) if token is not None else None
+    as_of = binding.as_of_time if binding is not None else current_snapshot_time()
+    as_of_text = as_of.isoformat(timespec="seconds")
+    chassis, snapshot = read_calibration_evaluated(
+        query,
+        as_of=as_of,
+        token=token,
+        binding=binding,
+        scope_dict=query.scope(),
+    )
+    data = calibration_workspace(
+        chassis.facts,
+        query,
+        clamp_page=binding is None,
+        check_suggestion_ref=check_suggestion_ref,
+        cell_cache=chassis.cells_by_ref,
+        generated_at=as_of_text,
+    )
+    return query_success_issued_bytes(
+        encode_json_bytes(data),
+        snapshot=snapshot,
+        as_of_text=as_of_text,
+        issue_snapshot=lambda: issue_read_facts(query.scope(), chassis.content_fp, as_of=as_of_text),
+        byte_limit=MAX_RESPONSE_BYTES,
+        too_large_message=_TOO_LARGE,
+    )
 
 
 def _export():
@@ -134,28 +116,31 @@ def _export():
         raise WorkbenchCommandRejected("invalid_input", "只支持 CSV 或 XLSX 格式。", 400)
     binding = resolve_read_snapshot(token)
     as_of = binding.as_of_time
+    chassis, snapshot = read_calibration_evaluated(
+        query,
+        as_of=as_of,
+        token=token,
+        binding=binding,
+        scope_dict=query.scope(),
+    )
+    assert snapshot is not None
+    rows = export_suggestions(chassis.facts, query, cell_cache=chassis.cells_by_ref)
+    sample_refs = [ref for row in rows for ref in row["sample_refs"]]
+    if sample_refs:
+        service = WorkbenchCalibrationService(g.db)
 
-    def bind(content):
-        return rebind_read_snapshot(query.scope(), content, token, binding=binding)
+        def bind(content):
+            return rebind_read_snapshot(query.scope(), content, token, binding=binding)
 
-    service = WorkbenchCalibrationService(g.db)
-    with PLAN_READ_SLOTS.slot():
-        with service.read_snapshot():
-            snapshot, read = service.read_bound(query, bind_snapshot=bind)
-        # 读事务已释放：样本评估和筛选只在内存里做；筛选为空当场拒绝，不再读任何报工版本。
-        facts = evaluate_calibration(read, as_of=as_of)
-        rows = export_suggestions(facts, query)
-        sample_refs = [ref for row in rows for ref in row["sample_refs"]]
-        if sample_refs:
-            # 只为筛选命中的样本开一次窄续读：先按同一快照编号核对来源没变（变了就是快照过期），再点查它们的报工版本。
+        # 只为筛选命中的样本开一次窄续读：先按同一快照编号核对来源没变（变了就是快照过期），再点查它们的报工版本。
+        with PLAN_READ_SLOTS.slot():
             with service.read_snapshot():
                 revision_refs = service.read_selected_reports(sample_refs, bind_snapshot=bind)
-        else:
-            # 命中的建议都没有选中样本：第一段读取已按快照编号核对过，不必为空清单再开续读。
-            revision_refs = {}
-        rows = export_rows(facts, rows, revision_refs, snapshot=snapshot)
-    # 读事务和读额度都已释放：文件只用已投影的结果编码，编码再久也不占读额度、不挡别人提交写入。
-    file = export_calibration(query.scope(), facts["source_constraints"], rows, snapshot, format_name)
+    else:
+        # 命中的建议都没有选中样本：第一段读取已按快照编号核对过，不必为空清单再开续读。
+        revision_refs = {}
+    rows = export_rows(chassis.facts, rows, revision_refs, snapshot=snapshot)
+    file = export_calibration(query.scope(), chassis.facts["source_constraints"], rows, snapshot, format_name)
     response = send_file(
         file.data,
         mimetype=file.content_type,

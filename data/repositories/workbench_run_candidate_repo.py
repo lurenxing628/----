@@ -95,6 +95,43 @@ class WorkbenchRunCandidateRepository(BaseRepository):
         """四份生产原件及各原件实际字节数。"""
         return self.fetchone("SELECT " + JOB_CAPTURE_COLUMNS + " FROM WorkbenchRunJobs WHERE run_ref=?", (run_ref,))
 
+    def job_batch_membership(self, run_ref: str, batch_ref: str, max_bytes: int) -> Optional[Dict[str, Any]]:
+        """窄标量探查：仅验 normalized_input_json 类型、字节上限、有效 JSON 数组及 batch_ref 是否属于 $.batch_refs。"""
+        return self.fetchone(
+            """SELECT
+                input_typeof,
+                input_bytes,
+                input_valid,
+                CASE WHEN input_valid THEN json_type(normalized_input_json, '$.batch_refs') END AS batch_refs_type,
+                CASE
+                    WHEN input_valid AND json_type(normalized_input_json, '$.batch_refs') = 'array'
+                    THEN EXISTS (
+                        SELECT 1 FROM json_each(normalized_input_json, '$.batch_refs')
+                        WHERE type = 'text' AND value = ?
+                    )
+                    ELSE 0
+                END AS in_batches
+            FROM (
+                SELECT
+                    normalized_input_json,
+                    typeof(normalized_input_json) AS input_typeof,
+                    CASE
+                        WHEN typeof(normalized_input_json) = 'text'
+                        THEN length(CAST(normalized_input_json AS BLOB))
+                    END AS input_bytes,
+                    CASE
+                        WHEN typeof(normalized_input_json) = 'text'
+                             AND length(CAST(normalized_input_json AS BLOB)) <= ?
+                        THEN json_valid(normalized_input_json)
+                        ELSE 0
+                    END AS input_valid
+                FROM WorkbenchRunJobs
+                WHERE run_ref = ?
+                LIMIT 1 OFFSET 0
+            )""",
+            (batch_ref, max_bytes, run_ref),
+        )
+
     def task_rows(self, candidate_ref: str, limit: int) -> Iterator[Dict[str, Any]]:
         """结构化任务原件，按 ordinal 有界逐行读取。"""
         return self.iter_rows(

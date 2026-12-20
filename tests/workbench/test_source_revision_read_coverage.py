@@ -140,9 +140,16 @@ def _client(case, register):
     register(bp)
     app.register_blueprint(bp)
 
+    def ensure_db():
+        if "db" not in g:
+            g.db = case.conn
+        return g.db
+
+    app.extensions["aps.ensure_request_db"] = ensure_db
+
     @app.before_request
     def database():
-        g.db = case.conn
+        ensure_db()
 
     return app.test_client()
 
