@@ -77,8 +77,8 @@ def first_adoption(client: SampleClient, summary: Summary, seed: Dict[str, Any],
         document = formal_plan(client, plan["plan_ref"], candidate["tasks"])
         verdict = plan_invariants(document["data"]["tasks"], operator_capacities=operator_capacities)
         facts.append("v1 工序{}".format(document["data"]["task_count"]))
-        facts.append("设备/人员超容0（{}对）前后道倒挂0（{}对）合并外协同窗{}组".format(
-            checks["resource_nonoverlap_checks"], checks["precedence_checks"], checks["merged_external_cycles"]))
+        facts.append("设备/人员超容0（人员并发峰值{}）前后道倒挂0（{}对）合并外协同窗{}组".format(
+            checks["peak_operator_concurrency"], checks["precedence_checks"], checks["merged_external_cycles"]))
         facts.append("分段复核{}段".format(verdict["segments"]))
     return {"run": run, "candidate": chosen, "plan": plan, "document": document}
 

@@ -4,7 +4,7 @@
 - 贪心：无底盘默认起排（``free``）与紧窗口压力起排（``free_stress``），以及先发布 89 批正式计划、再带 4 批新单重排的有底盘两种
   起排（``chassis`` / ``chassis_stress``，A/B/C 三卡、底盘候选冲突、急单未满足），连同批次序加权排序的两组权重，冻结为可读黄金
   快照（``fixtures/solve_wire_wufenchang_greedy.json``；这批输出曾由 P7-B1 的 Python/Go 差分逐字段证明与旧 Python 求解一致）。
-  结果行不进快照，按业务不变量校验：同一设备/人员正长区间不重叠、前道完工不晚于后道开工且整链排入、保留安排（硬底种子与本卡
+  结果行不进快照，按业务不变量校验：设备互斥与人员并发不超过看机容量、前道完工不晚于后道开工且整链排入、保留安排（硬底种子与本卡
   底盘保留）不被重排、新排结果都在排产窗口内、每道待排工序恰有一个去向。
 - 改进：三档 × {无底盘, 有底盘}，``GOMAXPROCS`` 1/2/8/16 终帧确定性体逐字节相同、进度帧序列相同且单调不减不超预算，主方向
   最终评分（与赢家卡头的比较标量逐项对账）不劣于本次首个有效点。
@@ -21,9 +21,10 @@ import os
 import random
 import shutil
 from collections import Counter
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 import pytest
@@ -34,6 +35,8 @@ from core.models.enums import SortStrategy
 from core.models.objective import OBJECTIVE_SPECS
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES
 from core.services.workbench.batch.pinning import WorkbenchBatchPinService
+from core.services.workbench.execution.production_report import WorkbenchProductionReportService
+from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
 from core.services.workbench.facts.calendar_days import epoch_day
 from core.services.workbench.run.solve_outcome import decode_solve_outcome
 from core.services.workbench.run.solve_outcome_types import SolveCard, SolveOutcome, SolveSeedIssue
@@ -54,6 +57,7 @@ from tests._support.wufenchang_business import (
     stored_settings,
 )
 from tests.workbench.execution_ledger_support import publish_official_plan
+from web.bootstrap.sample_constraint_checks import CapacitySpan, check_positive_interval_capacity
 
 _OPERATIONS, _BATCHES = 858, 93
 #: 有底盘变体：先发布这 4 批以外 89 批的正式计划，再带上这 4 批新单重排。
@@ -399,6 +403,62 @@ def _plan_intervals(encoded: EncodedSolve) -> Tuple[Dict[int, Tuple[datetime, da
     return seeds, fills
 
 
+def _base_occupancy_lanes(encoded: EncodedSolve) -> Dict[Tuple[str, str], List[CapacitySpan]]:
+    """按请求独立展开与卡片无关的资源占用闭包（硬底种子分段、范围外历史实占、机台停机）。"""
+    request, directory = encoded
+    lanes: Dict[Tuple[str, str], List[CapacitySpan]] = {}
+
+    def add_span(start_us: int, end_us: int, machine: str, operator: Optional[str],
+                 op_key: Any, is_planned: bool) -> None:
+        if start_us >= end_us:
+            return
+        start, end = us_to_datetime(start_us), us_to_datetime(end_us)
+        lanes.setdefault(("machine", machine), []).append((start, end, op_key, is_planned))
+        if operator is not None:
+            lanes.setdefault(("operator", operator), []).append((start, end, op_key, is_planned))
+
+    seg_cursor = 0
+    for seed in request.solve_seeds:
+        segs = request.solve_seed_segs[seg_cursor:seg_cursor + seed.seg_count]
+        seg_cursor += seed.seg_count
+        op_row = request.solve_ops[seed.op_idx]
+        op_id = directory.op_ids[seed.op_idx]
+        if seed.kind == wire_codec.SOLVE_SEED_GROUP_DERIVED or op_row.external:
+            assert not segs
+            continue
+        if seed.kind == wire_codec.SOLVE_SEED_COMPLETED:
+            for seg in segs:
+                add_span(seg.start_us, seg.end_us, directory.machines[seg.machine_idx],
+                         directory.operators[seg.operator_idx], op_id, False)
+        elif seed.kind == wire_codec.SOLVE_SEED_CONTINUATION:
+            for seg_idx, seg in enumerate(segs):
+                add_span(seg.start_us, seg.end_us, directory.machines[seg.machine_idx],
+                         directory.operators[seg.operator_idx], op_id, seg_idx == len(segs) - 1)
+        elif seed.kind in (wire_codec.SOLVE_SEED_PINNED, wire_codec.SOLVE_SEED_HOLD_WINDOW):
+            assert not segs
+            assert seed.has_machine and seed.has_operator
+            add_span(
+                seed.start_us,
+                seed.end_us,
+                directory.machines[seed.machine_idx],
+                directory.operators[seed.operator_idx],
+                op_id,
+                True,
+            )
+        else:
+            raise AssertionError(f"unexpected solve seed kind: {seed.kind}")
+    assert seg_cursor == len(request.solve_seed_segs)
+
+    for row in request.solve_outside:
+        add_span(row.start_us, row.end_us, directory.machines[row.machine_idx],
+                 directory.operators[row.operator_idx], row.op_id, False)
+
+    for idx, dt in enumerate(request.downtimes):
+        add_span(dt.start_us, dt.end_us, directory.machines[dt.machine_idx], None, f"downtime:{idx}", False)
+
+    return lanes
+
+
 def assert_business_invariants(solved: Solved) -> Counter:
     """每张有效卡的整份安排（硬底种子 + 本卡底盘保留 + 新排结果）的业务不变量；返回各项实际核过的次数。"""
     request, directory = solved.encoded
@@ -411,8 +471,12 @@ def assert_business_invariants(solved: Solved) -> Counter:
         preds[op_id] = tuple(op_ids[item.pred_op_idx] for item in request.solve_preds[cursor:cursor + row.pred_count])
         cursor += row.pred_count
     seeds, fill_candidates = _plan_intervals(solved.encoded)
+    base_lanes = _base_occupancy_lanes(solved.encoded)
+    assert len(request.cal_operators) == len(directory.operators)
+    operator_caps = {op_key: cal_op.max_machines for op_key, cal_op in zip(directory.operators, request.cal_operators)}
     window_start, window_end = us_to_datetime(request.window_start_us), us_to_datetime(request.window_end_excl_us)
     checked: Counter = Counter()
+    peak_operator = 0
     for card in solved.outcome.cards:
         plan = card.plan
         if plan is None:
@@ -433,18 +497,22 @@ def assert_business_invariants(solved: Solved) -> Counter:
             if not rows[op_id].external and not rows[op_id].point_eligible:
                 assert start < end, op_id
                 checked["positive"] += 1
+        lanes: Dict[Tuple[str, str], List[CapacitySpan]] = {key: list(spans) for key, spans in base_lanes.items()}
+        for op_id, (start, end, machine, operator) in (*fills.items(), *results.items()):
+            if rows[op_id].external:
+                assert machine is None and operator is None, (op_id, machine, operator)
+            else:
+                assert machine is not None and operator is not None, (op_id, machine, operator)
+                if start < end:
+                    lanes.setdefault(("machine", machine), []).append((start, end, op_id, True))
+                    lanes.setdefault(("operator", operator), []).append((start, end, op_id, True))
+        for (kind, resource_id), spans in lanes.items():
+            capacity = 1 if kind == "machine" else operator_caps[resource_id]
+            peak = check_positive_interval_capacity(spans, capacity, resource_label=f"{kind}:{resource_id}")
+            checked["resource"] += sum(1 for _start, _end, _op_key, is_planned in spans if is_planned)
+            if kind == "operator":
+                peak_operator = max(peak_operator, peak)
         arranged = {**seeds, **fills, **results}
-        lanes: Dict[Tuple[str, str], List[Tuple[datetime, datetime]]] = {}
-        for start, end, machine, operator in arranged.values():
-            if start < end:
-                if machine is not None:
-                    lanes.setdefault(("machine", machine), []).append((start, end))
-                if operator is not None:
-                    lanes.setdefault(("operator", operator), []).append((start, end))
-        for spans in lanes.values():
-            spans.sort()
-            assert all(left[1] <= right[0] for left, right in zip(spans, spans[1:]))
-            checked["resource"] += len(spans)
         for op_id, (start, _end, _machine, _operator) in arranged.items():
             for pred in preds[op_id]:
                 assert pred in arranged, (op_id, pred)
@@ -453,6 +521,7 @@ def assert_business_invariants(solved: Solved) -> Counter:
                 if not same_group:
                     assert arranged[pred][1] <= start, (pred, op_id)
                     checked["precedence"] += 1
+    checked["peak_operator_concurrency"] = peak_operator
     return checked
 
 
@@ -463,6 +532,192 @@ def test_wufenchang_greedy_results_keep_business_invariants(greedy, name):
     assert checked["precedence"] > 700
     if name in ("chassis", "chassis_pinned"):
         assert checked["retained"] > 0
+
+
+def test_wufenchang_parallel_operator_capacity(wufenchang_databases, tmp_path):
+    """五分厂全活跃人员设 K=2 真实求解：93 批 858 工序零失败全排完，不变量全过且实证人员并发峰值 >= 2。"""
+    database = tmp_path / "aps.db"
+    shutil.copyfile(wufenchang_databases["free"], database)
+    with open_database(database) as conn:
+        updated = conn.execute("UPDATE Operators SET max_concurrent_machines = 2 WHERE status = 'active'").rowcount
+        assert updated > 0
+        conn.commit()
+        with business_input(conn, stored_settings(conn), **_GREEDY) as business:
+            solved = solve(business, stderr_path=tmp_path / "aps-solver.stderr")
+    request, directory = solved.encoded
+    assert len(directory.batch_ids) == _BATCHES and len(directory.op_ids) == _OPERATIONS
+    assert any(op.max_machines == 2 for op in request.cal_operators)
+    (card,) = solved.outcome.cards
+    assert card.plan is not None and not card.failures and not card.pre_exclusions
+    assert len(card.plan.results) == _OPERATIONS
+    checked = assert_business_invariants(solved)
+    assert checked["window"] == _OPERATIONS and checked["resource"] > 0 and checked["precedence"] > 700
+    assert checked["peak_operator_concurrency"] >= 2
+
+
+def _pick_k2_execution_targets(conn: Any) -> Tuple[str, Tuple[str, str, str], Any, Any, Any]:
+    """选一位拥有至少 3 台同工种在用授权设备的活跃人员，以及 3 批首道工序同属该工种的底盘批次。"""
+    op_type_rows = conn.execute(
+        """
+        SELECT om.operator_id, mot.op_type_id, om.machine_id
+        FROM OperatorMachine om
+        JOIN MachineOpTypes mot ON mot.machine_id = om.machine_id
+        JOIN Operators op ON op.operator_id = om.operator_id
+        JOIN Machines m ON m.machine_id = om.machine_id
+        WHERE op.status = 'active' AND m.status = 'active'
+        ORDER BY om.operator_id, mot.op_type_id, om.machine_id
+        """
+    ).fetchall()
+    machines_by_pair: Dict[Tuple[str, str], List[str]] = {}
+    for row in op_type_rows:
+        machines_by_pair.setdefault((row["operator_id"], row["op_type_id"]), []).append(row["machine_id"])
+    first_ops = conn.execute(
+        """
+        SELECT s.op_id, s.task_ref, o.batch_id, o.op_type_id, b.quantity,
+               (SELECT COUNT(*) FROM BatchOperations bo WHERE bo.batch_id = o.batch_id) AS op_count
+        FROM Schedule s
+        JOIN BatchOperations o ON o.id = s.op_id
+        JOIN Batches b ON b.batch_id = o.batch_id
+        WHERE s.version = 1 AND o.source = 'internal'
+          AND o.seq = (SELECT MIN(bo.seq) FROM BatchOperations bo WHERE bo.batch_id = o.batch_id)
+        ORDER BY op_count, o.batch_id
+        """
+    ).fetchall()
+    first_ops_by_type: Dict[str, List[Any]] = {}
+    for row in first_ops:
+        if row["op_count"] >= 2:
+            first_ops_by_type.setdefault(row["op_type_id"], []).append(row)
+    for (actor_id, op_type_id), machine_ids in machines_by_pair.items():
+        batch_rows = first_ops_by_type.get(op_type_id, [])
+        if len(machine_ids) >= 3 and len(batch_rows) >= 3 and any(row["quantity"] >= 2 for row in batch_rows):
+            cont_row = next(row for row in batch_rows if row["quantity"] >= 2)
+            others = [row for row in batch_rows if row["batch_id"] != cont_row["batch_id"]]
+            return actor_id, (machine_ids[0], machine_ids[1], machine_ids[2]), others[1], cont_row, others[0]
+    raise AssertionError("no operator with 3 authorized machines and 3 eligible batches")
+
+
+def test_wufenchang_k2_completed_continuation_and_outside_occupancies(wufenchang_databases, tmp_path):
+    """五分厂 K=2 现场实占契约：通过真实生产报工与进度入口注入已完工分段（Completed）、在制续占（Continuation）
+    与整批结案范围外历史实占（unbound solve_outside），让同一 K=2 人员 08:00-10:00 出现 3 段纯历史重叠，
+    经真实生产编码 + aps-solver 求解，在 assert_business_invariants 中真实走通历史豁免与占槽校验。"""
+    database = tmp_path / "aps.db"
+    shutil.copyfile(wufenchang_databases["chassis"], database)
+    report_now = datetime(2026, 12, 22, 11, 0)
+    noop = SimpleNamespace(confirm=lambda _snap: None, confirm_live=lambda: None)
+    with open_database(database) as conn:
+        assert conn.execute("UPDATE Operators SET max_concurrent_machines = 2 WHERE status = 'active'").rowcount > 0
+        conn.commit()
+        actor_id, (m_done, m_cont, m_out), done_row, cont_row, out_row = _pick_k2_execution_targets(conn)
+        refs = {
+            (row[0], row[1]): str(row[2])
+            for row in conn.execute("SELECT kind, entity_key, ref FROM WorkbenchEntityRefs WHERE active = 1")
+        }
+        cont_op_ref = str(conn.execute(
+            "SELECT ref FROM WorkbenchPlanSourceRefs WHERE active = 1 AND source_key = ?", (str(cont_row["op_id"]),)
+        ).fetchone()[0])
+        writer = WorkbenchProductionReportService(conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user")
+        progress = WorkbenchExecutionProgressService(conn, clock=lambda: report_now, actor_provider=lambda: "local-os-user")
+        req_seq = 0
+
+        def report_create(task_ref: str, payload: Dict[str, Any]) -> None:
+            nonlocal req_seq
+            req_seq += 1
+            res = writer.execute(
+                "create", task_ref, payload, request_key=f"solve-wire-k2-exec-{req_seq:04d}", admit_context=lambda *_: noop,
+            )
+            assert res["result"] == "committed", res
+
+        actor_ref = refs["operator", actor_id]
+        # 1) Completed 分段：batch_done 首道自制 08:00-10:00 完工（后道仍待排，留在求解范围内）。
+        report_create(done_row["task_ref"], {
+            "actual_start": "2026-12-21T08:00:00", "actual_end": "2026-12-21T10:00:00",
+            "completed_quantity": done_row["quantity"], "effective_processing_hours": 2.0,
+            "actual_machine_ref": refs["machine", m_done], "actual_operator_ref": actor_ref, "remark": "",
+        })
+        # 2) Continuation 续占分段：batch_cont 首道自制 08:00-10:00 闭合历史 + 10:30 开工在制 + ETA 14:00 尾段。
+        cont_machine_ref = refs["machine", m_cont]
+        report_create(cont_row["task_ref"], {
+            "actual_start": "2026-12-21T08:00:00", "actual_end": "2026-12-21T10:00:00",
+            "completed_quantity": 1, "effective_processing_hours": 2.0,
+            "actual_machine_ref": cont_machine_ref, "actual_operator_ref": actor_ref, "remark": "",
+        })
+        report_create(cont_row["task_ref"], {
+            "actual_start": "2026-12-21T10:30:00", "actual_machine_ref": cont_machine_ref,
+            "actual_operator_ref": actor_ref, "remark": "",
+        })
+        est = progress.set_finish_estimate(
+            cont_op_ref, {"estimated_finish_at": "2026-12-22T14:00:00", "declared_operator": "班长"},
+            request_key="solve-wire-k2-eta-0001",
+        )
+        assert est["result"] == "committed", est
+
+        # 3) 未绑定 solve_outside：将 batch_out 整批报完结案（首道 08:00-10:45：08:00-10:00 与前两段叠加形成
+        #    K=2 下 3 段纯历史重叠，10:30-10:45 跨过续占尾段起点进入 solve_outside 并与续占尾段合法并存）。
+        out_ops = conn.execute(
+            """
+            SELECT s.op_id, s.task_ref, s.machine_id, s.operator_id, o.source
+            FROM Schedule s JOIN BatchOperations o ON o.id = s.op_id
+            WHERE s.version = 1 AND o.batch_id = ? ORDER BY o.seq
+            """,
+            (out_row["batch_id"],),
+        ).fetchall()
+        assert len(out_ops) >= 2
+        tail_cursor = datetime(2026, 12, 21, 10, 45)
+        for row in out_ops:
+            if row["op_id"] == out_row["op_id"]:
+                seg_start, seg_end = datetime(2026, 12, 21, 8, 0), datetime(2026, 12, 21, 10, 45)
+                machine_id, operator_id, hours = m_out, actor_id, 2.0
+            else:
+                seg_start, seg_end = tail_cursor, tail_cursor + timedelta(seconds=30)
+                tail_cursor = seg_end
+                machine_id, operator_id, hours = row["machine_id"], row["operator_id"], 0.005
+            payload: Dict[str, Any] = {
+                "actual_start": seg_start.isoformat(), "actual_end": seg_end.isoformat(),
+                "completed_quantity": out_row["quantity"], "remark": "",
+            }
+            if row["source"] == "internal":
+                payload.update(
+                    effective_processing_hours=hours,
+                    actual_machine_ref=refs["machine", machine_id],
+                    actual_operator_ref=refs["operator", operator_id],
+                )
+            report_create(row["task_ref"], payload)
+        conn.commit()
+
+        settings = dict(stored_settings(conn), start_date="2026-12-22")
+        with business_input(conn, settings, evaluated_at=report_now, **_GREEDY) as business:
+            solved = solve(business, stderr_path=tmp_path / "aps-solver.stderr")
+
+    request, directory = solved.encoded
+    seed_kinds = {seed.kind for seed in request.solve_seeds}
+    assert {wire_codec.SOLVE_SEED_COMPLETED, wire_codec.SOLVE_SEED_CONTINUATION} <= seed_kinds
+    assert len(request.solve_seed_segs) >= 3
+    assert request.solve_outside
+    assert out_row["op_id"] not in set(directory.op_ids)
+    assert any(occ.op_id == out_row["op_id"] for occ in request.solve_outside)
+    base = _base_occupancy_lanes(solved.encoded)
+    actor_spans = base[("operator", actor_id)]
+    t_hist = datetime(2026, 12, 21, 9, 0)
+    assert {(op_key, is_planned) for start, end, op_key, is_planned in actor_spans if start <= t_hist < end} == {
+        (done_row["op_id"], False),
+        (cont_row["op_id"], False),
+        (out_row["op_id"], False),
+    }
+    t_tail = datetime(2026, 12, 21, 10, 35)
+    assert {(op_key, is_planned) for start, end, op_key, is_planned in actor_spans if start <= t_tail < end} == {
+        (cont_row["op_id"], True),
+        (out_row["op_id"], False),
+    }
+    assert check_positive_interval_capacity(actor_spans, 2, resource_label=f"operator:{actor_id}") == 1
+    with pytest.raises(RuntimeError, match="并发占用超出容量 2（并发 4）"):
+        check_positive_interval_capacity(
+            [*actor_spans, (t_hist, datetime(2026, 12, 21, 9, 30), "probe_planned", True)],
+            2,
+            resource_label=f"operator:{actor_id}",
+        )
+    assert any(card.plan is not None for card in solved.outcome.cards)
+    checked = assert_business_invariants(solved)
+    assert checked["retained"] > 0 and checked["resource"] > 0 and checked["precedence"] > 600
 
 
 def test_pinned_chassis_batch_is_retained_as_hard_seeds_on_every_card(greedy):

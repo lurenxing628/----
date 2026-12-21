@@ -4,7 +4,7 @@ from collections import defaultdict
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
-from web.bootstrap.sample_constraint_checks import check_positive_interval_capacity, require
+from web.bootstrap.sample_constraint_checks import CapacitySpan, check_positive_interval_capacity, require
 
 from .facts import FieldChanges
 
@@ -43,25 +43,27 @@ def _occupancy(
     tasks: Sequence[Mapping[str, Any]],
     operator_capacities: Mapping[str, int],
 ) -> Tuple[int, int]:
-    held: Dict[Tuple[str, str], List[Tuple[datetime, datetime, str]]] = defaultdict(list)
+    held: Dict[Tuple[str, str], List[CapacitySpan]] = defaultdict(list)
     segments = 0
     for row in tasks:
         for span in row_spans(row):
-            if span.start >= span.end:
+            if span.start == span.end:
                 continue
             segments += 1
+            is_planned = span.role == "planned"
             for kind, ref in (("设备", span.machine_ref), ("人员", span.operator_ref)):
                 if ref is not None:
-                    held[kind, ref].append((span.start, span.end, _label(row)))
-    pairs = sum(
-        check_positive_interval_capacity(
+                    held[kind, ref].append((span.start, span.end, row["operation_ref"], is_planned))
+    peak_operator = 0
+    for (kind, ref), spans in held.items():
+        peak = check_positive_interval_capacity(
             spans,
             1 if kind == "设备" else operator_capacities[ref],
             resource_label=f"{kind}{ref[:8]}",
         )
-        for (kind, ref), spans in held.items()
-    )
-    return segments, pairs
+        if kind == "人员":
+            peak_operator = max(peak_operator, peak)
+    return segments, peak_operator
 
 
 def batch_precedence(rows: Sequence[Mapping[str, Any]]) -> int:
@@ -89,8 +91,12 @@ def plan_invariants(
     operator_capacities: Mapping[str, int],
 ) -> Dict[str, int]:
     """Zero capacity violation per machine (cap 1) and per operator (cap K), and zero precedence inversion within a batch."""
-    segments, pairs = _occupancy(tasks, operator_capacities=operator_capacities)
-    return {"segments": segments, "resource_pairs": pairs, "precedence_pairs": batch_precedence(tasks)}
+    segments, peak_operator = _occupancy(tasks, operator_capacities=operator_capacities)
+    return {
+        "segments": segments,
+        "peak_operator_concurrency": peak_operator,
+        "precedence_pairs": batch_precedence(tasks),
+    }
 
 
 def protected_facts(tasks: Sequence[Mapping[str, Any]], changes: FieldChanges) -> int:

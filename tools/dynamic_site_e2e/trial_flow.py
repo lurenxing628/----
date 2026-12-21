@@ -87,6 +87,7 @@ def adopt_trial(client: SampleClient, summary: Summary, v1: Dict[str, Any], chan
         verdict = plan_invariants(tasks, operator_capacities=operator_capacities)
         batch_refs = {row["batch_ref"] for row in draft["tasks"]}
         facts.append("v2 工序{} 批次{} 实绩保护{}道".format(document["data"]["task_count"], len(batch_refs), protected))
-        facts.append("前后道{}对 资源超容0（{}对）".format(verdict["precedence_pairs"], verdict["resource_pairs"]))
+        facts.append("前后道{}对 资源超容0（人员并发峰值{}）".format(
+            verdict["precedence_pairs"], verdict["peak_operator_concurrency"]))
     return {"plan": plan, "document": document, "scenario_ref": saved["scenario_ref"], "draft_ref": draft_ref,
             "batch_refs": batch_refs}

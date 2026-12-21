@@ -7,7 +7,9 @@ returned HTTP rows with the injected business inputs; they never write a plan.
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
-from typing import List, Sequence, Tuple
+from typing import Iterable, List, Tuple, Union
+
+CapacitySpan = Tuple[datetime, datetime, Union[str, int], bool]
 
 
 def require(value, message):
@@ -16,29 +18,41 @@ def require(value, message):
 
 
 def check_positive_interval_capacity(
-    spans: Sequence[Tuple[datetime, datetime, str]],
+    spans: Iterable[CapacitySpan],
     capacity: int,
     *,
     resource_label: str,
 ) -> int:
-    """正长半开区间 ``[start, end)`` 并发容量事件扫描：同刻先结束再开始，校验每刻活跃数不超过 ``capacity``，
-    返回已检相邻对数 ``max(0, len(spans) - 1)``。"""
-    events: List[Tuple[datetime, int, str]] = []
-    for start, end, label in spans:
-        events.append((start, 1, label))
-        events.append((end, -1, label))
+    """正长半开区间 ``[start, end)`` 并发容量事件扫描：同刻先结束再开始，按工序身份去重。
+    仅在存在计划段活跃时校验总活跃工序数不超过 ``capacity``（纯历史重叠豁免），返回计划段并发峰值。"""
+    events: List[Tuple[datetime, int, Union[str, int], bool]] = []
+    for start, end, op_key, is_planned in spans:
+        require(start < end, f"{resource_label}区间非正长（{op_key}）：{start} ~ {end}。")
+        events.append((start, 1, op_key, is_planned))
+        events.append((end, -1, op_key, is_planned))
     events.sort(key=lambda item: (item[0], item[1]))
-    active: List[str] = []
-    for at, delta, label in events:
+    active: Counter = Counter()
+    planned: Counter = Counter()
+    peak_planned = 0
+    for at, delta, op_key, is_planned in events:
         if delta < 0:
-            active.remove(label)
+            active[op_key] -= 1
+            if active[op_key] == 0:
+                del active[op_key]
+            if is_planned:
+                planned[op_key] -= 1
+                if planned[op_key] == 0:
+                    del planned[op_key]
         else:
-            active.append(label)
+            active[op_key] += 1
+            if is_planned:
+                planned[op_key] += 1
+                peak_planned = max(peak_planned, len(planned))
             require(
-                len(active) <= capacity,
-                f"{resource_label}在 {at} 并发占用超出容量 {capacity}（并发 {len(active)}）：{active}。",
+                not planned or len(active) <= capacity,
+                f"{resource_label}在 {at} 并发占用超出容量 {capacity}（并发 {len(active)}）：{list(active)}。",
             )
-    return max(0, len(spans) - 1)
+    return peak_planned
 
 
 def _resource_ref(task, kind):
@@ -80,12 +94,13 @@ def _check_task_identity_and_release(task, operation, fields, batch_ref, bounds,
     require(task["due_date"] == fields["due_date"], "候选交期没有保留原批次交期。")
     material_checks = 0
     captured = input_tasks[task["operation_ref"]]
-    release = captured.get("material_ready_date")
+    release = captured["material_ready_date"]
     if release:
         require(start >= datetime.fromisoformat(release), "候选安排早于预检确认的物料放行日期。")
         material_checks = 1
-    if fields.get("ready_date"):
-        require(start >= datetime.fromisoformat(fields["ready_date"]), "候选安排早于批次齐套日期。")
+    ready_date = fields["ready_date"]
+    if ready_date:
+        require(start >= datetime.fromisoformat(ready_date), "候选安排早于批次齐套日期。")
     return start, end, material_checks
 
 
@@ -111,7 +126,7 @@ def _check_resources(task, operation, seed, machines, operators, permissions, oc
         require(op_type in operators[operator]["relationships"]["skill_codes"], "人员技能不匹配。")
         require((operator, machine) in permissions, "人员没有对应设备操作关系。")
         for kind, ref in (("machine", machine), ("operator", operator)):
-            occupied[kind, ref].append((start, end, task["operation_ref"]))
+            occupied[kind, ref].append((start, end, task["operation_ref"], True))
         return 1
     require(machine is None and operator is None, "外协工序占用了内部设备或人员。")
     require(_resource_ref(task, "supplier") == seed["refs"]["supplier"][operation["supplier_code"]],
@@ -119,15 +134,17 @@ def _check_resources(task, operation, seed, machines, operators, permissions, oc
     return 0
 
 
-def _check_resource_nonoverlap(occupied, operators):
-    return sum(
-        check_positive_interval_capacity(
+def _check_resource_capacity(occupied, operators):
+    peak_operator = 0
+    for (kind, ref), spans in occupied.items():
+        peak = check_positive_interval_capacity(
             spans,
             1 if kind == "machine" else operators[ref]["fields"]["max_concurrent_machines"],
             resource_label=f"{kind}资源{ref}",
         )
-        for (kind, ref), spans in occupied.items()
-    )
+        if kind == "operator":
+            peak_operator = max(peak_operator, peak)
+    return peak_operator
 
 
 def check_candidate(workspace, seed, preflight):
@@ -154,12 +171,12 @@ def check_candidate(workspace, seed, preflight):
             previous = sequence, task
             qualifications += _check_resources(task, operation, seed, machines, operators, permissions, occupied, start, end)
         merges += len(part["groups"])
-    overlap_checks = _check_resource_nonoverlap(occupied, operators)
+    peak_operator = _check_resource_capacity(occupied, operators)
     return {"scope_complete": True, "operation_count": len(tasks), "batch_count": len(blueprint["batches"]),
             "source_counts": dict(Counter(row["source"] for row in tasks)),
             "qualified_internal_tasks": qualifications, "precedence_checks": chain_checks,
             "merged_external_cycles": merges, "material_release_checks": material_checks,
-            "resource_nonoverlap_checks": overlap_checks, "machine_count": len({key[1] for key in occupied if key[0] == "machine"}),
+            "peak_operator_concurrency": peak_operator, "machine_count": len({key[1] for key in occupied if key[0] == "machine"}),
             "operator_count": len({key[1] for key in occupied if key[0] == "operator"}), "priority_counts": dict(priorities),
             "calendar_days": len(blueprint["calendar_days"]),
             "personal_calendar_days": len(blueprint["operator_calendar_days"]),

@@ -62,6 +62,8 @@ def _large_plan(case):
 def test_over_40000_resource_dates_keep_complete_sources_and_current_resource_capacity(dashboard_case, monkeypatch):
     case = dashboard_case
     _large_plan(case)
+    case.conn.execute("UPDATE Operators SET max_concurrent_machines = 2")
+    case.conn.commit()
     calls, original = Counter(), calendar_capture.calendar_from_sources
 
     def factory(*args, **kwargs):
@@ -87,23 +89,38 @@ def test_over_40000_resource_dates_keep_complete_sources_and_current_resource_ca
     calendar_factory = facts.pressure_metrics.calendar
     assert isinstance(calendar_factory, ArchivedCalendar)
     assert len(calendar_factory.records["machine"]) == len(calendar_factory.records["operator"]) == 201
-    # 402 个资源 × 百日超过单帧预算时透明分帧，每个资源的日历仍只投影一次，整窗照常可用。
+    # 默认 200,000 格帧预算下 402 个资源 × 百日一次整窗投影完成，每个资源的日历只投影一次，快照关闭后零 SQL 离线可用。
     assert len(calls) == 402 and set(calls.values()) == {1}
     # Analysis remains usable after the source snapshot closes. No current
     # SQL read is needed to recover capacity from this complete capture.
     case.conn.set_authorizer(lambda *_: 1)
     try:
         analysis = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", size=100))
-        resource = analysis["resources"][0]
-        kind, ref = resource["kind"], resource["resource_ref"]
-        (_resource, projected), = calendar_factory.project([{"kind": kind, "ref": ref,
-            "saved_id": calendar_factory.bindings[kind, ref]}], datetime.fromisoformat(analysis["time_scope"]["range_start"]),
-            datetime.fromisoformat(analysis["time_scope"]["range_end"])).resources
+        by_kind = {}
+        page_doc, number = analysis, 1
+        while len(by_kind) < 2:
+            for row in page_doc["resources"]:
+                by_kind.setdefault(row["kind"], row)
+            if len(by_kind) == 2 or number >= page_doc["pagination"]["pages"]:
+                break
+            number += 1
+            page_doc = project_dashboard_analysis(sources.facts, query=DashboardAnalysisQuery("pressure", number=number, size=100))
+        assert set(by_kind) == {"machine", "operator"}
+        machine_row, operator_row = by_kind["machine"], by_kind["operator"]
+        (_, projected_machine), (_, projected_operator) = calendar_factory.project(
+            [{"kind": row["kind"], "ref": row["resource_ref"],
+              "saved_id": calendar_factory.bindings[row["kind"], row["resource_ref"]]}
+             for row in (machine_row, operator_row)],
+            datetime.fromisoformat(analysis["time_scope"]["range_start"]),
+            datetime.fromisoformat(analysis["time_scope"]["range_end"]),
+        ).resources
     finally:
         case.conn.set_authorizer(None)
     assert analysis["pagination"]["total"] == 402
     assert all(row["window_metrics"]["available_hours"] is not None for row in analysis["resources"])
-    assert resource["window_metrics"]["available_hours"] == projected["available_hours"]
+    assert projected_machine["available_hours"] > 0 and projected_operator["available_hours"] > 0
+    assert machine_row["window_metrics"]["available_hours"] == projected_machine["available_hours"]
+    assert operator_row["window_metrics"]["available_hours"] == 2 * projected_operator["available_hours"]
 
 
 def _occupancy_cells(scoped):
@@ -125,6 +142,8 @@ def test_frame_budget_streams_resource_windows_in_batches_with_the_same_facts(da
     最后一批留在索引上供逐日明细复用。资源压力的每一页与逐日明细和一帧测完时逐字段相同。"""
     case = dashboard_case
     _large_plan(case)
+    case.conn.execute("UPDATE Operators SET max_concurrent_machines = 2")
+    case.conn.commit()
 
     def read(budget, day_refs):
         resident, batches, measure = [], [], resource_projection.measure_frame
@@ -156,9 +175,20 @@ def test_frame_budget_streams_resource_windows_in_batches_with_the_same_facts(da
     whole, whole_days, (whole_frames, _resident, whole_batches, whole_kept) = read(
         MAX_OCCUPANCY_FRAME_CELLS, lambda _batches: day_refs)
     rows = [row for page in whole[:5] for row in page["resources"]]
-    # 101 个自然日里 73 个工作日，每天 8 小时班。
-    assert len(rows) == 402 and {row["window_metrics"]["available_hours"] for row in rows} == {73 * 8}
+    # 101 个自然日里 73 个工作日，每天 8 小时班（设备 K=1，人员 K=2）。
+    assert len(rows) == 402 and Counter(
+        (row["kind"], row["window_metrics"]["available_hours"]) for row in rows
+    ) == {("machine", 73 * 8): 201, ("operator", 73 * 8 * 2): 201}
     assert [len(page["resources"][0]["days"]) for page in whole[5:] + streamed[5:]] == [50] * 4
+    day_kinds = set()
+    for page in whole[5:]:
+        resource = page["resources"][0]
+        kind = resource["kind"]
+        day_kinds.add(kind)
+        avail = [day["available_hours"] for day in resource["days"]]
+        workday_hours = 8.0 if kind == "machine" else 16.0
+        assert set(avail) == {0.0, workday_hours}
+    assert day_kinds == {"machine", "operator"}
     # 首屏一帧测完 402 个整窗格与 402 × 101 个逐日格，全部留在索引上：两页逐日明细都不再进内核。
     assert whole_frames == [(402, 402 * 101)] and len(whole_batches[0]) == len(whole_kept) == 402
     assert whole_days == []

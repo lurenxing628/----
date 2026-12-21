@@ -72,6 +72,7 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_commands.py',
     'tests/workbench/test_completion_scope.py',
     'tests/workbench/test_dashboard_api.py',
+    'tests/workbench/test_dashboard_calendar_stream.py',
     'tests/workbench/test_dashboard_external_handling_atomic.py',
     'tests/workbench/test_dashboard_four_state_and_external.py',
     'tests/workbench/test_dashboard_read_reuse.py',
@@ -109,6 +110,7 @@ _WORKBENCH_TESTS = (
     'tests/workbench/test_master_material_readiness.py',
     'tests/workbench/test_material_api.py',
     'tests/workbench/test_material_stage_release.py',
+    'tests/workbench/test_multi_machine_e2e.py',
     'tests/workbench/test_operator_calendar_api.py',
     'tests/workbench/test_operator_calendar_bulk_reads.py',
     'tests/workbench/test_operator_machine_changes.py',
@@ -234,6 +236,7 @@ _DATA_IO_TESTS = (
     'tests/config/test_config_snapshot_strict_numeric.py',
     'tests/config/test_schedule_config_startup.py',
     'tests/excel_data_io/test_excel_import_hardening.py',
+    'tests/sample/test_sample_constraint_checks.py',
     'tests/sample/test_sample_injection.py',
 )
 
@@ -343,6 +346,7 @@ REQUIRED_REGRESSION_GROUPS: Tuple[RegistryGroup, ...] = (
             'tests/**/*.cjs',
             'core/services/workbench/**/*.py',
             'core/services/scheduler/**/*.py',
+            'core/services/report/report_engine.py',
             'core/services/execution/plan_identity.py',
             'core/models/external_context.py',
             'core/shared/local_datetime.py',

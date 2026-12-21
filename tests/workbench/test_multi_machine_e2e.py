@@ -126,6 +126,7 @@ def test_k2_parallel_schedule_adopt_report_and_invariants(job_case):
     o1_ref = case.ref("operator", "O1")
     verdict = plan_invariants(day_doc["tasks"], operator_capacities={o1_ref: 2})
     assert verdict["segments"] == 2
+    assert verdict["peak_operator_concurrency"] == 2
     with pytest.raises(RuntimeError, match="并发占用超出容量 1"):
         plan_invariants(day_doc["tasks"], operator_capacities={o1_ref: 1})
 
