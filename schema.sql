@@ -6,7 +6,7 @@ CREATE TABLE SchemaVersion (
     version     INTEGER NOT NULL,
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
-INSERT INTO SchemaVersion (id, version) VALUES (1, 55);
+INSERT INTO SchemaVersion (id, version) VALUES (1, 56);
 CREATE TABLE Operators (
     operator_id     TEXT PRIMARY KEY NOT NULL CHECK(typeof(operator_id) = 'text' AND length(operator_id) > 0 AND instr(operator_id, char(0)) = 0 AND trim(operator_id, char(9, 10, 11, 12, 13, 28, 29, 30, 31, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)) = operator_id),
     name            TEXT NOT NULL,

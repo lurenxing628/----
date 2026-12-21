@@ -14,7 +14,7 @@ implements: []
 
 # 排产调度模块架构现状
 
-> 基线：`CURRENT_SCHEMA_VERSION = 55`（时长与外协周期全量整数微秒 `*_us`、日历效率万分比 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）。
+> 基线：`CURRENT_SCHEMA_VERSION = 56`（时长与外协周期全量整数微秒 `*_us`、日历效率万分比 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）。
 
 ## 1. 职责与单向分层
 
@@ -65,7 +65,7 @@ implements: []
 ## 4. Go 确定性搜索与存储定型
 
 - **三层搜索模型（`solver_go/internal/search`）**：`model.Frame`（一次冻结闭包准入）→ `model.CardEnv`（按卡派生只读环境：硬死线 `LatestFinish` 与工序级无夹断软死线 `SoftDueFinish` 逆推，支持 `dueUs - 1` 半开转闭、穿透排产窗起点的 `BackwardLatestStartDeficit` 赤字传播、外协工期比例折算及普通轴零产能向加急轴回退，可并发解码）→ `decode.Decision`（单次解码私有状态：64 位位掩码资质匹配、`20000bp` 最早完工界剪枝、换型背景预注入与右邻接计费、`slot.PlaceWithBlockers` + `decode.TraceBlockers` 因果阻塞回放及收窄零硬松弛抢救键 `hardZero`）。四阶段改进搜索（`Profiles → GraphReady → Repair ↔ IteratedGreedy` 含对数域 SA、因果阻塞资源卸载、单/双波次并列秩动态 SGS 窗口重建与急单 B 卡 `narrowCuts` + `protectedOldIntact` 零拖期老单护栏）按 `seq` 计费（`fast / standard / deep = 101 / 420 / 1168`，`greedy = 1`），搜索内核不读挂钟，任意 `GOMAXPROCS` 下确定性结果体（`det_body`）与进度帧字节逐位一致（终帧观测尾段含实测 `ElapsedUs`，见 `solver_go/cmd/aps-solver/main.go`）。
-- **核心存储表与 Schema v55**：正式版本自有归档表（`ScheduleVersionBatches`、`ScheduleDeferredOperations`、`ScheduleBatchWithdrawals`、`ScheduleFrozenSegments`、`ScheduleVersionRelations`）保证历史版本回看零反查活表，`ScheduleCriticalChain` 独立按版本存储纯展示关键链且不进运行归档；`Schedule` 以 `basis_kind` 区分计划行与执行种子行；`WorkbenchRunCandidateTasks` 存候选安排正文，`WorkbenchPlanImpacts` 统一存运行候选与试调方案五档影响账单；试调三表（`WorkbenchTrialDrafts` / `Scenarios` / `ScenarioRows`）支撑一稿多案；全新空库单次执行 `schema.sql` 初始化，非空库启动与备份恢复共用 `require_current_database` 严格核验 v55 结构契约。
+- **核心存储表与 Schema v56**：正式版本自有归档表（`ScheduleVersionBatches`、`ScheduleDeferredOperations`、`ScheduleBatchWithdrawals`、`ScheduleFrozenSegments`、`ScheduleVersionRelations`）保证历史版本回看零反查活表，`ScheduleCriticalChain` 独立按版本存储纯展示关键链且不进运行归档；`Schedule` 以 `basis_kind` 区分计划行与执行种子行；`WorkbenchRunCandidateTasks` 存候选安排正文，`WorkbenchPlanImpacts` 统一存运行候选与试调方案五档影响账单；试调三表（`WorkbenchTrialDrafts` / `Scenarios` / `ScenarioRows`）支撑一稿多案；全新空库单次执行 `schema.sql` 初始化，非空库启动与备份恢复共用 `require_current_database` 严格核验 v56 结构契约。
 
 ### 4.1 排产内核后续演进方向与实证禁区（对标 OR-Tools CP-SAT）
 

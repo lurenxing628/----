@@ -217,7 +217,7 @@ def test_fresh_schema_matches_ddl_baseline_and_generated_schema_text(tmp_path: P
     )
 
 
-@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53])
+@pytest.mark.parametrize("outdated_version", [4, 43, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55])
 def test_outdated_schema_version_is_rejected_without_silent_migration(tmp_path: Path, outdated_version: int) -> None:
     db_path = build_fresh_database(tmp_path / f"v{outdated_version}")
     conn = get_connection(str(db_path))

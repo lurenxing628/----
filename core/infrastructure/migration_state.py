@@ -12,7 +12,7 @@ from typing import Optional
 from .schema_registry import schema_contract_issues
 from .schema_structure import SchemaStructure
 
-CURRENT_SCHEMA_VERSION = 55
+CURRENT_SCHEMA_VERSION = 56
 
 #: 旧版本库被拒绝（启动直连旧库、系统维护恢复旧版备份）时共用的下一步引导：不升级迁移，换到新库后按说明书导入资料。
 OLDER_VERSION_GUIDANCE = (
