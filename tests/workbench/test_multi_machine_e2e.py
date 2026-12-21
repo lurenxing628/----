@@ -187,11 +187,11 @@ def test_k2_unsaturated_sequential_gantt_emits_no_operator_edge(job_case):
         ("M2", datetime(2026, 9, 10, 12, 0), datetime(2026, 9, 10, 16, 0)),
     }
     adopted = adopt_public(case, cand_ref, now=now, adopt_key="multi-k2-unsat-ado1")
-    gantt_row = case.conn.execute(
-        "SELECT gantt_graph_json FROM ScheduleHistory WHERE version = ?", (adopted["version"],)
+    edges_row = case.conn.execute(
+        "SELECT critical_edges_json FROM ScheduleCriticalChain WHERE version = ?", (adopted["version"],)
     ).fetchone()
-    gantt_graph = json.loads(gantt_row[0])
-    assert not any(edge["edge_type"] == "operator" for edge in gantt_graph["critical_edges"]), gantt_graph
+    critical_edges = json.loads(edges_row[0])
+    assert not any(edge["edge_type"] == "operator" for edge in critical_edges), critical_edges
 
 
 def test_k3_to_k2_downgrade_replan_s5_and_safe_adoption(job_case):
@@ -256,12 +256,12 @@ def test_k3_to_k2_downgrade_replan_s5_and_safe_adoption(job_case):
     assert v2["version"] == 2
 
     # 甘特关键链：两道 [08:00,12:00) 满载接第三道 [12:00,16:00) 时真实产出 operator 饱和解除关键边。
-    gantt_row = case.conn.execute(
-        "SELECT gantt_graph_json FROM ScheduleHistory WHERE version = ?", (v2["version"],)
+    edges_row = case.conn.execute(
+        "SELECT critical_edges_json FROM ScheduleCriticalChain WHERE version = ?", (v2["version"],)
     ).fetchone()
-    gantt_graph = json.loads(gantt_row[0])
-    op_edges = [edge for edge in gantt_graph["critical_edges"] if edge["edge_type"] == "operator"]
-    assert op_edges, gantt_graph
+    critical_edges = json.loads(edges_row[0])
+    op_edges = [edge for edge in critical_edges if edge["edge_type"] == "operator"]
+    assert op_edges, critical_edges
 
     # 采用后正式计划全天零冲突：O1 机位容量 16h，占用 12h，占用率 75%。
     v2_doc = _plan_document(

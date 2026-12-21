@@ -7,15 +7,9 @@ from io import StringIO
 from core.models.workbench_plan_scope import PlanReadScope
 from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.facts.gantt_graph import build_gantt_graph
-from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.plan.export import CSV_HEADERS, write_plan_export
-from core.services.workbench.plan.queries import (
-    WorkbenchPlanQueryService,
-    open_window_seed_snapshot,
-    read_official_version_graph_inputs,
-    resolve_plan_versions,
-)
+from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidates import (
     WorkbenchRunCandidateQueryService,
     build_candidate_workspace_base,
@@ -27,13 +21,6 @@ from tests.workbench.piece_chain_support import adopt_candidate, piece_candidate
 from tests.workbench.piece_chain_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.run_candidate_support import compute, public
 from tests.workbench.run_decision_support import read_view
-
-
-def _official_artifact(conn, plan_ref):
-    version, _ = resolve_plan_versions(conn, plan_ref)
-    with open_window_seed_snapshot(conn) as repo:
-        raw_graph, reservations = read_official_version_graph_inputs(repo, version)
-    return version, build_official_version_graph_artifact(version, raw_graph, reservations)
 
 
 def candidate_workspace(case, candidate_ref, **scope):
@@ -222,13 +209,11 @@ def test_zero_duration_split_and_join_are_graph_nodes_after_adoption(trial_case,
     expected_range = ((start_day - timedelta(days=1)).isoformat(), start_day.isoformat())
     assert calendar_ranges == [expected_range]
     # 现场实际甘特不投影班表，同一时间窗下不读日历。
-    version, artifact = _official_artifact(case.conn, plan_ref)
     actual_service = ActualGanttService(case.conn)
-    with actual_service.read_snapshot(version_graphs={version: artifact}) as gantt_scope:
+    with actual_service.read_snapshot() as gantt_scope:
         actual, _ = actual_service.workspace(
             gantt_scope,
             ActualGanttScope(plan_ref, range_start=plan["plan_span"]["start"], range_end=midnight_end),
-            artifact=artifact,
         )
     assert "calendar" not in actual and calendar_ranges == [expected_range]
 
@@ -262,11 +247,9 @@ def test_shared_graph_keeps_20k_nodes_all_predecessors_and_complete_critical_fac
     assert all(edge["edge_type"] == "process" for edge in graph["critical_edges"])
 
 
-def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(trial_case):
+def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(trial_case, monkeypatch):
     from copy import deepcopy
 
-    from core.services.workbench.execution.actual_gantt import ActualGanttService
-    from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
     from core.services.workbench.facts.candidate_store import CandidateStore
     from core.services.workbench.run.candidate_baseline import (
         WorkbenchRunCandidateBaselineQueryService,
@@ -281,6 +264,8 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
         normalize_filters,
     )
     from core.services.workbench.run.decision_source import DecisionSource
+    from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+    from tests.workbench.point_downstream_support import ACTUAL, app_for
 
     case = trial_case
     _, run_ref, refs = piece_candidate(case)
@@ -302,12 +287,30 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
     assert cand_second == cand_expected
 
     plan_ref = adopt_candidate(case, candidate_ref)["data"]["official_plan"]["plan_ref"]
-    plan_version, plan_artifact = _official_artifact(case.conn, plan_ref)
 
-    service_one = WorkbenchPlanQueryService(case.conn)
-    with service_one.read_snapshot() as context:
-        loaded = service_one.gantt_graph(context, PlanReadScope(plan_ref))
-    graph_first = loaded.project()
+    # 通过真实 Flask 路由与共享 WorkbenchReadCache 验证正式 /gantt-graph 与现场 /actual-gantt 字节缓存的隔离性。
+    client = app_for(case).test_client()
+    graph_row_calls = []
+    orig_list_gantt_graph_rows = SchedulePlanQueryRepository.list_gantt_graph_rows
+
+    def tracked_list_gantt_graph_rows(self, *args, **kwargs):
+        graph_row_calls.append(kwargs.get("include_reservations", False))
+        return orig_list_gantt_graph_rows(self, *args, **kwargs)
+
+    monkeypatch.setattr(SchedulePlanQueryRepository, "list_gantt_graph_rows", tracked_list_gantt_graph_rows)
+
+    ws_resp = client.get(f"/api/workbench/v1/plans/{plan_ref}/workspace")
+    assert ws_resp.status_code == 200, ws_resp.get_json()
+    plan_snapshot_ref = ws_resp.get_json()["meta"]["snapshot_ref"]
+
+    graph_row_calls.clear()
+    graph_resp_one = client.get(
+        f"/api/workbench/v1/plans/{plan_ref}/gantt-graph",
+        query_string={"snapshot_ref": plan_snapshot_ref},
+    )
+    assert graph_resp_one.status_code == 200, graph_resp_one.get_json()
+    assert len(graph_row_calls) == 1
+    graph_first = graph_resp_one.get_json()["data"]
     graph_expected = deepcopy(graph_first)
     graph_first["gantt_graph"]["nodes"][0]["process_label"] = "POLLUTED"
     graph_first["gantt_graph"]["nodes"][0]["predecessor_operation_refs"].append("d" * 48)
@@ -315,15 +318,22 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
     graph_first["gantt_graph"]["critical_edges"][0]["edge_type"] = "polluted"
     graph_first["gantt_graph"]["nodes"].clear()
 
-    service_two = WorkbenchPlanQueryService(case.conn)
-    with service_two.read_snapshot() as context:
-        loaded = service_two.gantt_graph(context, PlanReadScope(plan_ref))
-    graph_second = loaded.project()
-    assert graph_second == graph_expected
+    graph_row_calls.clear()
+    graph_resp_two = client.get(
+        f"/api/workbench/v1/plans/{plan_ref}/gantt-graph",
+        query_string={"snapshot_ref": plan_snapshot_ref},
+    )
+    assert graph_resp_two.status_code == 200, graph_resp_two.get_json()
+    assert graph_row_calls == []
+    assert graph_resp_two.get_json()["data"] == graph_expected
 
-    actual_one = ActualGanttService(case.conn)
-    with actual_one.read_snapshot(version_graphs={plan_version: plan_artifact}) as gantt_scope:
-        actual_first, _ = actual_one.workspace(gantt_scope, ActualGanttScope(plan_ref), artifact=plan_artifact)
+    graph_row_calls.clear()
+    actual_resp_one = client.post(ACTUAL, json={"plan_ref": plan_ref})
+    assert actual_resp_one.status_code == 200, actual_resp_one.get_json()
+    assert len(graph_row_calls) == 1
+    actual_body_one = actual_resp_one.get_json()
+    actual_snapshot_ref = actual_body_one["meta"]["snapshot_ref"]
+    actual_first = actual_body_one["data"]
     actual_expected = deepcopy(actual_first)
     actual_first["gantt_graph"]["nodes"][0]["process_label"] = "POLLUTED"
     actual_first["gantt_graph"]["nodes"][0]["predecessor_operation_refs"].append("d" * 48)
@@ -331,16 +341,23 @@ def test_plan_and_candidate_public_dtos_isolate_in_process_caches_on_mutation(tr
     actual_first["gantt_graph"]["critical_edges"][0]["edge_type"] = "polluted"
     actual_first["gantt_graph"]["nodes"].clear()
 
-    actual_two = ActualGanttService(case.conn)
-    with actual_two.read_snapshot(version_graphs={plan_version: plan_artifact}) as gantt_scope:
-        actual_second, _ = actual_two.workspace(gantt_scope, ActualGanttScope(plan_ref), artifact=plan_artifact)
-    assert actual_second == actual_expected
+    graph_row_calls.clear()
+    actual_resp_two = client.post(
+        ACTUAL,
+        json={"plan_ref": plan_ref, "snapshot_ref": actual_snapshot_ref},
+    )
+    assert actual_resp_two.status_code == 200, actual_resp_two.get_json()
+    assert graph_row_calls == []
+    assert actual_resp_two.get_json()["data"] == actual_expected
 
-    service_three = WorkbenchPlanQueryService(case.conn)
-    with service_three.read_snapshot() as context:
-        loaded = service_three.gantt_graph(context, PlanReadScope(plan_ref))
-    graph_third = loaded.project()
-    assert graph_third == graph_expected
+    graph_row_calls.clear()
+    graph_resp_three = client.get(
+        f"/api/workbench/v1/plans/{plan_ref}/gantt-graph",
+        query_string={"snapshot_ref": plan_snapshot_ref},
+    )
+    assert graph_resp_three.status_code == 200, graph_resp_three.get_json()
+    assert graph_row_calls == []
+    assert graph_resp_three.get_json()["data"] == graph_expected
 
     base_first, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
         RunCandidateReadScope(candidate_ref), bind_snapshot=lambda scope, state: state, continuation=False
@@ -480,11 +497,10 @@ def test_cross_machine_multi_segment_execution_seed_aligns_candidate_official_an
     from core.services.workbench.execution.actual_gantt import ActualGanttService
     from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
 
-    m1_version, m1_artifact = _official_artifact(case.conn, plan_m1_ref)
     actual_service = ActualGanttService(case.conn)
-    with actual_service.read_snapshot(version_graphs={m1_version: m1_artifact}) as actual_scope:
+    with actual_service.read_snapshot() as actual_scope:
         actual_ws, _ = actual_service.workspace(
-            actual_scope, ActualGanttScope(plan_m1_ref), artifact=m1_artifact
+            actual_scope, ActualGanttScope(plan_m1_ref)
         )
     actual_nodes_by_op = {node["operation_ref"]: node for node in actual_ws["gantt_graph"]["nodes"]}
     assert actual_nodes_by_op[seed_op_ref]["basis_kind"] == "execution_seed"

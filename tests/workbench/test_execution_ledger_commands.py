@@ -532,7 +532,23 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
         report["effective_processing_hours"], report["known_effective_processing_hours"], report["unknown_hour_events"]
     ) == (total, known, unknown)
 
-    sample = calibration(case)["samples_by_ref"][operation_ref]
+    from core.models.workbench_calibration import CalibrationQuery
+    from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
+
+    cal_svc = WorkbenchCalibrationService(case.conn)
+    cal_eval = calibration(case)
+    with cal_svc.read_snapshot() as cal_scope:
+        cal_detail = cal_svc.read_detail(
+            cal_scope,
+            CalibrationQuery(),
+            cal_eval.rows[0].template_operation_ref,
+            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+        )
+    sample = next(
+        item
+        for item in suggestion_detail(cal_detail, CalibrationQuery(), as_of=NOW)["samples"]
+        if item["sample_ref"] == operation_ref
+    )
     assert sample["effective_processing_hours"] == total
     reasons = {row["code"] for row in sample["exclusion_reasons"]}
     assert reasons & {"production_reports_missing", "processing_hours_unknown"} == ({hour_reason} if hour_reason else set())
@@ -611,7 +627,24 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     (external_row,) = [row for row in delivery["rows"] if row["operation_ref"] == external_ref]
     assert (external_row["effective_processing_hours"], external_row["unknown_hour_events"]) == (None, 0)
 
-    sample = calibration(case)["samples_by_ref"][external_ref]
+    from core.models.workbench_calibration import CalibrationQuery
+    from core.services.workbench.calibration.service import WorkbenchCalibrationService, suggestion_detail
+
+    cal_svc = WorkbenchCalibrationService(conn)
+    cal_eval = calibration(case)
+    ext_suggestion = next(row for row in cal_eval.rows if row.source == "external")
+    with cal_svc.read_snapshot() as cal_scope:
+        cal_detail = cal_svc.read_detail(
+            cal_scope,
+            CalibrationQuery(),
+            ext_suggestion.template_operation_ref,
+            bind_snapshot=lambda _c: {"snapshot_ref": "s", "as_of": NOW.isoformat(timespec="seconds")},
+        )
+    sample = next(
+        item
+        for item in suggestion_detail(cal_detail, CalibrationQuery(), as_of=NOW)["samples"]
+        if item["sample_ref"] == external_ref
+    )
     assert "processing_hours_unknown" not in {row["code"] for row in sample["exclusion_reasons"]}
 
     dashboard = WorkbenchDashboardService(conn)

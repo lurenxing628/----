@@ -62,6 +62,7 @@ def snapshot(conn):
 
 def assert_retained(before, after):
     append_only = {"Schedule", "ScheduleHistory", "ScheduleVersionBatches", "ScheduleDeferredOperations",
+                   "ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain",
                    "ScheduleVersionSeq", "OperationLogs", "WorkbenchCommandReceipts", "WorkbenchHistoryEntries",
                    "WorkbenchPlanSourceRefs"}
     mutable_clocks = {"sqlite_sequence", "WorkbenchSourceRevisions"}

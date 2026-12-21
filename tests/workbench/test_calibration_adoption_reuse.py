@@ -130,10 +130,10 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
     from core.models.workbench_calibration import CalibrationQuery
     from core.models.workbench_execution import ProductionReport
     from core.services.workbench.calibration.facts import evaluate_calibration
+    from core.services.workbench.calibration.samples import populate_selected_revisions
     from core.services.workbench.calibration.service import (
         WorkbenchCalibrationService,
         calibration_workspace,
-        export_rows,
         export_suggestions,
         suggestion_detail,
     )
@@ -220,22 +220,20 @@ def test_calibration_prebinds_snapshot_once_per_part_and_defers_report_dto_until
         read = cal.read(query)
         assert calls["part_identity"] == 1 and calls["template_rows"] == 1
         assert calls["report_to_dict"] == 0 and calls["correction_history"] == 0
-    from core.services.workbench.calibration.table import cells as calibration_cells
-
     facts = evaluate_calibration(read, as_of=NOW)
-    cell_cache = {row["suggestion_ref"]: calibration_cells(row) for row in facts["rows"]}
     list_data = calibration_workspace(
         facts,
         query,
         clamp_page=True,
         check_suggestion_ref=None,
-        cell_cache=cell_cache,
         generated_at=NOW.isoformat(timespec="seconds"),
     )
-    selected = export_suggestions(facts, query, cell_cache=cell_cache)
+    selected = export_suggestions(facts, query)
     with cal.read_snapshot():
-        revision_refs = cal.read_selected_reports([ref for row in selected for ref in row["sample_refs"]], bind_snapshot=bind)
-    exported = export_rows(facts, selected, revision_refs, snapshot=snapshot)
+        evidence = cal.read_selected_export_evidence(
+            [ref for row in selected for ref in row.sample_refs], bind_snapshot=bind
+        )
+    exported = populate_selected_revisions(selected, evidence, snapshot=snapshot)
     assert calls["report_to_dict"] == 0 and calls["correction_history"] == 0 and len(list_data["items"]) == 1
     assert not {"sample_refs", "sample_revisions", "exclusion_reasons", "template_snapshot"}.intersection(
         list_data["items"][0]
@@ -433,9 +431,9 @@ def test_internal_partial_report_excludes_by_incomplete_without_basis_unconfirme
     template_ref = case.ref("template_operation", str(case.template_id))
 
     state_facts = calibration(case)
-    state_sample = state_facts["samples_by_ref"][sample_ref]
-    state_codes = [item["code"] for item in state_sample["exclusion_reasons"]]
-    assert state_sample["eligible"] is False
+    (state_row,) = state_facts.rows
+    state_codes = [item.code for item in state_row.exclusion_reasons]
+    assert state_row.eligible_sample_count == 0
     assert "operation_not_complete" in state_codes
     assert "processing_basis_unconfirmed" not in state_codes
 
@@ -501,9 +499,9 @@ def test_external_completed_report_emits_processing_basis_unconfirmed_once(linea
     ext_template_ref = case.ref("template_operation", str(ext_template_id))
 
     state_facts = calibration(case)
-    state_sample = state_facts["samples_by_ref"][ext_sample_ref]
-    state_codes = [item["code"] for item in state_sample["exclusion_reasons"]]
-    assert state_codes.count("processing_basis_unconfirmed") == 1
+    ext_state_row = next(row for row in state_facts.rows if row.template_operation_ref == ext_template_ref)
+    ext_reason = next(item for item in ext_state_row.exclusion_reasons if item.code == "processing_basis_unconfirmed")
+    assert ext_reason.count == 1
 
     client, snapshot_ref = _calibration_client(case)
     detail_resp = client.get(

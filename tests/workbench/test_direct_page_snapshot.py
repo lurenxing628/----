@@ -486,20 +486,35 @@ def test_calibration_export_files_show_deviation_state_and_exclusion_reasons_in_
         assert [row[header.index(name)] for name in missing] == ["未填写", "暂无建议", "未计算"]
 
 
-def test_calibration_filter_values_read_back_the_labels_their_cells_show():
+def test_calibration_filter_values_read_back_the_labels_their_cells_show(lineage_case):
     """列筛选只存单元格身份键：按键读回的字与造格时页面显示的字相同，含缺值和带单位两种。"""
-    from core.services.workbench.calibration.table import cells, filter_value_label
+    from core.models.workbench_calibration import TABLE_COLUMNS
+    from core.services.workbench.calibration.table import column_cell, filter_value_label
+    from tests.workbench.template_lineage_support import calibration, completed
 
-    pending = {"part_no": "P1", "part_name": "Part", "sequence": 10, "operation_label": "Turning", "source": "internal",
-               "old_unit_hours": None, "suggested_unit_hours": None, "sample_count": 3, "deviation_percent": None,
-               "status": "insufficient_data"}
-    suggested = {**pending, "old_unit_hours": 1.5, "suggested_unit_hours": 1.2, "deviation_percent": -20.0, "status": "suggested"}
+    case = lineage_case
+    case.conn.execute("UPDATE PartOperations SET unit_us=5400000000 WHERE id=?", (case.template_id,))
+    case.conn.execute(
+        "INSERT INTO PartOperations(part_no,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
+        "VALUES ('P1',2,'T1','Turning','internal',0,NULL)"
+    )
+    case.conn.commit()
+    completed(case, [1.2, 1.2, 1.2, 1.2, 1.2])
+
+    evaluated = calibration(case).rows
+    (suggested,) = [row for row in evaluated if row.status == "suggested"]
+    (pending,) = [row for row in evaluated if row.old_unit_us is None]
+    assert (suggested.old_unit_us, suggested.suggested_unit_us) == (5_400_000_000, 4_320_000_000)
+    assert (pending.suggested_unit_us, pending.status) == (None, "insufficient_data")
     for row in (pending, suggested):
-        for column, cell in cells(row).items():
+        for column in TABLE_COLUMNS:
+            cell = column_cell(row, column)
             assert filter_value_label(column, cell.key) == cell.label, column
-    assert [cells(pending)[column].label for column in ("old_unit_hours", "suggested_unit_hours", "absolute_deviation_percent")] == [
-        "未填写", "暂无建议", "未计算"]
-    assert cells(suggested)["absolute_deviation_percent"].label == "-20 %"
+    assert [
+        column_cell(pending, column).label
+        for column in ("old_unit_hours", "suggested_unit_hours", "absolute_deviation_percent")
+    ] == ["未填写", "暂无建议", "未计算"]
+    assert column_cell(suggested, "absolute_deviation_percent").label == "-20 %"
 
 
 _CALIBRATION_DUPLICATE = "筛选条件里有重复的列，请重新选择。"
@@ -579,15 +594,12 @@ def test_calibration_list_uses_execution_states_with_zero_schedule_or_unselected
         read = service.read(CalibrationQuery())
         assert op_calls == [] and task_calls == []
         assert selected_ref_calls == [] and rev_calls == []
-    from core.services.workbench.calibration.table import cells as calibration_cells
-
     evaluated = evaluate_calibration(read, as_of=NOW)
     list_data = calibration_workspace(
         evaluated,
         CalibrationQuery(),
         clamp_page=True,
         check_suggestion_ref=None,
-        cell_cache={row["suggestion_ref"]: calibration_cells(row) for row in evaluated["rows"]},
         generated_at=NOW.isoformat(timespec="seconds"),
     )
     assert op_calls == [] and task_calls == []

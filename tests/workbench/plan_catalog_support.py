@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from core.models.enums import DeferredOperationReason
+from core.models.workbench_execution import ExecutionProjection
+from core.services.execution.ledger_reader import ExecutionLedgerReader, project_loaded_fact_map
+from core.services.execution.projection import ReportTimeline, execution_report_timeline
 from core.services.workbench.facts import retention
-from core.services.workbench.facts.gantt_graph import build_gantt_graph, frozen_process_relations
-from core.shared.local_datetime import datetime_to_us, row_interval, us_to_iso
+from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
+from core.services.workbench.facts.gantt_graph import compute_critical_chain, frozen_process_relations
+from core.shared.local_datetime import datetime_to_us, row_interval, us_to_datetime, us_to_iso
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
 from data.repositories.schedule_version_archive_repo import (
     VERSION_HEAD_FIELDS,
     ScheduleVersionArchiveRepository,
     encode_deferred_operations,
+    encode_frozen_segments,
     encode_version_batches,
 )
 
@@ -38,10 +44,6 @@ def seed_operation(conn):
         "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
         "VALUES ('CAT-OP', 'CAT-B', 1, 'Catalog op', 0, 0)"
     ).lastrowid
-
-
-def _empty_graph_json() -> str:
-    return canonical_json(build_gantt_graph([], {}, scope="full_plan", task_intervals={}, operators={}))
 
 
 def _version_batch_refs(conn, version: int) -> Dict[str, str]:
@@ -143,16 +145,14 @@ def ensure_history_head(
             source_kind, source_ref, source_label, run_ref, draft_ref, accepted_at, finished_at,
             algorithm_json, baseline_version, baseline_ref, baseline_kind, baseline_captured_at,
             baseline_captured_task_count, material_policy_json,
-            plan_start_time, plan_end_time, end_includes_point,
-            gantt_node_count, gantt_graph_json
+            plan_start_time, plan_end_time, end_includes_point
         ) VALUES (
             ?, ?, ?, ?, ?, 0,
             ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
             ?, ?,
-            ?, ?, 0,
-            0, ?
+            ?, ?, 0
         )""",
         (
             int(version),
@@ -180,7 +180,6 @@ def ensure_history_head(
             policy_json,
             adopted_iso,
             adopted_iso,
-            _empty_graph_json(),
         ),
     )
     batch_refs = _archive_version_batches(conn, int(version), {op["batch_id"] for op in deferred_ops})
@@ -220,44 +219,78 @@ def ensure_history_head(
     return ref
 
 
-def _reported_segments(
-    conn, operation_refs: Iterable[str]
-) -> Dict[str, Tuple[Tuple[datetime, datetime, Dict[str, Any]], ...]]:
-    """各工序库内有效报工占用的 ``(开始, 结束, 报工)`` 段，按工序永久编号：未作废的报工按台账顺序（录入时刻、报工单号）
-    读出，过滤出正时长段并按 ``(开始, 结束, 报工顺序)`` 稳定排序（同正式落库冻结分段顺序）；报工带设备与人员的
-    永久编号、发布此刻的名称和报工单编号。没有有效报工的工序不在结果里。"""
-    cursor = conn.execute(
-        """SELECT p.operation_ref, p.report_ref, p.actual_start, p.actual_end,
-                  p.actual_machine_ref, m.name AS machine_label, p.actual_operator_ref, o.name AS operator_label
-           FROM WorkbenchProductionReports p
-           JOIN WorkbenchEntityRefs mr ON mr.ref = p.actual_machine_ref
-           JOIN Machines m ON m.machine_id = mr.entity_key
-           JOIN WorkbenchEntityRefs orf ON orf.ref = p.actual_operator_ref
-           JOIN Operators o ON o.operator_id = orf.entity_key
-           WHERE p.operation_ref IN (SELECT value FROM json_each(?))
-             AND p.actual_start IS NOT NULL AND p.actual_end IS NOT NULL
-             AND NOT EXISTS (SELECT 1 FROM WorkbenchProductionReportVoids v WHERE v.report_ref = p.report_ref)
-           ORDER BY p.recorded_at, p.report_no""",
-        (json.dumps(sorted(set(operation_refs))),),
-    )
-    cols = [d[0] for d in cursor.description]
-    reported: Dict[str, List[Tuple[datetime, datetime, Dict[str, Any]]]] = {}
-    for raw in cursor.fetchall():
-        report = dict(zip(cols, raw))
-        reported.setdefault(report["operation_ref"], []).append(
-            (datetime.fromisoformat(report["actual_start"]), datetime.fromisoformat(report["actual_end"]), report)
-        )
-    return {
-        operation_ref: tuple(
-            sorted(((s, e, r) for s, e, r in segments if e > s), key=lambda segment: (segment[0], segment[1]))
-        )
-        for operation_ref, segments in reported.items()
-    }
+@dataclass(frozen=True)
+class _ExecutionSnapshot:
+    by_op_ref: Dict[str, Tuple[ExecutionProjection, ReportTimeline]]
+    resource_labels: Dict[str, str]
 
 
-def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
-    if not s_rows:
-        return build_gantt_graph([], {}, scope="full_plan", task_intervals={}, operators={})
+def _load_execution_snapshot(conn, op_refs: Iterable[str]) -> _ExecutionSnapshot:
+    """按中立台账读取路径一次装载工序的执行投影、报工时间线与实际资源标签。"""
+    unique_refs = list(dict.fromkeys(op_refs))
+    if not unique_refs:
+        return _ExecutionSnapshot(by_op_ref={}, resource_labels={})
+    reader = ExecutionLedgerReader(conn, current_plan_provider=None)
+    with reader.read_snapshot() as ledger:
+        loaded = reader.load(ledger, unique_refs, include_history=False)
+        projections = project_loaded_fact_map(loaded).by_ref
+        by_op_ref: Dict[str, Tuple[ExecutionProjection, ReportTimeline]] = {}
+        resource_refs = set()
+        for op_ref, projection in projections.items():
+            timeline = execution_report_timeline(projection)
+            by_op_ref[op_ref] = (projection, timeline)
+            for seg in timeline.history_segments:
+                if seg.actual_machine_ref is not None:
+                    resource_refs.add(seg.actual_machine_ref)
+                if seg.actual_operator_ref is not None:
+                    resource_refs.add(seg.actual_operator_ref)
+        resource_labels = {
+            row["ref"]: row["label"]
+            for row in reader.resources(ledger, resource_refs)
+        }
+    return _ExecutionSnapshot(by_op_ref=by_op_ref, resource_labels=resource_labels)
+
+
+def _frozen_segments_for_row(
+    row: Dict[str, Any],
+    row_start: datetime,
+    timeline: ReportTimeline,
+    resource_labels: Dict[str, str],
+) -> List[Dict[str, Any]]:
+    """按 ``timeline.history_segments`` 生成单条本厂排程行的 ``ScheduleFrozenSegments`` 归档行，
+    人机永久编号与名称严格取报工实际资源。"""
+    if row["basis_kind"] == "execution_seed":
+        selected = () if int(row["is_point_event"]) == 1 else timeline.history_segments
+    else:
+        selected = tuple(seg for seg in timeline.history_segments if seg.end <= row_start)
+    op_ref = row["operation_ref"]
+    items: List[Dict[str, Any]] = []
+    for seg in selected:
+        if seg.actual_machine_ref is None or seg.actual_operator_ref is None:
+            continue
+        items.append(
+            {
+                "operation_ref": op_ref,
+                "segment_index": len(items),
+                "start_us": datetime_to_us(seg.start),
+                "end_us": datetime_to_us(seg.end),
+                "machine_ref": seg.actual_machine_ref,
+                "machine_label": resource_labels[seg.actual_machine_ref],
+                "operator_ref": seg.actual_operator_ref,
+                "operator_label": resource_labels[seg.actual_operator_ref],
+                "report_ref": seg.report_ref,
+            }
+        )
+    return items
+
+
+def _build_plan_archive_artifacts(
+    conn,
+    s_rows,
+    *,
+    existing_frozen_by_op: Dict[str, List[Dict[str, Any]]],
+    execution_snapshot: Optional[_ExecutionSnapshot] = None,
+) -> Tuple[List[Dict[str, Any]], Dict[str, List[str]], List[str], List[Dict[str, Any]]]:
     batch_ids = sorted({r["batch_id"] for r in s_rows})
     batch_json = json.dumps(batch_ids)
     batches = {
@@ -285,49 +318,56 @@ def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
         operations[op_id] = op_dict
     relations = frozen_process_relations(operations, batches, refs)
     intervals = {r["task_ref"]: row_interval(r) for r in s_rows}
-    def _is_seed(r):
-        return r["source"] == "internal" and r["basis_kind"] == "execution_seed" and not r["is_point_event"]
 
-    # 正时长的内制执行种子行按发布时冻结的报工分段占用资源（与正式落库同一规则），分段只取库内真实报工。
-    seed_refs = [r["operation_ref"] for r in s_rows if _is_seed(r)]
-    reported = _reported_segments(conn, seed_refs) if seed_refs else {}
     tasks = []
+    frozen_segment_items: List[Dict[str, Any]] = []
+    version_relations: Dict[str, List[str]] = {}
     for r in s_rows:
         t_ref = r["task_ref"]
+        op_ref = r["operation_ref"]
+        version_relations[op_ref] = relations[op_ref]
         interval = intervals[t_ref]
-        task: Dict[str, Any] = {
-            "task_ref": t_ref,
-            "operation_ref": r["operation_ref"],
-            "batch_id": r["batch_id"],
-            "piece_id": r["piece_id"],
-            "sequence": r["seq"],
-            "process_label": r["op_type_name"],
-            "start": r["start_time"],
-            "end": r["end_time"],
-            "basis_kind": r["basis_kind"],
-        }
-        if _is_seed(r):
-            occupied = reported[r["operation_ref"]]
-            task["resource_segments"] = tuple(
-                (start, end, report["actual_machine_ref"], report["actual_operator_ref"]) for start, end, report in occupied
+        if r["source"] == "internal":
+            if op_ref in existing_frozen_by_op:
+                op_frozen = existing_frozen_by_op[op_ref]
+            elif execution_snapshot is not None and op_ref in execution_snapshot.by_op_ref:
+                op_frozen = _frozen_segments_for_row(
+                    r,
+                    interval[0],
+                    execution_snapshot.by_op_ref[op_ref][1],
+                    execution_snapshot.resource_labels,
+                )
+            else:
+                op_frozen = []
+            frozen_segment_items.extend(op_frozen)
+            history_items = tuple(
+                HistorySegment(
+                    us_to_datetime(item["start_us"]),
+                    us_to_datetime(item["end_us"]),
+                    item["machine_ref"],
+                    item["operator_ref"],
+                    item["report_ref"],
+                )
+                for item in op_frozen
             )
-            task["segments"] = [
-                {
-                    "start": start.isoformat(),
-                    "end": end.isoformat(),
-                    "machine_ref": report["actual_machine_ref"],
-                    "machine_label": report["machine_label"],
-                    "operator_ref": report["actual_operator_ref"],
-                    "operator_label": report["operator_label"],
-                    "report_ref": report["report_ref"],
-                }
-                for start, end, report in occupied
-            ]
+            expanded = arrangement_segments(
+                source="internal",
+                retention_reason=r["retention_reason"],
+                interval=interval,
+                machine=r["machine_ref"],
+                operator=r["operator_ref"],
+                history=history_items,
+            )
+            resource_segments = tuple((seg.start, seg.end, seg.machine, seg.operator) for seg in expanded)
         elif interval[0] == interval[1]:
-            task["resource_segments"] = ()
+            resource_segments = ()
         else:
-            task["resource_segments"] = ((interval[0], interval[1], r["machine_ref"], r["operator_ref"]),)
-        tasks.append(task)
+            resource_segments = ((interval[0], interval[1], r["machine_ref"], r["operator_ref"]),)
+        tasks.append({
+            "task_ref": t_ref,
+            "operation_ref": op_ref,
+            "resource_segments": resource_segments,
+        })
     operators_by_ref = {
         row[0]: {"status": row[1], "max_concurrent_machines": row[2]}
         for row in conn.execute(
@@ -337,44 +377,52 @@ def _build_plan_gantt_graph(conn, s_rows) -> Dict[str, Any]:
                  ON r.active = 1 AND r.kind = 'operator' AND r.entity_key = o.operator_id"""
         )
     }
-    return build_gantt_graph(tasks, relations, scope="full_plan", task_intervals=intervals, operators=operators_by_ref)
+    critical_task_refs, critical_edges = compute_critical_chain(
+        tasks, version_relations, task_intervals=intervals, operators=operators_by_ref
+    )
+    return frozen_segment_items, version_relations, critical_task_refs, critical_edges
 
 
-def sync_history_from_schedule(conn, version: int) -> None:
+def sync_history_from_schedule(
+    conn,
+    version: int,
+    *,
+    execution_snapshot: Optional[_ExecutionSnapshot] = None,
+) -> None:
+    ver = int(version)
     cursor = conn.execute(
-        """SELECT task_ref, operation_ref, start_time, end_time, start_us, end_us, is_point_event,
+        """SELECT version, op_id, task_ref, operation_ref, start_time, end_time, start_us, end_us, is_point_event,
                   batch_id, piece_id, seq, op_type_name, machine_ref, machine_label,
-                  operator_ref, operator_label, source, basis_kind
+                  operator_ref, operator_label, source, retention_reason, basis_kind
            FROM Schedule
            WHERE version = ?
            ORDER BY start_us ASC, id ASC""",
-        (int(version),),
+        (ver,),
     )
     cols = [d[0] for d in cursor.description]
     s_rows = [dict(zip(cols, row)) for row in cursor.fetchall()]
+    archive_repo = ScheduleVersionArchiveRepository(conn)
+    existing_frozen_by_op: Dict[str, List[Dict[str, Any]]] = {}
+    for frow in archive_repo.list_frozen_segments(ver):
+        existing_frozen_by_op.setdefault(frow["operation_ref"], []).append(frow)
     # 与正式落库一致：批次数是这一版的版本批次头行数（排程行与待料工序都按外键引用它们）。
-    batch_count = len(_version_batch_refs(conn, version))
-    if not s_rows:
-        head = conn.execute("SELECT adopted_at FROM ScheduleHistory WHERE version = ?", (int(version),)).fetchone()
-        if head is None:
-            return
-        adopted_iso = head[0]
-        conn.execute(
-            """UPDATE ScheduleHistory
-               SET batch_count = ?, op_count = 0, plan_start_time = ?, plan_end_time = ?,
-                   end_includes_point = 0, gantt_node_count = 0, gantt_graph_json = ?
-               WHERE version = ?""",
-            (batch_count, adopted_iso, adopted_iso, _empty_graph_json(), int(version)),
-        )
-        return
-    min_start_us = min(int(r["start_us"]) for r in s_rows)
-    max_end_us = max(int(r["end_us"]) for r in s_rows)
+    batch_count = len(_version_batch_refs(conn, ver))
+    conn.execute("DELETE FROM ScheduleFrozenSegments WHERE version = ?", (ver,))
+    conn.execute("DELETE FROM ScheduleVersionRelations WHERE version = ?", (ver,))
+    conn.execute("DELETE FROM ScheduleCriticalChain WHERE version = ?", (ver,))
+    frozen_items, version_relations, critical_task_refs, critical_edges = _build_plan_archive_artifacts(
+        conn,
+        s_rows,
+        existing_frozen_by_op=existing_frozen_by_op,
+        execution_snapshot=execution_snapshot,
+    )
+    min_start_us = min([int(r["start_us"]) for r in s_rows] + [int(item["start_us"]) for item in frozen_items])
+    max_end_us = max([int(r["end_us"]) for r in s_rows] + [int(item["end_us"]) for item in frozen_items])
     end_includes_point = 1 if any(int(r["end_us"]) == max_end_us and int(r["is_point_event"]) == 1 for r in s_rows) else 0
-    graph = _build_plan_gantt_graph(conn, s_rows)
     conn.execute(
         """UPDATE ScheduleHistory
            SET batch_count = ?, op_count = ?, plan_start_time = ?, plan_end_time = ?,
-               end_includes_point = ?, gantt_node_count = ?, gantt_graph_json = ?
+               end_includes_point = ?
            WHERE version = ?""",
         (
             batch_count,
@@ -382,10 +430,15 @@ def sync_history_from_schedule(conn, version: int) -> None:
             us_to_iso(min_start_us),
             us_to_iso(max_end_us),
             end_includes_point,
-            len(graph["nodes"]),
-            canonical_json(graph),
-            int(version),
+            ver,
         ),
+    )
+    archive_repo.create_post_schedule(
+        ver,
+        frozen_segments=encode_frozen_segments(frozen_items),
+        relations_json=canonical_json(version_relations),
+        critical_task_refs_json=canonical_json(critical_task_refs),
+        critical_edges_json=canonical_json(critical_edges),
     )
 
 
@@ -462,10 +515,15 @@ def insert_schedule_rows(
     o_refs, o_names = _resource_maps(conn, "operator", "Operators", "operator_id", operator_ids)
     s_refs, s_names = _resource_maps(conn, "supplier", "Suppliers", "supplier_id", supplier_ids)
 
+    execution_snapshot = _load_execution_snapshot(
+        conn, (op["operation_ref"] for op in ops_by_id.values())
+    )
+
     params: List[Tuple[Any, ...]] = []
     task_refs: List[str] = []
     for item in item_list:
-        op = ops_by_id[int(item["op_id"])]
+        op_id = int(item["op_id"])
+        op = ops_by_id[op_id]
         source = op["source"]
         start_iso, start_us = normalize_schedule_time(item["start_time"])
         end_iso, end_us = normalize_schedule_time(item["end_time"])
@@ -498,7 +556,6 @@ def insert_schedule_rows(
         batch_qty = op["batch_quantity"]
         default_qty = (1 if op["piece_id"] is not None else batch_qty) if batch_qty is not None else None
         qty = item["quantity"] if "quantity" in item else default_qty
-        rem_qty = item["remaining_quantity"] if "remaining_quantity" in item else qty
         q_basis = item["quantity_basis"] if "quantity_basis" in item else quantity_basis
         q_reason = item["quantity_reason"] if "quantity_reason" in item else None
         basis_kind = item["basis_kind"] if "basis_kind" in item else "planned"
@@ -507,6 +564,37 @@ def insert_schedule_rows(
             if "retention_reason" in item
             else retention.retention_reason(basis_kind, retention_source=retention.RetentionSource.NONE)
         )
+        projection, timeline = execution_snapshot.by_op_ref[op["operation_ref"]]
+        if "remaining_quantity" in item:
+            rem_qty = item["remaining_quantity"]
+        elif basis_kind == "execution_seed":
+            rem_qty = 0
+        elif projection.reports and projection.remaining_quantity is not None:
+            rem_qty = projection.remaining_quantity
+        else:
+            rem_qty = qty
+        if basis_kind == "execution_seed":
+            selected_reports = timeline.positive_segments or timeline.segments
+            entry_report_ref = selected_reports[0].report.report_ref if selected_reports else None
+            exit_report_ref = selected_reports[-1].report.report_ref if selected_reports else None
+        else:
+            entry_report_ref = None
+            exit_report_ref = None
+        pause_ref = (
+            timeline.open_pause_ref
+            if (
+                source == "internal"
+                and basis_kind == "planned"
+                and retention_reason != "wip_continuation"
+                and projection.execution_state not in ("unreported", "complete")
+            )
+            else None
+        )
+        first_actual_start_us = (
+            datetime_to_us(timeline.first_actual_start)
+            if source == "internal" and basis_kind != "execution_seed" and timeline.first_actual_start is not None
+            else None
+        )
         sched_id = item["id"] if "id" in item else None
 
         params.append(
@@ -514,7 +602,7 @@ def insert_schedule_rows(
                 sched_id,
                 int(version),
                 t_ref,
-                int(item["op_id"]),
+                op_id,
                 op["op_code"],
                 op["operation_ref"],
                 start_iso,
@@ -548,6 +636,10 @@ def insert_schedule_rows(
                 s_label,
                 retention_reason,
                 basis_kind,
+                entry_report_ref,
+                exit_report_ref,
+                pause_ref,
+                first_actual_start_us,
             )
         )
 
@@ -564,7 +656,8 @@ def insert_schedule_rows(
             machine_id, machine_ref, machine_label,
             operator_id, operator_ref, operator_label,
             supplier_id, supplier_ref, supplier_label,
-            retention_reason, basis_kind
+            retention_reason, basis_kind,
+            entry_report_ref, exit_report_ref, pause_ref, first_actual_start_us
         ) VALUES (
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?,
@@ -575,11 +668,12 @@ def insert_schedule_rows(
             ?, ?, ?,
             ?, ?, ?,
             ?, ?, ?,
-            ?, ?
+            ?, ?,
+            ?, ?, ?, ?
         )""",
         params,
     )
-    sync_history_from_schedule(conn, int(version))
+    sync_history_from_schedule(conn, int(version), execution_snapshot=execution_snapshot)
     return task_refs
 
 

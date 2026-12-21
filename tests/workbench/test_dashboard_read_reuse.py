@@ -990,14 +990,14 @@ def test_dashboard_board_decoupled_from_chassis_gc_and_cross_version_recovery(da
     resp = client.get("/api/workbench/v1/dashboard")
     assert resp.status_code == 200, resp.get_json()
 
-    chassis_key = next(k for k in cache._entries if isinstance(k, tuple) and k[0] == "dashboard_plan_chassis")
-    board_key = next(k for k in cache._entries if isinstance(k, tuple) and k[0] == "dashboard_board")
-    chassis_ref = weakref.ref(cache._entries[chassis_key].payload)
-    board_obj = cache._entries[board_key].payload
+    chassis_key = next(k for k in cache._snapshots if isinstance(k, tuple) and k[0] == "dashboard_plan_chassis")
+    board_key = next(k for k in cache._snapshots if isinstance(k, tuple) and k[0] == "dashboard_board")
+    chassis_ref = weakref.ref(cache._snapshots[chassis_key].payload)
+    board_obj = cache._snapshots[board_key].payload
     assert not hasattr(board_obj, "chassis")
 
-    # 仅淘汰 chassis（保留 board 在 LRU）：底盘无强引用钉住，GC 后立即归 None。
-    cache._entries.pop(chassis_key)
+    # 仅淘汰 chassis（保留 board 在快照槽）：底盘无强引用钉住，GC 后立即归 None。
+    cache._snapshots.pop(chassis_key)
     gc.collect()
     assert chassis_ref() is None
 
@@ -1061,3 +1061,740 @@ def test_dashboard_board_decoupled_from_chassis_gc_and_cross_version_recovery(da
     )
     assert fb_detail.status_code == 200, fb_detail.get_json()
     assert PLAN_READ_SLOTS._available == 2
+
+
+def test_narrow_resource_days_matches_full_metrics_across_segments_concurrency_and_unread_calendar(
+    tmp_path, monkeypatch
+):
+    """窄读 resource_days 与全量 ResourcePressureMetrics.resource_days 100% 语义一致：
+    覆盖冻结实占分段/执行种子、跨天预约正反零容量扩窗、操作员并发容量、日历超限降级及板缓存去重型常驻。"""
+    from core.services.material.stage_availability import MaterialReadiness
+    from core.services.workbench.dashboard.execution import ActualRiskAssessment
+    from core.services.workbench.dashboard.projection import MaterialBatchFact
+    from tests.workbench.dashboard_support import NOW, DashboardCase, api, follow
+    from tests.workbench.execution_ledger_support import LedgerCase, current_database, publish_official_plan
+    from tests.workbench.plan_catalog_support import update_schedule_rows
+    from web.read_cache import get_read_cache
+
+    db_path = tmp_path / "narrow-resource-days.sqlite"
+    conn = current_database(db_path)
+    try:
+        conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('DT1','Turning')")
+        conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('DM1','Lathe 1'),('DM2','Lathe 2'),('DM3','Lathe 3')")
+        conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('DM1','DT1'),('DM2','DT1'),('DM3','DT1')")
+        conn.execute(
+            "INSERT INTO Operators(operator_id,name,max_concurrent_machines) "
+            "VALUES ('DO1','MultiOp',2),('DO2','CrossOp',1)"
+        )
+        conn.execute(
+            "INSERT INTO OperatorMachine(operator_id,machine_id) "
+            "VALUES ('DO1','DM1'),('DO1','DM2'),('DO1','DM3'),('DO2','DM2')"
+        )
+        conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('DP1','Part')")
+        conn.execute("INSERT INTO Materials(material_id,name,unit,stock_qty) VALUES ('DMAT','Steel','kg',1000)")
+        conn.execute(
+            "INSERT INTO WorkCalendar(date,day_type,efficiency_bp,allow_normal,allow_urgent,periods_json) VALUES "
+            "('2026-09-10','workday',10000,'yes','yes','[{\"start\":\"08:00\",\"end\":\"17:00\"}]'),"
+            "('2026-09-11','holiday',10000,'no','no','[]'),"
+            "('2026-09-12','workday',10000,'yes','yes','[{\"start\":\"08:00\",\"end\":\"17:00\"}]')"
+        )
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+            "VALUES ('DB1','DP1','Part',10,'2026-09-12','yes'),('DB2','DP1','Part',10,'2026-09-12','yes')"
+        )
+        # 50 个已齐套批次 + 1 个缺料批次（带未来到料记录），验证 DashboardBoard 零 MaterialReadiness 常驻且只留 1 个入选批次事实。
+        ready_batches = [
+            (f"READY_B{idx:02d}", "DP1", f"Ready Part {idx}", 10, "2026-09-20", "yes") for idx in range(1, 51)
+        ]
+        conn.executemany(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) VALUES (?,?,?,?,?,?)",
+            ready_batches,
+        )
+        conn.executemany(
+            "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+            "reviewed_batch_quantity,quantity_review_required) VALUES (?,'DMAT',10,10,'yes',10,0)",
+            [(row[0],) for row in ready_batches],
+        )
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+            "VALUES ('SHORT_B01','DP1','Short Part',10,'2026-09-20','no')"
+        )
+        short_req_id = conn.execute(
+            "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status,"
+            "reviewed_batch_quantity,quantity_review_required) VALUES ('SHORT_B01','DMAT',10,2,'no',10,0)"
+        ).lastrowid
+        assert short_req_id is not None
+        conn.execute(
+            "INSERT INTO BatchMaterialArrivals(requirement_id,arrival_date,quantity) VALUES (?,'2026-09-20',8)",
+            (short_req_id,),
+        )
+
+        ledger = LedgerCase(conn)
+        op1 = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES ('DOP1','DB1',1,'DT1','Turning','internal',600000000,0)"
+        ).lastrowid
+        op2 = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES ('DOP2','DB2',1,'DT1','Turning','internal',1800000000,0)"
+        ).lastrowid
+        op3 = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES ('DOP3','DB1',2,'DT1','Turning','internal',1800000000,0)"
+        ).lastrowid
+        op4 = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES ('DOP4','DB2',2,'DT1','Turning','internal',1800000000,0)"
+        ).lastrowid
+        op5 = conn.execute(
+            "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,unit_us,setup_us) "
+            "VALUES ('DOP5','DB1',3,'DT1','Turning','internal',720000000,0)"
+        ).lastrowid
+        assert op1 is not None and op2 is not None and op3 is not None and op4 is not None and op5 is not None
+        publish_official_plan(
+            conn,
+            1,
+            [
+                {"op_id": op1, "machine_id": "DM1", "operator_id": "DO1",
+                 "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+                {"op_id": op2, "machine_id": "DM2", "operator_id": "DO1",
+                 "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+                {"op_id": op5, "machine_id": "DM3", "operator_id": "DO1",
+                 "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+                {"op_id": op3, "machine_id": "DM1", "operator_id": "DO1",
+                 "start_time": "2026-09-10T20:00:00", "end_time": "2026-09-11T04:00:00"},
+                {"op_id": op4, "machine_id": "DM2", "operator_id": "DO2",
+                 "start_time": "2026-09-11T22:00:00", "end_time": "2026-09-12T10:00:00"},
+            ],
+            adopted_at="2026-09-08T12:00:00",
+        )
+        conn.commit()
+        # op1 报工晚完工，op2 部分报工（在制续占且带长备注），随后发布 v2 冻结历史实占段并带执行种子与跨天正反预约。
+        r1 = ledger.command(
+            "create",
+            ledger.task(1, op1),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T11:30:00",
+                "completed_quantity": 10,
+                "effective_processing_hours": 3.5,
+                "actual_machine_ref": ledger.ref("machine", "DM1"),
+                "actual_operator_ref": ledger.ref("operator", "DO1"),
+                "remark": "长备注只存在台账，不进值班台板缓存" * 5,
+            },
+        )
+        assert r1["result"] == "committed", r1
+        r2 = ledger.command(
+            "create",
+            ledger.task(1, op2),
+            {
+                "actual_start": "2026-09-09T08:00:00",
+                "actual_end": "2026-09-09T09:30:00",
+                "completed_quantity": 4,
+                "effective_processing_hours": 1.5,
+                "actual_machine_ref": ledger.ref("machine", "DM2"),
+                "actual_operator_ref": ledger.ref("operator", "DO1"),
+                "remark": "在制续占长备注不驻留板缓存" * 5,
+            },
+        )
+        assert r2["result"] == "committed", r2
+        r2_report_ref = r2["data"]["rows"][0]["report_ref"]
+        publish_official_plan(
+            conn,
+            2,
+            [
+                {"op_id": op1, "machine_id": "DM1", "operator_id": "DO1",
+                 "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:30:00",
+                 "basis_kind": "execution_seed"},
+                {"op_id": op2, "machine_id": "DM2", "operator_id": "DO1",
+                 "start_time": "2026-09-09T09:30:00", "end_time": "2026-09-09T11:00:00",
+                 "retention_reason": "wip_continuation"},
+                {"op_id": op5, "machine_id": "DM3", "operator_id": "DO1",
+                 "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+                # 正组（跨天全零容量）：2026-09-10 默认班后 20:00 跨至 2026-09-11 休息日 04:00 -> zero_capacity_reservation=True
+                {"op_id": op3, "machine_id": "DM1", "operator_id": "DO1",
+                 "start_time": "2026-09-10T20:00:00", "end_time": "2026-09-11T04:00:00"},
+                # 反组（跨天休息日延至次日工作班）：2026-09-11 休息日 22:00 跨至 2026-09-12 班内 10:00 -> zero_capacity_reservation=False
+                {"op_id": op4, "machine_id": "DM2", "operator_id": "DO2",
+                 "start_time": "2026-09-11T22:00:00", "end_time": "2026-09-12T10:00:00"},
+            ],
+            adopted_at="2026-09-09T12:00:00",
+        )
+        conn.commit()
+
+        case = DashboardCase(db_path, conn, op1)
+        client = api(case)
+        listed = client.get("/api/workbench/v1/dashboard")
+        assert listed.status_code == 200, listed.get_json()
+        list_body = listed.get_json()
+
+        # 1. 验证底盘与板缓存结构：执行种子与在制续占冻结历史段均非空；板缓存零 MaterialReadiness、零旧伪宽报工结构。
+        cache = get_read_cache(client.application)
+        chassis_entry = next(v.payload for k, v in cache._snapshots.items() if isinstance(k, tuple) and k[0] == "dashboard_plan_chassis")
+        board_entry = next(v.payload for k, v in cache._snapshots.items() if isinstance(k, tuple) and k[0] == "dashboard_board")
+        assert not hasattr(chassis_entry, "resource_days_store")
+        assert not hasattr(chassis_entry, "delivery")
+        assert chassis_entry.delivery_summary is not None
+        assert chassis_entry.tasks_by_batch["DB1"][0] is chassis_entry.tasks[0]
+        assert chassis_entry.downtime_hits is not None
+        assert len(chassis_entry.downtime_hits.tasks) == 4
+        assert all(any(t is item for item in chassis_entry.tasks) for t in chassis_entry.downtime_hits.tasks)
+        internal_tasks = [t for t in chassis_entry.tasks if t.source == "internal"]
+        assert len(internal_tasks) == 5
+        assert all(t.op_code is None for t in internal_tasks)
+
+        seed_tasks = [t for t in chassis_entry.tasks if t.retention_reason == "report_protected"]
+        wip_tasks = [t for t in chassis_entry.tasks if t.retention_reason == "wip_continuation"]
+        assert seed_tasks and all(any(seg.role == "actual" for seg in t.occupied_segments) for t in seed_tasks)
+        assert wip_tasks and all(any(seg.role == "actual" for seg in t.occupied_segments) for t in wip_tasks)
+
+        assert not hasattr(board_entry, "execution_facts")
+        assert not hasattr(board_entry, "material_selected")
+        assert not hasattr(board_entry, "material_availability")
+        assert not hasattr(board_entry, "material_by_id")
+        assert not any(isinstance(val, MaterialReadiness) for val in vars(board_entry).values())
+        actual_entries = [entry for entry in board_entry.entries if entry.category == "actual"]
+        assert actual_entries and all(isinstance(entry.payload_key[1], ActualRiskAssessment) for entry in actual_entries)
+        material_entries = [entry for entry in board_entry.entries if entry.category == "material"]
+        assert len(material_entries) == 1
+        assert isinstance(material_entries[0].payload_key, MaterialBatchFact)
+        assert material_entries[0].payload_key.batch_id == "SHORT_B01"
+        assert len(material_entries[0].payload_key.requirements) == 1
+        assert material_entries[0].payload_key.requirements[0].arrival_revision
+
+        # 2a. 按真实报工 report_ref 精确选中目标 actual 风险项与 SHORT_B01 缺料项，验证详情 source 全等与写命令 _guard 字节级一致。
+        actual_item = next(
+            row
+            for row in list_body["data"]["items"]
+            if row["category"] == "actual" and r2_report_ref in row["source"]["report_refs"]
+        )
+        assert actual_item["source"]["report_refs"] == [r2_report_ref]
+        material_item = next(
+            row
+            for row in list_body["data"]["items"]
+            if row["category"] == "material" and row["source"]["batch_id"] == "SHORT_B01"
+        )
+        detail = client.get(
+            f"/api/workbench/v1/dashboard/items/{actual_item['item_ref']}",
+            query_string={"snapshot_ref": list_body["meta"]["snapshot_ref"]},
+        )
+        assert detail.status_code == 200, detail.get_json()
+        assert detail.get_json()["data"]["item"]["source"] == actual_item["source"]
+        mat_detail = client.get(
+            f"/api/workbench/v1/dashboard/items/{material_item['item_ref']}",
+            query_string={"snapshot_ref": list_body["meta"]["snapshot_ref"]},
+        )
+        assert mat_detail.status_code == 200, mat_detail.get_json()
+        assert mat_detail.get_json()["data"]["item"]["source"] == material_item["source"]
+        tran = client.post(
+            f"/api/workbench/v1/dashboard/items/{actual_item['item_ref']}/transition",
+            json={
+                "request_key": "actual-assessment-guard-01",
+                "write_token": actual_item["write_context"]["write_token"],
+                "input": follow(),
+            },
+        )
+        assert tran.status_code == 200, tran.get_json()
+
+        # 2b. SHORT_B01 缺料风险项（含未来到料记录）写命令真实提交 200，并验证修改未来到料后旧写票被 409 拦截。
+        mat_tran = client.post(
+            f"/api/workbench/v1/dashboard/items/{material_item['item_ref']}/transition",
+            json={
+                "request_key": "material-batch-fact-guard-01",
+                "write_token": material_item["write_context"]["write_token"],
+                "input": follow(),
+            },
+        )
+        assert mat_tran.status_code == 200, mat_tran.get_json()
+        # 重取带新修订的写票，再修改未来到料数量，确认未来到料修订进入 _guard 并拦住旧写票（409）。
+        refreshed_list = client.get("/api/workbench/v1/dashboard").get_json()
+        refreshed_mat = next(
+            row
+            for row in refreshed_list["data"]["items"]
+            if row["category"] == "material" and row["source"]["batch_id"] == "SHORT_B01"
+        )
+        conn.execute("UPDATE BatchMaterialArrivals SET quantity = 7 WHERE requirement_id = ?", (short_req_id,))
+        conn.commit()
+        stale_mat_tran = client.post(
+            f"/api/workbench/v1/dashboard/items/{refreshed_mat['item_ref']}/transition",
+            json={
+                "request_key": "material-future-arrival-stale-01",
+                "write_token": refreshed_mat["write_context"]["write_token"],
+                "input": follow(remark="stale after future arrival edit"),
+            },
+        )
+        assert stale_mat_tran.status_code == 409, stale_mat_tran.get_json()
+
+        # 3. 差分对账：5 个资源（含跨天零容量正组 DM1/DO1 与跨天非零容量反组 DM2/DO2）在 size=1 与 size=2 下逐字段全等。
+        pressure = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "pressure"}).get_json()["data"]
+        assert len(pressure["resources"]) == 5
+        by_label = {row["label"]: row for row in pressure["resources"]}
+        for res in pressure["resources"]:
+            for page_size, page_count in ((1, 4), (2, 2)):
+                for page_no in range(1, page_count + 1):
+                    narrow_doc = client.get(
+                        "/api/workbench/v1/dashboard/analysis",
+                        query_string={
+                            "section": "resource_days",
+                            "resource_ref": res["resource_ref"],
+                            "page": page_no,
+                            "size": page_size,
+                        },
+                    )
+                    assert narrow_doc.status_code == 200, narrow_doc.get_json()
+                    full_doc, *_ = read_dashboard_analysis(
+                        conn,
+                        query=DashboardAnalysisQuery(
+                            "resource_days", number=page_no, size=page_size, resource_ref=res["resource_ref"]
+                        ),
+                        as_of=NOW,
+                    )
+                    assert narrow_doc.get_json()["data"]["resources"] == full_doc["resources"]
+
+        # 显式验证正反两组在单天页（size=1）上的 zero_capacity_reservation 结论非空跑。
+        for positive_label in ("Lathe 1", "MultiOp"):
+            day_0911 = client.get(
+                "/api/workbench/v1/dashboard/analysis",
+                query_string={
+                    "section": "resource_days",
+                    "resource_ref": by_label[positive_label]["resource_ref"],
+                    "page": 3,
+                    "size": 1,
+                },
+            ).get_json()["data"]["resources"][0]["days"][0]
+            assert day_0911["date"] == "2026-09-11"
+            assert day_0911["zero_capacity_reservation"] is True
+        for negative_label in ("Lathe 2", "CrossOp"):
+            day_0911 = client.get(
+                "/api/workbench/v1/dashboard/analysis",
+                query_string={
+                    "section": "resource_days",
+                    "resource_ref": by_label[negative_label]["resource_ref"],
+                    "page": 3,
+                    "size": 1,
+                },
+            ).get_json()["data"]["resources"][0]["days"][0]
+            assert day_0911["date"] == "2026-09-11"
+            assert day_0911["task_count"] >= 1
+            assert day_0911["zero_capacity_reservation"] is False
+
+        # 4. 日历超限降级（UnreadCalendar）下切到 2026-09-09 的 DO1 真实人员并发日，验证并发重叠与降级原因逐字段全等。
+        update_schedule_rows(
+            conn, 2, where="op_id = ?", params=(op4,), start_time="2010-01-04T08:00:00", end_time="2010-01-04T11:00:00"
+        )
+        conn.commit()
+        cache.clear()
+        unread_pressure = client.get("/api/workbench/v1/dashboard/analysis", query_string={"section": "pressure"}).get_json()["data"]
+        op_res = next(row for row in unread_pressure["resources"] if row["kind"] == "operator" and row["label"] == "MultiOp")
+        concurrent_page = (date(2026, 9, 9) - date(2010, 1, 4)).days + 1
+        narrow_unread = client.get(
+            "/api/workbench/v1/dashboard/analysis",
+            query_string={
+                "section": "resource_days",
+                "resource_ref": op_res["resource_ref"],
+                "page": concurrent_page,
+                "size": 1,
+            },
+        )
+        assert narrow_unread.status_code == 200, narrow_unread.get_json()
+        full_unread, *_ = read_dashboard_analysis(
+            conn,
+            query=DashboardAnalysisQuery("resource_days", number=concurrent_page, size=1, resource_ref=op_res["resource_ref"]),
+            as_of=NOW,
+        )
+        narrow_days = narrow_unread.get_json()["data"]["resources"][0]["days"]
+        assert len(narrow_days) == 1
+        assert narrow_days[0]["date"] == "2026-09-09"
+        assert narrow_days[0]["task_count"] >= 2
+        assert narrow_days[0]["span_overlap_us"] == 2 * 3600 * 1_000_000
+        assert narrow_days[0]["calendar_state"] == "unavailable"
+        assert narrow_unread.get_json()["data"]["resources"] == full_unread["resources"]
+    finally:
+        conn.close()
+
+
+def test_stale_ticket_queued_behind_busy_slot_rejects_without_recomputing_chassis(dashboard_case, monkeypatch):
+    """读槽占满排队期间来源修订推进：持旧票请求 /dashboard 与 /dashboard/analysis 在槽内零重查底盘、
+    零污染 K=2 快照槽直接报 409；同波合法无票请求正常成功且 _inflight 归零。"""
+    import threading
+    import time
+
+    from tests.workbench.dashboard_support import api
+    from web.read_cache import get_read_cache
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import dashboard_analysis as dashboard_analysis_route
+    from web.routes.workbench.read_budget import ReadBudget
+
+    client = api(dashboard_case)
+    app = client.application
+    cache = get_read_cache(app)
+
+    def wait_until(predicate, message: str, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.01)
+        raise AssertionError(message)
+
+    orig_capture = dashboard_analysis_route.capture_plan_chassis_facts
+
+    def run_queued_stale_scenario(*, path: str, query_params: dict, version_to_publish: int, with_fresh_waiter: bool):
+        cache.clear()
+        initial = client.get(path, query_string=query_params)
+        assert initial.status_code == 200, initial.get_json()
+        old_token = initial.get_json()["meta"]["snapshot_ref"]
+        cache.clear()
+
+        budget = ReadBudget(1)
+        blocker_holding = threading.Event()
+        release_blocker = threading.Event()
+        capture_calls = []
+        results = {}
+
+        def tracked_capture(conn, **kwargs):
+            capture_calls.append(True)
+            return orig_capture(conn, **kwargs)
+
+        def hold_slot() -> None:
+            with budget.slot():
+                blocker_holding.set()
+                assert release_blocker.wait(5)
+
+        def run_stale() -> None:
+            resp = app.test_client().get(path, query_string={**query_params, "snapshot_ref": old_token})
+            results["stale"] = (resp.status_code, resp.get_json())
+
+        def run_fresh() -> None:
+            resp = app.test_client().get(path, query_string=query_params)
+            results["fresh"] = (resp.status_code, resp.get_json())
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dashboard_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_analysis_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_analysis_route, "capture_plan_chassis_facts", tracked_capture)
+
+            t_blocker = threading.Thread(target=hold_slot)
+            t_stale = threading.Thread(target=run_stale)
+            t_blocker.start()
+            assert blocker_holding.wait(5)
+
+            t_stale.start()
+            wait_until(lambda: len(budget._waiting) == 1, f"stale request on {path} did not queue on read slot")
+
+            t_fresh = None
+            if with_fresh_waiter:
+                orig_wait = threading.Event.wait
+                waiter_parked = threading.Event()
+
+                def tracked_wait(self_ev, timeout=None):
+                    if threading.current_thread() is t_fresh:
+                        waiter_parked.set()
+                    return orig_wait(self_ev, timeout)
+
+                patch.setattr(threading.Event, "wait", tracked_wait)
+                t_fresh = threading.Thread(target=run_fresh)
+                t_fresh.start()
+                assert waiter_parked.wait(5), f"fresh waiter on {path} did not join inflight flight"
+
+            dashboard_case.plan(version_to_publish)
+            dashboard_case.conn.commit()
+            release_blocker.set()
+
+            t_blocker.join(5)
+            t_stale.join(5)
+            if t_fresh is not None:
+                t_fresh.join(5)
+
+        assert not t_blocker.is_alive() and not t_stale.is_alive()
+        assert results["stale"][0] == 409, results["stale"]
+        assert results["stale"][1]["error"]["code"] == "snapshot_stale"
+        assert len(cache._inflight) == 0
+        if with_fresh_waiter:
+            assert t_fresh is not None and not t_fresh.is_alive()
+            assert results["fresh"][0] == 200, results["fresh"]
+            expected_plan_ref = dashboard_case.conn.execute(
+                "SELECT plan_ref FROM ScheduleHistory WHERE version = ?", (version_to_publish,)
+            ).fetchone()[0]
+            assert results["fresh"][1]["data"]["plan"]["plan_ref"] == expected_plan_ref
+            assert len(capture_calls) == 1
+        else:
+            assert capture_calls == []
+            assert len(cache._snapshots) == 0
+
+    # 1. /dashboard 独自旧票排队零重查、零污染快照槽，以及同波合法无票请求正常成功。
+    run_queued_stale_scenario(path="/api/workbench/v1/dashboard", query_params={}, version_to_publish=2, with_fresh_waiter=False)
+    run_queued_stale_scenario(path="/api/workbench/v1/dashboard", query_params={}, version_to_publish=3, with_fresh_waiter=True)
+
+    # 2. /dashboard/analysis 非微分区（delivery）与微分区（material）旧票排队零重查、零污染快照槽，以及同波无票成功。
+    run_queued_stale_scenario(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "delivery"},
+        version_to_publish=4,
+        with_fresh_waiter=False,
+    )
+    run_queued_stale_scenario(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "delivery"},
+        version_to_publish=5,
+        with_fresh_waiter=True,
+    )
+    run_queued_stale_scenario(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "material"},
+        version_to_publish=6,
+        with_fresh_waiter=False,
+    )
+    run_queued_stale_scenario(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "material"},
+        version_to_publish=7,
+        with_fresh_waiter=True,
+    )
+
+
+def test_chassis_leader_private_admission_does_not_reject_same_wave_fresh_ticket_waiters(dashboard_case, monkeypatch):
+    """A2-01：get_dashboard_plan_chassis 仅私核 Leader 票据、不向同波 Waiter 广播细粒度修订。
+    验证反向时序（旧票 Leader 停在投影阶段、细修订推进后合法新票成为同波 Waiter）及三线程跨基础键等待 + 细修订推进：
+    旧票 Leader 返 409，合法新票与跨基础键 Waiter 均复用 18 键底盘返 200。"""
+    import threading
+
+    from tests.workbench.dashboard_support import api
+    from web.read_cache import _CACHE_EXTENSION, WorkbenchReadCache, get_read_cache
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import dashboard_analysis as dashboard_analysis_route
+    from web.routes.workbench.read_budget import ReadBudget
+
+    client = api(dashboard_case)
+    app = client.application
+    primary_cache = get_read_cache(app)
+    orig_build_chassis = dashboard_analysis_route.build_plan_chassis
+    orig_dash_revs = dashboard_route.read_source_revisions
+    orig_analysis_revs = dashboard_analysis_route.read_source_revisions
+    orig_event_wait = threading.Event.wait
+
+    def issue_fresh_token_via_http(path: str, query_params: dict) -> str:
+        temp_cache = WorkbenchReadCache()
+        app.extensions[_CACHE_EXTENSION] = temp_cache
+        try:
+            resp = app.test_client().get(path, query_string=query_params)
+            assert resp.status_code == 200, resp.get_json()
+            return resp.get_json()["meta"]["snapshot_ref"]
+        finally:
+            app.extensions[_CACHE_EXTENSION] = primary_cache
+
+    def run_reverse_order(*, path: str, query_params: dict, material_label: str) -> None:
+        primary_cache.clear()
+        old_token = client.get(path, query_string=query_params).get_json()["meta"]["snapshot_ref"]
+        primary_cache.clear()
+
+        budget = ReadBudget(2)
+        leader_in_project = threading.Event()
+        release_leader = threading.Event()
+        waiter_parked = threading.Event()
+        primary_builds = []
+        results = {}
+        holder: dict = {}
+
+        def gated_build_chassis(facts, base_revs):
+            cur = threading.current_thread()
+            if cur in holder.values():
+                primary_builds.append(True)
+            if cur is holder.get("leader"):
+                leader_in_project.set()
+                assert release_leader.wait(5)
+            return orig_build_chassis(facts, base_revs)
+
+        def tracked_wait(self_ev, timeout=None):
+            if threading.current_thread() is holder.get("waiter") and any(
+                flight.event is self_ev for flight in primary_cache._inflight.values()
+            ):
+                waiter_parked.set()
+            return orig_event_wait(self_ev, timeout)
+
+        def run_leader() -> None:
+            resp = app.test_client().get(path, query_string={**query_params, "snapshot_ref": old_token})
+            results["leader"] = (resp.status_code, resp.get_json())
+
+        def run_waiter(new_token: str) -> None:
+            resp = app.test_client().get(path, query_string={**query_params, "snapshot_ref": new_token})
+            results["waiter"] = (resp.status_code, resp.get_json())
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dashboard_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_analysis_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_analysis_route, "build_plan_chassis", gated_build_chassis)
+            patch.setattr(dashboard_route, "build_plan_chassis", gated_build_chassis)
+            patch.setattr(threading.Event, "wait", tracked_wait)
+
+            t_leader = threading.Thread(target=run_leader)
+            holder["leader"] = t_leader
+            t_leader.start()
+            assert leader_in_project.wait(5), f"leader on {path} did not reach build_plan_chassis"
+
+            # 修改 Materials 仅推进细粒度修订，18 基础键保持不变。
+            dashboard_case.conn.execute(
+                "UPDATE Materials SET name = ? WHERE material_id = 'DMAT'",
+                (material_label,),
+            )
+            dashboard_case.conn.commit()
+            new_token = issue_fresh_token_via_http(path, query_params)
+
+            t_waiter = threading.Thread(target=run_waiter, args=(new_token,))
+            holder["waiter"] = t_waiter
+            t_waiter.start()
+            assert waiter_parked.wait(5), f"fresh-ticket waiter on {path} did not join leader flight"
+
+            release_leader.set()
+            t_leader.join(5)
+            t_waiter.join(5)
+
+        assert not t_leader.is_alive() and not t_waiter.is_alive()
+        assert results["leader"][0] == 409, results["leader"]
+        assert results["leader"][1]["error"]["code"] == "snapshot_stale"
+        assert results["waiter"][0] == 200, results["waiter"]
+        if path.endswith("/dashboard"):
+            mat_item = next(row for row in results["waiter"][1]["data"]["items"] if row["category"] == "material")
+            assert mat_item["source"]["requirements"][0]["label"] == material_label
+        assert len(primary_builds) == 1
+        assert len(primary_cache._inflight) == 0
+        assert budget._available == 2
+
+    def run_three_thread_cross_base(*, path: str, query_params: dict, version_to_publish: int, material_label: str) -> None:
+        primary_cache.clear()
+        budget = ReadBudget(2)
+        cross_probed = threading.Event()
+        release_cross = threading.Event()
+        leader_in_project = threading.Event()
+        release_leader = threading.Event()
+        cross_parked = threading.Event()
+        waiter_parked = threading.Event()
+        cross_paused = []
+        primary_builds = []
+        results = {}
+        holder: dict = {}
+
+        def wrap_revs(orig_fn):
+            def gated_revs(conn, keys):
+                revs = orig_fn(conn, keys)
+                if threading.current_thread() is holder.get("cross") and not cross_paused:
+                    cross_paused.append(True)
+                    cross_probed.set()
+                    assert release_cross.wait(5)
+                return revs
+
+            return gated_revs
+
+        def gated_build_chassis(facts, base_revs):
+            cur = threading.current_thread()
+            if cur in holder.values():
+                primary_builds.append(True)
+            if cur is holder.get("leader"):
+                leader_in_project.set()
+                assert release_leader.wait(5)
+            return orig_build_chassis(facts, base_revs)
+
+        def tracked_wait(self_ev, timeout=None):
+            cur = threading.current_thread()
+            if any(flight.event is self_ev for flight in primary_cache._inflight.values()):
+                if cur is holder.get("cross"):
+                    cross_parked.set()
+                elif cur is holder.get("waiter"):
+                    waiter_parked.set()
+            return orig_event_wait(self_ev, timeout)
+
+        def run_cross() -> None:
+            resp = app.test_client().get(path, query_string=query_params)
+            results["cross"] = (resp.status_code, resp.get_json())
+
+        def run_leader(old_b1_token: str) -> None:
+            resp = app.test_client().get(path, query_string={**query_params, "snapshot_ref": old_b1_token})
+            results["leader"] = (resp.status_code, resp.get_json())
+
+        def run_waiter(new_b1_token: str) -> None:
+            resp = app.test_client().get(path, query_string={**query_params, "snapshot_ref": new_b1_token})
+            results["waiter"] = (resp.status_code, resp.get_json())
+
+        with monkeypatch.context() as patch:
+            patch.setattr(dashboard_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_analysis_route, "PLAN_READ_SLOTS", budget)
+            patch.setattr(dashboard_route, "read_source_revisions", wrap_revs(orig_dash_revs))
+            patch.setattr(dashboard_analysis_route, "read_source_revisions", wrap_revs(orig_analysis_revs))
+            patch.setattr(dashboard_analysis_route, "build_plan_chassis", gated_build_chassis)
+            patch.setattr(dashboard_route, "build_plan_chassis", gated_build_chassis)
+            patch.setattr(threading.Event, "wait", tracked_wait)
+
+            # 线程 1：在旧基础键（V_old）读完 probe_revs 后暂停，随后发布新版本推进基础键。
+            t_cross = threading.Thread(target=run_cross)
+            holder["cross"] = t_cross
+            t_cross.start()
+            assert cross_probed.wait(5), f"cross-base thread on {path} did not probe old base revisions"
+
+            dashboard_case.plan(version_to_publish)
+            dashboard_case.conn.commit()
+            old_b1_token = issue_fresh_token_via_http(path, query_params)
+            primary_cache.clear()
+
+            # 线程 2：携 (B1, M0) 票成为 B1 底盘 Leader，核票后停在 build_plan_chassis。
+            t_leader = threading.Thread(target=run_leader, args=(old_b1_token,))
+            holder["leader"] = t_leader
+            t_leader.start()
+            assert leader_in_project.wait(5), f"B1 leader on {path} did not reach build_plan_chassis"
+
+            # 推进细修订（M0 -> M1，B1 不变）并签出合法新票 (B1, M1)。
+            dashboard_case.conn.execute(
+                "UPDATE Materials SET name = ? WHERE material_id = 'DMAT'",
+                (material_label,),
+            )
+            dashboard_case.conn.commit()
+            new_b1_token = issue_fresh_token_via_http(path, query_params)
+
+            # 放行线程 1 携旧 probe=B0 入槽发现 actual_key=B1 != B0 并挂上 wait_flight(B1)；同时线程 3 携新票挂上 flight(B1)。
+            release_cross.set()
+            assert cross_parked.wait(5), f"cross-base thread on {path} did not park on wait_flight"
+
+            t_waiter = threading.Thread(target=run_waiter, args=(new_b1_token,))
+            holder["waiter"] = t_waiter
+            t_waiter.start()
+            assert waiter_parked.wait(5), f"fresh-ticket waiter on {path} did not join B1 flight"
+
+            release_leader.set()
+            t_cross.join(5)
+            t_leader.join(5)
+            t_waiter.join(5)
+
+        assert not t_cross.is_alive() and not t_leader.is_alive() and not t_waiter.is_alive()
+        expected_plan_ref = dashboard_case.conn.execute(
+            "SELECT plan_ref FROM ScheduleHistory WHERE version = ?", (version_to_publish,)
+        ).fetchone()[0]
+        assert results["leader"][0] == 409, results["leader"]
+        assert results["leader"][1]["error"]["code"] == "snapshot_stale"
+        assert results["cross"][0] == 200, results["cross"]
+        assert results["cross"][1]["data"]["plan"]["plan_ref"] == expected_plan_ref
+        assert results["waiter"][0] == 200, results["waiter"]
+        assert results["waiter"][1]["data"]["plan"]["plan_ref"] == expected_plan_ref
+        assert len(primary_builds) == 1
+        assert len(primary_cache._inflight) == 0
+        assert budget._available == 2
+
+    # 1. 双线程反向时序：/dashboard 与 /dashboard/analysis?section=material。
+    run_reverse_order(path="/api/workbench/v1/dashboard", query_params={}, material_label="Steel-Rev-Dash")
+    run_reverse_order(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "material"},
+        material_label="Steel-Rev-Mat",
+    )
+
+    # 2. 三线程跨基础键等待 + 细修订推进：/dashboard 与 /dashboard/analysis?section=material。
+    run_three_thread_cross_base(
+        path="/api/workbench/v1/dashboard",
+        query_params={},
+        version_to_publish=2,
+        material_label="Steel-Cross-Dash",
+    )
+    run_three_thread_cross_base(
+        path="/api/workbench/v1/dashboard/analysis",
+        query_params={"section": "material"},
+        version_to_publish=3,
+        material_label="Steel-Cross-Mat",
+    )

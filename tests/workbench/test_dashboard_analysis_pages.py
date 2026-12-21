@@ -521,21 +521,42 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
 
     case = dashboard_case
     client = api(case)
-    # 先对既有齐套风险项登记处置，随后扩增全库待排物料需求超 50,000 行，验证既有处置保留为 not_currently_evaluated。
+    # 先对既有活跃齐套风险项登记处置，同时新建一个临时批次登记处置后再删除，随后扩增全库待排物料需求超 50,000 行：
+    # 验证活跃已登记处置仍按真实齐套诊断产出且与详情/写命令同源一致，仅已删除退活跃的历史处置项落入 not_currently_evaluated。
+    case.conn.execute(
+        "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
+        "VALUES ('GONE-MAT','DP1','Gone Part',1,'2026-09-14','no')"
+    )
+    case.conn.execute(
+        "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
+        "VALUES ('GONE-MAT','DMAT',5,0,'no')"
+    )
+    case.conn.commit()
+
     initial_mat = client.get(BASE, query_string={"category": "material"})
     assert initial_mat.status_code == 200, initial_mat.get_json()
-    handled_mat_item = initial_mat.get_json()["data"]["items"][0]
-    mat_tran = client.post(
-        f"{BASE}/items/{handled_mat_item['item_ref']}/transition",
-        json={
-            "request_key": "r5-maj-1-mat-keep",
-            "write_token": handled_mat_item["write_context"]["write_token"],
-            "input": follow(),
-        },
-    )
-    assert mat_tran.status_code == 200, mat_tran.get_json()
+    initial_mat_items = initial_mat.get_json()["data"]["items"]
+    handled_mat_item = next(row for row in initial_mat_items if row["source"]["batch_id"] == "DB1")
+    gone_mat_item = next(row for row in initial_mat_items if row["source"]["batch_id"] == "GONE-MAT")
+    for req_key, target_item in (
+        ("r5-maj-1-mat-keep", handled_mat_item),
+        ("a2-02-mat-gone-01", gone_mat_item),
+    ):
+        mat_tran = client.post(
+            f"{BASE}/items/{target_item['item_ref']}/transition",
+            json={
+                "request_key": req_key,
+                "write_token": target_item["write_context"]["write_token"],
+                "input": follow(),
+            },
+        )
+        assert mat_tran.status_code == 200, mat_tran.get_json()
+    case.conn.execute("DELETE FROM BatchMaterials WHERE batch_id = 'GONE-MAT'")
+    case.conn.execute("DELETE FROM Batches WHERE batch_id = 'GONE-MAT'")
+    case.conn.commit()
 
-    # 符合单批上限的真实生产规模：1 个零需求待排批 + 502 个待排批 × 每批 100 条需求 = 50,200 条 BatchMaterials。
+    # 符合单批上限的真实生产规模：1 个零需求待排批 + 101 个待排批 × 每批 501 条需求 = 50,601 条 BatchMaterials。
+    # 首块 100 批（50,100 行）真实触发 query_too_large 二分拆块（100 -> 50 -> 50 -> 1）。
     case.conn.execute(
         "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
         "VALUES ('PEND-FIRST','DP1','Part',1,'2026-09-15','yes')"
@@ -543,28 +564,107 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     case.conn.executemany(
         "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date,ready_status) "
         "VALUES (?,'DP1','Part',1,'2026-09-16','no')",
-        [(f"PEND-B{b_idx:03d}",) for b_idx in range(502)],
+        [(f"PEND-B{b_idx:03d}",) for b_idx in range(101)],
     )
     case.conn.executemany(
         "INSERT INTO Materials(material_id,name,unit,stock_qty) VALUES (?, 'BulkMat', 'kg', 1)",
-        [(f"BM-{m_idx:03d}",) for m_idx in range(100)],
+        [(f"BM-{m_idx:03d}",) for m_idx in range(501)],
     )
     case.conn.executemany(
         "INSERT INTO BatchMaterials(batch_id,material_id,required_qty,available_qty,ready_status) "
         "VALUES (?, ?, 2, 0, 'no')",
-        [(f"PEND-B{b_idx:03d}", f"BM-{m_idx:03d}") for b_idx in range(502) for m_idx in range(100)],
+        [(f"PEND-B{b_idx:03d}", f"BM-{m_idx:03d}") for b_idx in range(101) for m_idx in range(501)],
     )
     case.conn.commit()
 
-    # 未删任何物料数据下：首屏整页、交期分类与独立分析物料分页全部返回 200，物料分类标记 unavailable、risk_count 为 None，已登记处置保留。
+    # 未删任何物料数据下：首屏整页、交期分类与独立分析物料分页全部返回 200；物料分类保持 unavailable、risk_count 为 None，
+    # 而活跃已登记处置项按真实齐套事实产出（source_state == "current"），列表/详情/写命令三入口 100% 同源一致。
     full_dash = client.get(BASE)
     assert full_dash.status_code == 200, full_dash.get_json()
-    full_data = full_dash.get_json()["data"]
+    full_payload = full_dash.get_json()
+    full_data = full_payload["data"]
     assert full_data["categories"]["material"]["state"] == "unavailable"
     assert full_data["categories"]["material"]["risk_count"] is None
+    assert full_data["categories"]["material"]["known_risk_count"] == 1
     assert [issue["code"] for issue in full_data["categories"]["material"]["issues"]] == ["material_fact_limit"]
     kept_mat = next(row for row in full_data["items"] if row["item_ref"] == handled_mat_item["item_ref"])
-    assert kept_mat["source_state"] == "not_currently_evaluated" and kept_mat["risk"]["active"] is None
+    assert kept_mat["source_state"] == "current" and kept_mat["risk"]["active"] is True
+    gone_mat = next(row for row in full_data["items"] if row["item_ref"] == gone_mat_item["item_ref"])
+    assert gone_mat["source_state"] == "not_currently_evaluated" and gone_mat["risk"]["active"] is None
+
+    kept_detail = client.get(
+        f"{BASE}/items/{kept_mat['item_ref']}",
+        query_string={"snapshot_ref": full_payload["meta"]["snapshot_ref"]},
+    )
+    assert kept_detail.status_code == 200, kept_detail.get_json()
+    kept_detail_item = kept_detail.get_json()["data"]["item"]
+    assert kept_detail_item["source_state"] == "current"
+    assert kept_detail_item["source"] == kept_mat["source"]
+    assert kept_detail_item["risk"] == kept_mat["risk"]
+
+    over_limit_tran = client.post(
+        f"{BASE}/items/{kept_mat['item_ref']}/transition",
+        json={
+            "request_key": "a2-02-over-limit-list-token-ok",
+            "write_token": kept_mat["write_context"]["write_token"],
+            "input": follow(remark="over-limit transition via list write token"),
+        },
+    )
+    assert over_limit_tran.status_code == 200, over_limit_tran.get_json()
+    assert over_limit_tran.get_json()["result"] == "committed"
+
+    # 重取超限列表拿最新写票，再修改该批次物料名称推进物料修订，验证旧列表写票被写命令拦截为 409 stale_write。
+    refreshed_over = client.get(BASE)
+    assert refreshed_over.status_code == 200, refreshed_over.get_json()
+    refreshed_mat = next(
+        row for row in refreshed_over.get_json()["data"]["items"] if row["item_ref"] == handled_mat_item["item_ref"]
+    )
+    target_material_id = refreshed_mat["source"]["requirements"][0]["business_code"]
+    case.conn.execute(
+        "UPDATE Materials SET name = 'Steel-Renamed-OverLimit' WHERE material_id = ?",
+        (target_material_id,),
+    )
+    case.conn.commit()
+    stale_over_tran = client.post(
+        f"{BASE}/items/{refreshed_mat['item_ref']}/transition",
+        json={
+            "request_key": "a2-02-over-limit-stale-token",
+            "write_token": refreshed_mat["write_context"]["write_token"],
+            "input": follow(remark="stale after material rename"),
+        },
+    )
+    assert stale_over_tran.status_code == 409, stale_over_tran.get_json()
+    assert stale_over_tran.get_json()["error"]["code"] == "stale_write"
+
+    # 验证共用分块提取原语：空集合 0 SQL；101 批（50,601 行需求）触发 query_too_large 超限拆块且非逐批 N+1。
+    from core.services.workbench.dashboard.facts import load_material_batch_facts
+    from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
+
+    chunk_sql_log = []
+    case.conn.set_trace_callback(chunk_sql_log.append)
+    try:
+        source_repo = DashboardSourceRepository(case.conn)
+        assert load_material_batch_facts(source_repo, (), "2026-09-10") == []
+        assert chunk_sql_log == []
+        bulk_batches = [b for b in source_repo.table("Batches") if b["batch_id"].startswith("PEND-B")]
+        assert len(bulk_batches) == 101
+        chunk_sql_log.clear()
+        bulk_facts = load_material_batch_facts(source_repo, bulk_batches, "2026-09-10")
+        assert len(bulk_facts) == 101
+        bm_selects = sum(1 for sql in chunk_sql_log if "BatchMaterials" in sql)
+        assert 1 < bm_selects < 10, bm_selects
+    finally:
+        case.conn.set_trace_callback(None)
+
+    expected_bulk_reqs = [
+        (row[0], row[1], row[2])
+        for row in case.conn.execute(
+            "SELECT batch_id, id, material_id FROM BatchMaterials WHERE batch_id LIKE 'PEND-B%' ORDER BY batch_id, id"
+        ).fetchall()
+    ]
+    actual_bulk_reqs = [(f.batch_id, r.req_id, r.material_id) for f in bulk_facts for r in f.requirements]
+    assert len(expected_bulk_reqs) == 50601
+    assert actual_bulk_reqs == expected_bulk_reqs
 
     listed = client.get(BASE, query_string={"category": "delivery"})
     assert listed.status_code == 200, listed.get_json()
@@ -574,7 +674,7 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     mat_page1 = client.get(BASE + "/analysis", query_string={"section": "material", "page": 1, "size": 1})
     assert mat_page1.status_code == 200, mat_page1.get_json()
     mat_body = mat_page1.get_json()["data"]
-    assert mat_body["pagination"]["total"] == 503
+    assert mat_body["pagination"]["total"] == 102
     assert [row["batch_id"] for row in mat_body["pending"]["items"]] == ["PEND-FIRST"]
     mat_token = mat_page1.get_json()["meta"]["snapshot_ref"]
     mat_page2 = client.get(
@@ -583,7 +683,7 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     )
     assert mat_page2.status_code == 200, mat_page2.get_json()
     assert [row["batch_id"] for row in mat_page2.get_json()["data"]["pending"]["items"]] == ["PEND-B000"]
-    assert len(mat_page2.get_json()["data"]["pending"]["items"][0]["requirements"]) == 100
+    assert len(mat_page2.get_json()["data"]["pending"]["items"][0]["requirements"]) == 501
 
     # 首读 404（resource_days 未知资源、timeline locate_batch_ref 未知批次）与 413 均零签发孤儿票。
     read_tokens = client.application.extensions[_EXTENSION_KEY]["workbench-read-v1"]["tokens"]
@@ -602,7 +702,7 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     assert too_large.status_code == 413
     assert set(read_tokens) == before_tokens
 
-    # 推进源版本后，旧票续读即使目标资源不存在也最先返回 409 snapshot_stale。
+    # 推进源版本后，旧票续读立即返回 409 snapshot_stale。
     valid_days = client.get(
         BASE + "/analysis",
         query_string={
@@ -627,8 +727,6 @@ def test_material_page_loads_only_sliced_pending_batches_and_analysis_avoids_orp
     assert mat_token != days_token
 
     # 处置一条交期项后，按新快照读这一条的处置历史。
-    list_snap = listed.get_json()["meta"]["snapshot_ref"]
-    delivery_item = listed.get_json()["data"]["items"][0]
     # Machines 已改名推进修订，重读当前交期列表拿最新快照与写票。
     listed = client.get(BASE, query_string={"category": "delivery"})
     assert listed.status_code == 200, listed.get_json()
@@ -681,8 +779,6 @@ def test_pending_material_arrivals_stream_above_50k_rows_and_lightweight_batch_s
     case = dashboard_case
     client = api(case)
 
-    # 1. 空需求集合的到料归约返回空字典；DB1 已复核需求带多条到料时，_load_material 对每批仅调 1 次 readiness_diagnostics，
-    # 且单条详情与处置流式 fold_batch_arrivals 算出的 source_revision 与列表完全一致。
     assert DashboardSourceRepository(case.conn).reviewed_arrival_totals((), "2026-09-10") == {}
     db1_req_id = case.conn.execute("SELECT id FROM BatchMaterials WHERE batch_id='DB1'").fetchone()[0]
     case.conn.execute(

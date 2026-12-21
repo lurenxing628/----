@@ -114,6 +114,8 @@ def test_report_revision_change_rejects_preview_with_the_same_recommendation(rea
     case = ready_adoption_case
     _, extra_reports = completed(case, [3] * (MAX_SAMPLES + 1), prefix="OLDER-SAMPLE", version=3)
     before = service(case.conn).preview(case.template_ref)
+    before_exclusions = {row["code"]: row["count"] for row in before["suggestion"]["exclusion_reasons"]}
+    assert before_exclusions["outside_recent_20"] == 6
     selected_reports = {ref for sample in before["samples"] for ref in sample["report_refs"]}
     unselected = next(row for row in extra_reports if row["report_ref"] not in selected_reports)
     original = case.report_projection(unselected["report_ref"])

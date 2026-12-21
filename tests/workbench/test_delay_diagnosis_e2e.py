@@ -1483,7 +1483,27 @@ def test_b2_decision_reference_workspace_selected_and_full_candidate_with_extra_
             )
 
         # 同时核验缓存底盘路径（load_reference_workspace_base + project_reference_workspace_from_base）一致。
-        loaded = load_reference_workspace_base(case.conn, run_ref, resource_view=view_name)
+        from web.routes.workbench.read_context import fact_value
+
+        admitted_calls = []
+
+        def _admit_default_scope(scope_template, default_start, default_end, state_dict):
+            assert scope_template["run_ref"] == run_ref
+            assert scope_template["resource_view"] == view_name
+            assert default_start <= default_end
+            assert state_dict
+            fp = fact_value(state_dict)
+            admitted_calls.append((dict(scope_template), default_start, default_end, fp))
+            return fp
+
+        loaded = load_reference_workspace_base(
+            case.conn,
+            run_ref,
+            resource_view=view_name,
+            admit_default_scope=_admit_default_scope,
+        )
+        assert len(admitted_calls) == 1
+        assert loaded.snapshot == admitted_calls[0][3]
         base, _graph = loaded.project()
         from_base = project_reference_workspace_from_base(
             base,

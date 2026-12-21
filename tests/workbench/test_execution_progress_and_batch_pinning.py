@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from contextlib import nullcontext
+import sqlite3
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from io import BytesIO
 
@@ -22,7 +23,6 @@ from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.shared.local_datetime import datetime_to_us
 from data.repositories.operation_execution_progress_repo import OperationExecutionProgressRepository
-from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import BASE as BATCH_BASE
 from tests.workbench.batch_support import assert_error, withdraw_batch
@@ -1531,7 +1531,7 @@ def test_a14_frozen_segments_read_after_snapshot_reads_at_stamp_and_reruns_when_
         assert preview is not None
         response = field_api.client.post(f"{EXEC_BASE}/files/confirm", json=field_api.confirm_body(preview))
 
-    frozen_reads = [[sql for sql, _ in window["sql"] if "FROM ScheduleHistory" in sql] for window in windows]
+    frozen_reads = [[sql for sql, _ in window["sql"] if "FROM ScheduleFrozenSegments" in sql] for window in windows]
     assert [window["active"] for window in windows] == [False, False]
     assert [[sql for sql, open_tx in window["sql"] if not open_tx and not sql.startswith("BEGIN")]
             for window in windows] == [[], []]
@@ -1648,6 +1648,31 @@ def test_a14_multi_xlsx_supplement_forbids_overwriting_filled_fields_zero_write(
     assert all_rows(case.conn) == before
 
 
+def _track_frozen_segment_reads(field_api: FieldAPI):
+    """在 field_api 每次请求的 SQLite 连接上挂载 set_authorizer，仅在显式开启记录期间追踪 ScheduleFrozenSegments 读访问。"""
+    reads: list = []
+    recording = [False]
+
+    def _authorize(action, arg1, arg2, _db_name, _trigger_name):
+        if recording[0] and action == sqlite3.SQLITE_READ and arg1 == "ScheduleFrozenSegments":
+            reads.append(arg2)
+        return sqlite3.SQLITE_OK
+
+    @field_api.app.before_request
+    def _attach_authorizer():
+        g.db.set_authorizer(_authorize)
+
+    @contextmanager
+    def _record():
+        recording[0] = True
+        try:
+            yield reads
+        finally:
+            recording[0] = False
+
+    return reads, _record
+
+
 def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero_graph_reads(trial_case, monkeypatch):
     """A14 边界：撤销被冻结零数量中段继续 409 拒绝且零读图；本版普通新增/修订（单行与 XLSX）零次读取冻结图。"""
     case = trial_case
@@ -1661,6 +1686,8 @@ def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero
     batch_command(case, "B1", quantity=4)
     case.batch("B2", quantity=2, due_date="2026-09-12")
     b2_op = case.operation("B2", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=3_600_000_000)
+    case.batch("B3", quantity=2, due_date="2026-09-12")
+    b3_op = case.operation("B3", seq=1, machine_id="M2", operator_id="O2", setup_us=0, unit_us=3_600_000_000)
     case.conn.commit()
 
     now = [datetime(2026, 9, 10, 7, 0)]
@@ -1669,11 +1696,14 @@ def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero
     monkeypatch.setattr(public_token_registry.time, "time", lambda: now[0].timestamp())
     field_api = FieldAPI(case)
     install_wall_clock(field_api.app, clock)
+    frozen_reads, record_frozen_reads = _track_frozen_segment_reads(field_api)
 
-    v1 = _a14_run_and_adopt(case, ("B1", "B2"), now=now[0], start_date="2026-09-10", end_date="2026-09-12", key_prefix="a14-z-v1")
+    v1 = _a14_run_and_adopt(case, ("B1", "B2", "B3"), now=now[0], start_date="2026-09-10", end_date="2026-09-12", key_prefix="a14-z-v1")
     m1_ref, o1_ref = case.ref("machine", "M1"), case.ref("operator", "O1")
     m2_ref, o2_ref = case.ref("machine", "M2"), case.ref("operator", "O2")
     b1_task_v1 = case.task(v1["version"], case.op_id)
+    b3_task_v1 = case.task(v1["version"], b3_op)
+    b3_op_ref = _op_ref(case.conn, b3_op)
 
     now[0] = datetime(2026, 9, 10, 11, 5)
     refs = []
@@ -1685,47 +1715,46 @@ def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero
             _a14_field_task(field_api, b1_task_v1),
         )
         refs.append(res["data"]["rows"][0]["report_ref"])
+    b3_open_res = field_api.create(
+        {"actual_start": "2026-09-10T08:00:00", "completed_quantity": 1,
+         "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref, "declared_operator": "班长"},
+        _a14_field_task(field_api, b3_task_v1),
+    )
+    b3_open_ref = b3_open_res["data"]["rows"][0]["report_ref"]
+    assert WorkbenchExecutionProgressService(case.conn, clock=clock).register_pause(
+        b3_op_ref, {"reason": "跨版正对照暂停", "declared_operator": "班长"}, request_key="a14-z-b3-pause-01",
+    )["result"] == "committed"
 
-    v2 = _a14_run_and_adopt(case, ("B1", "B2"), now=now[0], start_date="2026-09-10", end_date="2026-09-12", key_prefix="a14-z-v2")
+    now[0] = datetime(2026, 9, 10, 11, 10)
+    v2 = _a14_run_and_adopt(case, ("B1", "B2", "B3"), now=now[0], start_date="2026-09-10", end_date="2026-09-12", key_prefix="a14-z-v2")
     b1_task_v2 = case.task(v2["version"], case.op_id)
     b2_task_v2 = case.task(v2["version"], b2_op)
+    b3_task_v2 = case.task(v2["version"], b3_op)
     b2_op_ref = _op_ref(case.conn, b2_op)
 
-    graph_reads = []
-    orig_get_col = SchedulePlanQueryRepository.get_history_document_column
-
-    def spy_get_col(self, version, column):
-        if column == "gantt_graph_json":
-            graph_reads.append(version)
-        return orig_get_col(self, version, column)
-
-    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column", spy_get_col)
-
-    # 1. 撤销被 V2 冻结的零数量中段 -> 继续 409 拒绝且 0 次读图。
+    # 1. 撤销被 V2 冻结的零数量中段 -> 继续 409 拒绝且 SQLite 连接 0 次读 ScheduleFrozenSegments。
     mid_rec = next(r for r in _a14_field_task(field_api, b1_task_v2)["execution"]["reports"] if r["report_ref"] == refs[1])
     void_payload = {"original_revision_ref": mid_rec["revision_ref"], "reason": "尝试撤零量中段", "declared_operator": "班长"}
-    vprev = success(field_api.client.post(f"{EXEC_BASE}/reports/{mid_rec['report_ref']}/void-preview", json={"input": void_payload}))["data"]
+    with record_frozen_reads():
+        vprev = success(field_api.client.post(f"{EXEC_BASE}/reports/{mid_rec['report_ref']}/void-preview", json={"input": void_payload}))["data"]
     assert vprev["can_confirm"] is False
     assert {c["code"] for c in vprev["downstream_impacts"]} == {"adopted_actual_period_changed", "adopted_actual_resource_changed"}
-    assert graph_reads == []
+    assert frozen_reads == []
 
-    # 2. 本版 V2 普通单行新增 + 单行更正 + XLSX 新增 -> 全程 0 次读取冻结图。
-    b2_create = field_api.create(
-        {"actual_start": "2026-09-10T08:00:00", "actual_end": "2026-09-10T09:00:00",
-         "completed_quantity": 1, "effective_processing_hours": 1.0,
-         "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref, "declared_operator": "班长"},
-        _a14_field_task(field_api, b2_task_v2),
-    )
+    # 2. 本版 V2 普通单行新增 + 单行更正 + XLSX 新增 -> 隔离准备阶段读取后，写操作全程 0 次读 ScheduleFrozenSegments。
+    b2_detail = field_api.detail(_a14_field_task(field_api, b2_task_v2))
+    with record_frozen_reads():
+        b2_create = success(field_api.client.post(
+            f"{EXEC_BASE}/tasks/{b2_detail['task_ref']}/reports",
+            json=field_api.body(
+                b2_detail["execution"]["write_context"],
+                {"actual_start": "2026-09-10T08:00:00", "actual_end": "2026-09-10T09:00:00",
+                 "completed_quantity": 1, "effective_processing_hours": 1.0,
+                 "actual_machine_ref": m2_ref, "actual_operator_ref": o2_ref, "declared_operator": "班长"},
+            ),
+        ))
     assert b2_create["result"] == "committed"
     b2_rep = _a14_field_task(field_api, b2_task_v2)["execution"]["reports"][0]
-    assert success(field_api.client.post(
-        f"{EXEC_BASE}/reports/{b2_rep['report_ref']}/correct",
-        json=field_api.body(
-            b2_rep["write_context"],
-            {"original_revision_ref": b2_rep["revision_ref"], "remark": "本版更正备注",
-             "reason": "补充说明", "declared_operator": "班长"},
-        ),
-    ))["result"] == "committed"
     xlsx_new = encode_reports([{
         "report_no": "", "batch_id": "B2", "operation_label": "1 Turning",
         "completed_quantity": 1, "actual_start": "2026-09-10 09:00:00", "actual_end": "2026-09-10 10:00:00",
@@ -1733,10 +1762,35 @@ def test_a14_frozen_zero_qty_void_still_rejected_and_current_version_writes_zero
         **identity_values({"task_ref": b2_task_v2, "operation_ref": b2_op_ref, "piece_id": None}),
         "planned_machine_label": "M2", "planned_operator_label": "O2",
     }], summaries=(), metadata=())
-    xprev = success(field_api.upload(xlsx_new))
-    assert xprev["data"]["can_confirm"] is True
-    assert success(field_api.client.post(f"{EXEC_BASE}/files/confirm", json=field_api.confirm_body(xprev)))["result"] == "committed"
-    assert graph_reads == []
+    with record_frozen_reads():
+        assert success(field_api.client.post(
+            f"{EXEC_BASE}/reports/{b2_rep['report_ref']}/correct",
+            json=field_api.body(
+                b2_rep["write_context"],
+                {"original_revision_ref": b2_rep["revision_ref"], "remark": "本版更正备注",
+                 "reason": "补充说明", "declared_operator": "班长"},
+            ),
+        ))["result"] == "committed"
+        xprev = success(field_api.upload(xlsx_new))
+        assert xprev["data"]["can_confirm"] is True
+        assert success(field_api.client.post(f"{EXEC_BASE}/files/confirm", json=field_api.confirm_body(xprev)))["result"] == "committed"
+    assert frozen_reads == []
+
+    # 正对照：同探针下跨版开放原单补齐终点会真实读取 ScheduleFrozenSegments，证伪探针空跑。
+    b3_open_rec = next(
+        r for r in _a14_field_task(field_api, b3_task_v2)["execution"]["reports"] if r["report_ref"] == b3_open_ref
+    )
+    with record_frozen_reads():
+        sup_resp = field_api.client.post(
+            f"{EXEC_BASE}/reports/{b3_open_rec['report_ref']}/correct",
+            json=field_api.body(
+                b3_open_rec["write_context"],
+                {"original_revision_ref": b3_open_rec["revision_ref"], "actual_end": "2026-09-10T11:05:00",
+                 "reason": "跨版补齐终点正对照", "declared_operator": "班长"},
+            ),
+        )
+    assert sup_resp.status_code == 200 and sup_resp.get_json()["result"] == "committed", sup_resp.get_json()
+    assert len(frozen_reads) > 0
 
 
 def test_a14_prefix_cross_version_qty_then_end_matches_single_and_zero_graph_reads(trial_case, monkeypatch):
@@ -1752,6 +1806,7 @@ def test_a14_prefix_cross_version_qty_then_end_matches_single_and_zero_graph_rea
 
     now = [datetime(2026, 9, 10, 7, 0)]
     clock, field_api = sync_clocks(case, monkeypatch, now)
+    frozen_reads, record_frozen_reads = _track_frozen_segment_reads(field_api)
 
     v1 = _a14_run_and_adopt(case, ("B1",), now=now[0], start_date="2026-09-10", end_date="2026-09-12", key_prefix="a14-p1-v1")
     b1_op_ref = _op_ref(case.conn, case.op_id)
@@ -1779,30 +1834,24 @@ def test_a14_prefix_cross_version_qty_then_end_matches_single_and_zero_graph_rea
     r_open = next(r for r in _a14_field_task(field_api, b1_task_v2)["execution"]["reports"] if r["report_ref"] == open_ref)
     assert r_open["completed_quantity"] is None and r_open["actual_end"] is None
 
-    graph_reads = []
-    orig_get_col = SchedulePlanQueryRepository.get_history_document_column
-
-    def spy_get_col(self, version, column):
-        if column == "gantt_graph_json":
-            graph_reads.append(version)
-        return orig_get_col(self, version, column)
-
-    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column", spy_get_col)
-
     base_ctx = {"b1_task_v2": b1_task_v2, "b1_op_ref": b1_op_ref}
     row_qty = _a14_xlsx_row(base_ctx, r_open["report_no"], completed_quantity=1)
     row_end = _a14_xlsx_row(base_ctx, r_open["report_no"], actual_end="2026-09-10 08:50:00")
     before = all_rows(case.conn)
 
-    single_prev = success(field_api.upload(encode_reports([row_qty], summaries=(), metadata=())))["data"]
-    assert graph_reads == []
+    with record_frozen_reads():
+        single_prev = success(field_api.upload(encode_reports([row_qty], summaries=(), metadata=())))["data"]
+    assert frozen_reads == []
     assert single_prev["can_confirm"] is False and single_prev["summary"]["rejected"] == 1, single_prev
     assert single_prev["rows"][0]["row"] == 2 and single_prev["rows"][0]["result"] == "rejected"
     err_single = single_prev["rows"][0]["errors"][0]
     assert err_single["code"] == "constraint_conflict"
     assert {c["code"] for c in err_single["conflicts"]} == {"adopted_execution_basis_changed"}, err_single
 
-    multi_prev = success(field_api.upload(encode_reports([row_qty, row_end], summaries=(), metadata=())))["data"]
+    # 正对照：同文件补数量及结束时间（跨版补齐终点）真实读取 ScheduleFrozenSegments，证明同探针能捕获冻结段查询。
+    with record_frozen_reads():
+        multi_prev = success(field_api.upload(encode_reports([row_qty, row_end], summaries=(), metadata=())))["data"]
+    assert len(frozen_reads) > 0
     assert multi_prev["can_confirm"] is False and multi_prev["summary"]["rejected"] == 1, multi_prev
     assert multi_prev["rows"][0]["row"] == 2 and multi_prev["rows"][0]["result"] == "rejected"
     assert multi_prev["rows"][0]["errors"][0] == err_single

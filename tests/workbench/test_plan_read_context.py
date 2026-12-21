@@ -213,38 +213,47 @@ def test_formal_batch_deep_link_opens_only_on_plan_gantt():
 
 
 def test_20k_saved_plan_is_selectable_and_window_reads_do_not_grow_with_task_count(plan_api, monkeypatch, record_property):
+    batch_ids = [f"SCALE-B{index:03d}" for index in range(200)]
     with plan_api.db() as conn:
         first_extra = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM BatchOperations").fetchone()[0]
-        extra_ids = list(range(first_extra, first_extra + 19999))
         conn.executemany(
-            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
-            "VALUES (?,?,'CAT-B',?,'Extra op',0,0)",
-            ((op, "EXTRA-" + str(op), op) for op in extra_ids),
+            "INSERT INTO Batches(batch_id, part_no, quantity) VALUES (?, 'CAT-P', 1)",
+            [(batch_id,) for batch_id in batch_ids],
         )
         conn.executemany(
             "INSERT INTO Machines(machine_id,name) VALUES (?,?)",
-            [("M" + str(index), "Machine " + str(index)) for index in range(201)],
+            [("M" + str(index), "Machine " + str(index)) for index in range(200)],
         )
         conn.executemany(
             "INSERT INTO Operators(operator_id,name) VALUES (?,?)",
-            [("O" + str(index), "Operator " + str(index)) for index in range(201)],
+            [("O" + str(index), "Operator " + str(index)) for index in range(200)],
         )
-        operation_ids = [1] + extra_ids
+        op_rows = []
+        schedule_items = []
         start = datetime(2026, 1, 1, 8)
-        insert_schedule_rows(
-            conn,
-            4,
-            [
-                {
-                    "op_id": operation_id,
-                    "start_time": (start + timedelta(days=index // 200)).isoformat(),
-                    "end_time": (start + timedelta(days=index // 200, hours=1)).isoformat(),
-                    "machine_id": "M" + str(index % 201),
-                    "operator_id": "O" + str(index % 201),
-                }
-                for index, operation_id in enumerate(operation_ids)
-            ],
+        next_op_id = first_extra
+        for batch_index, batch_id in enumerate(batch_ids):
+            machine_id = "M" + str(batch_index)
+            operator_id = "O" + str(batch_index)
+            for day_index in range(100):
+                seq = day_index + 1
+                op_rows.append(
+                    (next_op_id, f"SCALE-{batch_index:03d}-{seq:03d}", batch_id, seq, "Scale op", 0, 3_600_000_000)
+                )
+                schedule_items.append({
+                    "op_id": next_op_id,
+                    "start_time": (start + timedelta(days=day_index)).isoformat(),
+                    "end_time": (start + timedelta(days=day_index, hours=1)).isoformat(),
+                    "machine_id": machine_id,
+                    "operator_id": operator_id,
+                })
+                next_op_id += 1
+        conn.executemany(
+            "INSERT INTO BatchOperations(id,op_code,batch_id,seq,op_type_name,setup_us,unit_us) "
+            "VALUES (?,?,?,?,?,?,?)",
+            op_rows,
         )
+        insert_schedule_rows(conn, 4, schedule_items)
     ref = plan_api.ref(4)
     with monkeypatch.context() as catalog_read:
         def no_full_capture(*args, **kwargs):
@@ -265,8 +274,9 @@ def test_20k_saved_plan_is_selectable_and_window_reads_do_not_grow_with_task_cou
 
     data, one_day_reads = window_read("2026-01-02T00:00:00")
     assert data["task_count"] == len(data["tasks"]) == 200 and data["tasks_complete"]
-    delivery, = data["projections"]["delivery_risks"]["items"]
-    assert delivery["operation_count"] == delivery["scheduled_operation_count"] == 20000
+    deliveries = data["projections"]["delivery_risks"]["items"]
+    assert {item["batch_id"] for item in deliveries} == set(batch_ids)
+    assert all(item["operation_count"] == 100 and item["scheduled_operation_count"] == 100 for item in deliveries)
     # 同一份 20000 道计划，窗口从 1 天（200 道）放宽到 3 天（600 道）：读库语句条数不变，不随窗内任务逐条补查。
     wider, three_day_reads = window_read("2026-01-04T00:00:00")
     assert wider["task_count"] == len(wider["tasks"]) == 600 and wider["tasks_complete"]
@@ -343,7 +353,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
             "read_plan_calendar",
             "plan_capacity_projections",
             "admit_plan_delivery",
-            "plan_gantt_graph",
+            "read_official_gantt_graph_inputs",
         ):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"tasks_page called {attr}"))
         tasks_p2 = plan_api.read("/" + ref + "/tasks", snapshot_ref=token, page=2, size=5000)
@@ -357,7 +367,8 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
     projected_counts.clear()
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("read_plan_calendar", "plan_capacity_projections", "admit_plan_delivery", "plan_gantt_graph"):
+        for attr in ("read_plan_calendar", "plan_capacity_projections", "admit_plan_delivery",
+                     "read_official_gantt_graph_inputs"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"baseline_comparison called {attr}"))
         baseline = follow_up_fixture(plan_api, "5001-task baseline", whole, "baseline", page=1, size=5000)
     assert baseline["payload"]["meta"]["snapshot_ref"] == token
@@ -375,7 +386,7 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
 
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("load_plan_baseline_page", "admit_plan_delivery", "plan_gantt_graph"):
+        for attr in ("load_plan_baseline_page", "admit_plan_delivery", "read_official_gantt_graph_inputs"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"capacity_projections called {attr}"))
         capacity = follow_up_fixture(plan_api, "5001-task capacity", whole, "capacity")
     assert capacity["payload"]["meta"]["snapshot_ref"] == token
@@ -390,7 +401,8 @@ def test_plan_endpoints_project_only_requested_slices_and_share_snapshot_state(p
 
     storage_calls.clear()
     with monkeypatch.context() as patch:
-        for attr in ("load_plan_baseline_page", "read_plan_calendar", "plan_capacity_projections", "plan_gantt_graph"):
+        for attr in ("load_plan_baseline_page", "read_plan_calendar", "plan_capacity_projections",
+                     "read_official_gantt_graph_inputs"):
             patch.setattr(queries, attr, lambda *a, **kw: pytest.fail(f"export_workspace called {attr}"))
         export_res = plan_api.get("/" + ref + "/export", snapshot_ref=token, format="csv")
     assert export_res.status_code == 200
@@ -571,19 +583,12 @@ def test_history_operation_effort_is_admitted_once_into_entries_by_operation_ref
         conn.rollback()
 
 
-@pytest.mark.parametrize(
-    "column, stored, path",
-    [
-        ("algorithm_json", "[]", "/workspace"),
-        ("gantt_graph_json", "{", "/workspace"),
-    ],
-)
-def test_corrupt_stored_history_document_is_a_storage_failure(plan_api, column, stored, path):
+def test_corrupt_stored_history_document_is_a_storage_failure(plan_api):
     ref = plan_api.ref()
     with plan_api.db() as conn:
-        conn.execute("UPDATE ScheduleHistory SET " + column + "=? WHERE version=3", (stored,))
-    # 工作区读取算法摘要与该版冻结分段（gantt_graph_json），任一损坏直接以 500 storage_failure 暴露。
-    assert_error(plan_api.get("/" + ref + path), "storage_failure", status=500)
+        conn.execute("UPDATE ScheduleHistory SET algorithm_json=? WHERE version=3", ("[]",))
+    # 工作区算法摘要损坏直接以 500 storage_failure 暴露。
+    assert_error(plan_api.get("/" + ref + "/workspace"), "storage_failure", status=500)
 
 
 def test_selected_plan_context_calendar_days_and_midnight_point_exclusion(plan_api, monkeypatch):
@@ -638,7 +643,7 @@ def test_selected_plan_context_calendar_days_and_midnight_point_exclusion(plan_a
                 calendar = read_plan_calendar(conn, selected=selected, occupancy=occupancy)
             conn.rollback()
         return plan_capacity_projections(calendar, scope=scope, resources=resources, selected=selected,
-                                         occupancy=occupancy, detailed=False)[0]
+                                         occupancy=occupancy)[0]
 
     # 3660 个可查询自然日（3661 个策略日）照常读日历；再多一天按范围上限降级、不读日历。
     assert read_natural_days(3660)["state"] == "available"
@@ -859,8 +864,10 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
     rows_spec = []
     with plan_api.db() as conn:
         conn.execute("INSERT OR IGNORE INTO Parts(part_no, part_name) VALUES ('PART-A', 'Part A')")
-        # B-WIN 含 3 道工序：仅第 1 道落在窄窗 [08:00, 08:30)，其余 2 道在窗外。
-        conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B-WIN', 'PART-A', 1)")
+        # B-WIN 含 3 道工序：仅第 1 道落在窄窗 [08:00, 08:30)，其余 2 道在窗外；配足交期不触发超期诊断。
+        conn.execute(
+            "INSERT INTO Batches(batch_id, part_no, quantity, due_date) VALUES ('B-WIN', 'PART-A', 1, '2026-09-20')"
+        )
         win_ops = [
             conn.execute(
                 "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
@@ -973,31 +980,43 @@ def test_narrow_window_workspace_counts_scoped_gantt_nodes_without_returning_the
         "range_start": base.isoformat(),
         "range_end": (base + timedelta(minutes=30)).isoformat(),
     }
-    graph_reads = []
-    read_document = SchedulePlanQueryRepository.get_history_document_column
+    from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 
-    def tracked_document(repo, version, column):
-        if column == "gantt_graph_json":
-            graph_reads.append(version)
-        return read_document(repo, version, column)
+    graph_row_reads = []
+    relations_reads = []
+    orig_gantt_rows = SchedulePlanQueryRepository.list_gantt_graph_rows
+    orig_relations = ScheduleVersionArchiveRepository.get_version_relations_json
+
+    def tracked_gantt_rows(repo, version, *args, **kwargs):
+        graph_row_reads.append(version)
+        return orig_gantt_rows(repo, version, *args, **kwargs)
+
+    def tracked_relations(repo, version):
+        relations_reads.append(version)
+        return orig_relations(repo, version)
 
     with monkeypatch.context() as guard:
-        guard.setattr(SchedulePlanQueryRepository, "get_history_document_column", tracked_document)
+        guard.setattr(SchedulePlanQueryRepository, "list_gantt_graph_rows", tracked_gantt_rows)
+        guard.setattr(ScheduleVersionArchiveRepository, "get_version_relations_json", tracked_relations)
         ws_res = plan_api.read("/" + v4_ref + "/workspace", **narrow_query)
-    # 窄窗首屏对当前版 4 与对照基线版 3 各读 1 次 gantt_graph_json；响应只给节点计数，不含节点列表。
-    assert sorted(graph_reads) == [3, 4]
-    assert ws_res["data"]["task_count"] == 1
-    ws_graph = ws_res["data"]["gantt_graph"]
-    assert ws_graph["nodes"] == []
-    assert ws_graph["nodes_complete"] is False
-    # B-WIN 全批 3 道 + 关键链节点（B-BRIDGE 首道 1 道 + B-CRIT 5 道）= 9 道节点；B-BRIDGE 非关键旁观节点已裁除。
-    assert ws_graph["node_count"] == 9
+        # 窄窗首屏完全不读甘特节点列表与前驱关系表；节点计数直走 ScheduleCriticalChain SQL，响应不含节点列表。
+        assert graph_row_reads == []
+        assert relations_reads == []
+        assert ws_res["data"]["task_count"] == 1
+        ws_graph = ws_res["data"]["gantt_graph"]
+        assert ws_graph["nodes"] == []
+        assert ws_graph["nodes_complete"] is False
+        # B-WIN 全批 3 道 + 关键链节点（B-BRIDGE 首道 1 道 + B-CRIT 5 道）= 9 道节点；B-BRIDGE 非关键旁观节点已裁除。
+        assert ws_graph["node_count"] == 9
 
-    full_graph_res = plan_api.read(
-        "/" + v4_ref + "/gantt-graph",
-        snapshot_ref=ws_res["meta"]["snapshot_ref"],
-        **narrow_query,
-    )
+        full_graph_res = plan_api.read(
+            "/" + v4_ref + "/gantt-graph",
+            snapshot_ref=ws_res["meta"]["snapshot_ref"],
+            **narrow_query,
+        )
+        # 同探针正对照：/gantt-graph 真实命中 V4 的节点列表与前驱关系读取，确保零读断言非空探针假绿。
+        assert graph_row_reads == [4]
+        assert relations_reads == [4]
     full_graph = full_graph_res["data"]["gantt_graph"]
     assert len(full_graph["nodes"]) == ws_graph["node_count"] == 9
     node_refs = {node["task_ref"] for node in full_graph["nodes"]}

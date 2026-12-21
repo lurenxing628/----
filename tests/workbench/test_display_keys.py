@@ -12,7 +12,7 @@ from core.models.workbench_master_overview import MasterOverviewScope
 from core.models.workbench_process_table_query import ProcessTablePageRequest, normalize_process_column_filters
 from core.models.workbench_resource_table_query import normalize_column_filters
 from core.services.system import runtime_log_reader
-from core.services.workbench.calibration.table import cells as calibration_cells
+from core.services.workbench.calibration.method import CalibrationSuggestion
 from core.services.workbench.calibration.table import facet_data
 from core.services.workbench.facts import table_index
 from core.services.workbench.facts.system_reads import _runtime_rows, backup_records
@@ -169,13 +169,38 @@ def test_process_and_calibration_facets_count_rows_passing_every_other_column_fi
     monkeypatch.setattr(table_index, "MAX_FACET_KEYS", 1)
     # 全选超上限在排序命中值之前就拒绝。
     monkeypatch.setattr(table_index, "_ordered", lambda _options: pytest.fail("全选超上限要在排序之前拒绝"))
-    rows = [{"suggestion_ref": ref, "part_no": "P", "part_name": name, "sequence": 1, "operation_label": "车", "source": "unknown",
-             "old_unit_hours": None, "suggested_unit_hours": None, "sample_count": 0, "deviation_percent": None,
-             "status": "insufficient_data"} for ref, name in (("s1", "甲"), ("s2", "乙"))]
-    cal_cells = {row["suggestion_ref"]: calibration_cells(row) for row in rows}
+    rows = [
+        CalibrationSuggestion(
+            template_operation_ref=ref,
+            template_revision=1,
+            part_ref="p" * 48,
+            part_no="P",
+            part_name=name,
+            sequence=1,
+            operation_label="车",
+            source="unknown",
+            old_unit_us=None,
+            sample_count=0,
+            eligible_sample_count=0,
+            candidate_count=0,
+            excluded_count=0,
+            sample_refs=(),
+            suggested_unit_us=None,
+            exclusion_reasons=(),
+            missing_sample_count=None,
+            sample_gap_message=None,
+            status="insufficient_data",
+            deviation_percent=None,
+            absolute_deviation_percent=None,
+            deviation_basis="insufficient_data",
+            over_20_percent=False,
+            blocked_reasons=(),
+        )
+        for ref, name in (("s1", "甲"), ("s2", "乙"))
+    ]
     for selection in (
         lambda: table.facet_index(query, "label").facet_selection("label", ""),
-        lambda: facet_data(rows, "part_no", "", 1, 100, selection=True, cell_cache=cal_cells),
+        lambda: facet_data(rows, "part_no", "", 1, 100, selection=True),
     ):
         with pytest.raises(WorkbenchCommandRejected) as capped:
             selection()

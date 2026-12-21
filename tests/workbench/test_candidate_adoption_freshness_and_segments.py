@@ -327,8 +327,10 @@ def test_candidate_adoption_slow_path_non_work_edits_pass_and_freeze_generation_
         "SELECT part_name FROM ScheduleVersionBatches WHERE version=? AND batch_id='B1'", (v2,)
     ).fetchone()
     assert head_row["part_name"] == "旧零件名"
-    graph = json.loads(case.conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (v2,)).fetchone()[0])
-    seg = next(node["segments"][0] for node in graph["nodes"] if node.get("segments"))
+    seg = case.conn.execute(
+        "SELECT machine_label, operator_label FROM ScheduleFrozenSegments WHERE version=? ORDER BY segment_index LIMIT 1",
+        (v2,),
+    ).fetchone()
     assert seg["machine_label"] == "Original lathe" and seg["operator_label"] == "Original operator"
 
 

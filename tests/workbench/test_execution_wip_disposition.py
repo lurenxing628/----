@@ -705,13 +705,13 @@ def test_calibration_excludes_effective_pause_and_keeps_cancelled_pause_in_both_
     with svc.read_snapshot():
         loaded = svc.read(query)
     evaluated = evaluate_calibration(loaded, as_of=NOW)
-    row = evaluated["rows"][0]
+    row = evaluated.rows[0]
     # cancelled_op is eligible (1 sample), paused_op + fixture unreported op are excluded (2 excluded)
-    assert row["eligible_sample_count"] == 1, row
-    assert row["excluded_count"] == 2, row
+    assert row.eligible_sample_count == 1, row
+    assert row.excluded_count == 2, row
 
     # 2. Projection detail entry (review_sample)
-    template_ref = row["template_operation_ref"]
+    template_ref = row.template_operation_ref
     with svc.ledger.read_snapshot() as ledger_scope:
         detail = svc.read_detail(
             ledger_scope,

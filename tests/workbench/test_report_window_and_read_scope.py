@@ -511,7 +511,7 @@ def test_calibration_reads_in_the_transaction_projects_in_the_read_slot_and_enco
                                (WorkbenchCalibrationQueryRepository, "selected_report_refs", "report_refs"),
                                (calibration_routes, "calibration_workspace", "project"),
                                (calibration_routes, "suggestion_detail", "project"),
-                               (calibration_routes, "export_rows", "project"),
+                               (calibration_routes, "populate_selected_revisions", "project"),
                                (calibration_table, "facet_data", "project"),
                                (calibration_routes, "export_calibration", "encode")):
         monkeypatch.setattr(owner, name, tracked(label, getattr(owner, name)))
@@ -1262,3 +1262,557 @@ def test_report_prefilter_preserves_event_limit_unassigned_null_lookup_choices_a
     assert second_delivery.get_json()["data"] == first_delivery.get_json()["data"]
     stale_focus = client.get(ANALYTICS, query_string={"topic": "delivery", "focus": "data_gaps", "snapshot_ref": token})
     assert stale_focus.status_code == 409 and stale_focus.get_json()["error"]["code"] == "snapshot_stale"
+
+
+def test_records_topic_caches_slim_analytics_facts_hydrates_only_visible_page_and_guards_snapshot(
+    ledger_case, monkeypatch
+):
+    """复盘分析缓存仅驻留紧凑分析事实（无计划双存时间与宽报工展示字段）；报工专题在紧凑条目上完成全量排序后
+    仅按页补齐当前页可见行，跨快照写入时带票 409、无票自动重试返回一致新页。"""
+    from core.services.report.plan_labels import planned_review_labels
+    from core.services.workbench.report import queries as report_queries
+    from core.services.workbench.report.compact_facts import ReportAnalyticsRecord, ReportPlanRow
+    from core.services.workbench.run.workspace_rows import (
+        CandidateTaskRow,
+        ReferenceTaskRow,
+        WorkspaceRowInterner,
+        WorkspaceSegment,
+        compact_task_span,
+    )
+    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+
+    # 1. 结构契约：计划行与候选/参考任务行均无冗余字符串时间槽位；compact_task_span 保留冻结分段参与跨度计算。
+    assert "start_time" not in ReportPlanRow._fields and "end_time" not in ReportPlanRow._fields
+    for cls in (WorkspaceSegment, CandidateTaskRow, ReferenceTaskRow):
+        assert "start" not in cls._fields and "end" not in cls._fields
+    interner = WorkspaceRowInterner()
+    effort_dto = {
+        "source": "internal", "quantity_basis": "batch_quantity", "target_quantity": 10,
+        "setup_standard_hours": 0.5, "processing_standard_hours": 1.0, "required_standard_hours": 1.5,
+        "setup_state": "required", "requirement_role": "planned", "external_cycle_days": None,
+        "external_group_id": None, "external_merge_mode": None, "effort_basis": "standard",
+        "execution_quantity_basis": None, "execution_target_quantity": None, "remaining_quantity": 10,
+        "data_gaps": [], "state": "ready", "allocation_state": "planned", "evidence_source": None,
+        "standard": {
+            "basis": "standard", "setup_standard_hours": 0.5, "unit_standard_hours": 0.1,
+            "target_quantity": 10, "remaining_quantity": 10, "standard_total_hours": 1.5,
+            "state": "ready", "reason": None,
+        },
+    }
+    raw_task = {
+        "operation_ref": "o" * 48, "batch_ref": "b" * 48, "batch_label": "B1", "part_label": "P1",
+        "sequence": 1, "process_label": "OP1 / Turning", "source": "internal", "supplier": None,
+        "piece_id": None, "quantity": 10, "batch_quantity": 10, "due_date": None, "due_state": "no_due_date",
+        "due_issue": None, "execution_at_generation": None, "data_gaps": [], "process_type_ref": None,
+        "process_type_label": None, "row_ref": "r" * 48, "retention_reason": None,
+        "machine": {"ref": "m" * 48, "label": "M1"}, "operator": {"ref": "u" * 48, "label": "O1"},
+        "occupied_machine_refs": ["m" * 48], "occupied_operator_refs": ["u" * 48],
+        "occupied_segments": [
+            {
+                "role": "actual",
+                "start": "2026-09-08T07:30:00",
+                "end": "2026-09-08T09:00:00",
+                "machine": {"ref": "m" * 48, "label": "M1"},
+                "operator": {"ref": "u" * 48, "label": "O1"},
+            }
+        ],
+    }
+    packed = interner.pack_candidate_task(
+        raw_task,
+        effort_dto,
+        interval=(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0)),
+        history_bounds=((datetime(2026, 9, 8, 7, 30), datetime(2026, 9, 8, 9, 0)),),
+    )
+    assert compact_task_span([packed]) == {"start": "2026-09-08T07:30:00", "end": "2026-09-09T12:00:00"}
+    dto = packed.to_dict()
+    assert (dto["start"], dto["end"]) == ("2026-09-09T08:00:00", "2026-09-09T12:00:00")
+    assert dto["occupied_segments"][0]["start"] == "2026-09-08T07:30:00"
+
+    # 2. 构造 12 道工序、15 条有效报工（含长备注、缺失工时/时间、并列排序值），覆盖分页边界与四列排序。
+    case = ledger_case
+    case.conn.execute("INSERT INTO Batches(batch_id, part_no, quantity) VALUES ('B2', 'P1', 20)")
+    op_ids = [case.op_id]
+    schedule_rows = [{
+        "op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+        "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00",
+    }]
+    for idx in range(1, 12):
+        batch = "B1" if idx % 2 == 0 else "B2"
+        op_id = case.conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+            "VALUES (?, ?, ?, 'T1', 'Turning', 'internal', 0, 360000000)",
+            (f"{batch}-OP{idx:02d}", batch, idx + 1),
+        ).lastrowid
+        op_ids.append(op_id)
+        day = 9 + (idx // 4)
+        hour = 8 + (idx % 4) * 2
+        schedule_rows.append({
+            "op_id": op_id, "machine_id": "M1", "operator_id": "O1",
+            "start_time": f"2026-09-{day:02d}T{hour:02d}:00:00",
+            "end_time": f"2026-09-{day:02d}T{hour + 1:02d}:00:00",
+        })
+    publish_official_plan(case.conn, 2, schedule_rows)
+    case.conn.commit()
+
+    created_refs = []
+    for idx in range(15):
+        op_id = op_ids[idx % len(op_ids)]
+        start_min = idx * 30
+        sh, sm = divmod(8 * 60 + start_min, 60)
+        eh, em = divmod(8 * 60 + start_min + 20, 60)
+        remark = f"长备注-{idx:02d}-" + ("甲" * 120)
+        values = case.values(
+            None if idx == 13 else (idx % 4) + 1,
+            actual_start=None if idx == 14 else f"2026-09-09T{sh:02d}:{sm:02d}:00",
+            actual_end=None if idx == 14 else f"2026-09-09T{eh:02d}:{em:02d}:00",
+            effective_processing_hours=None if idx == 12 else round(0.05 * ((idx % 5) + 1), 4),
+            remark=remark,
+            declared_operator=f"经办人{idx:02d}",
+        )
+        res = case.command("create", case.task(2, op_id), values)
+        created_refs.append(res["data"]["rows"][0]["report_ref"])
+
+    client = _client(case, register_report_routes)
+    cache = get_read_cache(client.application)
+    cache.clear()
+
+    # 3. 首次读取落入缓存：验证缓存里存的是紧凑 ReportAnalyticsRecord（无 remark/declared_operator/revision_ref），
+    #    且 planned_review_labels 消费无 start_time/end_time 的 ReportPlanRow 产出精确本地时间文本。
+    from web.routes.workbench.reports_catalog import ReportAnalyticsFactsSnapshot
+
+    first_delivery = client.get(ANALYTICS, query_string={"topic": "delivery"})
+    assert first_delivery.status_code == 200
+    cached_facts = next(
+        item.payload
+        for item in cache._snapshots.values()
+        if isinstance(item.payload, ReportAnalyticsFactsSnapshot)
+    )
+    assert len(cached_facts.rows) == 12 and len(cached_facts.projections) == 12
+    labels = planned_review_labels(cached_facts.rows[0])
+    assert labels["planned_start_time_label"] == "2026-09-09 08:00:00"
+    assert labels["planned_end_time_label"] == "2026-09-09 10:00:00"
+    cached_reports = [rep for proj in cached_facts.projections for rep in proj.reports]
+    assert len(cached_reports) == 15
+    assert all(type(rep) is ReportAnalyticsRecord for rep in cached_reports)
+    assert not hasattr(cached_reports[0], "remark") and not hasattr(cached_reports[0], "declared_operator")
+
+    # 4. 报工专题分页：仅按 report_ref 主键窄查当前页（严格等于可见页集合）且占 PLAN_READ_SLOTS 读槽，
+    #    覆盖全部 4 个排序列 × asc/desc 与 CSV 导出全量顺序逐条对账。
+    materialized = []
+    hydrated_ref_sets = []
+    hydrated_row_counts = []
+    hydrated_slot_depths = []
+    slot_held = []
+    orig_row = report_queries.project_record_row
+    orig_by_refs = WorkbenchExecutionRepository.active_reports_by_refs
+    orig_slot = PLAN_READ_SLOTS.slot
+
+    @contextmanager
+    def tracked_slot(*args, **kwargs):
+        with orig_slot(*args, **kwargs):
+            slot_held.append(True)
+            try:
+                yield
+            finally:
+                slot_held.pop()
+
+    def tracked_row(*args, **kwargs):
+        row = orig_row(*args, **kwargs)
+        materialized.append(row["report_ref"])
+        return row
+
+    def tracked_by_refs(repo, report_refs):
+        hydrated_ref_sets.append(set(report_refs))
+        hydrated_slot_depths.append(len(slot_held))
+        rows = orig_by_refs(repo, report_refs)
+        hydrated_row_counts.append(len(rows))
+        return rows
+
+    for sort_field in ("event_time", "batch_label", "completed_quantity", "effective_processing_hours"):
+        for direction in ("asc", "desc"):
+            materialized.clear()
+            hydrated_ref_sets.clear()
+            hydrated_row_counts.clear()
+            hydrated_slot_depths.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
+                patch.setattr(report_queries, "project_record_row", tracked_row)
+                patch.setattr(WorkbenchExecutionRepository, "active_reports_by_refs", tracked_by_refs)
+                patch.setattr(
+                    WorkbenchExecutionRepository,
+                    "active_reports",
+                    lambda *_, **__: pytest.fail("cached records pagination must hydrate via active_reports_by_refs"),
+                )
+                patch.setattr(
+                    report_queries,
+                    "cohort_records",
+                    lambda *_, **__: pytest.fail("report_workspace must not materialize full cohort_records"),
+                )
+                p1 = client.get(ANALYTICS, query_string={
+                    "topic": "records", "page": "1", "size": "10", "sort": sort_field, "direction": direction,
+                })
+                assert p1.status_code == 200, p1.get_json()
+                p1_body = p1.get_json()
+                p1_rows = p1_body["data"]["rows"]
+                assert len(p1_rows) == 10 and len(materialized) == 10
+                assert hydrated_ref_sets[-1] == {row["report_ref"] for row in p1_rows}
+                assert hydrated_row_counts[-1] == 10 and hydrated_slot_depths[-1] == 1
+
+                p2 = client.get(ANALYTICS, query_string={
+                    "topic": "records", "page": "2", "size": "10", "sort": sort_field, "direction": direction,
+                    "snapshot_ref": p1_body["meta"]["snapshot_ref"],
+                })
+                assert p2.status_code == 200, p2.get_json()
+                p2_rows = p2.get_json()["data"]["rows"]
+                assert len(p2_rows) == 5 and len(materialized) == 15
+                assert hydrated_ref_sets[-1] == {row["report_ref"] for row in p2_rows}
+                assert hydrated_row_counts[-1] == 5 and hydrated_slot_depths[-1] == 1
+
+            combined = p1_rows + p2_rows
+            assert {row["report_ref"] for row in combined} == set(created_refs)
+            missing_ref_by_sort = {
+                "event_time": created_refs[14],
+                "completed_quantity": created_refs[13],
+                "effective_processing_hours": created_refs[12],
+            }
+            if sort_field in missing_ref_by_sort:
+                assert combined[-1]["report_ref"] == missing_ref_by_sort[sort_field], (sort_field, direction)
+            assert all(row["remark"].startswith("长备注-") and row["declared_operator"].startswith("经办人") for row in combined)
+            # 与全量导出（走完整 ReportRecord + ReportPage.order）逐条核对排序、缺值置后与备注保真。
+            exp = client.get(ANALYTICS + "/export", query_string={
+                "topic": "records", "format": "csv", "sort": sort_field, "direction": direction,
+                "snapshot_ref": p1_body["meta"]["snapshot_ref"],
+            })
+            assert exp.status_code == 200
+            csv_rows = list(csv.DictReader(io.StringIO(exp.data.decode("utf-8-sig"))))
+            assert [row["report_ref"] for row in combined] == [row["报工编号"] for row in csv_rows], (sort_field, direction)
+            assert [row["remark"] for row in combined] == [row["备注"] for row in csv_rows], (sort_field, direction)
+
+    # 5. 跨快照并发写入护栏：缓存命中后、页补齐前发生新报工写入 -> 带票 409 snapshot_stale；无票自动重试返回包含新报工的一致页。
+    snap_token = client.get(ANALYTICS, query_string={"topic": "records"}).get_json()["meta"]["snapshot_ref"]
+    orig_load_page = report_facts.WorkbenchReportFacts.load_page_reports
+    injected = {"count": 0}
+
+    def write_before_hydrate(self, report_refs, *, expected_revisions):
+        if injected["count"] == 0:
+            injected["count"] = 1
+            case.command("create", case.task(2, op_ids[0]), case.values(
+                1, actual_start="2026-09-09T16:00:00", actual_end="2026-09-09T16:20:00",
+                effective_processing_hours=0.25, remark="并发新报工-1", declared_operator="并发员",
+            ))
+        elif injected["count"] == 2:
+            injected["count"] = 3
+            case.command("create", case.task(2, op_ids[0]), case.values(
+                1, actual_start="2026-09-09T16:30:00", actual_end="2026-09-09T16:50:00",
+                effective_processing_hours=0.25, remark="并发新报工-2", declared_operator="并发员",
+            ))
+        return orig_load_page(self, report_refs, expected_revisions=expected_revisions)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts.WorkbenchReportFacts, "load_page_reports", write_before_hydrate)
+        stale_resp = client.get(ANALYTICS, query_string={"topic": "records", "snapshot_ref": snap_token})
+    assert stale_resp.status_code == 409 and stale_resp.get_json()["error"]["code"] == "snapshot_stale"
+
+    injected["count"] = 2
+    # 先热一次当前最新版本的缓存，再模拟无票请求在缓存命中与页补齐之间发生并发写入。
+    assert client.get(ANALYTICS, query_string={"topic": "delivery"}).status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(report_facts.WorkbenchReportFacts, "load_page_reports", write_before_hydrate)
+        fresh_resp = client.get(ANALYTICS, query_string={"topic": "records", "size": "20"})
+    assert fresh_resp.status_code == 200, fresh_resp.get_json()
+    fresh_data = fresh_resp.get_json()["data"]
+    assert fresh_data["page"]["total"] == 17
+    assert any(row["remark"] == "并发新报工-2" for row in fresh_data["rows"])
+
+
+def test_single_operation_dense_records_hydrate_only_visible_page_refs_under_read_slot(ledger_case, monkeypatch):
+    """同一工序 14 条有效报工按 size=10 分页：第 1 页仅读 10 条、第 2 页仅读 4 条宽记录，且遵守 PLAN_READ_SLOTS。"""
+    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+
+    case = ledger_case
+    case.conn.execute("UPDATE Batches SET quantity = 20 WHERE batch_id = 'B1'")
+    case.conn.commit()
+    task = case.task(1, case.op_id)
+    for idx in range(14):
+        sh, sm = divmod(8 * 60 + idx * 15, 60)
+        eh, em = divmod(8 * 60 + idx * 15 + 10, 60)
+        case.command("create", task, case.values(
+            1,
+            actual_start=f"2026-09-09T{sh:02d}:{sm:02d}:00",
+            actual_end=f"2026-09-09T{eh:02d}:{em:02d}:00",
+            effective_processing_hours=0.15,
+            remark=f"单工序报工-{idx:02d}",
+            declared_operator="单工序员",
+        ))
+    client = _client(case, register_report_routes)
+    get_read_cache(client.application).clear()
+    # 先预热缓存底盘，再隔离验证分页补读严格按 report_ref 主键集合窄读。
+    assert client.get(ANALYTICS, query_string={"topic": "delivery"}).status_code == 200
+
+    calls = []
+    slot_held = []
+    orig_by_refs = WorkbenchExecutionRepository.active_reports_by_refs
+    orig_slot = PLAN_READ_SLOTS.slot
+
+    @contextmanager
+    def tracked_slot(*args, **kwargs):
+        with orig_slot(*args, **kwargs):
+            slot_held.append(True)
+            try:
+                yield
+            finally:
+                slot_held.pop()
+
+    def tracked_by_refs(repo, report_refs):
+        rows = orig_by_refs(repo, report_refs)
+        calls.append((set(report_refs), len(rows), len(slot_held)))
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
+        patch.setattr(WorkbenchExecutionRepository, "active_reports_by_refs", tracked_by_refs)
+        patch.setattr(
+            WorkbenchExecutionRepository,
+            "active_reports",
+            lambda *_, **__: pytest.fail("must not read all reports of the operation"),
+        )
+        p1 = client.get(ANALYTICS, query_string={"topic": "records", "page": "1", "size": "10"})
+        assert p1.status_code == 200, p1.get_json()
+        p1_body = p1.get_json()
+        p1_rows = p1_body["data"]["rows"]
+        p2 = client.get(ANALYTICS, query_string={
+            "topic": "records", "page": "2", "size": "10", "snapshot_ref": p1_body["meta"]["snapshot_ref"],
+        })
+        assert p2.status_code == 200, p2.get_json()
+        p2_rows = p2.get_json()["data"]["rows"]
+
+    assert len(p1_rows) == 10 and len(p2_rows) == 4
+    assert calls == [
+        ({row["report_ref"] for row in p1_rows}, 10, 1),
+        ({row["report_ref"] for row in p2_rows}, 4, 1),
+    ]
+
+
+def test_overdue_catalog_workspace_isolates_cached_diagnosis_from_caller_mutation(ledger_case, monkeypatch):
+    """超期目录公开 DTO 在出口做一次隔离：原地篡改返回行的嵌套 delay_diagnosis/check_targets 不污染缓存快照。"""
+    from core.models.workbench_report import ReportPage
+    from core.models.workbench_report_catalog import ReportCatalogScope
+    from core.services.workbench.report.catalog import CATALOG_COLUMNS, catalog_workspace
+    from web.routes.workbench.read_context import DeferredReadSnapshot
+    from web.routes.workbench.reports_catalog import OverdueCatalogFactsSnapshot, _cached_catalog_facts
+
+    case = ledger_case
+    # 将 B1 交期设为早于计划完工日（2026-09-09），发布正式计划使官方版本交付包含 planned_overdue 诊断与 check_targets。
+    case.conn.execute("UPDATE Batches SET due_date = '2026-09-08' WHERE batch_id = 'B1'")
+    publish_official_plan(case.conn, 2, [{
+        "op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
+        "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00",
+    }])
+    case.conn.commit()
+
+    client = _client(case, register_report_routes)
+    cache = get_read_cache(client.application)
+    cache.clear()
+    project_calls = []
+    orig_project = reports_catalog.project_catalog_facts
+    monkeypatch.setattr(
+        reports_catalog,
+        "project_catalog_facts",
+        lambda loaded: (project_calls.append(True), orig_project(loaded))[1],
+    )
+
+    scope = ReportCatalogScope("overdue")
+    page = ReportPage(1, 20, "batch_label", "asc", tuple(key for key, _ in CATALOG_COLUMNS["overdue"]))
+    as_of = datetime(2026, 9, 9, 12, 0)
+    with client.application.app_context():
+        reader = report_facts.WorkbenchReportFacts(case.conn)
+        first_facts = _cached_catalog_facts(reader, scope, DeferredReadSnapshot(None))
+        first = catalog_workspace(first_facts, page, as_of=as_of)
+        assert len(project_calls) == 1
+        assert len(first["rows"]) == 1
+        diag = first["rows"][0]["delay_diagnosis"]
+        assert diag is not None and diag["check_targets"]
+        original_target = dict(diag["check_targets"][0])
+        original_summary = diag["summary"]
+
+        # 原地篡改公开 DTO 的嵌套对象
+        diag["check_targets"][0]["label"] = "MUTATED_TARGET"
+        diag["check_targets"].append({"kind": "bogus"})
+        diag["summary"] = "MUTATED_SUMMARY"
+
+        # 第二次命中同一缓存快照，返回与快照内层对象均保持原始值不被污染。
+        second_facts = _cached_catalog_facts(reader, scope, DeferredReadSnapshot(None))
+        second = catalog_workspace(second_facts, page, as_of=as_of)
+        assert len(project_calls) == 1
+        second_diag = second["rows"][0]["delay_diagnosis"]
+        assert second_diag["summary"] == original_summary
+        assert len(second_diag["check_targets"]) == 1
+        assert second_diag["check_targets"][0] == original_target
+
+        cached_snapshot = next(
+            item.payload
+            for item in cache._snapshots.values()
+            if isinstance(item.payload, OverdueCatalogFactsSnapshot)
+        )
+        cached_official = next(iter(cached_snapshot.official_by_batch_ref.values()))
+        assert cached_official["delay_diagnosis"]["check_targets"][0] == original_target
+
+
+def test_analytics_caches_50000_valid_reports_and_rejects_50001(ledger_case, monkeypatch):
+    """50,000 条合法报工（501 批 × 每批 100 件 × 真实有效设备人员 × 连续不重叠时段，经 append_many 分块写入）
+    串行翻第 1/2/5,000 页全部 200 且 100% 复用 K=2 快照槽（project_report_facts 仅 1 次，窄补读 [10, 10, 10]）；
+    追加第 50,001 条合法报工后新请求返回 413 query_too_large。"""
+    from datetime import timedelta
+
+    from core.infrastructure.transaction import TransactionManager
+    from core.models.content import content_text
+    from core.models.workbench_command import WorkbenchCommandOutcome
+    from data.repositories.workbench_command_repo import WorkbenchCommandRepository
+    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
+    from data.repositories.workbench_execution_report_repo import WorkbenchExecutionReportRepository
+
+    case = ledger_case
+    batch_count = 501
+    with TransactionManager(case.conn).transaction():
+        case.conn.executemany(
+            "INSERT INTO Batches(batch_id, part_no, quantity) VALUES (?, 'P1', 100)",
+            [(f"BULK-{idx:03d}",) for idx in range(batch_count)],
+        )
+        case.conn.executemany(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_id, op_type_name, source, setup_us, unit_us) "
+            "VALUES (?, ?, 1, 'T1', 'Turning', 'internal', 0, 180000000)",
+            [(f"BULK_OP_{idx:03d}", f"BULK-{idx:03d}") for idx in range(batch_count)],
+        )
+    op_ids = [
+        row[0]
+        for row in case.conn.execute(
+            "SELECT id FROM BatchOperations WHERE batch_id LIKE 'BULK-%' ORDER BY id"
+        ).fetchall()
+    ]
+    assert len(op_ids) == batch_count
+
+    plan_base = datetime(2026, 9, 9, 8, 0, 0)
+    plan_ref = publish_official_plan(
+        case.conn,
+        2,
+        [
+            {
+                "op_id": op_id,
+                "machine_id": "M1",
+                "operator_id": "O1",
+                "start_time": (plan_base + timedelta(minutes=i * 5)).isoformat(timespec="seconds"),
+                "end_time": (plan_base + timedelta(minutes=i * 5 + 5)).isoformat(timespec="seconds"),
+            }
+            for i, op_id in enumerate(op_ids)
+        ],
+    )
+    case.conn.commit()
+    op_tasks = [
+        (row["operation_ref"], row["task_ref"])
+        for row in case.conn.execute(
+            "SELECT operation_ref, task_ref FROM Schedule WHERE version = 2 ORDER BY op_id"
+        ).fetchall()
+    ]
+    assert len(op_tasks) == batch_count
+    machine_ref = case.ref("machine", "M1")
+    operator_ref = case.ref("operator", "O1")
+    report_repo = WorkbenchExecutionReportRepository(case.conn)
+    report_base = datetime(2026, 5, 1, 0, 0, 0)
+
+    def append_valid_reports(start_idx: int, count: int) -> None:
+        chunk_size = 5_000
+        for chunk_idx, offset in enumerate(range(0, count, chunk_size)):
+            recorded_iso = (plan_base + timedelta(seconds=1 + chunk_idx)).isoformat()
+            batch_rows = []
+            for idx in range(start_idx + offset, min(start_idx + count, start_idx + offset + chunk_size)):
+                op_ref, task_ref = op_tasks[idx // 100]
+                actual_start = report_base + timedelta(minutes=idx * 3)
+                actual_end = actual_start + timedelta(minutes=3)
+                batch_rows.append(
+                    {
+                        "report_ref": f"{idx + 1:048x}",
+                        "report_no": f"BULK-{idx + 1:06d}",
+                        "report_no_generated": False,
+                        "operation_ref": op_ref,
+                        "recorded_against_task_ref": task_ref,
+                        "recorded_against_plan_ref": plan_ref,
+                        "source": "manual",
+                        "recorded_at": recorded_iso,
+                        "revision_ref": f"{idx + 1_000_001:048x}",
+                        "sequence": 1,
+                        "previous_revision_ref": None,
+                        "action": "create",
+                        "values": {
+                            "actual_start": actual_start.isoformat(timespec="seconds"),
+                            "actual_end": actual_end.isoformat(timespec="seconds"),
+                            "completed_quantity": 1,
+                            "effective_processing_hours": 0.05,
+                            "actual_machine_ref": machine_ref,
+                            "actual_operator_ref": operator_ref,
+                            "remark": "",
+                        },
+                        "reason": "",
+                        "local_operator": "批量员",
+                        "declared_operator": "批量员",
+                        "revision_at": recorded_iso,
+                        "temporary_cover": False,
+                    }
+                )
+            req_key = f"bulk-50k-report-chunk-{start_idx:05d}-{offset:05d}"
+            with TransactionManager(case.conn).transaction():
+                report_repo.append_many(batch_rows, request_key=req_key)
+                WorkbenchCommandRepository(case.conn).insert(
+                    request_key=req_key,
+                    receipt_ref=f"{(start_idx + offset + 1):032x}",
+                    action="execution.report.batch",
+                    context_ref=plan_ref,
+                    input_json=content_text({"count": len(batch_rows)}, json_input=True),
+                    outcome=WorkbenchCommandOutcome("committed", {"count": len(batch_rows)}),
+                )
+
+    append_valid_reports(0, 50_000)
+    client = _client(case, register_report_routes)
+    cache = get_read_cache(client.application)
+    cache.clear()
+
+    project_calls = []
+    hydrated_counts = []
+    orig_project = reports_catalog.project_report_facts
+    orig_by_refs = WorkbenchExecutionRepository.active_reports_by_refs
+    monkeypatch.setattr(
+        reports_catalog,
+        "project_report_facts",
+        lambda loaded: (project_calls.append(True), orig_project(loaded))[1],
+    )
+    monkeypatch.setattr(
+        WorkbenchExecutionRepository,
+        "active_reports_by_refs",
+        lambda repo, refs: (hydrated_counts.append(len(refs)), orig_by_refs(repo, refs))[1],
+    )
+
+    p1 = client.get(ANALYTICS, query_string={"topic": "records", "page": "1", "size": "10"})
+    assert p1.status_code == 200, p1.get_json()
+    p1_body = p1.get_json()
+    assert p1_body["data"]["page"]["total"] == 50_000
+    assert p1_body["data"]["page"]["pages"] == 5_000
+    assert [row["report_ref"] for row in p1_body["data"]["rows"]] == [f"{i:048x}" for i in range(1, 11)]
+    token = p1_body["meta"]["snapshot_ref"]
+
+    for page_num, expected_range in (("2", range(11, 21)), ("5000", range(49991, 50001))):
+        resp = client.get(ANALYTICS, query_string={
+            "topic": "records", "page": page_num, "size": "10", "snapshot_ref": token,
+        })
+        assert resp.status_code == 200, resp.get_json()
+        body = resp.get_json()
+        assert body["data"]["page"]["total"] == 50_000
+        assert [row["report_ref"] for row in body["data"]["rows"]] == [f"{i:048x}" for i in expected_range]
+
+    assert len(project_calls) == 1
+    assert len(cache._snapshots) == 1 and len(cache._entries) == 0
+    assert hydrated_counts == [10, 10, 10]
+
+    # 追加第 50,001 条合法有效报工，超出 MAX_WINDOW_REPORTS = 50,000，新请求返回 413 query_too_large。
+    append_valid_reports(50_000, 1)
+    too_large = client.get(ANALYTICS, query_string={"topic": "records", "page": "1", "size": "10"})
+    assert too_large.status_code == 413
+    assert too_large.get_json()["error"]["code"] == "query_too_large"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from contextlib import nullcontext
 from datetime import datetime
 
@@ -853,7 +852,11 @@ def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_
     from core.models.schedule_arrangement import ValidatedSchedulePayload, ValidatedScheduleRow
     from core.models.workbench_trial_adoption import TrialAdoptionBlocked
     from core.services.scheduler.execution.execution_fact_provider import ExecutionFact
-    from core.services.workbench.facts.history_documents import HistoryDocuments
+    from core.services.workbench.facts.history_documents import (
+        FrozenSegment,
+        HistoryDocuments,
+        frozen_node_execution_from_row,
+    )
     from core.services.workbench.facts.retention import RetentionSource
     from core.services.workbench.facts.version_archive import ActiveChassis
     from core.services.workbench.run.input_effort import continuation_operation_effort
@@ -881,7 +884,13 @@ def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_
             ),
         )
 
-    def _live(retention_reason, history_row):
+    def _live(
+        retention_reason,
+        history_row,
+        *,
+        first_actual_start=None,
+        frozen_segments=None,
+    ):
         """第 1 版正式底盘：工序 1 排在 M1/O1 的 08:00-11:00；版本文档只按当前正式版本号取。"""
         chassis = ActiveChassis(
             version=1,
@@ -897,11 +906,18 @@ def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_
                     "source": "internal",
                     "basis_kind": "planned",
                     "retention_reason": retention_reason,
+                    "entry_report_ref": None,
+                    "exit_report_ref": None,
+                    "pause_ref": None,
+                    "first_actual_start_us": None if first_actual_start is None else datetime_to_us(first_actual_start),
                 }
             },
         )
         capture = SimpleNamespace(
-            version_archive_scope=lambda _v: SimpleNamespace(deferred={}),
+            version_archive_scope=lambda _v: SimpleNamespace(
+                deferred={},
+                frozen_segments={} if frozen_segments is None else frozen_segments,
+            ),
             operation_ids_by_ref={op_ref: 1, other_ref: 2},
         )
         documents = {1: HistoryDocuments(history_row.__getitem__)}
@@ -943,7 +959,7 @@ def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_
         }
 
     # 普通计划行：第 1 版没有冻结历史段、暂停，来源版本也没有需求账。
-    plain_live = _live("none", {"gantt_graph_json": canonical_json({"nodes": []}), "operation_effort_json": None})
+    plain_live = _live("none", {"operation_effort_json": None})
     pinned = _prepared(RetentionSource.BATCH_PINNED, {})
 
     # 1. 钉死原样保留：钉死标签只说明保护来源，安排、执行依据与待料都没变 → 拦截为 scenario_nothing_to_adopt
@@ -957,37 +973,32 @@ def test_check_trial_adoptable_work_allows_changed_continuation_and_blocks_zero_
     # 在制续占基准组：当前底盘冻结了 07:00-08:00 的历史报工段、07:00 首开与续占需求账，拟发布同为续占、同尾段 08:00-11:00。
     wip_live = _live(
         "wip_continuation",
-        {
-            "gantt_graph_json": canonical_json(
-                {
-                    "nodes": [
-                        {
-                            "operation_ref": op_ref,
-                            "segments": [
-                                {
-                                    "start": t07.isoformat(),
-                                    "end": t08.isoformat(),
-                                    "machine_ref": machine_ref,
-                                    "machine_label": "Lathe 1",
-                                    "operator_ref": operator_ref,
-                                    "operator_label": "Worker 1",
-                                    "report_ref": report_ref,
-                                }
-                            ],
-                            "first_actual_start": t07.isoformat(),
-                        }
-                    ]
-                }
-            ),
-            "operation_effort_json": canonical_json(_ledger(3, 2)),
+        {"operation_effort_json": canonical_json(_ledger(3, 2))},
+        first_actual_start=t07,
+        frozen_segments={
+            op_ref: (
+                FrozenSegment(
+                    start=t07,
+                    end=t08,
+                    machine_ref=machine_ref,
+                    machine_label="Lathe 1",
+                    operator_ref=operator_ref,
+                    operator_label="Worker 1",
+                    report_ref=report_ref,
+                ),
+            )
         },
     )
     current = wip_live["preflight_facts"].history_documents(1)
-    assert [(seg.start, seg.end, seg.report_ref) for seg in current.parsed_frozen_segments[op_ref]] == [
+    wip_archive = wip_live["capture"].version_archive_scope(1)
+    assert [(seg.start, seg.end, seg.report_ref) for seg in wip_archive.frozen_segments[op_ref]] == [
         (t07, t08, report_ref)
     ]
-    assert current.frozen_pause_refs == {}
-    assert current.frozen_node_executions[op_ref].first_actual_start == t07.isoformat()
+    current_exec = frozen_node_execution_from_row(
+        wip_live["chassis"].plan_rows[1], wip_archive.frozen_segments[op_ref]
+    )
+    assert current_exec.pause_ref is None
+    assert current_exec.first_actual_start == t07.isoformat()
     assert current.operation_effort.keys() == {op_ref}
     assert current.operation_effort[op_ref]["requirement_role"] == "retained"
     wip = _prepared(RetentionSource.WIP_CONTINUATION, {1: _continuation(t07, t08, t11, first_start=t07)})
@@ -1219,11 +1230,17 @@ def test_unadmitted_pause_releases_old_reservation_in_and_out_of_trial_scope(tri
     assert _issue_codes(moved_cand) == set()
 
 
-def _frozen_node(conn, version: int, operation_ref: str):
-    """正式版 ``version`` 发布时冻结在甘特关系图（``ScheduleHistory.gantt_graph_json``）里工序 ``operation_ref`` 的节点。"""
-    graph = json.loads(conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (version,)).fetchone()[0])
-    node, = (node for node in graph["nodes"] if node["operation_ref"] == operation_ref)
-    return node
+def _public_gantt_node(conn, plan_ref: str, operation_ref: str):
+    """通过生产公开计划甘特投影读取 ``plan_ref`` 中 ``operation_ref`` 的唯一节点。"""
+    from core.models.workbench_plan_scope import PlanReadScope
+    from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+
+    reader = WorkbenchPlanQueryService(conn)
+    with reader.read_snapshot() as context:
+        loaded = reader.gantt_graph(context, PlanReadScope(plan_ref))
+    nodes = [node for node in loaded.project()["gantt_graph"]["nodes"] if node["operation_ref"] == operation_ref]
+    assert len(nodes) == 1, nodes
+    return nodes[0]
 
 
 def _schedule_row(conn, version: int, op_id: int):
@@ -1286,7 +1303,7 @@ def test_backfilled_earlier_point_report_moves_continuation_first_start_and_unbl
     _, v2 = _run_and_adopt(case, "first-start-v2", "B2", start_date="2026-09-10", evaluated_at=NOW)
     continuation = ("M2", "2026-09-10T09:00:00", "2026-09-10T14:00:00", "wip_continuation")
     assert _schedule_row(case.conn, v2["version"], point) == continuation
-    v2_node = _frozen_node(case.conn, v2["version"], point_ref)
+    v2_node = _public_gantt_node(case.conn, v2["plan_ref"], point_ref)
     assert v2_node["first_actual_start"] == "2026-09-10T09:00:00"
     assert "segments" not in v2_node, v2_node
     unchanged = ((False, "unchanged"), (0, 0))
@@ -1317,7 +1334,7 @@ def test_backfilled_earlier_point_report_moves_continuation_first_start_and_unbl
     v3 = adopted["data"]["official_plan"]
     assert v3["version"] == v2["version"] + 1
     assert _schedule_row(case.conn, v3["version"], point) == continuation
-    v3_node = _frozen_node(case.conn, v3["version"], point_ref)
+    v3_node = _public_gantt_node(case.conn, v3["plan_ref"], point_ref)
     assert v3_node["first_actual_start"] == "2026-09-10T08:00:00"
     assert "segments" not in v3_node, v3_node
 

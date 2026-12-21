@@ -1,9 +1,11 @@
-"""运行归档（``ProductionFactsCapture.scoped_archive``）里的五张版本表只装基线正式版自己的那一份：排程行、批次头与
-待料工序就是这一版的版本归档，头行与撤出登记按版本切片；每张表逐行按库里 rowid 序、逐列按声明列序保存原始存储值。
-没有基线时五张都是声明列的空表。
+"""运行归档（``ProductionFactsCapture.scoped_archive``）里的七张版本表（含 ``ScheduleFrozenSegments``、
+``ScheduleVersionRelations``，不含纯展示关键链表 ``ScheduleCriticalChain``）只装基线正式版自己的那一份：
+排程行、批次头、待料工序、冻结分段与前驱关系就是这一版的版本归档，头行与撤出登记按版本切片；每张表逐行按库里
+rowid 序、逐列按声明列序保存原始存储值。没有基线时七张都是声明列的空表。
 
-场景：v1 排了 B1、B2；v2 排 B1、B2，B3 整批待料；之后经公开撤出命令把 B1 从当前正式版 v2 撤出。捕获按建稿读法
-同时绑定 v1、v2 两版闭包，归档只能留 v2 的行。
+场景：v1 排了 B1、B2；对 B2 首道工序报工后采用 v2（v2 冻结 1 段）；再对 B2 第二道工序报工并令 B3 整批待料后
+采用 v3（v3 冻结 2 段，与 v2 内容不同）；随后经公开撤出命令把 B1 从当前正式版 v3 撤出。捕获按建稿读法同时绑定
+v2、v3 两版闭包，归档只能留 v3 的行（含非空且绝不混入 v2 的 ``ScheduleFrozenSegments``）。
 """
 
 from contextlib import nullcontext
@@ -28,7 +30,13 @@ from tests.workbench.run_candidate_adoption_support import INTENT, service
 from tests.workbench.run_candidate_adoption_support import candidate_case as _candidate_case  # noqa: F401
 
 VERSION_TABLES = (
-    "ScheduleHistory", "Schedule", "ScheduleVersionBatches", "ScheduleDeferredOperations", "ScheduleBatchWithdrawals",
+    "ScheduleHistory",
+    "Schedule",
+    "ScheduleVersionBatches",
+    "ScheduleDeferredOperations",
+    "ScheduleBatchWithdrawals",
+    "ScheduleFrozenSegments",
+    "ScheduleVersionRelations",
 )
 
 
@@ -71,30 +79,62 @@ def _stored_rows(conn, name, version):
 def test_run_archive_keeps_exactly_the_baseline_version_tables_in_storage_order(candidate_case):
     case = candidate_case
     case.batch("B2")
-    case.operation("B2")
+    b2_op1 = case.operation("B2", seq=1)
+    b2_op2 = case.operation("B2", seq=2)
+    case.operation("B2", seq=3)
     case.batch("B3")
     waiting = case.operation("B3")
     case.conn.commit()
     assert _adopt(case, "v1", "B1", "B2", state="complete") == 1
+    first_report = case.command(
+        "create",
+        case.task(1, b2_op1),
+        case.values(
+            3,
+            actual_start="2026-09-09T08:00:00",
+            actual_end="2026-09-09T09:00:00",
+            effective_processing_hours=1.0,
+        ),
+    )
+    assert first_report["result"] == "committed", first_report
+    assert _adopt(case, "v2", "B1", "B2", state="complete") == 2
+    second_report = case.command(
+        "create",
+        case.task(2, b2_op2),
+        case.values(
+            3,
+            actual_start="2026-09-09T09:00:00",
+            actual_end="2026-09-09T10:00:00",
+            effective_processing_hours=1.0,
+        ),
+    )
+    assert second_report["result"] == "committed", second_report
     _wait_for_material(case, "B3", waiting)
-    assert _adopt(case, "v2", "B1", "B2", "B3", state="partial", material_strategy="stage") == 2
+    assert _adopt(case, "v3", "B1", "B2", "B3", state="partial", material_strategy="stage") == 3
     withdraw_batch(case.conn, "B1")
     case.conn.commit()
 
     batch_refs = [case.ref("batch", code) for code in ("B2", "B3")]
     capture = ProductionFactsCapture(case.conn)
     head = WorkbenchActiveScopeRepository(case.conn).latest_official_head()
-    capture.bind_scope(scope_at_version(case.conn, head, batch_refs=batch_refs, extra_versions=(1,)))
-    archive = capture.scoped_archive(capture.prepare_scoped_archive(batch_refs, baseline_version=2, busy_operations={}))
+    capture.bind_scope(scope_at_version(case.conn, head, batch_refs=batch_refs, extra_versions=(2,)))
+    archive = capture.scoped_archive(capture.prepare_scoped_archive(batch_refs, baseline_version=3, busy_operations={}))
 
     declared = declared_tables()
-    expected = {name: _stored_rows(case.conn, name, 2) for name in VERSION_TABLES}
-    # 场景确有内容：v2 的头行、B1/B2 的排程行、三批批次头、B3 的待料工序与 B1 的撤出登记；捕获里同时有 v1 的行。
-    assert [len(expected[name]) for name in VERSION_TABLES] == [1, 2, 3, 1, 1]
-    assert {row["version"] for row in capture.table("Schedule")} == {1, 2}
+    v2_frozen = _stored_rows(case.conn, "ScheduleFrozenSegments", 2)
+    expected = {name: _stored_rows(case.conn, name, 3) for name in VERSION_TABLES}
+    # 场景七张版本表全部非空：v3 的头行、B1/B2 四条排程行、三批批次头、B3 待料工序、B1 撤出登记、2 条冻结段与 1 行前驱关系；
+    # 关键链（ScheduleCriticalChain）属纯展示数据，不进运行归档；捕获同时包含 v2（1 条冻结段）与 v3（2 条冻结段）的行。
+    assert len(v2_frozen) == 1
+    assert expected["ScheduleFrozenSegments"] != v2_frozen
+    assert [len(expected[name]) for name in VERSION_TABLES] == [1, 4, 3, 1, 1, 2, 1]
+    assert "ScheduleCriticalChain" not in archive["tables"]
+    assert {row["version"] for row in capture.table("Schedule")} == {2, 3}
+    assert {row["version"] for row in capture.table("ScheduleFrozenSegments")} == {2, 3}
     for name in VERSION_TABLES:
         assert archive["columns"][name] == list(declared[name].columns), name
         assert archive["tables"][name] == expected[name], name
+    assert {row[0] for row in archive["tables"]["ScheduleFrozenSegments"]} == {3}
 
 
 def test_run_archive_without_baseline_keeps_empty_version_tables(candidate_case):

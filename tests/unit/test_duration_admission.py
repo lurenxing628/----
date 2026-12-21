@@ -242,22 +242,24 @@ def test_efficiency_refusals_are_precise_not_truncated(raw, scale, message):
 
 def _calibration_suggestion(old_unit_us, sample_unit_hours):
     from core.models.workbench_calibration import CalibrationTemplate
-    from core.services.workbench.calibration.method import build_suggestion, summarize_samples
+    from core.services.workbench.calibration.method import build_suggestion_record, summarize_samples
+    from core.services.workbench.calibration.samples import EligibleSample
 
-    samples = [{"sample_ref": f"s{index}", "eligible": True, "confirmed_finish": f"2026-12-{index + 1:02d}",
-                "exclusion_reasons": []} for index in range(len(sample_unit_hours))]
-    exact = {row["sample_ref"]: hours for row, hours in zip(samples, sample_unit_hours)}
+    outcomes = [
+        EligibleSample(f"s{index}", f"2026-12-{index + 1:02d}", hours)
+        for index, hours in enumerate(sample_unit_hours)
+    ]
     template = CalibrationTemplate(operation_ref="t", revision=1, part_ref="p", part_no="P1", part_name="零件",
                                    sequence=10, operation_label="车削", source="internal", old_unit_us=old_unit_us)
-    return build_suggestion(template, summarize_samples(samples, exact), generated_at="2026-12-13 00:00:00")
+    return build_suggestion_record(template, summarize_samples(outcomes))
 
 
 def test_calibration_twenty_minutes_to_twenty_four_is_exactly_twenty_percent_not_over():
     twenty_minutes = 20 * 60 * 1_000_000
     exactly = _calibration_suggestion(twenty_minutes, [Fraction(24, 60)] * 5)
     # 浮点算 (0.4 - 1/3) / (1/3) × 100 得 20.000000000000004，曾把恰好 20% 误报成超过 20%。
-    assert (exactly["deviation_percent"], exactly["over_20_percent"]) == (20.0, False)
-    assert exactly["suggested_unit_us"] == 24 * 60 * 1_000_000
+    assert (exactly.deviation_percent, exactly.over_20_percent) == (20.0, False)
+    assert exactly.suggested_unit_us == 24 * 60 * 1_000_000
     one_more = _calibration_suggestion(twenty_minutes, [Fraction(24 * 60 * 1_000_000 + 1, HOUR_US)] * 5)
-    assert one_more["over_20_percent"] is True
-    assert one_more["suggested_unit_us"] == 24 * 60 * 1_000_000
+    assert one_more.over_20_percent is True
+    assert one_more.suggested_unit_us == 24 * 60 * 1_000_000

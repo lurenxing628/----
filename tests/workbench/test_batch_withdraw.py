@@ -27,8 +27,9 @@ from tests.workbench.run_jobs_support import service as run_service
 
 _batch_fixture = batch_database
 WITHDRAW = {"declared_operator": "调度员", "reason": "客户改期"}
-_ARCHIVE_TABLES = ("ScheduleHistory", "Schedule", "ScheduleVersionBatches", "ScheduleDeferredOperations", "Batches",
-                   "BatchOperations")
+_ARCHIVE_TABLES = ("ScheduleHistory", "Schedule", "ScheduleVersionBatches", "ScheduleDeferredOperations",
+                   "ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain",
+                   "Batches", "BatchOperations")
 
 
 def _archive(conn):

@@ -1019,7 +1019,8 @@ def test_field_tasks_check_task_ref_handles_in_scope_out_of_scope_and_no_plan(le
     assert detail_resp.status_code == 400 and detail_resp.get_json()["error"]["code"] == "invalid_input"
 
     # 4. 无正式计划（read.plan_ref is None）：传入 check_task_ref（含越界页码）不抛 404/400，返空页 + in_scope=False。
-    for table in ("Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
+    for table in ("ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain",
+                  "Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
         case.conn.execute(f'DELETE FROM "{table}"')
     case.conn.commit()
     no_plan = api.read(page=5, check_task_ref=b2_task)["data"]
@@ -1061,7 +1062,8 @@ def test_field_tasks_clamps_out_of_range_page_on_new_snapshot_but_rejects_with_s
     assert stale_page.status_code == 400 and stale_page.get_json()["error"]["code"] == "invalid_input"
 
     # 3. 无正式计划（plan_ref is None）时，新快照 page=5 夹逼到 1；带 snapshot_ref 续页 page=5 仍拒 400。
-    for table in ("Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
+    for table in ("ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain",
+                  "Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
         case.conn.execute(f'DELETE FROM "{table}"')
     case.conn.commit()
     no_plan_new = api.read(page=5)

@@ -114,8 +114,8 @@ def test_official_scope_is_the_latest_version_itself_and_excludes_earlier_rows()
     # 读源按 id 升序给出；每行都属于本版的一个批次头。
     tables = {
         "ScheduleHistory": [
-            {"version": 1, "plan_ref": "plan-v1", "gantt_graph_json": '{"nodes":[]}'},
-            {"version": 2, "plan_ref": "plan-v2", "gantt_graph_json": '{"nodes":[]}'},
+            {"version": 1, "plan_ref": "plan-v1"},
+            {"version": 2, "plan_ref": "plan-v2"},
         ],
         "Schedule": [
             {"id": key, "op_id": op, "version": version, "batch_id": batch_id, "source": "internal",
@@ -127,6 +127,7 @@ def test_official_scope_is_the_latest_version_itself_and_excludes_earlier_rows()
             for version, batch_id in ((1, "B1"), (1, "B2"), (2, "B1"))
         ],
         "ScheduleDeferredOperations": [],
+        "ScheduleFrozenSegments": [],
     }
     # 读源按版本建一次归档、按版本解码一次历史文档（``FactsCaptureBase``）；这里是装着上面这几张表的内存读源。
     source = in_memory_capture(tables)
@@ -421,7 +422,7 @@ def test_large_archived_sequences_sort_numerically_across_workspace_baseline_ref
 
 
 def test_candidate_baseline_preserves_frozen_execution_seed_segment_labels_across_renames(candidate_case):
-    """R5-MIN06：候选基线对正时长自制 execution_seed 行消费 ScheduleHistory.gantt_graph_json 冻结段，
+    """R5-MIN06：候选基线对正时长自制 execution_seed 行消费 ScheduleFrozenSegments 冻结段，
     保留正式版冻结的次段机台/人员名称，不随 v2->v3 之间的主数据改名回漂。"""
     from core.services.workbench.execution.production_report import WorkbenchProductionReportService
 

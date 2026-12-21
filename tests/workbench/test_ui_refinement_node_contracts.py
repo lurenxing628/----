@@ -169,8 +169,6 @@ def arrangement_executor_labels():
             supplier_label=supplier_label,
             start_us=datetime_to_us(datetime.fromisoformat(start)),
             end_us=datetime_to_us(datetime.fromisoformat(end)),
-            start_time=start,
-            end_time=end,
             machine_id=None,
             operator_id=None,
             machine_name=None,

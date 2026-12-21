@@ -361,7 +361,7 @@ def test_storage_rejects_non_canonical_enum_values_and_time_shapes(tmp_path, sta
     "UPDATE MachineDowntimes SET end_us = 1.0e20",
     "UPDATE MachineDowntimes SET end_us = 'later'",
     "UPDATE ScheduleHistory SET op_count = 0.5",
-    "UPDATE ScheduleHistory SET gantt_node_count = -1",
+    "UPDATE ScheduleHistory SET op_count = -1",
     "UPDATE ScheduleHistory SET op_count = 9007199254740992",
 ], ids=["fractional-us", "text-us", "beyond-datetime-max", "beyond-int64", "downtime-text-us", "fractional-count",
         "negative-count", "count-beyond-2^53"])

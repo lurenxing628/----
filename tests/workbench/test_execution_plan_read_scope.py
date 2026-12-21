@@ -43,13 +43,9 @@ def _three_tasks(case):
 
 
 def _no_gantt_graph_read(message):
-    """在历史文档的唯一读取入口上拦下整份工序图的读取，其余文档列照常读。"""
-    read_document = SchedulePlanQueryRepository.get_history_document_column
-
-    def guarded(repo, version, column):
-        if column == "gantt_graph_json":
-            pytest.fail(message)
-        return read_document(repo, version, column)
+    """在甘特图节点读取入口上拦下整份工序图的读取。"""
+    def guarded(*args, **kwargs):
+        pytest.fail(message)
 
     return guarded
 
@@ -513,33 +509,79 @@ def test_field_task_pages_bound_only_the_returned_page(ledger_case, monkeypatch)
 
 
 def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger_case, monkeypatch):
-    from flask import g
-
     from core.services.workbench.execution import actual_gantt
     from web.routes.workbench import actual_gantt as actual_gantt_routes
 
     case = ledger_case
+    case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Critical lathe')")
+    case.conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M2','T1')")
+    case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Critical operator')")
+    case.conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O2','M2')")
     batches = ['SCALE-' + str(index).zfill(3) for index in range(200)]
     case.conn.executemany("INSERT INTO Batches(batch_id,part_no,quantity) VALUES (?,'P1',10)",
                           [(batch,) for batch in batches])
+    # 每道内制工序设合法正定额（10 件 × 6 秒 = 1 分钟；batches[1] 末工序 10 件 × 12 秒 = 2 分钟，与排程时长匹配）。
     case.conn.executemany("INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
-                          "VALUES (?,?,?,'T1','Turning','internal',0,0)",
-                          [('SCALE-' + str(index), batch, sequence)
+                          "VALUES (?,?,?,'T1','Turning','internal',0,?)",
+                          [('SCALE-' + str(index), batch, sequence,
+                            12_000_000 if batch == batches[1] and sequence == 100 else 6_000_000)
                            for index, (batch, sequence) in enumerate((batch, sequence)
                                for batch in batches for sequence in range(1, 101))])
     rows = list(case.conn.execute("SELECT id,batch_id,seq FROM BatchOperations WHERE batch_id LIKE 'SCALE-%' ORDER BY id"))
     assert len(rows) == 20000
+    # batches[1] 独占 M2/O2 且末工序最晚结束（2026-09-09 11:21），令全局关键链严格只含 batches[1]（100 个节点）；
+    # batches[0] 排在 2026-09-09 08:00..09:40（M1/O1），其余 198 批排在 2026-09-08 及更早（M1/O1），均为非关键批次。
     start = datetime(2026, 9, 9, 8)
+    batch_index = {batch: idx for idx, batch in enumerate(batches)}
     schedule = []
-    for index, row in enumerate(rows):
-        low = start + timedelta(days=index // 200, minutes=index % 200)
-        schedule.append({"op_id": row['id'], "machine_id": "M1", "operator_id": "O1",
-                         "start_time": low.isoformat(), "end_time": (low + timedelta(minutes=1)).isoformat()})
+    for row in rows:
+        b_idx = batch_index[row['batch_id']]
+        seq = int(row['seq'])
+        if b_idx == 0:
+            low = start + timedelta(minutes=seq - 1)
+            high = low + timedelta(minutes=1)
+            machine_id, operator_id = "M1", "O1"
+        elif b_idx == 1:
+            low = start + timedelta(minutes=100 + seq - 1)
+            high = low + timedelta(minutes=2 if seq == 100 else 1)
+            machine_id, operator_id = "M2", "O2"
+        else:
+            day_back = (b_idx - 2) // 2 + 1
+            minute_offset = ((b_idx - 2) % 2) * 100 + (seq - 1)
+            low = start - timedelta(days=day_back) + timedelta(minutes=minute_offset)
+            high = low + timedelta(minutes=1)
+            machine_id, operator_id = "M1", "O1"
+        schedule.append({"op_id": row['id'], "machine_id": machine_id, "operator_id": operator_id,
+                         "start_time": low.isoformat(), "end_time": high.isoformat()})
     publish_official_plan(case.conn, 2, schedule)
     case.conn.commit()
     case.path = case.conn.execute('PRAGMA database_list').fetchone()[2]
-    plan_ref, projected, statements = case.plan_ref(2), [], []
+    plan_ref, projected = case.plan_ref(2), []
     prepared_counts, project_tasks = [], actual_gantt.project_tasks
+    graph_row_calls = []
+    orig_list_gantt_graph_rows = SchedulePlanQueryRepository.list_gantt_graph_rows
+
+    def tracked_list_gantt_graph_rows(
+        self,
+        version,
+        *,
+        scoped_batch_ids=None,
+        critical_task_refs,
+        include_reservations=False,
+    ):
+        graph_row_calls.append((
+            None if scoped_batch_ids is None else set(scoped_batch_ids),
+            bool(include_reservations),
+        ))
+        return orig_list_gantt_graph_rows(
+            self,
+            version,
+            scoped_batch_ids=scoped_batch_ids,
+            critical_task_refs=critical_task_refs,
+            include_reservations=include_reservations,
+        )
+
+    monkeypatch.setattr(SchedulePlanQueryRepository, "list_gantt_graph_rows", tracked_list_gantt_graph_rows)
 
     def track_project_tasks(ref, rows, seed_segments):
         prepared_counts.append(len(rows))
@@ -557,45 +599,40 @@ def test_actual_large_plan_applies_finish_batch_and_overlap_before_ledger(ledger
 
     monkeypatch.setattr(actual_gantt.ExecutionLedgerService, 'workspace_window', project)
     app = app_for(case)
-
-    @app.before_request
-    def trace():
-        g.db.set_trace_callback(statements.append)
-
     client = app.test_client()
-    scopes = [({'plan_finish_date_from': '2026-09-09', 'plan_finish_date_to': '2026-09-09'}, 200),
-              ({'batch_ids': [batches[0]]}, 100),
-              ({'range_start': '2026-09-09T08:00:00', 'range_end': '2026-09-09T08:10:00'}, 10)]
-    source_reads = []
-    for scope, expected in scopes:
-        statements.clear()
+    scopes = [
+        ({'plan_finish_date_from': '2026-09-09', 'plan_finish_date_to': '2026-09-09'}, 200, [(None, True)], 20000),
+        ({'batch_ids': [batches[0]]}, 100, [({batches[0]}, True)], 200),
+        ({'range_start': '2026-09-09T08:00:00', 'range_end': '2026-09-09T08:10:00'}, 10, [], 20000),
+    ]
+    for scope, expected, expected_graph_calls, expected_graph_nodes in scopes:
+        graph_row_calls.clear()
         response = client.post(ACTUAL, json=dict(plan_ref=plan_ref, **scope))
         assert response.status_code == 200, response.get_json()
         data = response.get_json()['data']
         assert data['task_count'] == len(data['items']) == projected[-1] == expected
         assert 'availability' not in data and 'items_complete' not in data
-        assert data['gantt_graph']['state'] == 'available' and len(data['gantt_graph']['nodes']) == 20000
+        assert data['gantt_graph']['state'] == 'available'
+        assert len(data['gantt_graph']['nodes']) == expected_graph_nodes
+        assert len(data['gantt_graph']['critical_task_refs']) == 100
+        if 'batch_ids' in scope:
+            assert {node['batch_id'] for node in data['gantt_graph']['nodes']} == {batches[0], batches[1]}
         assert 'critical_chain' not in data
-        normalized = [' '.join(sql.upper().replace('"', '').split()) for sql in statements]
-        source_reads.append(sum(
-            (' FROM SCHEDULE R ' in sql and ' WHERE R.VERSION = 2 ' in sql)
-            or (' FROM SCHEDULE S ' in sql and ' WHERE S.VERSION = 2 ' in sql)
-            for sql in normalized
-        ))
+        assert graph_row_calls == expected_graph_calls
         if scope.get("plan_finish_date_from"):
             prepared_counts.clear()
-            with monkeypatch.context() as patch:
-                patch.setattr(SchedulePlanQueryRepository, "get_history_document_column",
-                              _no_gantt_graph_read("Export rebuilt the full process graph"))
-                exported = client.post(ACTUAL + "/export", json=dict(plan_ref=plan_ref, format="csv",
-                    snapshot_ref=response.get_json()["meta"]["snapshot_ref"], **scope))
+            graph_row_calls.clear()
+            exported = client.post(ACTUAL + "/export", json=dict(plan_ref=plan_ref, format="csv",
+                snapshot_ref=response.get_json()["meta"]["snapshot_ref"], **scope))
             assert exported.status_code == 200, exported.get_json()
+            assert graph_row_calls == []
             assert exported.headers["X-Workbench-Operation-Count"] == str(expected)
             assert prepared_counts and max(prepared_counts) == expected and sum(prepared_counts) == expected
-    # 200、100、10 道任务的范围读版本源行的条数相同，不随范围内任务数增长。
-    assert source_reads[0] and source_reads == source_reads[:1] * len(scopes)
+    # 全版静态图字节缓存已预热：整版 POST 同样 0 次调用 list_gantt_graph_rows。
+    graph_row_calls.clear()
     whole = client.post(ACTUAL, json={'plan_ref': plan_ref})
     assert whole.status_code == 200 and projected[-1] == 20000
+    assert graph_row_calls == []
     data = whole.get_json()['data']
     assert data['task_count'] == len(data['items']) == 20000 and 'items_complete' not in data
     with monkeypatch.context() as patch:
@@ -628,18 +665,13 @@ def test_actual_resource_filter_keeps_planned_and_reported_owners(ledger_case):
 def test_actual_export_skips_graph_and_keeps_workspace_snapshot_and_deviations(ledger_case, monkeypatch):
     from core.services.workbench.execution import actual_gantt
     from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
-    from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
-    from core.services.workbench.plan.queries import open_window_seed_snapshot, read_official_version_graph_inputs
 
     case = ledger_case
     plan_ref, _ = _three_tasks(case)
-    with open_window_seed_snapshot(case.conn) as repo:
-        raw_graph, reservations = read_official_version_graph_inputs(repo, 2)
-    artifact = build_official_version_graph_artifact(2, raw_graph, reservations)
     service = actual_gantt.ActualGanttService(case.conn)
     scope = ActualGanttScope.parse({"plan_ref": plan_ref})
-    with service.read_snapshot(version_graphs={2: artifact}) as gantt_scope:
-        full, full_state = service.workspace(gantt_scope, scope, artifact=artifact)
+    with service.read_snapshot() as gantt_scope:
+        full, full_state = service.workspace(gantt_scope, scope)
     with service.read_snapshot() as gantt_scope:
         exported, export_state = service.export_workspace(gantt_scope, scope)
     assert full["gantt_graph"] is not None
@@ -650,7 +682,7 @@ def test_actual_export_skips_graph_and_keeps_workspace_snapshot_and_deviations(l
     client = app_for(case).test_client()
     listed = read_body(client, ACTUAL, plan_ref=plan_ref)
 
-    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column",
+    monkeypatch.setattr(SchedulePlanQueryRepository, "list_gantt_graph_rows",
                         _no_gantt_graph_read("CSV export rebuilt the full process graph"))
     response = client.post(ACTUAL + "/export", json={"plan_ref": plan_ref, "format": "csv",
         "snapshot_ref": listed["meta"]["snapshot_ref"]})
@@ -785,7 +817,7 @@ def test_b5r3_actual_gantt_frozen_version_resource_labels_consistent_across_filt
 ):
     """Batch 5 R3 #7 回归：V2 中 B2 排了 M2(Lathe 2)/O2(Worker 2)，发布后活表改名 Updated M2/Updated O2，
     B1 实际在 M2/O2 报工：全版、筛 B1、筛 O1、筛 O2 与窄日期窗下页面与 CSV 一致取冻结旧名，
-    窄 CSV 导出因 Schedule 行命中零次读取/解码 gantt_graph_json，且补名不扩大成员、行数或窗口。"""
+    窄 CSV 导出因 Schedule 行命中零次读取冻结分段表，且补名不扩大成员、行数或窗口。"""
     case = ledger_case
     case.conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M2','Lathe 2')")
     case.conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O2','Worker 2')")
@@ -851,10 +883,17 @@ def test_b5r3_actual_gantt_frozen_version_resource_labels_consistent_across_filt
             assert [item["task"]["batch_id"] for item in ws["data"]["items"]] == ["B1"], label
 
         with monkeypatch.context() as patch:
+            from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
+
             patch.setattr(
                 SchedulePlanQueryRepository,
-                "get_history_document_column",
-                _no_gantt_graph_read(f"{label}: narrow CSV export must not decode gantt_graph_json"),
+                "list_gantt_graph_rows",
+                _no_gantt_graph_read(f"{label}: narrow CSV export must not read gantt graph rows"),
+            )
+            patch.setattr(
+                ScheduleVersionArchiveRepository,
+                "frozen_segment_resource_labels",
+                _no_gantt_graph_read(f"{label}: narrow CSV export must not fallback to frozen segment labels"),
             )
             exported = client.post(
                 ACTUAL + "/export",

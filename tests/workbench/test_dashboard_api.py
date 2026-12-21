@@ -1643,7 +1643,8 @@ def test_unplanned_machines_50001_downtimes_keep_dashboard_200_through_planned_a
     assert tran_resp.get_json()["result"] == "committed"
 
     # 删掉全部正式计划后，值班台首屏仍返回 200。
-    for table in ("Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
+    for table in ("ScheduleFrozenSegments", "ScheduleVersionRelations", "ScheduleCriticalChain",
+                  "Schedule", "ScheduleDeferredOperations", "ScheduleVersionBatches", "ScheduleHistory"):
         conn.execute(f'DELETE FROM "{table}"')
     conn.commit()
     no_plan_resp = client.get(ROOT)

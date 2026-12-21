@@ -8,8 +8,6 @@ from flask import Blueprint, Flask, g, request, send_from_directory
 from core.infrastructure.database import get_connection
 from core.services.workbench.execution.actual_gantt import ActualGanttService
 from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
-from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
-from core.services.workbench.plan.queries import open_window_seed_snapshot, read_official_version_graph_inputs
 from tests.workbench.ea_zero_duration_support import adopt, point_candidate
 from web.routes.workbench.actual_gantt import register_actual_gantt_routes
 from web.routes.workbench.execution import register_execution_routes
@@ -28,12 +26,9 @@ READS = {'ek_point_routes.' + name for name in ('actual_gantt_workspace', 'actua
 def adopted(case, **options):
     candidate = point_candidate(case, **options)
     plan = adopt(case, candidate, key='ek-point-adopt-' + uuid.uuid4().hex)
-    with open_window_seed_snapshot(case.conn) as repo:
-        raw_graph, reservations = read_official_version_graph_inputs(repo, plan['version'])
-    artifact = build_official_version_graph_artifact(plan['version'], raw_graph, reservations)
     reader = ActualGanttService(case.conn)
-    with reader.read_snapshot(version_graphs={plan['version']: artifact}) as gantt_scope:
-        data, _ = reader.workspace(gantt_scope, ActualGanttScope(plan['plan_ref']), artifact=artifact)
+    with reader.read_snapshot() as gantt_scope:
+        data, _ = reader.workspace(gantt_scope, ActualGanttScope(plan['plan_ref']))
     return {'candidate_ref': candidate, 'plan': plan, 'task': data['items'][0]['task']}
 
 

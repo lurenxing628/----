@@ -373,27 +373,35 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
 
     # 采用 v2：冻结两段实占（M1/O1 -> M2/O2，此时 M2 名为 "Mill 2"）；
     # 对比 v1（原安排仅 M1/O1）与 v2（两段实占含次段 M2/O2）检出次段换机/换人。
+    from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
+
     v2 = adopt_run("seg-v2")
     reader = WorkbenchPlanQueryService(conn)
-    graph_reads = []
-    read_document = SchedulePlanQueryRepository.get_history_document_column
+    seg_reads = []
+    rel_reads = []
+    orig_segs = ScheduleVersionArchiveRepository.list_frozen_segments
+    orig_rels = ScheduleVersionArchiveRepository.get_version_relations_json
 
-    def tracked_document(repo, version, column):
-        if column == "gantt_graph_json":
-            graph_reads.append(version)
-        return read_document(repo, version, column)
+    def tracked_segs(repo, version, *, operation_refs=None):
+        seg_reads.append(version)
+        return orig_segs(repo, version, operation_refs=operation_refs)
 
-    monkeypatch.setattr(SchedulePlanQueryRepository, "get_history_document_column", tracked_document)
+    def tracked_rels(repo, version):
+        rel_reads.append(version)
+        return orig_rels(repo, version)
+
+    monkeypatch.setattr(ScheduleVersionArchiveRepository, "list_frozen_segments", tracked_segs)
+    monkeypatch.setattr(ScheduleVersionArchiveRepository, "get_version_relations_json", tracked_rels)
     scope_v2 = PlanReadScope(v2["plan_ref"])
     with reader.read_snapshot() as context:
         reader.workspace(context, scope_v2)
-    assert graph_reads == [v2["version"]]
+    assert seg_reads == [v2["version"]] and rel_reads == []
 
-    graph_reads.clear()
+    seg_reads.clear()
     with reader.read_snapshot() as context:
         loaded = reader.baseline_comparison(context, scope_v2)
     detail_v2 = loaded.project()
-    assert sorted(graph_reads) == [v1["version"], v2["version"]]
+    assert sorted(seg_reads) == [v1["version"], v2["version"]] and rel_reads == []
     op_ref = conn.execute(
         "SELECT operation_ref FROM Schedule WHERE version=? AND op_id=?", (v2["version"], case.op_id)
     ).fetchone()[0]
@@ -414,17 +422,17 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     conn.execute("UPDATE Machines SET name='Mill 2 Renamed' WHERE machine_id='M2'")
     conn.commit()
     v3 = adopt_run("seg-v3")
-    graph_reads.clear()
+    seg_reads.clear()
     scope_v3 = PlanReadScope(v3["plan_ref"])
     with reader.read_snapshot() as context:
         reader.workspace(context, scope_v3)
-    assert graph_reads == [v3["version"]]
+    assert seg_reads == [v3["version"]] and rel_reads == []
 
-    graph_reads.clear()
+    seg_reads.clear()
     with reader.read_snapshot() as context:
         loaded = reader.baseline_comparison(context, scope_v3)
     detail_v3 = loaded.project()
-    assert sorted(graph_reads) == [v2["version"], v3["version"]]
+    assert sorted(seg_reads) == [v2["version"], v3["version"]] and rel_reads == []
     item_v3 = next(row for row in detail_v3["items"] if row["operation_ref"] == op_ref)
     assert item_v3["change"] == "unchanged"
     assert item_v3["changed_fields"] == []
@@ -442,7 +450,7 @@ def test_baseline_detail_compares_each_versions_frozen_gantt_segments_independen
     }
 
     # 定案 6：v3 正式采用之后再次修改次段设备/人员主数据名称，重读 v3 的原安排对照（v2 vs v3）时，
-    # v2 保持 v2 冻结名 "Mill 2"，v3 也保持 v3 采用时冻结在 gantt_graph_json 里的 "Mill 2 Renamed"，不被事后改名漂移。
+    # v2 保持 v2 冻结名 "Mill 2"，v3 也保持 v3 采用时冻结在 ScheduleFrozenSegments 里的 "Mill 2 Renamed"，不被事后改名漂移。
     conn.execute("UPDATE Machines SET name='Mill 2 Post-v3 Renamed' WHERE machine_id='M2'")
     conn.execute("UPDATE Operators SET name='Op 2 Post-v3 Renamed' WHERE operator_id='O2'")
     conn.commit()
@@ -467,7 +475,7 @@ def test_ordered_resources_merges_adjacent_duplicates_and_preserves_non_adjacent
     row = {"operation_ref": "op1", "source": "internal", "basis_kind": "execution_seed", "is_point_event": 0}
     t0, t1 = datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 9, 0)
     segs = tuple(
-        FrozenSegment(t0, t1, t0.isoformat(), t1.isoformat(), m_ref, m_lbl, o_ref, o_lbl, f"rep-{idx}")
+        FrozenSegment(t0, t1, m_ref, m_lbl, o_ref, o_lbl, f"rep-{idx}")
         for idx, (m_ref, m_lbl, o_ref, o_lbl) in enumerate((
             ("m1", "M1", "o1", "O1"),
             ("m1", "M1", "o1", "O1"),

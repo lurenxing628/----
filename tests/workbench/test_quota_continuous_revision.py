@@ -230,9 +230,10 @@ def test_calibration_median_uses_exact_decimal_ratios(adoption_case):
             ),
         )
     facts = calibration(case)
-    row = facts['rows'][0]
-    assert '_raw_suggested_unit_hours' not in row
-    assert row['suggested_unit_hours'] == 0.667
+    row = facts.rows[0]
+    assert not hasattr(row, '_raw_suggested_unit_hours')
+    assert row.suggested_unit_hours == 0.667
+    assert '_raw_suggested_unit_hours' not in row.to_list_item(generated_at='2026-09-09T12:00:00')
 
 
 def test_calibration_adoption_freezes_settled_hours_stamp_and_uses_one_clock(ready_adoption_case):

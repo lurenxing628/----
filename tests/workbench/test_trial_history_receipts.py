@@ -144,10 +144,10 @@ def test_save_receipt_is_minimal_and_replays_byte_identically_after_later_change
     # 修订 2 存下的方案只读到它保存时的变更记录前缀，之后的改稿不进它的历史。
     saved_view = read_scenario(case.conn, saved["data"]["scenario_ref"])
     assert saved_view["change_history"] == after_change_1["change_history"] == after_change_2["change_history"][:1]
-    # 草稿准入只存基线的身份与冻结段，排程行由它的归档 Schedule 表交出，不重复存一份。
+    # 草稿准入只存基线身份，排程行与冻结段均由归档 Schedule / ScheduleFrozenSegments 表交出，不重复存一份。
     admission = load_object(case.conn.execute(
         "SELECT admission_json FROM WorkbenchTrialDrafts WHERE draft_ref=?", (draft["draft_ref"],)).fetchone()[0])
-    assert set(admission["baseline"]) == {"plan_ref", "version", "frozen_segments"}
+    assert set(admission["baseline"]) == {"plan_ref", "version"}
 
     stored = cmd_repo.get(save_req)
     assert stored["outcome_json"] == _stored_payload(saved)

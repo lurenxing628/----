@@ -1,11 +1,11 @@
 """Batch 5 Wave 1 version regressions: frozen history segments, unified version reads, narrow windows, changeovers, and T6-3."""
 
-import json
 from contextlib import nullcontext
 from datetime import datetime
 
 from core.models.duration import HOUR_US
 from core.models.workbench_changeover import ChangeoverArrangement
+from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
@@ -18,7 +18,7 @@ from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.preflight import PreflightService
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
 from core.services.workbench.run.worker import WorkbenchRunWorker
-from core.shared.local_datetime import row_interval
+from core.shared.local_datetime import row_interval, us_to_datetime
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.batch_support import withdraw_batch
 from tests.workbench.plan_read_support import make_api
@@ -175,15 +175,20 @@ def test_wip_continuation_freezes_history_and_three_windows_count_once_each(cand
         now=datetime(2026, 9, 9, 13, 30), run_key="ver-t1-1-run-v2-0001", adopt_key="ver-t1-1-adopt-v2-0001",
     )
 
-    graph = json.loads(
-        case.conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (v2["version"],)).fetchone()[0]
-    )
-    node = next(item for item in graph["nodes"] if item["operation_ref"] == op1_ref)
-    assert node["basis_kind"] == "planned" and len(node["segments"]) == 1
-    assert node["segments"][0]["start"] == DAY + "T08:00:00"
-    assert node["segments"][0]["end"] == DAY + "T12:00:00"
-    assert node["segments"][0]["report_ref"] == morning_row["report_ref"]
-    assert "entry_report_ref" not in node and "exit_report_ref" not in node
+    sched_row = case.conn.execute(
+        "SELECT basis_kind, entry_report_ref, exit_report_ref FROM Schedule WHERE version=? AND operation_ref=?",
+        (v2["version"], op1_ref),
+    ).fetchone()
+    assert sched_row["basis_kind"] == "planned"
+    assert sched_row["entry_report_ref"] is None and sched_row["exit_report_ref"] is None
+    seg_rows = case.conn.execute(
+        "SELECT start_us, end_us, report_ref FROM ScheduleFrozenSegments WHERE version=? AND operation_ref=? ORDER BY segment_index",
+        (v2["version"], op1_ref),
+    ).fetchall()
+    assert len(seg_rows) == 1
+    assert us_to_datetime(seg_rows[0]["start_us"]).isoformat() == DAY + "T08:00:00"
+    assert us_to_datetime(seg_rows[0]["end_us"]).isoformat() == DAY + "T12:00:00"
+    assert seg_rows[0]["report_ref"] == morning_row["report_ref"]
 
     api = make_api(case.path)
     path = "/" + v2["plan_ref"]
@@ -614,9 +619,9 @@ def test_b5r1_candidate_and_official_unify_narrow_window_gantt_edges_temp_cover_
     v2 = adopted["data"]["official_plan"]
 
     # 正式版甘特图节点只冻结 1 条历史实绩段，但图边仍完整包含两条设备边。
-    graph = json.loads(
-        case.conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (v2["version"],)).fetchone()[0]
-    )
+    plan_reader_b5r1 = WorkbenchPlanQueryService(case.conn)
+    with plan_reader_b5r1.read_snapshot() as b5r1_ctx:
+        graph = plan_reader_b5r1.gantt_graph(b5r1_ctx, PlanReadScope(v2["plan_ref"])).project()["gantt_graph"]
     node_b1 = next(item for item in graph["nodes"] if item["operation_ref"] == op1_ref)
     assert len(node_b1["segments"]) == 1 and node_b1["segments"][0]["report_ref"] == morning_report["report_ref"]
     off_op_by_task = {item["task_ref"]: item["operation_ref"] for item in graph["nodes"]}
@@ -702,7 +707,7 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
     candidate_case, monkeypatch
 ):
     """A8：现场实际甘特与导出对历史实绩段资源一律优先本版冻结名、仅发布后全新报工资源取活表名；
-    A3：暂停余段在甘特图节点冻结 pause_ref 并由 HistoryDocuments.frozen_pause_refs 暴露；
+    A3：暂停余段在 Schedule 行冻结 pause_ref 并由排产占位约束直接读取；
     清创：单批次+窄窗候选导出不触发全归档 execution_window_operation_refs 扫描。"""
     import csv
     from io import StringIO
@@ -776,14 +781,19 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
     v2 = adoption_service(case.conn).adopt(v2_cand_ref, preview(case, v2_cand_ref), "b5r2-a8-a3-adopt-v2", INTENT)["data"]["official_plan"]
     case.conn.commit()
 
-    # A3：HistoryDocuments.frozen_pause_refs 精确记录暂停余段的 pause_ref，非暂停工序不写入。
+    # A3：Schedule.pause_ref 与 /gantt-graph 精确记录暂停余段的 pause_ref，非暂停工序不写入。
+    pause_rows = {
+        r["operation_ref"]: r["pause_ref"]
+        for r in case.conn.execute("SELECT operation_ref, pause_ref FROM Schedule WHERE version=?", (v2["version"],))
+        if r["pause_ref"] is not None
+    }
+    assert pause_rows == {op1_ref: pause_ref}
     plan_reader = WorkbenchPlanQueryService(case.conn)
     with plan_reader.read_snapshot() as pctx:
-        docs = pctx.history_documents(v2["version"])
-        assert docs.frozen_pause_refs == {op1_ref: pause_ref}
-        nodes_by_op = {n["operation_ref"]: n for n in docs.gantt_graph["nodes"]}
-        assert nodes_by_op[op1_ref]["pause_ref"] == pause_ref
-        assert "pause_ref" not in nodes_by_op[op2_ref]
+        gantt_doc = plan_reader.gantt_graph(pctx, PlanReadScope(v2["plan_ref"])).project()["gantt_graph"]
+    nodes_by_op = {n["operation_ref"]: n for n in gantt_doc["nodes"]}
+    assert nodes_by_op[op1_ref]["pause_ref"] == pause_ref
+    assert "pause_ref" not in nodes_by_op[op2_ref]
 
     # 4. v2 采用后将 M2/O2 改名，并新增全新设备 M3/人员 O3 在 v2 发布后报工给 B2.op2。
     case.conn.execute("UPDATE Machines SET name='历史二号机-活表新名' WHERE machine_id='M2'")
@@ -799,16 +809,10 @@ def test_b5r2_a8_actual_gantt_frozen_segment_labels_and_a3_frozen_pause_refs_and
             end=DAY + "T11:00:00", qty=1, hours=1.0)
 
     # A8：/actual-gantt 与 /actual-gantt/export 中，M2/O2 均保持 v2 冻结旧名，全新 M3/O3 取活表名。
-    from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
-    from core.services.workbench.plan.queries import open_window_seed_snapshot, read_official_version_graph_inputs
-
-    with open_window_seed_snapshot(case.conn) as repo:
-        raw_graph, reservations = read_official_version_graph_inputs(repo, v2["version"])
-    artifact = build_official_version_graph_artifact(v2["version"], raw_graph, reservations)
     ag = ActualGanttService(case.conn)
     ag_scope = ActualGanttScope.parse({"plan_ref": v2["plan_ref"]})
-    with ag.read_snapshot(version_graphs={v2["version"]: artifact}) as ag_read:
-        full_doc, _ = ag.workspace(ag_read, ag_scope, artifact=artifact)
+    with ag.read_snapshot() as ag_read:
+        full_doc, _ = ag.workspace(ag_read, ag_scope)
     with ag.read_snapshot() as ag_read:
         exp_doc, _ = ag.export_workspace(ag_read, ag_scope)
 
@@ -843,7 +847,6 @@ def test_b5r1_arrangement_segments_export_text_frozen_window_cache_and_version_a
         arrangement_segments,
         occupied_segment_dtos,
     )
-    from core.services.workbench.facts.history_documents import HistoryDocuments
     from core.services.workbench.facts.version_archive import NO_VERSION_ARCHIVE, VersionArchive
     from core.services.workbench.run.decision_preparation_export import _arrangement_text
     from core.shared.local_datetime import LocalWindow
@@ -891,24 +894,32 @@ def test_b5r1_arrangement_segments_export_text_frozen_window_cache_and_version_a
 
     def fake_table(name):
         read_tables.append(name)
+        if name == "ScheduleVersionRelations":
+            return [{"version": 2, "predecessor_refs_json": "{}"}]
         return []
 
     arch = VersionArchive(2, source=SimpleNamespace(table=fake_table))
     assert arch.rows == () and arch.batches == {}
     assert "ScheduleDeferredOperations" not in read_tables
+    assert "ScheduleFrozenSegments" not in read_tables
+    assert "ScheduleVersionRelations" not in read_tables
     assert arch.deferred == {} and "ScheduleDeferredOperations" in read_tables
+    assert arch.frozen_segments == {} and "ScheduleFrozenSegments" in read_tables
+    assert arch.relations == {} and "ScheduleVersionRelations" in read_tables
 
     # 4. PlanReadContext.frozen_window_ops 在同一读快照按 (version, window) 缓存复用。
+    from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
+
     case = candidate_case
     v1 = _adopt_first(case, case.settings("B1", start_date=DAY, end_date="2026-09-20"), "b5r1-cache-adopt-v1")
     calls = []
-    orig_scan = HistoryDocuments.frozen_segment_window_ops
+    orig_scan = ScheduleVersionArchiveRepository.frozen_segment_window_ops
 
-    def spy_scan(self, start, end):
-        calls.append((start, end))
-        return orig_scan(self, start, end)
+    def spy_scan(self, version, start_us, end_us):
+        calls.append((version, start_us, end_us))
+        return orig_scan(self, version, start_us, end_us)
 
-    monkeypatch.setattr(HistoryDocuments, "frozen_segment_window_ops", spy_scan)
+    monkeypatch.setattr(ScheduleVersionArchiveRepository, "frozen_segment_window_ops", spy_scan)
     win = LocalWindow(t8, t12, end_inclusive=False)
     with WorkbenchPlanQueryService(case.conn).read_snapshot() as context:
         assert context.frozen_window_ops(v1["version"], win) == context.frozen_window_ops(v1["version"], win)
@@ -1114,20 +1125,9 @@ def test_b5r3_actual_gantt_handover_continuation_n0_and_n1_tail_lane_and_scroll_
     settings = case.settings("B1", start_date=DAY, end_date="2026-09-20")
 
     def read_actual(plan_ref: str):
-        from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
-        from core.services.workbench.plan.queries import (
-            open_window_seed_snapshot,
-            read_official_version_graph_inputs,
-            resolve_plan_versions,
-        )
-
-        ver, _ = resolve_plan_versions(case.conn, plan_ref)
-        with open_window_seed_snapshot(case.conn) as repo:
-            raw_graph, reservations = read_official_version_graph_inputs(repo, ver)
-        artifact = build_official_version_graph_artifact(ver, raw_graph, reservations)
         svc = ActualGanttService(case.conn)
-        with svc.read_snapshot(version_graphs={ver: artifact}) as scope:
-            data, _ = svc.workspace(scope, ActualGanttScope.parse({"plan_ref": plan_ref}), artifact=artifact)
+        with svc.read_snapshot() as scope:
+            data, _ = svc.workspace(scope, ActualGanttScope.parse({"plan_ref": plan_ref}))
         as_of = DAY + "T13:30:00"
         return {"data": bind_axis_time(data, as_of), "meta": {"as_of": as_of, "snapshot_ref": "snap-r3-g6"}}
 

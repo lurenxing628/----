@@ -34,12 +34,12 @@ from web.read_cache import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_ENTRIES,
     DEFAULT_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_SNAPSHOT_SLOTS,
     CachedValue,
     PrivateRequestAbort,
     WorkbenchReadCache,
     get_read_cache,
 )
-from web.read_cache_sizing import resident_size_bytes
 from web.routes.workbench.read_budget import ReadBudget
 
 _ResT = TypeVar("_ResT")
@@ -189,7 +189,7 @@ def test_singleflight_50_concurrent_requests_compute_once_and_encode_outside_slo
         encode_calls += 1
         encoded_while_holding.append((in_slot, in_tx))
         data = encode_json_bytes(raw)
-        return CachedValue(payload=data)
+        return CachedValue.encoded_bytes(data)
 
     def worker() -> bytes:
         barrier.wait(timeout=10)
@@ -214,8 +214,9 @@ def test_singleflight_50_concurrent_requests_compute_once_and_encode_outside_slo
 def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_insert():
     default_cache = WorkbenchReadCache()
     assert default_cache._max_bytes == DEFAULT_MAX_BYTES == 64 * 1024 * 1024
-    assert default_cache._max_entry_bytes == DEFAULT_MAX_ENTRY_BYTES == 16 * 1024 * 1024
+    assert default_cache._max_entry_bytes == DEFAULT_MAX_ENTRY_BYTES == 24 * 1024 * 1024
     assert default_cache._max_entries == DEFAULT_MAX_ENTRIES == 2048
+    assert default_cache._max_snapshot_slots == DEFAULT_MAX_SNAPSHOT_SLOTS == 2
 
     unit_probe = WorkbenchReadCache()
     assert (
@@ -226,12 +227,12 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
             read_actual_key=lambda _c: "a",
             load=lambda _c, _pub: b"x" * 200,
             project=_as_is,
-            encode=lambda b: CachedValue(payload=b),
+            encode=CachedValue.encoded_bytes,
         )
         == b"x" * 200
     )
     unit_bytes = unit_probe._total_bytes
-    assert unit_bytes > 200
+    assert unit_bytes == 201
     cache = WorkbenchReadCache(
         max_bytes=unit_bytes * 2 + 50,
         max_entry_bytes=unit_bytes + 50,
@@ -254,7 +255,7 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
             read_actual_key=lambda _c: key,
             load=_compute,
             project=_as_is,
-            encode=lambda b: CachedValue(payload=b),
+            encode=CachedValue.encoded_bytes,
         )
         return value, calls
 
@@ -273,7 +274,7 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
 
     # Key bytes also enforce max_entry_bytes (long key pushes total over max_entry_bytes -> not inserted).
     long_key = "k" * 160
-    assert resident_size_bytes(long_key, (b"x" * 120, 1, None), limit=unit_bytes + 50) > unit_bytes + 50
+    assert len(long_key.encode("utf-8")) + 120 > unit_bytes + 50
     assert fetch_key(long_key, 120) == (b"x" * 120, 1)
     assert fetch_key(long_key, 120) == (b"x" * 120, 1)
     assert cache._total_bytes == unit_bytes * 2
@@ -300,7 +301,7 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
             read_actual_key=lambda _c: "big",
             load=big_compute,
             project=_as_is,
-            encode=lambda b: CachedValue(payload=b),
+            encode=CachedValue.encoded_bytes,
         )
 
     big_results = _run_daemon_threads([big_worker] * 6)
@@ -315,7 +316,7 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
         read_actual_key=lambda _c: "big",
         load=big_compute,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     ) == b"B" * 600
     assert big_calls == 2
 
@@ -357,7 +358,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
             read_actual_key=v1_read_actual,
             load=v1_compute,
             project=_as_is,
-            encode=lambda b: CachedValue(payload=b),
+            encode=CachedValue.encoded_bytes,
         )
 
     def run_v2() -> bytes:
@@ -370,7 +371,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
             read_actual_key=lambda _c: ("k", 2),
             load=v2_compute,
             project=_as_is,
-            encode=lambda b: CachedValue(payload=b),
+            encode=CachedValue.encoded_bytes,
         )
 
     v1_out: List[Any] = []
@@ -421,7 +422,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         read_actual_key=lambda _c: ("k", 2),
         load=v2_compute,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     ) == b'{"v":2}'
     assert v2_compute_calls == 1
     # Stale probe key V1 must NEVER be written into LRU.
@@ -439,7 +440,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         read_actual_key=lambda _c: ("k", 1),
         load=check_v1_miss,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b, allow_lru=False),
+        encode=CachedValue.wave_only,
     ) == b"v1-miss"
     assert probe_v1_misses == 1
 
@@ -451,7 +452,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         read_actual_key=lambda _c: ("k", 2),
         load=v1_compute,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     )
     assert res == b'{"v":2}'
     assert v1_compute_calls == 0
@@ -462,7 +463,7 @@ def test_cross_version_v1_to_v2_releases_slot_before_waiting_and_never_deadlocks
         read_actual_key=lambda _c: ("k", 1),
         load=check_v1_miss,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b, allow_lru=False),
+        encode=CachedValue.wave_only,
     ) == b"v1-miss"
     assert probe_v1_misses == 2
 
@@ -495,7 +496,7 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 read_actual_key=lambda _c: "missing",
                 load=compute_404,
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.encoded_bytes,
             )
         return exc_info.value
 
@@ -528,7 +529,7 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 read_actual_key=lambda _c: "corrupt-500",
                 load=compute_500,
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.encoded_bytes,
             )
         return exc_info.value
 
@@ -566,7 +567,7 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                 read_actual_key=lambda _c: "corrupt-app-error",
                 load=compute_app_error,
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.encoded_bytes,
             )
         return exc_info.value
 
@@ -593,7 +594,7 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
             read_actual_key=lambda _c: "corrupt-app-error",
             load=compute_app_error,
             project=_as_is,
-            encode=lambda v: CachedValue(payload=v),
+            encode=CachedValue.encoded_bytes,
         )
     assert calls_app == 2
     assert len(cache._entries) == 0
@@ -628,7 +629,7 @@ def test_same_wave_failures_never_retry_storm_never_cache_and_never_stack_traceb
                     read_actual_key=lambda _c, _k=_key: _k,
                     load=wave_compute,
                     project=_as_is,
-                    encode=lambda v: CachedValue(payload=v),
+                    encode=CachedValue.encoded_bytes,
                 )
             return exc_info.value
 
@@ -833,7 +834,7 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         read_actual_key=lambda _c: "preexisting",
         load=lambda _c, _pub: b"old",
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     )
     assert len(cache1._entries) == 1
 
@@ -859,7 +860,7 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
                     read_actual_key=lambda _c: "inflight",
                     load=slow_compute,
                     project=_as_is,
-                    encode=lambda b: CachedValue(payload=b),
+                    encode=CachedValue.encoded_bytes,
                 )
             )
         except BaseException as exc:
@@ -894,7 +895,7 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         read_actual_key=lambda _c: "inflight",
         load=after_seal_compute,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     ) == b"fresh-after-seal"
     assert recompute_after_seal == 1
     assert len(cache1._entries) == 0 and cache1._total_bytes == 0
@@ -916,7 +917,7 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         read_actual_key=lambda _c: "k",
         load=lambda _c, _pub: b"v",
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     )
     assert len(cache2._entries) == 1
     from web.bootstrap.workbench_request_lifecycle_state import RequestFrame
@@ -942,7 +943,7 @@ def test_lifecycle_drain_hooks_seal_and_clear_on_all_three_transitions_outside_l
         read_actual_key=lambda _c: "k",
         load=lambda _c, _pub: b"v",
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     )
     assert len(cache3._entries) == 1
     ticket3 = gate3.admit(app2)
@@ -1046,7 +1047,7 @@ def test_plan_stale_token_across_version_change_returns_409_zero_wide_reads_and_
                     read_actual_key=lambda _c: ("k", 2),
                     load=leader_compute,
                     project=_as_is,
-                    encode=lambda b: CachedValue(payload=b),
+                    encode=CachedValue.encoded_bytes,
                 )
             except BaseException as exc:
                 leader_exc.append(exc)
@@ -1061,7 +1062,7 @@ def test_plan_stale_token_across_version_change_returns_409_zero_wide_reads_and_
                     read_actual_key=lambda _c: ("k", 2),
                     load=compute_v2,
                     project=_as_is,
-                    encode=lambda b: CachedValue(payload=b),
+                    encode=CachedValue.encoded_bytes,
                 )
                 follower_res.append(res)
             except BaseException as exc:
@@ -1262,7 +1263,7 @@ def test_tokened_follower_checks_failed_leaders_published_binding_and_gets_its_o
     def read(compute, admit_binding):
         with pytest.raises(WorkbenchCommandRejected) as rejected:
             cache.get_or_compute(("k", 1), slot_budget=budget, open_snapshot=lambda: nullcontext("ctx"), load=compute,
-                                 project=_as_is, read_actual_key=lambda _c: ("k", 1), encode=lambda b: CachedValue(b), admit_binding=admit_binding)
+                                 project=_as_is, read_actual_key=lambda _c: ("k", 1), encode=CachedValue.encoded_bytes, admit_binding=admit_binding)
         return rejected.value.status, rejected.value.code
     with _sync_flight_waiters(monkeypatch, 1) as follower_waiting:
         def leader(_ctx, publish_binding):
@@ -1281,12 +1282,8 @@ def test_plan_tasks_50_stale_v1_tokens_on_v2_rename_all_409_in_single_snapshot(p
     ref = plan_api.ref()
     ws_v1 = plan_api.read("/" + ref + "/workspace")
     v1_token = ws_v1["meta"]["snapshot_ref"]
-    # Clear workspace/tasks caches while keeping version graph warm, so all 50 requests probe V1 and race into V2.
+    # Clear workspace/tasks caches so all 50 requests probe V1 and race into V2.
     get_read_cache(plan_api.app).clear()
-    # Pre-warm only the official version graph so none of the 50 requests open a graph snapshot.
-    with plan_api.db() as conn:
-        ver, _ = plan_reads_route.resolve_plan_versions(conn, ref)
-        plan_reads_route.get_official_version_graph(get_read_cache(plan_api.app), conn, ver)
 
     snapshot_lock = threading.Lock()
     snapshot_opens = 0
@@ -1345,9 +1342,6 @@ def test_plan_workspace_tokenless_leader_v2_and_v1_token_follower_same_wave(plan
     ws_v1 = plan_api.read("/" + ref + "/workspace")
     v1_token = ws_v1["meta"]["snapshot_ref"]
     get_read_cache(plan_api.app).clear()
-    with plan_api.db() as conn:
-        ver, _ = plan_reads_route.resolve_plan_versions(conn, ref)
-        plan_reads_route.get_official_version_graph(get_read_cache(plan_api.app), conn, ver)
 
     leader_in_compute = threading.Event()
     orig_workspace = WorkbenchPlanQueryService.workspace
@@ -1662,18 +1656,18 @@ def test_run_defaults_publish_atomically_with_store_key_and_never_backfill_when_
 
     seen_defaults_in_encode: List[Any] = []
     seen_defaults_during_lru_put: List[Any] = []
-    orig_put_lru = cache._put_lru_locked
+    orig_put_lru = cache._put_prepared_locked
 
     def observed_put_lru(prepared: Any) -> None:
         seen_defaults_during_lru_put.append(cache._run_defaults.get(version_key))
         orig_put_lru(prepared)
 
-    cache._put_lru_locked = observed_put_lru  # type: ignore[method-assign]
+    cache._put_prepared_locked = observed_put_lru  # type: ignore[method-assign]
 
     def encode(raw: bytes) -> CachedValue[bytes]:
         seen_defaults_in_encode.append(cache.get_run_defaults(version_key))
-        return CachedValue(
-            payload=raw,
+        return CachedValue.encoded_bytes(
+            raw,
             store_key=canonical_key,
             run_defaults=defaults,
             version_key=version_key,
@@ -1708,7 +1702,7 @@ def test_run_defaults_publish_atomically_with_store_key_and_never_backfill_when_
         read_actual_key=lambda _c: canonical_key,
         load=should_not_compute,
         project=_as_is,
-        encode=lambda b: CachedValue(payload=b),
+        encode=CachedValue.encoded_bytes,
     ) == b'{"ok":true}'
     assert recomputed == 0
 
@@ -1751,7 +1745,7 @@ def test_plan_workspace_and_export_resolve_selected_plan_only_once_per_request(p
 
 
 def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
-    """MIN13：allow_lru=False 或超过字节上限未写入 LRU 时，绝不发布悬挂的 run_defaults。"""
+    """MIN13：wave_only 或超过字节上限未写入字节池时，绝不发布悬挂的 run_defaults。"""
     cache = WorkbenchReadCache(max_bytes=100, max_entry_bytes=40, max_entries=4)
     budget = ReadBudget(2)
 
@@ -1762,12 +1756,7 @@ def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
         read_actual_key=lambda _c: "no-lru-key",
         load=lambda _c, _pub: b"ok",
         project=_as_is,
-        encode=lambda b: CachedValue(
-            payload=b,
-            allow_lru=False,
-            run_defaults=("cand-a", "candidates", "selected_batches"),
-            version_key=("run-ver-1",),
-        ),
+        encode=CachedValue.wave_only,
     )
     assert cache.get_run_defaults(("run-ver-1",)) is None
     assert len(cache._entries) == 0
@@ -1779,9 +1768,8 @@ def test_run_defaults_are_not_published_when_entry_skips_or_exceeds_lru():
         read_actual_key=lambda _c: "oversized-key",
         load=lambda _c, _pub: b"x" * 60,
         project=_as_is,
-        encode=lambda b: CachedValue(
-            payload=b,
-            allow_lru=True,
+        encode=lambda b: CachedValue.encoded_bytes(
+            b,
             run_defaults=("cand-b", "candidates", "selected_batches"),
             version_key=("run-ver-2",),
         ),
@@ -1817,8 +1805,8 @@ def test_run_defaults_evict_synchronously_when_last_version_entry_leaves_lru():
             read_actual_key=lambda _c: key,
             load=lambda _c, _pub: b"ok",
             project=_as_is,
-            encode=lambda b: CachedValue(
-                payload=b,
+            encode=lambda b: CachedValue.encoded_bytes(
+                b,
                 version_key=version_key,
                 run_defaults=run_defaults,
             ),
@@ -1857,8 +1845,8 @@ def test_run_defaults_retain_257_resident_versions_and_survive_single_slot_same_
             read_actual_key=lambda _c, k=f"key-{idx}": k,
             load=lambda _c, _pub: b"ok",
             project=_as_is,
-            encode=lambda b, v=ver, d=defaults: CachedValue(
-                payload=b, version_key=v, run_defaults=d
+            encode=lambda b, v=ver, d=defaults: CachedValue.encoded_bytes(
+                b, version_key=v, run_defaults=d
             ),
         )
     assert len(wide._entries) == 257
@@ -1879,8 +1867,8 @@ def test_run_defaults_retain_257_resident_versions_and_survive_single_slot_same_
             read_actual_key=lambda _c: key,
             load=lambda _c, _pub: b"ok",
             project=_as_is,
-            encode=lambda b: CachedValue(
-                payload=b, version_key=version_key, run_defaults=run_defaults
+            encode=lambda b: CachedValue.encoded_bytes(
+                b, version_key=version_key, run_defaults=run_defaults
             ),
         )
 
@@ -2047,7 +2035,7 @@ def test_project_runs_after_the_read_snapshot_closes_and_encode_after_the_slot_r
             phases.append("encode")
             assert held == []
             data = encode_json_bytes(ids)
-            return CachedValue(payload=data)
+            return CachedValue.encoded_bytes(data)
 
         payload = cache.get_or_compute(
             ("materials", 1),
@@ -2118,10 +2106,6 @@ def test_plan_workspace_projects_after_its_snapshot_without_sql_and_a_stale_lead
     get_read_cache(plan_api.app).clear()
 
     from web.routes.workbench import plan_reads as plan_reads_route
-
-    with plan_api.db() as conn:
-        ver, _ = plan_reads_route.resolve_plan_versions(conn, ref)
-        plan_reads_route.get_official_version_graph(get_read_cache(plan_api.app), conn, ver)
 
     leader_in_load, workspace_reads = threading.Event(), []
     original_resolve, original_workspace = PlanReadContext.resolve, WorkbenchPlanQueryService.workspace
@@ -2297,7 +2281,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                     (_ for _ in ()).throw(PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", "stale", 409))),
                 ),
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.structured_snapshot,
                 lane=None,
             )
         except BaseException as exc:
@@ -2312,7 +2296,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                 read_actual_key=lambda _ctx: ("p1", "K_WAIT"),
                 load=lambda _ctx, _pub: "FRESH",
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.structured_snapshot,
                 lane=lane,
             )
         except BaseException as exc:
@@ -2339,7 +2323,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                 read_actual_key=lambda _ctx: ("p1", "SEED_NEXT"),
                 load=lambda _ctx, _pub: "STALE_BYPASS",
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v, store_key=("p1", "K_CACHED_NEXT")),
+                encode=lambda v: CachedValue.structured_snapshot(v, store_key=("p1", "K_CACHED_NEXT")),
             )
             == "STALE_BYPASS"
         )
@@ -2375,7 +2359,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                     (_ for _ in ()).throw(PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", "stale", 409))),
                 ),
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.structured_snapshot,
                 lane=None,
             )
         except BaseException as exc:
@@ -2390,7 +2374,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                 read_actual_key=lambda _ctx: ("p2", "V2"),
                 load=lambda _ctx, _pub: "UNEXPECTED",
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v),
+                encode=CachedValue.structured_snapshot,
                 lane="lane-W",
             )
         except BaseException as exc:
@@ -2415,7 +2399,7 @@ def test_read_cache_same_lane_generation_cancels_stale_follower_without_kicking_
                 read_actual_key=lambda _ctx: ("p2", "SEED_V2_NEXT"),
                 load=lambda _ctx, _pub: "WAIT_FLIGHT_BYPASS",
                 project=_as_is,
-                encode=lambda v: CachedValue(payload=v, store_key=("p2", "V2_NEXT")),
+                encode=lambda v: CachedValue.structured_snapshot(v, store_key=("p2", "V2_NEXT")),
             )
             == "WAIT_FLIGHT_BYPASS"
         )
@@ -2481,7 +2465,7 @@ def test_two_step_same_lane_shared_seq_prevents_old_req_from_kicking_newer_req_i
                     read_actual_key=lambda _c: ("s52-step1", 1),
                     load=step1_load,
                     project=_as_is,
-                    encode=lambda v: CachedValue(payload=v),
+                    encode=CachedValue.structured_snapshot,
                     lane="lane-s52",
                     lane_seq=seq1,
                 )
@@ -2494,7 +2478,7 @@ def test_two_step_same_lane_shared_seq_prevents_old_req_from_kicking_newer_req_i
                     read_actual_key=lambda _c: ("s52-step2", "req1"),
                     load=lambda _c, _p: "board-req1",
                     project=_as_is,
-                    encode=lambda v: CachedValue(payload=v),
+                    encode=CachedValue.structured_snapshot,
                     lane="lane-s52",
                     lane_seq=seq1,
                 )
@@ -2513,7 +2497,7 @@ def test_two_step_same_lane_shared_seq_prevents_old_req_from_kicking_newer_req_i
                     read_actual_key=lambda _c: ("s52-step1", 1),
                     load=step1_load,
                     project=_as_is,
-                    encode=lambda v: CachedValue(payload=v),
+                    encode=CachedValue.structured_snapshot,
                     lane="lane-s52",
                     lane_seq=seq2,
                 )
@@ -2526,7 +2510,7 @@ def test_two_step_same_lane_shared_seq_prevents_old_req_from_kicking_newer_req_i
                     read_actual_key=lambda _c: ("s52-step2", "req2"),
                     load=lambda _c, _p: "board-req2",
                     project=_as_is,
-                    encode=lambda v: CachedValue(payload=v),
+                    encode=CachedValue.structured_snapshot,
                     lane="lane-s52",
                     lane_seq=seq2,
                 )
@@ -2583,13 +2567,13 @@ def test_two_step_same_lane_shared_seq_prevents_old_req_from_kicking_newer_req_i
     orig_get_chassis = dashboard_route.get_dashboard_plan_chassis
 
     with _sync_flight_waiters(monkeypatch, 1) as follower_waiting_b:
-        def gated_capture(conn):
+        def gated_capture(conn, **kwargs):
             req1_in_chassis.set()
             assert follower_waiting_b.wait(5)
-            return orig_capture(conn)
+            return orig_capture(conn, **kwargs)
 
-        def gated_get_chassis(conn, *, probe_revisions=None, lane=None, lane_seq=None):
-            chassis = orig_get_chassis(conn, probe_revisions=probe_revisions, lane=lane, lane_seq=lane_seq)
+        def gated_get_chassis(conn, **kwargs):
+            chassis = orig_get_chassis(conn, **kwargs)
             if req1_tid and threading.get_ident() == req1_tid[0]:
                 assert req2_b_queued_step2.wait(5)
             else:
@@ -2669,21 +2653,21 @@ def test_actual_gantt_stale_token_skips_version_graph_load_and_returns_409(plan_
     ref = plan_api.ref()
     client = plan_api.app.test_client()
     graph_calls: List[int] = []
-    orig_get_graph = actual_gantt_route.get_official_version_graph
+    orig_get_graph = actual_gantt_route._get_actual_version_gantt_bytes
 
     def tracked_get_graph(cache, conn, version, **kwargs):
         graph_calls.append(int(version))
         return orig_get_graph(cache, conn, version, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(actual_gantt_route, "get_official_version_graph", tracked_get_graph)
+        patch.setattr(actual_gantt_route, "_get_actual_version_gantt_bytes", tracked_get_graph)
 
         first = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref})
         assert first.status_code == 200, first.get_json()
         token = first.get_json()["meta"]["snapshot_ref"]
         assert len(graph_calls) == 1
 
-        # Matching token still calls get_official_version_graph and succeeds.
+        # Matching token still calls _get_actual_version_gantt_bytes and succeeds.
         same = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref, "snapshot_ref": token})
         assert same.status_code == 200, same.get_json()
         assert len(graph_calls) == 2
@@ -2738,45 +2722,530 @@ def test_actual_gantt_stale_token_skips_version_graph_load_and_returns_409(plan_
                 assert not h.is_alive()
 
 
-def test_resident_size_bytes_measures_nested_objects_mappingproxy_slots_and_short_circuits():
+def test_cached_value_typed_factories_reject_direct_init_and_bare_containers():
     from dataclasses import dataclass
-    from types import MappingProxyType
-    from typing import NamedTuple
-
-    class _Row(NamedTuple):
-        code: str
-        blob: bytes
-
-    class _Slotted:
-        __slots__ = ("items",)
-
-        def __init__(self, items):
-            self.items = items
 
     @dataclass(frozen=True)
-    class _Holder:
-        proxy: MappingProxyType
-        slotted: _Slotted
+    class _ValidEnvelope:
+        data: bytes
 
-    shared_blob = b"S" * 4096
-    proxy_only_blob = b"P" * 4096
-    slotted_only_blob = b"L" * 4096
-    row1 = _Row("R1", shared_blob)
-    row2 = _Row("R2", shared_blob)
-    underlying_dict = {"a": row1, "b": row2, "only": proxy_only_blob}
-    holder = _Holder(
-        proxy=MappingProxyType(underlying_dict),
-        slotted=_Slotted((row1, row2, slotted_only_blob)),
+        def encoded_byte_count(self) -> int:
+            return len(self.data)
+
+    @dataclass(frozen=True)
+    class _ValidSnapshot:
+        label: str
+
+    with pytest.raises(TypeError, match="cannot be instantiated directly"):
+        CachedValue(b"raw", "encoded_bytes")
+
+    with pytest.raises(TypeError, match="requires bytes or EncodedBytesPayload"):
+        CachedValue.encoded_bytes({"not": "bytes"})  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="requires bytes or EncodedBytesPayload"):
+        CachedValue.encoded_bytes(_ValidSnapshot("x"))  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="requires an immutable typed snapshot"):
+        CachedValue.structured_snapshot({"bare": 1})  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="requires an immutable typed snapshot"):
+        CachedValue.structured_snapshot([1, 2, 3])  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="requires an immutable typed snapshot"):
+        CachedValue.structured_snapshot({1, 2})  # type: ignore[arg-type]
+
+    env = _ValidEnvelope(b"hello")
+    assert CachedValue.encoded_bytes(b"abc").payload == b"abc"
+    assert CachedValue.encoded_bytes(env).payload is env
+    snap = _ValidSnapshot("ok")
+    assert CachedValue.structured_snapshot(snap).payload is snap
+    # wave_only allows arbitrary transient payloads without storing them.
+    assert CachedValue.wave_only({"transient": True}).payload == {"transient": True}
+
+
+def test_structured_snapshot_k2_eviction_shared_run_defaults_and_inflight_peak_release(monkeypatch):
+    import gc
+    import weakref
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _Snap:
+        tag: str
+
+    cache = WorkbenchReadCache()
+    budget = ReadBudget(2)
+    assert cache._max_snapshot_slots == 2
+
+    def put_snap(key: Any, tag: str, *, version_key: Any = None, run_defaults: Any = None) -> _Snap:
+        return cache.get_or_compute(
+            key,
+            slot_budget=budget,
+            open_snapshot=lambda: nullcontext(None),
+            read_actual_key=lambda _c: key,
+            load=lambda _c, _pub: _Snap(tag),
+            project=_as_is,
+            encode=lambda s: CachedValue.structured_snapshot(
+                s, version_key=version_key, run_defaults=run_defaults
+            ),
+        )
+
+    ver = ("shared-ver", 1)
+    defaults = ("cand-1", "candidates", "selected_batches")
+    s1 = put_snap(("snap", 1), "one", version_key=ver, run_defaults=defaults)
+    s2 = put_snap(("snap", 2), "two")
+    assert list(cache._snapshots) == [("snap", 1), ("snap", 2)]
+    assert len(cache._entries) == 0
+    assert cache.get_run_defaults(ver) == defaults
+
+    # Also store a byte entry under the same version_key -> shared refcount becomes 2.
+    assert cache.put_encoded_bytes(("bytes", 1), b"payload", version_key=ver) is True
+    assert cache._version_entry_counts == {ver: 2}
+
+    # Touch ("snap", 1) so ("snap", 2) becomes LRU; inserting ("snap", 3) evicts ("snap", 2).
+    assert cache.get_cached(("snap", 1)) is s1
+    s2_ref = weakref.ref(s2)
+    del s2
+    put_snap(("snap", 3), "three")
+    gc.collect()
+    assert list(cache._snapshots) == [("snap", 1), ("snap", 3)]
+    assert s2_ref() is None
+
+    # Inserting ("snap", 4) evicts ("snap", 1), dropping shared refcount from 2 to 1;
+    # run_defaults MUST remain alive because ("bytes", 1) is still resident in _entries!
+    put_snap(("snap", 4), "four")
+    assert list(cache._snapshots) == [("snap", 3), ("snap", 4)]
+    assert cache._version_entry_counts == {ver: 1}
+    assert cache.get_run_defaults(ver) == defaults
+
+    # wave_only shares across concurrent same-wave waiters without entering either container.
+    wave_calls = 0
+
+    with _sync_flight_waiters(monkeypatch, 3) as all_waiting:
+        def wave_load(_c: Any, _pub: Callable[[Any], None]) -> _Snap:
+            nonlocal wave_calls
+            wave_calls += 1
+            assert all_waiting.wait(timeout=5), "3 same-wave waiters did not enter _Flight.event.wait()"
+            return _Snap("wave")
+
+        def wave_worker() -> _Snap:
+            return cache.get_or_compute(
+                ("wave", 1),
+                slot_budget=budget,
+                open_snapshot=lambda: nullcontext(None),
+                read_actual_key=lambda _c: ("wave", 1),
+                load=wave_load,
+                project=_as_is,
+                encode=CachedValue.wave_only,
+            )
+
+        wave_results = _run_daemon_threads([wave_worker] * 4)
+    assert wave_calls == 1
+    assert all(res is wave_results[0] and res.tag == "wave" for res in wave_results)
+    assert ("wave", 1) not in cache._entries and ("wave", 1) not in cache._snapshots
+
+    # Verify get_or_compute drops loaded before encode() and raw_result before _finish_flights().
+    class _BigLoaded:
+        pass
+
+    class _BigRaw:
+        pass
+
+    loaded_ref: List[weakref.ReferenceType[_BigLoaded]] = []
+    raw_ref: List[weakref.ReferenceType[_BigRaw]] = []
+    loaded_alive_in_encode: List[bool] = []
+    raw_alive_in_finish: List[bool] = []
+
+    orig_finish = cache._finish_flights
+
+    def observed_finish(*args: Any, **kwargs: Any) -> None:
+        gc.collect()
+        if raw_ref:
+            raw_alive_in_finish.append(raw_ref[0]() is not None)
+        orig_finish(*args, **kwargs)
+
+    cache._finish_flights = observed_finish  # type: ignore[method-assign]
+
+    def load_big(_c: Any, _pub: Callable[[Any], None]) -> _BigLoaded:
+        obj = _BigLoaded()
+        loaded_ref.append(weakref.ref(obj))
+        return obj
+
+    def project_big(_loaded: _BigLoaded) -> _BigRaw:
+        raw = _BigRaw()
+        raw_ref.append(weakref.ref(raw))
+        return raw
+
+    def encode_big(_raw: _BigRaw) -> CachedValue[bytes]:
+        gc.collect()
+        loaded_alive_in_encode.append(loaded_ref[0]() is not None)
+        return CachedValue.encoded_bytes(b"done")
+
+    assert (
+        cache.get_or_compute(
+            ("peak-release", 1),
+            slot_budget=budget,
+            open_snapshot=lambda: nullcontext(None),
+            read_actual_key=lambda _c: ("peak-release", 1),
+            load=load_big,
+            project=project_big,
+            encode=encode_big,
+        )
+        == b"done"
     )
-    measured = resident_size_bytes(("k", 1), holder, limit=1024 * 1024)
-    # 3 distinct 4 KiB payloads (shared + proxy-only + slotted-only); missing either container drops < 12288,
-    # missing id(obj) deduplication pushes >= 16384.
-    assert 12288 < measured < 15500
-    # Sharing underlying_dict alongside MappingProxyType(underlying_dict) deduplicates the underlying dict itself.
-    with_shared_dict = resident_size_bytes(("k", 1), holder, underlying_dict, limit=1024 * 1024)
-    assert with_shared_dict == measured
-    # Short-circuit returns limit + 1 once exceeded.
-    assert resident_size_bytes(("k", 1), holder, limit=1024) == 1025
+    assert loaded_alive_in_encode == [False]
+    assert raw_alive_in_finish == [False]
+
+    # seal_and_clear clears BOTH byte pool and snapshot slots and blocks late backfills into either.
+    cache.seal_and_clear()
+    assert len(cache._entries) == 0 and len(cache._snapshots) == 0
+    assert cache._total_bytes == 0 and cache._version_entry_counts == {} and cache._run_defaults == {}
+    assert cache.put_encoded_bytes(("after-seal", 1), b"x") is False
+    assert put_snap(("after-seal", 2), "late").tag == "late"
+    assert len(cache._entries) == 0 and len(cache._snapshots) == 0
+
+
+def test_official_version_delivery_bytes_shared_across_plan_export_dashboard_overdue_and_actual_gantt(
+    plan_api, monkeypatch
+):
+    """正式版含超期批次时：串行访问 /workspace -> /tasks?page=2 -> /gantt-graph -> /export -> 时间窗 /workspace
+    -> 看板 /dashboard -> 报表 /reports/overdue：
+    1) 普通计划 /workspace、/tasks、/gantt-graph 0 次读取 _GANTT_NODE_RESERVATION_COLUMNS 预约列且节点不含 reservation，
+       并由同连接现场实际甘特 /actual-gantt 读取预约列与产出 reservation 作为正对照；
+    2) 正式版超期诊断 Go 投影 build_official_plan_diagnosis_frame 仅执行 1 次，跨 4 入口共享
+       ("official_version_delivery", version) 原始 JSON 字节（含 nav_facts 不含 check_targets），且 4 入口同批
+       delay_diagnosis["check_targets"] 均非空并携带正确 carrier 导航字段；
+    3) 现场实际甘特连续两次请求复用同一份 ("actual_version_gantt_bytes", version) 字节。"""
+    from flask import Blueprint
+
+    from core.services.workbench.plan import delivery as delivery_mod
+    from data.repositories.schedule_plan_query_repo import _GANTT_NODE_RESERVATION_COLUMNS
+    from tests.workbench.plan_catalog_support import insert_schedule_rows
+    from web.routes.workbench import actual_gantt as actual_gantt_route
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import plan_reads as plan_reads_route
+    from web.routes.workbench import reports as reports_route
+
+    bp = Blueprint("serial_reuse_e2e_test", __name__)
+    dashboard_route.register_dashboard_routes(bp)
+    reports_route.register_report_routes(bp)
+    actual_gantt_route.register_actual_gantt_routes(bp)
+    plan_api.app.register_blueprint(bp)
+    plan_api.app.extensions.setdefault("aps.ensure_request_db", lambda: None)
+
+    # 构造 3 个独立批次（共 4 道工序）：
+    # - CAT-B（窗内超期，交期 09-08，安排在 09-09T22:30~09-10T06:30）
+    # - WIN-IN-ONTIME（窗内按期，交期 09-20，安排在 09-10T08:00~10:00）
+    # - WIN-OUT-OVERDUE（窗外超期，交期 09-08，2 道工序全在 09-12，彻底落在 09-10 时间窗外）
+    with plan_api.db() as conn:
+        conn.execute("UPDATE Batches SET due_date = '2026-09-08' WHERE batch_id = 'CAT-B'")
+        conn.execute("UPDATE ScheduleVersionBatches SET due_date = '2026-09-08' WHERE version = 3 AND batch_id = 'CAT-B'")
+        conn.execute("INSERT INTO Batches(batch_id, part_no, quantity, due_date) VALUES ('WIN-IN-ONTIME', 'CAT-P', 1, '2026-09-20')")
+        conn.execute("INSERT INTO Batches(batch_id, part_no, quantity, due_date) VALUES ('WIN-OUT-OVERDUE', 'CAT-P', 1, '2026-09-08')")
+        in_op = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+            "VALUES ('WIN-IN-OP1', 'WIN-IN-ONTIME', 1, 'In-window op', 0, 0)"
+        ).lastrowid
+        out_op1 = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+            "VALUES ('WIN-OUT-OP1', 'WIN-OUT-OVERDUE', 1, 'Out-window op 1', 0, 0)"
+        ).lastrowid
+        out_op2 = conn.execute(
+            "INSERT INTO BatchOperations(op_code, batch_id, seq, op_type_name, setup_us, unit_us) "
+            "VALUES ('WIN-OUT-OP2', 'WIN-OUT-OVERDUE', 2, 'Out-window op 2', 0, 0)"
+        ).lastrowid
+        insert_schedule_rows(
+            conn,
+            3,
+            [
+                {
+                    "op_id": in_op,
+                    "start_time": "2026-09-10T08:00:00",
+                    "end_time": "2026-09-10T10:00:00",
+                    "machine_id": "PRIVATE-M1",
+                    "operator_id": "PRIVATE-O1",
+                },
+                {
+                    "op_id": out_op1,
+                    "start_time": "2026-09-12T08:00:00",
+                    "end_time": "2026-09-12T10:00:00",
+                    "machine_id": "PRIVATE-M1",
+                    "operator_id": "PRIVATE-O1",
+                },
+                {
+                    "op_id": out_op2,
+                    "start_time": "2026-09-12T10:00:00",
+                    "end_time": "2026-09-12T12:00:00",
+                    "machine_id": "PRIVATE-M1",
+                    "operator_id": "PRIVATE-O1",
+                },
+            ],
+        )
+        task_refs_by_batch: dict = {}
+        for b_id, t_ref in conn.execute("SELECT batch_id, task_ref FROM Schedule WHERE version = 3"):
+            task_refs_by_batch.setdefault(b_id, set()).add(t_ref)
+        batch_refs_by_id = {
+            b_id: b_ref
+            for b_id, b_ref in conn.execute("SELECT batch_id, batch_ref FROM ScheduleVersionBatches WHERE version = 3")
+        }
+
+    ref = plan_api.ref(3)
+    cache = get_read_cache(plan_api.app)
+    cache.clear()
+    client = plan_api.app.test_client()
+
+    diag_calls: List[int] = []
+    orig_diag = delivery_mod.build_official_plan_diagnosis_frame
+
+    def counted_diag(*args: Any, **kwargs: Any):
+        diag_calls.append(1)
+        return orig_diag(*args, **kwargs)
+
+    actual_graph_input_calls: List[int] = []
+    orig_actual_inputs = actual_gantt_route.read_actual_version_gantt_inputs
+
+    def counted_actual_inputs(*args: Any, **kwargs: Any):
+        actual_graph_input_calls.append(1)
+        return orig_actual_inputs(*args, **kwargs)
+
+    export_delivery_inputs: List[dict] = []
+    orig_write_plan_export = plan_reads_route.write_plan_export
+
+    def tracked_write_plan_export(data, snapshot, fmt):
+        export_delivery_inputs.append(data)
+        return orig_write_plan_export(data, snapshot, fmt)
+
+    def _assert_official_nav_targets(diag: Any, expected_task_refs: set) -> None:
+        assert diag is not None
+        assert "nav_facts" not in diag
+        targets = diag["check_targets"]
+        assert isinstance(targets, list) and len(targets) >= 1, diag
+        assert all(isinstance(t.get("view"), str) and isinstance(t.get("context"), dict) for t in targets)
+        gantt_targets = [t for t in targets if t["view"] == "gantt" and t["context"].get("plan_ref") == ref]
+        assert gantt_targets, targets
+        selected_tasks = {
+            t["context"]["selected_task_ref"] for t in gantt_targets if "selected_task_ref" in t["context"]
+        }
+        assert selected_tasks and selected_tasks <= expected_task_refs, (selected_tasks, expected_task_refs, targets)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(delivery_mod, "build_official_plan_diagnosis_frame", counted_diag)
+        patch.setattr(actual_gantt_route, "read_actual_version_gantt_inputs", counted_actual_inputs)
+        patch.setattr(plan_reads_route, "write_plan_export", tracked_write_plan_export)
+
+        # 0. Cold time-windowed /workspace baseline before warming full-version delivery bytes:
+        #    must include only in-window batches (CAT-B, WIN-IN-ONTIME) and zero WIN-OUT-OVERDUE leakage.
+        cold_win_ws = plan_api.read(
+            "/" + ref + "/workspace",
+            range_start="2026-09-10T00:00:00",
+            range_end="2026-09-10T23:59:59",
+        )
+        cold_win_delivery = cold_win_ws["data"]["projections"]["delivery_risks"]
+        assert {item["batch_id"] for item in cold_win_delivery["items"]} == {"CAT-B", "WIN-IN-ONTIME"}
+        assert cold_win_delivery["summary"]["overdue_count"] == 1
+        assert cold_win_delivery["summary"]["on_time_count"] == 1
+        assert ("official_version_delivery", 3) not in cache._entries
+        cache.clear()
+        diag_calls.clear()
+
+        # 1. /workspace cold read -> computes official delivery & Go diagnosis ONCE and caches bytes.
+        plan_api.statements.clear()
+        ws = plan_api.read("/" + ref + "/workspace")
+        ws_token = ws["meta"]["snapshot_ref"]
+        ws_delivery = ws["data"]["projections"]["delivery_risks"]
+        assert {item["batch_id"] for item in ws_delivery["items"]} == {"CAT-B", "WIN-IN-ONTIME", "WIN-OUT-OVERDUE"}
+        assert ws_delivery["summary"]["overdue_count"] == 2
+        assert ws_delivery["summary"]["on_time_count"] == 1
+        overdue_batch_ref = batch_refs_by_id["CAT-B"]
+        ws_overdue_item = next(item for item in ws_delivery["items"] if item["batch_ref"] == overdue_batch_ref)
+        _assert_official_nav_targets(ws_overdue_item["delay_diagnosis"], task_refs_by_batch["CAT-B"])
+        ws_out_item = next(
+            item for item in ws_delivery["items"] if item["batch_ref"] == batch_refs_by_id["WIN-OUT-OVERDUE"]
+        )
+        _assert_official_nav_targets(
+            ws_out_item["delay_diagnosis"],
+            task_refs_by_batch["WIN-OUT-OVERDUE"],
+        )
+        assert len(diag_calls) == 1
+        assert ("official_version_delivery", 3) in cache._entries
+        cached_delivery_bytes = cache._entries[("official_version_delivery", 3)].payload
+        assert type(cached_delivery_bytes) is bytes
+        cached_delivery_doc = json.loads(cached_delivery_bytes.decode("utf-8"))
+        cached_item = next(
+            item for item in cached_delivery_doc["items"] if item["batch_ref"] == overdue_batch_ref
+        )
+        assert cached_item["delay_diagnosis"] is not None
+        assert "nav_facts" in cached_item["delay_diagnosis"]
+        assert "check_targets" not in cached_item["delay_diagnosis"]
+        assert not any(_GANTT_NODE_RESERVATION_COLUMNS in sql for sql in plan_api.statements)
+
+        # 2. /tasks?page=2&size=2 and /gantt-graph -> 0 reservation-column reads, no reservation field on nodes.
+        plan_api.statements.clear()
+        tasks_p2 = plan_api.read("/" + ref + "/tasks", snapshot_ref=ws_token, page=2, size=2)
+        assert len(tasks_p2["data"]["tasks"]) == 2
+        gantt = plan_api.read("/" + ref + "/gantt-graph", snapshot_ref=ws_token)
+        gantt_nodes = gantt["data"]["gantt_graph"]["nodes"]
+        assert gantt["data"]["gantt_graph"]["node_count"] == 4
+        assert len(gantt_nodes) == 4
+        assert all("reservation" not in node for node in gantt_nodes)
+        assert len(diag_calls) == 1
+        assert not any(_GANTT_NODE_RESERVATION_COLUMNS in sql for sql in plan_api.statements)
+
+        # 3. /export -> hits ("official_version_delivery", 3), 0 diagnosis calls, 0 reservation-column reads.
+        plan_api.statements.clear()
+        exp = plan_api.get("/" + ref + "/export", format="csv", snapshot_ref=ws_token)
+        assert exp.status_code == 200
+        assert len(diag_calls) == 1
+        assert len(export_delivery_inputs) == 1
+        export_item = next(
+            item
+            for item in export_delivery_inputs[0]["projections"]["delivery_risks"]["items"]
+            if item["batch_ref"] == overdue_batch_ref
+        )
+        _assert_official_nav_targets(export_item["delay_diagnosis"], task_refs_by_batch["CAT-B"])
+        assert not any(_GANTT_NODE_RESERVATION_COLUMNS in sql for sql in plan_api.statements)
+
+        # 4. Time-windowed /workspace after warming full-version bytes -> exact parity with cold windowed read,
+        #    zero out-of-window batch leakage, 0 diagnosis calls.
+        win_ws = plan_api.read(
+            "/" + ref + "/workspace",
+            range_start="2026-09-10T00:00:00",
+            range_end="2026-09-10T23:59:59",
+        )
+        warm_win_delivery = win_ws["data"]["projections"]["delivery_risks"]
+        assert {item["batch_id"] for item in warm_win_delivery["items"]} == {"CAT-B", "WIN-IN-ONTIME"}
+        assert warm_win_delivery == cold_win_delivery
+        assert len(diag_calls) == 1
+
+        # 5. Dashboard /dashboard -> builds DashboardPlanChassis reusing cached official delivery, 0 diagnosis calls!
+        dash_resp = client.get("/api/workbench/v1/dashboard")
+        assert dash_resp.status_code == 200, dash_resp.get_json()
+        assert len(diag_calls) == 1
+        dash_items = dash_resp.get_json()["data"]["items"]
+        dash_delivery_item = next(
+            item
+            for item in dash_items
+            if item["category"] == "delivery" and item["source"]["batch_ref"] == overdue_batch_ref
+        )
+        _assert_official_nav_targets(
+            dash_delivery_item["delay_diagnosis"], task_refs_by_batch["CAT-B"]
+        )
+
+        # 6. Report /reports/overdue -> reuses cached official delivery (0 diagnosis calls, 0 Schedule full scan!)
+        #    and attaches report_overdue check_targets while preserving dynamic overdue judgment.
+        plan_api.statements.clear()
+        overdue_resp = client.get("/api/workbench/v1/reports/overdue")
+        assert overdue_resp.status_code == 200, overdue_resp.get_json()
+        overdue_rows = overdue_resp.get_json()["data"]["rows"]
+        overdue_row = next(row for row in overdue_rows if row["batch_ref"] == overdue_batch_ref)
+        _assert_official_nav_targets(overdue_row["delay_diagnosis"], task_refs_by_batch["CAT-B"])
+        assert len(diag_calls) == 1
+        assert not any("FROM SCHEDULE " in sql.upper() for sql in plan_api.statements)
+
+        # 7. Actual gantt (same-connection positive control): reads _GANTT_NODE_RESERVATION_COLUMNS & emits reservation,
+        #    and two consecutive full-version reads share ("actual_version_gantt_bytes", 3) -> 1 build!
+        plan_api.statements.clear()
+        ag1 = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref})
+        assert ag1.status_code == 200, ag1.get_json()
+        assert any(_GANTT_NODE_RESERVATION_COLUMNS in sql for sql in plan_api.statements)
+        ag1_nodes = ag1.get_json()["data"]["gantt_graph"]["nodes"]
+        assert len(ag1_nodes) >= 1 and any(node.get("reservation") is not None for node in ag1_nodes)
+
+        plan_api.statements.clear()
+        ag2 = client.post(
+            "/api/workbench/v1/actual-gantt",
+            json={"plan_ref": ref, "snapshot_ref": ag1.get_json()["meta"]["snapshot_ref"]},
+        )
+        assert ag2.status_code == 200, ag2.get_json()
+        assert not any(_GANTT_NODE_RESERVATION_COLUMNS in sql for sql in plan_api.statements)
+        assert ("actual_version_gantt_bytes", 3) in cache._entries
+        assert type(cache._entries[("actual_version_gantt_bytes", 3)].payload) is bytes
+        assert len(actual_graph_input_calls) == 1
+        assert ag1.get_json()["data"]["gantt_graph"] == ag2.get_json()["data"]["gantt_graph"]
+
+
+def test_mixed_working_set_k2_snapshot_slots_eviction_and_gc(plan_api, monkeypatch):
+    """混合工作集 K=2 快照槽淘汰与 GC 回收回归：
+    1) 看板双槽（DashboardPlanChassis + DashboardBoard）连续翻页 0 重建；
+    2) 切到工时校准 + 复盘报表后旧看板快照自动从 K=2 槽淘汰并被 GC 回收。"""
+    import gc
+    import weakref
+
+    from flask import Blueprint
+
+    from core.services.workbench.dashboard import chassis as dash_chassis_mod
+    from tests.workbench.plan_read_support import add_tasks
+    from web.routes.workbench import calibration as calibration_route
+    from web.routes.workbench import dashboard as dashboard_route
+    from web.routes.workbench import reports as reports_route
+
+    with plan_api.db() as conn:
+        add_tasks(conn, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
+
+    bp = Blueprint("mixed_k2_working_set_test", __name__)
+    dashboard_route.register_dashboard_routes(bp)
+    calibration_route.register_calibration_routes(bp)
+    reports_route.register_report_routes(bp)
+    plan_api.app.register_blueprint(bp)
+    plan_api.app.extensions.setdefault("aps.ensure_request_db", lambda: None)
+
+    cache = get_read_cache(plan_api.app)
+    cache.clear()
+    client = plan_api.app.test_client()
+
+    chassis_builds: List[int] = []
+    board_builds: List[int] = []
+    orig_build_chassis = dash_chassis_mod.build_plan_chassis
+    orig_build_board = dash_chassis_mod.build_dashboard_board
+
+    def tracked_chassis(*args: Any, **kwargs: Any):
+        chassis_builds.append(1)
+        return orig_build_chassis(*args, **kwargs)
+
+    def tracked_board(*args: Any, **kwargs: Any):
+        board_builds.append(1)
+        return orig_build_board(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard_route, "build_dashboard_board", tracked_board)
+        from web.routes.workbench import dashboard_analysis as dash_analysis_route
+
+        patch.setattr(dash_analysis_route, "build_plan_chassis", tracked_chassis)
+
+        # 1. Dashboard fills both K=2 slots (chassis + board); consecutive pagination causes 0 rebuilds.
+        d1 = client.get("/api/workbench/v1/dashboard", query_string={"page": 1, "size": 1})
+        assert d1.status_code == 200, d1.get_json()
+        d1_body = d1.get_json()
+        d_token = d1_body["meta"]["snapshot_ref"]
+        assert d1_body["data"]["page"]["pages"] >= 2
+        assert len(cache._snapshots) == 2
+        assert len(chassis_builds) == 1 and len(board_builds) == 1
+
+        d2 = client.get(
+            "/api/workbench/v1/dashboard",
+            query_string={"page": 2, "size": 1, "snapshot_ref": d_token},
+        )
+        assert d2.status_code == 200, d2.get_json()
+        assert len(chassis_builds) == 1 and len(board_builds) == 1
+
+        chassis_key = next(k for k in cache._snapshots if isinstance(k, tuple) and k[0] == "dashboard_plan_chassis")
+        board_key = next(k for k in cache._snapshots if isinstance(k, tuple) and k[0] == "dashboard_board")
+        chassis_ref = weakref.ref(cache._snapshots[chassis_key].payload)
+        board_ref = weakref.ref(cache._snapshots[board_key].payload)
+
+        # 2. Switch to Calibration + Report analytics -> both old dashboard snapshots are evicted and GC'd!
+        cal = client.get("/api/workbench/v1/calibration")
+        assert cal.status_code == 200, cal.get_json()
+        assert len(cache._snapshots) == 2
+
+        rep = client.get("/api/workbench/v1/analytics")
+        assert rep.status_code == 200, rep.get_json()
+        assert len(cache._snapshots) == 2
+        gc.collect()
+        assert chassis_ref() is None and board_ref() is None
+        assert {k[0] for k in cache._snapshots if isinstance(k, tuple)} == {
+            "calibration_evaluated",
+            "report_analytics_facts",
+        }
 
 
 def test_b01_reports_catalog_stale_follower_never_accepts_v2_lru_after_private_abort(plan_api, monkeypatch):
@@ -2997,3 +3466,695 @@ def test_b02_reports_default_and_explicit_plan_ref_isolated_across_version_publi
             assert out["default"][1]["data"]["plan"]["plan_ref"] == v2_ref
             assert out["explicit"][0] == 409, (path, order, out["explicit"])
             assert out["explicit"][1]["error"]["code"] == "plan_not_current_official"
+
+
+def _assert_two_read_slots_free(slot_budget) -> None:
+    """验证 2 个读槽均已完整归还（两个并发线程可同时占满 2 槽且不阻塞）。"""
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    errors: List[BaseException] = []
+
+    def _acquire(idx: int) -> None:
+        try:
+            with slot_budget.slot():
+                entered[idx].set()
+                release.wait(5)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_acquire, args=(i,), daemon=True) for i in range(2)]
+    for t in threads:
+        t.start()
+    try:
+        assert all(ev.wait(5) for ev in entered), "failed to acquire both read slots concurrently"
+    finally:
+        release.set()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+    assert errors == []
+
+
+def test_a03_queued_stale_token_aborts_before_plan_window_index_and_actual_gantt_load(plan_api, monkeypatch):
+    """A-03 排队并发实证：两读槽占满排队期间来源修订推进时，
+    1) 计划时间窗 /tasks（plan_window_index）与现场全版 /actual-gantt（actual_version_gantt_bytes）
+       旧票 Leader 进槽先核票，0 重查、0 回填缓存直接 409 snapshot_stale；
+    2) 同波合法 Waiter 核验通过后正常重试 200，结束时 _inflight 清零且 2 个读槽完整恢复。"""
+    from flask import Blueprint
+
+    from core.models.content import content_text
+    from core.models.workbench_plan_scope import PlanReadScope
+    from core.services.workbench.facts.source_revisions import PLAN_SOURCE_KEYS, read_source_revisions
+    from web.routes.workbench import actual_gantt as actual_gantt_route
+    from web.routes.workbench import plan_reads as plan_reads_route
+    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+    from web.routes.workbench.read_context import fact_value, issue_read_facts_text
+
+    bp = Blueprint("a03_plan_actual_test", __name__)
+    actual_gantt_route.register_actual_gantt_routes(bp)
+    plan_api.app.register_blueprint(bp)
+
+    ref = plan_api.ref(3)
+    cache = get_read_cache(plan_api.app)
+    client = plan_api.app.test_client()
+    win_start, win_end = "2026-09-10T00:00:00", "2026-09-11T00:00:00"
+    plan_scope = PlanReadScope(ref, win_start, win_end)
+    assert plan_scope.window is not None
+    win_index_key = ("plan_window_index", 3, plan_scope.window.bounds_us)
+    actual_graph_key = ("actual_version_gantt_bytes", 3)
+
+    # --- 1. plan_window_index (/plans/<ref>/tasks) ---
+    # 1a. Stale leader alone: queued while revisions advance -> 0 read_window_index_inputs, 0 cache backfill, 409.
+    cache.clear()
+    v1_ws = plan_api.read("/" + ref + "/workspace", range_start=win_start, range_end=win_end)
+    v1_plan_token = v1_ws["meta"]["snapshot_ref"]
+    cache.clear()
+
+    win_load_calls: List[int] = []
+    orig_win_inputs = plan_reads_route.read_window_index_inputs
+
+    def tracked_win_inputs(*args, **kwargs):
+        win_load_calls.append(1)
+        return orig_win_inputs(*args, **kwargs)
+
+    slot_entered = [threading.Event(), threading.Event()]
+    release_slots = threading.Event()
+    leader_queued = threading.Event()
+
+    def hold_slot(idx: int) -> None:
+        with PLAN_READ_SLOTS.slot():
+            slot_entered[idx].set()
+            release_slots.wait(5)
+
+    holders = [threading.Thread(target=hold_slot, args=(i,), daemon=True) for i in range(2)]
+    for h in holders:
+        h.start()
+    out: dict = {}
+
+    try:
+        assert all(ev.wait(5) for ev in slot_entered)
+        orig_slot = PLAN_READ_SLOTS.slot
+
+        @contextmanager
+        def tracked_slot(*args, **kwargs):
+            leader_queued.set()
+            with orig_slot(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(plan_reads_route, "read_window_index_inputs", tracked_win_inputs)
+            patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
+
+            def run_stale_tasks() -> None:
+                resp = plan_api.app.test_client().get(
+                    PLAN_BASE + "/" + ref + "/tasks",
+                    query_string={
+                        "range_start": win_start,
+                        "range_end": win_end,
+                        "snapshot_ref": v1_plan_token,
+                    },
+                )
+                out["stale_alone"] = (resp.status_code, resp.get_json())
+
+            t_lead = threading.Thread(target=run_stale_tasks, daemon=True)
+            t_lead.start()
+            assert leader_queued.wait(5)
+            # Advance PLAN_SOURCE_KEYS revision while Leader is queued on PLAN_READ_SLOTS.
+            with plan_api.db() as conn:
+                conn.execute("UPDATE Machines SET name = name || '_a03p1' WHERE machine_id = 'PRIVATE-M1'")
+            release_slots.set()
+            t_lead.join(timeout=5)
+            assert not t_lead.is_alive()
+    finally:
+        release_slots.set()
+        for h in holders:
+            h.join(timeout=5)
+
+    assert out["stale_alone"][0] == 409, out["stale_alone"]
+    assert out["stale_alone"][1]["error"]["code"] == "snapshot_stale"
+    assert win_load_calls == []
+    assert win_index_key not in cache._snapshots
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+    # 1b. Stale leader + valid same-wave waiter on plan_window_index -> Leader 409, Waiter 200, 1 load total.
+    cache.clear()
+    v2_ws = plan_api.read("/" + ref + "/workspace", range_start=win_start, range_end=win_end)
+    v2_plan_token = v2_ws["meta"]["snapshot_ref"]
+    cache.clear()
+    win_load_calls.clear()
+
+    slot_entered = [threading.Event(), threading.Event()]
+    release_slots = threading.Event()
+    leader_queued = threading.Event()
+    holders = [threading.Thread(target=hold_slot, args=(i,), daemon=True) for i in range(2)]
+    for h in holders:
+        h.start()
+
+    try:
+        assert all(ev.wait(5) for ev in slot_entered)
+        orig_slot = PLAN_READ_SLOTS.slot
+
+        @contextmanager
+        def tracked_slot_wave(*args, **kwargs):
+            leader_queued.set()
+            with orig_slot(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(plan_reads_route, "read_window_index_inputs", tracked_win_inputs)
+            patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot_wave)
+            with _sync_flight_waiters(monkeypatch, 1) as waiter_joined:
+                def run_tasks(name: str, tok: str) -> None:
+                    resp = plan_api.app.test_client().get(
+                        PLAN_BASE + "/" + ref + "/tasks",
+                        query_string={
+                            "range_start": win_start,
+                            "range_end": win_end,
+                            "snapshot_ref": tok,
+                        },
+                    )
+                    out[name] = (resp.status_code, resp.get_json())
+
+                t_lead = threading.Thread(target=run_tasks, args=("plan_leader", v2_plan_token), daemon=True)
+                t_lead.start()
+                assert leader_queued.wait(5)
+
+                # Advance revisions to v3 and issue a real v3 token for the same-wave Waiter.
+                with plan_api.db() as conn:
+                    conn.execute("UPDATE Machines SET name = name || '_a03p2' WHERE machine_id = 'PRIVATE-M1'")
+                    v3_revs = read_source_revisions(conn, PLAN_SOURCE_KEYS)
+                with plan_api.app.app_context():
+                    v3_plan_token = issue_read_facts_text(
+                        content_text(plan_scope.scope()),
+                        fact_value(v3_revs),
+                        as_of="2026-09-10T10:00:00",
+                    )["snapshot_ref"]
+
+                t_wait = threading.Thread(target=run_tasks, args=("plan_waiter", v3_plan_token), daemon=True)
+                t_wait.start()
+                assert waiter_joined.wait(5)
+
+                release_slots.set()
+                t_lead.join(timeout=5)
+                t_wait.join(timeout=5)
+                assert not t_lead.is_alive() and not t_wait.is_alive()
+    finally:
+        release_slots.set()
+        for h in holders:
+            h.join(timeout=5)
+
+    assert out["plan_leader"][0] == 409 and out["plan_leader"][1]["error"]["code"] == "snapshot_stale"
+    assert out["plan_waiter"][0] == 200, out["plan_waiter"]
+    assert len(win_load_calls) == 1
+    assert win_index_key in cache._snapshots
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+    # --- 2. actual_version_gantt_bytes (POST /actual-gantt) ---
+    # 2a. Stale leader alone -> 0 read_actual_version_gantt_inputs, 0 cache backfill, 409.
+    cache.clear()
+    ag_v1 = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref})
+    assert ag_v1.status_code == 200, ag_v1.get_json()
+    ag_v1_token = ag_v1.get_json()["meta"]["snapshot_ref"]
+    cache.clear()
+
+    ag_load_calls: List[int] = []
+    orig_ag_inputs = actual_gantt_route.read_actual_version_gantt_inputs
+
+    def tracked_ag_inputs(*args, **kwargs):
+        ag_load_calls.append(1)
+        return orig_ag_inputs(*args, **kwargs)
+
+    slot_entered = [threading.Event(), threading.Event()]
+    release_slots = threading.Event()
+    leader_queued = threading.Event()
+    holders = [threading.Thread(target=hold_slot, args=(i,), daemon=True) for i in range(2)]
+    for h in holders:
+        h.start()
+
+    try:
+        assert all(ev.wait(5) for ev in slot_entered)
+        orig_slot = PLAN_READ_SLOTS.slot
+
+        @contextmanager
+        def tracked_slot_ag1(*args, **kwargs):
+            leader_queued.set()
+            with orig_slot(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(actual_gantt_route, "read_actual_version_gantt_inputs", tracked_ag_inputs)
+            patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot_ag1)
+
+            def run_ag_stale() -> None:
+                resp = plan_api.app.test_client().post(
+                    "/api/workbench/v1/actual-gantt",
+                    json={"plan_ref": ref, "snapshot_ref": ag_v1_token},
+                )
+                out["ag_alone"] = (resp.status_code, resp.get_json())
+
+            t_lead = threading.Thread(target=run_ag_stale, daemon=True)
+            t_lead.start()
+            assert leader_queued.wait(5)
+            with plan_api.db() as conn:
+                conn.execute("UPDATE Machines SET name = name || '_a03ag1' WHERE machine_id = 'PRIVATE-M1'")
+            release_slots.set()
+            t_lead.join(timeout=5)
+            assert not t_lead.is_alive()
+    finally:
+        release_slots.set()
+        for h in holders:
+            h.join(timeout=5)
+
+    assert out["ag_alone"][0] == 409 and out["ag_alone"][1]["error"]["code"] == "snapshot_stale"
+    assert ag_load_calls == []
+    assert actual_graph_key not in cache._entries
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+    # 2b. Stale leader + valid same-wave fresh waiter -> Leader 409, Waiter 200, 1 load total.
+    cache.clear()
+    ag_v2 = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref})
+    assert ag_v2.status_code == 200, ag_v2.get_json()
+    ag_v2_token = ag_v2.get_json()["meta"]["snapshot_ref"]
+    cache.clear()
+    ag_load_calls.clear()
+
+    slot_entered = [threading.Event(), threading.Event()]
+    release_slots = threading.Event()
+    leader_queued = threading.Event()
+    holders = [threading.Thread(target=hold_slot, args=(i,), daemon=True) for i in range(2)]
+    for h in holders:
+        h.start()
+
+    try:
+        assert all(ev.wait(5) for ev in slot_entered)
+        orig_slot = PLAN_READ_SLOTS.slot
+
+        @contextmanager
+        def tracked_slot_ag2(*args, **kwargs):
+            leader_queued.set()
+            with orig_slot(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(actual_gantt_route, "read_actual_version_gantt_inputs", tracked_ag_inputs)
+            patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot_ag2)
+            with _sync_flight_waiters(monkeypatch, 1) as waiter_joined:
+                def run_ag(name: str, body: dict) -> None:
+                    resp = plan_api.app.test_client().post("/api/workbench/v1/actual-gantt", json=body)
+                    out[name] = (resp.status_code, resp.get_json())
+
+                t_lead = threading.Thread(
+                    target=run_ag,
+                    args=("ag_leader", {"plan_ref": ref, "snapshot_ref": ag_v2_token}),
+                    daemon=True,
+                )
+                t_lead.start()
+                assert leader_queued.wait(5)
+
+                t_wait = threading.Thread(
+                    target=run_ag,
+                    args=("ag_waiter", {"plan_ref": ref}),
+                    daemon=True,
+                )
+                t_wait.start()
+                assert waiter_joined.wait(5)
+
+                with plan_api.db() as conn:
+                    conn.execute("UPDATE Machines SET name = name || '_a03ag2' WHERE machine_id = 'PRIVATE-M1'")
+                release_slots.set()
+                t_lead.join(timeout=5)
+                t_wait.join(timeout=5)
+                assert not t_lead.is_alive() and not t_wait.is_alive()
+    finally:
+        release_slots.set()
+        for h in holders:
+            h.join(timeout=5)
+
+    assert out["ag_leader"][0] == 409 and out["ag_leader"][1]["error"]["code"] == "snapshot_stale"
+    assert out["ag_waiter"][0] == 200, out["ag_waiter"]
+    assert len(ag_load_calls) == 1
+    assert actual_graph_key in cache._entries
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+
+def test_a201_leader_in_project_does_not_reject_valid_new_token_waiter(plan_api, monkeypatch):
+    """A2-01 反向时序并发实证（时间窗 /tasks 与全版 /actual-gantt）：
+    旧票 Leader 已通过槽内核票停在 project 阶段，此时修改 Machines.name 推进修订，新请求携带最新合法新票
+    加入同一 flight 等待；放行后共享不可变制品仅构建 1 次、旧票 Leader 在后续主核票返回 409、
+    合法新票 Waiter 不被旧 Leader 细粒度修订误拒，一次返回 200，结束时 _inflight 归零且 2 个读槽完整恢复。"""
+    from flask import Blueprint
+
+    from core.models.content import content_text
+    from core.models.workbench_plan_scope import PlanReadScope
+    from core.services.workbench.execution.actual_gantt_scope import ActualGanttScope
+    from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_KEYS, read_source_revisions
+    from core.services.workbench.plan.queries import OfficialGanttGraphInputs
+    from tests.workbench.plan_read_support import add_tasks
+    from web.routes.workbench import actual_gantt as actual_gantt_route
+    from web.routes.workbench import plan_reads as plan_reads_route
+    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+    from web.routes.workbench.read_context import fact_value, issue_read_facts
+
+    bp = Blueprint("a201_reverse_order_test", __name__)
+    actual_gantt_route.register_actual_gantt_routes(bp)
+    plan_api.app.register_blueprint(bp)
+
+    # 补 1 条窗内任务使窗口内共有 2 条任务，便于 Waiter 合法请求 page=2&size=1。
+    with plan_api.db() as conn:
+        add_tasks(conn, 1, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
+
+    ref = plan_api.ref(3)
+    cache = get_read_cache(plan_api.app)
+    client = plan_api.app.test_client()
+    win_start, win_end = "2026-09-10T00:00:00", "2026-09-11T00:00:00"
+    plan_scope = PlanReadScope(ref, win_start, win_end)
+    assert plan_scope.window is not None
+    win_index_key = ("plan_window_index", 3, plan_scope.window.bounds_us)
+    actual_graph_key = ("actual_version_gantt_bytes", 3)
+
+    # --- 1. plan_window_index (/plans/<ref>/tasks) ---
+    cache.clear()
+    old_ws = plan_api.read("/" + ref + "/workspace", range_start=win_start, range_end=win_end)
+    old_plan_token = old_ws["meta"]["snapshot_ref"]
+    cache.clear()
+
+    win_load_calls: List[int] = []
+    orig_win_inputs = plan_reads_route.read_window_index_inputs
+    orig_group_frozen = plan_reads_route.group_frozen_segments
+    leader_in_project = threading.Event()
+    release_project = threading.Event()
+    out: dict = {}
+
+    def tracked_win_inputs(*args, **kwargs):
+        win_load_calls.append(1)
+        return orig_win_inputs(*args, **kwargs)
+
+    def gated_group_frozen(rows):
+        leader_in_project.set()
+        assert release_project.wait(5)
+        return orig_group_frozen(rows)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(plan_reads_route, "read_window_index_inputs", tracked_win_inputs)
+        patch.setattr(plan_reads_route, "group_frozen_segments", gated_group_frozen)
+        with _sync_flight_waiters(monkeypatch, 1) as waiter_joined:
+            def run_tasks(name: str, tok: str, page: int) -> None:
+                resp = plan_api.app.test_client().get(
+                    PLAN_BASE + "/" + ref + "/tasks",
+                    query_string={
+                        "range_start": win_start,
+                        "range_end": win_end,
+                        "page": str(page),
+                        "size": "1",
+                        "snapshot_ref": tok,
+                    },
+                )
+                out[name] = (resp.status_code, resp.get_json())
+
+            t_lead = threading.Thread(target=run_tasks, args=("plan_leader", old_plan_token, 1), daemon=True)
+            t_lead.start()
+            assert leader_in_project.wait(5)
+
+            # 旧票 Leader 停在 project 期间设备改名推进修订，再通过真实 /workspace 拿合法新票。
+            with plan_api.db() as conn:
+                conn.execute("UPDATE Machines SET name = name || '_a201p' WHERE machine_id = 'PRIVATE-M1'")
+            new_ws = plan_api.read("/" + ref + "/workspace", range_start=win_start, range_end=win_end)
+            new_plan_token = new_ws["meta"]["snapshot_ref"]
+            assert new_plan_token != old_plan_token
+
+            t_wait = threading.Thread(target=run_tasks, args=("plan_waiter", new_plan_token, 2), daemon=True)
+            t_wait.start()
+            assert waiter_joined.wait(5)
+
+            release_project.set()
+            t_lead.join(timeout=5)
+            t_wait.join(timeout=5)
+            assert not t_lead.is_alive() and not t_wait.is_alive()
+
+    assert out["plan_leader"][0] == 409 and out["plan_leader"][1]["error"]["code"] == "snapshot_stale"
+    assert out["plan_waiter"][0] == 200, out["plan_waiter"]
+    assert out["plan_waiter"][1]["meta"]["snapshot_ref"] == new_plan_token
+    assert out["plan_waiter"][1]["data"]["page"]["number"] == 2
+    assert len(win_load_calls) == 1
+    assert win_index_key in cache._snapshots
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+    # --- 2. actual_version_gantt_bytes (POST /actual-gantt) ---
+    cache.clear()
+    ag_old = client.post("/api/workbench/v1/actual-gantt", json={"plan_ref": ref})
+    assert ag_old.status_code == 200, ag_old.get_json()
+    old_ag_token = ag_old.get_json()["meta"]["snapshot_ref"]
+    cache.clear()
+
+    ag_load_calls: List[int] = []
+    orig_ag_inputs = actual_gantt_route.read_actual_version_gantt_inputs
+    orig_ag_project = OfficialGanttGraphInputs.project
+    ag_in_project = threading.Event()
+    release_ag_project = threading.Event()
+
+    def tracked_ag_inputs(*args, **kwargs):
+        ag_load_calls.append(1)
+        return orig_ag_inputs(*args, **kwargs)
+
+    def gated_ag_project(self):
+        ag_in_project.set()
+        assert release_ag_project.wait(5)
+        return orig_ag_project(self)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(actual_gantt_route, "read_actual_version_gantt_inputs", tracked_ag_inputs)
+        patch.setattr(OfficialGanttGraphInputs, "project", gated_ag_project)
+        with _sync_flight_waiters(monkeypatch, 1) as waiter_joined:
+            def run_ag(name: str, tok: str) -> None:
+                resp = plan_api.app.test_client().post(
+                    "/api/workbench/v1/actual-gantt",
+                    json={"plan_ref": ref, "snapshot_ref": tok},
+                )
+                out[name] = (resp.status_code, resp.get_json())
+
+            t_lead = threading.Thread(target=run_ag, args=("ag_leader", old_ag_token), daemon=True)
+            t_lead.start()
+            assert ag_in_project.wait(5)
+
+            with plan_api.db() as conn:
+                conn.execute("UPDATE Machines SET name = name || '_a201ag' WHERE machine_id = 'PRIVATE-M1'")
+                new_ag_revs = read_source_revisions(conn, ACTUAL_GANTT_SOURCE_KEYS)
+            ag_scope = ActualGanttScope.parse({"plan_ref": ref}).scope()
+            with plan_api.app.app_context():
+                new_ag_token = issue_read_facts(
+                    ag_scope,
+                    fact_value(content_text({"revisions": new_ag_revs})),
+                    as_of="2026-09-10T10:00:00",
+                )["snapshot_ref"]
+            assert new_ag_token != old_ag_token
+
+            t_wait = threading.Thread(target=run_ag, args=("ag_waiter", new_ag_token), daemon=True)
+            t_wait.start()
+            assert waiter_joined.wait(5)
+
+            release_ag_project.set()
+            t_lead.join(timeout=5)
+            t_wait.join(timeout=5)
+            assert not t_lead.is_alive() and not t_wait.is_alive()
+
+    assert out["ag_leader"][0] == 409 and out["ag_leader"][1]["error"]["code"] == "snapshot_stale"
+    assert out["ag_waiter"][0] == 200, out["ag_waiter"]
+    assert out["ag_waiter"][1]["meta"]["snapshot_ref"] == new_ag_token
+    assert len(ag_load_calls) == 1
+    assert actual_graph_key in cache._entries
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+
+def test_a03_reference_workspace_explicit_window_stale_token_aborts_before_heavy_load(candidate_case, monkeypatch):
+    """A-03 正式基准底盘实证：/decision/reference-workspace 持显式窗口旧票发省略窗口请求时，
+    1) 槽内在 preload_official / saved_run / task_intervals / _saved_deliveries 之前即 409 snapshot_stale，
+       0 重查、0 回填缓存；
+    2) 同波 Waiter 携带不同 selected_candidate_ref 与自身合法票据时，不受 Leader 私有参数污染，重试 200，
+       结束时 _inflight 清零且 2 个读槽完整恢复。"""
+    from core.services.workbench.run import decision_workspace as dw_mod
+    from core.services.workbench.run.decision_source import DecisionSource
+    from tests.workbench.run_candidate_adoption_support import INTENT, service
+    from tests.workbench.run_candidate_support import compute
+    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
+
+    case = candidate_case
+    add_pair(case)
+    case.conn.commit()
+    _, old_refs = compute(case, case.settings("B1"))
+    adopter = service(case.conn)
+    prev = adopter.preview(old_refs[0])
+    assert prev["validation"]["can_adopt"] is True, prev
+    adopter.adopt(old_refs[0], prev["write_context"]["write_token"], "a03-ref-adopt-v1", INTENT)
+    case.config(
+        algo_mode="improve",
+        dispatch_mode="sgs",
+        dispatch_rule="slack",
+        search_depth_tier="fast",
+        objective="min_overdue",
+    )
+    accepted = case.accept(key="a03-ref-run-0002")
+    finished = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert finished is not None and finished["state"] == "complete"
+    run_ref = finished["run_ref"]
+    refs = [row["candidate_ref"] for row in finished["candidates"]]
+    client, _statements = traced_api(case)
+    cache = get_read_cache(case.app)
+    ref_ws_path = BASE + "/runs/" + run_ref + "/decision/reference-workspace"
+
+    # Obtain an explicit-window token (strictly narrower than default window) and a valid default-window token
+    # for a different selected_candidate_ref (refs[-1]).
+    r_default = client.get(
+        ref_ws_path,
+        query_string={"selected_candidate_ref": refs[-1], "comparison_mode": "admission_official"},
+    )
+    assert r_default.status_code == 200, r_default.get_json()
+    default_scope = r_default.get_json()["data"]["scope"]
+    waiter_valid_token = r_default.get_json()["meta"]["snapshot_ref"]
+    explicit_start = default_scope["range_start"]
+    explicit_end = (datetime.fromisoformat(explicit_start) + timedelta(hours=1)).isoformat()
+    assert explicit_end != default_scope["range_end"]
+
+    r_explicit = client.get(
+        ref_ws_path,
+        query_string={
+            "selected_candidate_ref": refs[0],
+            "comparison_mode": "admission_official",
+            "range_start": explicit_start,
+            "range_end": explicit_end,
+        },
+    )
+    assert r_explicit.status_code == 200, r_explicit.get_json()
+    explicit_window_token = r_explicit.get_json()["meta"]["snapshot_ref"]
+
+    heavy_calls: List[str] = []
+    orig_preload = DecisionSource.preload_official
+    orig_intervals = DecisionSource.task_intervals
+    orig_saved_deliveries = dw_mod._saved_deliveries
+
+    def tracked_preload(self):
+        heavy_calls.append("preload_official")
+        return orig_preload(self)
+
+    def tracked_intervals(self, key):
+        heavy_calls.append("task_intervals")
+        return orig_intervals(self, key)
+
+    def tracked_saved_deliveries(source, batch_ref):
+        heavy_calls.append("saved_deliveries")
+        return orig_saved_deliveries(source, batch_ref)
+
+    # 1. Alone: omitted-window request carrying explicit-window token -> 0 heavy calls, 0 cache backfill, 409.
+    cache.clear()
+    with monkeypatch.context() as patch:
+        patch.setattr(DecisionSource, "preload_official", tracked_preload)
+        patch.setattr(DecisionSource, "task_intervals", tracked_intervals)
+        patch.setattr(dw_mod, "_saved_deliveries", tracked_saved_deliveries)
+        r_stale = client.get(
+            ref_ws_path,
+            query_string={
+                "selected_candidate_ref": refs[0],
+                "comparison_mode": "admission_official",
+                "snapshot_ref": explicit_window_token,
+            },
+        )
+    assert r_stale.status_code == 409 and r_stale.get_json()["error"]["code"] == "snapshot_stale"
+    assert heavy_calls == []
+    assert not any(isinstance(k, tuple) and k[0] == "reference_workspace_base" for k in cache._snapshots)
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)
+
+    # 2. Same-wave concurrent: stale Leader (refs[0], explicit-window token, omitted window) +
+    #    valid Waiter (refs[-1], valid default-window token) under saturated PLAN_READ_SLOTS(2).
+    cache.clear()
+    heavy_calls.clear()
+    slot_entered = [threading.Event(), threading.Event()]
+    release_slots = threading.Event()
+    leader_queued = threading.Event()
+
+    def hold_slot(idx: int) -> None:
+        with PLAN_READ_SLOTS.slot():
+            slot_entered[idx].set()
+            release_slots.wait(5)
+
+    holders = [threading.Thread(target=hold_slot, args=(i,), daemon=True) for i in range(2)]
+    for h in holders:
+        h.start()
+    out: dict = {}
+
+    try:
+        assert all(ev.wait(5) for ev in slot_entered)
+        orig_slot = PLAN_READ_SLOTS.slot
+
+        @contextmanager
+        def tracked_slot(*args, **kwargs):
+            leader_queued.set()
+            with orig_slot(*args, **kwargs):
+                yield
+
+        with monkeypatch.context() as patch:
+            patch.setattr(DecisionSource, "preload_official", tracked_preload)
+            patch.setattr(DecisionSource, "task_intervals", tracked_intervals)
+            patch.setattr(dw_mod, "_saved_deliveries", tracked_saved_deliveries)
+            patch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
+            with _sync_flight_waiters(monkeypatch, 1) as waiter_joined:
+                def run_ref_req(name: str, qs: dict) -> None:
+                    resp = case.app.test_client().get(ref_ws_path, query_string=qs)
+                    out[name] = (resp.status_code, resp.get_json())
+
+                t_lead = threading.Thread(
+                    target=run_ref_req,
+                    args=(
+                        "leader",
+                        {
+                            "selected_candidate_ref": refs[0],
+                            "comparison_mode": "admission_official",
+                            "snapshot_ref": explicit_window_token,
+                        },
+                    ),
+                    daemon=True,
+                )
+                t_lead.start()
+                assert leader_queued.wait(5)
+
+                t_wait = threading.Thread(
+                    target=run_ref_req,
+                    args=(
+                        "waiter",
+                        {
+                            "selected_candidate_ref": refs[-1],
+                            "comparison_mode": "admission_official",
+                            "snapshot_ref": waiter_valid_token,
+                        },
+                    ),
+                    daemon=True,
+                )
+                t_wait.start()
+                assert waiter_joined.wait(5)
+
+                release_slots.set()
+                t_lead.join(timeout=5)
+                t_wait.join(timeout=5)
+                assert not t_lead.is_alive() and not t_wait.is_alive()
+    finally:
+        release_slots.set()
+        for h in holders:
+            h.join(timeout=5)
+
+    assert out["leader"][0] == 409 and out["leader"][1]["error"]["code"] == "snapshot_stale"
+    assert out["waiter"][0] == 200, out["waiter"]
+    assert out["waiter"][1]["meta"]["snapshot_ref"] == waiter_valid_token
+    assert out["waiter"][1]["data"]["candidate"]["candidate_ref"] == refs[-1]
+    # Heavy loads ran ONCE (only for Waiter's Wave 2), never for Leader's aborted Wave 1.
+    assert heavy_calls.count("preload_official") == 1
+    assert heavy_calls.count("saved_deliveries") == 1
+    assert any(isinstance(k, tuple) and k[0] == "reference_workspace_base" for k in cache._snapshots)
+    assert cache._inflight == {}
+    _assert_two_read_slots_free(PLAN_READ_SLOTS)

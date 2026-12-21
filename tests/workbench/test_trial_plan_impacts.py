@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 
 import pytest
@@ -27,6 +26,7 @@ from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 from tests._support.gantt_current_js import run_current_js
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests.workbench.execution_ledger_support import publish_official_plan
+from tests.workbench.plan_read_support import make_api
 from tests.workbench.run_candidate_adoption_support import adopt_public
 from tests.workbench.run_jobs_support import run_public
 from tests.workbench.trial_adoption_support import INTENT, external_operation, op_ref, save_and_adopt_service
@@ -785,7 +785,7 @@ def test_zero_length_paused_remainder_reassigned_at_its_instant_is_one_machine_c
 def _point_remainder_after_early_reports(case, reports, key):
     """B2 六件、只有一道真零工时工序（排在 M2）：v1 在 9 月 10 日 07:00 按 11 日起的窗口排成 11 日 08:00 的零长点并采用，
     随即从 v1 建一份稿；10 日现场在 M2 上提前按 ``reports``（每笔 ``(件数, 开工, 完工)``）报工，10:00 登记暂停让机，
-    再按暂停后的现场从 10 日重排出候选，余下四件排成 M2 上 10:00 的零长点。返回工序、报工前的 v1 旧稿、候选与暂停时刻。"""
+    再按暂停后的现场从 10 日重排出候选，余下件数排成 M2 上 10:00 的零长点。返回工序、报工前的 v1 旧稿、候选与暂停时刻。"""
     case.batch("B2")
     point = case.operation("B2", setup_us=0, unit_us=0, machine_id="M2", operator_id="O2")
     case.conn.commit()
@@ -853,6 +853,68 @@ def test_point_report_before_pause_starts_both_sides_at_the_first_actual_start(t
     assert _assert_change_surfaces([readopted], tasks=same, batches={"B2": (0, 0)}) == (0, 0)
 
 
+def test_zero_qty_point_report_paused_remainder_exposes_effort_across_plan_reads(trial_case):
+    """6 件零工时工序在 08:00 报 0 件点报工后登记暂停：无冻结历史实占段且 remaining_quantity == quantity == 6，
+    仅靠 Schedule.pause_ref 唯一事实源即可识别为暂停余段，在 V2 无窗/有窗 /workspace、/tasks 与 V3 无窗/有窗
+    /baseline 的 before 与范围外 after 中全部精确透出 (slot_quantity=6, required_standard_hours=0.0)。"""
+    case = trial_case
+    point, _stale, v2_cand, t_pause = _point_remainder_after_early_reports(
+        case, ((0, "08:00", "08:00"),), "zero-qty-paused-effort"
+    )
+    v2 = adopt_public(case, v2_cand, now=t_pause, adopt_key="zero-qty-paused-v2-adopt-01")
+    pause_ref, qty, rem_qty = case.conn.execute(
+        "SELECT pause_ref, quantity, remaining_quantity FROM Schedule WHERE version=? AND op_id=?",
+        (v2["version"], point),
+    ).fetchone()
+    assert pause_ref is not None and (qty, rem_qty) == (6, 6)
+    assert (
+        case.conn.execute(
+            "SELECT COUNT(*) FROM ScheduleFrozenSegments WHERE version=?", (v2["version"],)
+        ).fetchone()[0]
+        == 0
+    )
+
+    _, v3_cand = run_public(
+        case,
+        case.settings("B2", start_date="2026-09-12", end_date="2026-09-20"),
+        now=t_pause,
+        run_key="zero-qty-paused-v3-run-01",
+    )
+    v3 = adopt_public(case, v3_cand, now=t_pause, adopt_key="zero-qty-paused-v3-adopt-01")
+
+    api = make_api(case.path)
+    window = {"range_start": "2026-09-10T00:00:00", "range_end": "2026-09-11T00:00:00"}
+    for query in ({}, window):
+        ws_res = api.read("/" + v2["plan_ref"] + "/workspace", **query)
+        ws_task, = ws_res["data"]["tasks"]
+        assert (ws_task["slot_quantity"], ws_task["required_standard_hours"]) == (6, 0.0), (query, ws_task)
+        tasks_res = api.read(
+            "/" + v2["plan_ref"] + "/tasks",
+            snapshot_ref=ws_res["meta"]["snapshot_ref"],
+            **query,
+        )
+        page_task, = tasks_res["data"]["tasks"]
+        assert (page_task["slot_quantity"], page_task["required_standard_hours"]) == (6, 0.0), (query, page_task)
+
+    v3_ws_full = api.read("/" + v3["plan_ref"] + "/workspace")
+    full_item, = api.read(
+        "/" + v3["plan_ref"] + "/baseline",
+        snapshot_ref=v3_ws_full["meta"]["snapshot_ref"],
+    )["data"]["items"]
+    assert (full_item["before"]["slot_quantity"], full_item["before"]["required_standard_hours"]) == (6, 0.0)
+
+    v3_ws_win = api.read("/" + v3["plan_ref"] + "/workspace", **window)
+    windowed_item, = api.read(
+        "/" + v3["plan_ref"] + "/baseline",
+        snapshot_ref=v3_ws_win["meta"]["snapshot_ref"],
+        **window,
+    )["data"]["items"]
+    assert windowed_item["before_in_scope"] is True
+    assert windowed_item["after_in_scope"] is False
+    assert (windowed_item["before"]["slot_quantity"], windowed_item["before"]["required_standard_hours"]) == (6, 0.0)
+    assert (windowed_item["after"]["slot_quantity"], windowed_item["after"]["required_standard_hours"]) == (6, 0.0)
+
+
 def test_two_point_reports_at_one_instant_align_on_the_primary_report_everywhere(trial_case):
     """B2 第 1 道是真零工时工序、第 2 道 1 小时一件（不报工让批次不结案），都排在 M2。v1 采用后先建一份稿（第 1 道没有
     完工锚），现场随后在第 1 道排定的同一时刻报两笔纯点报工：先 M2 一件、再 M3 两件。整道完工没有正时长段，资源取首条
@@ -896,10 +958,12 @@ def test_two_point_reports_at_one_instant_align_on_the_primary_report_everywhere
 
 
 def _frozen_report_refs(case, version, operation_ref):
-    """正式版 ``version`` 落库的甘特关系图里这道工序节点冻结的首尾报工编号 ``(entry_report_ref, exit_report_ref)``。"""
-    raw, = case.conn.execute("SELECT gantt_graph_json FROM ScheduleHistory WHERE version=?", (version,)).fetchone()
-    node, = [node for node in json.loads(raw)["nodes"] if node["operation_ref"] == operation_ref]
-    return node["entry_report_ref"], node["exit_report_ref"]
+    """正式版 ``version`` 落库的排程行里这道工序冻结的首尾报工编号 ``(entry_report_ref, exit_report_ref)``。"""
+    row = case.conn.execute(
+        "SELECT entry_report_ref, exit_report_ref FROM Schedule WHERE version=? AND operation_ref=?",
+        (version, operation_ref),
+    ).fetchone()
+    return row[0], row[1]
 
 
 def _seed_row(case, version, op_id):

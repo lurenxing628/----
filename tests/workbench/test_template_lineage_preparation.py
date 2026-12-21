@@ -147,18 +147,21 @@ def test_calibration_merges_and_sorts_duplicate_exclusion_reasons_across_bound_a
     case, conn = lineage_case, lineage_case.conn
     create(case, "BOUND-UNREPORTED")
     with TransactionManager(conn).transaction():
+        # 复制关联批次后修改原模板定额，使绑定组先产生字典序靠后的 template_revision_mismatch，
+        # 再合并未关联组的 template_lineage_missing，锁死 _merge_exclusions 按原因码排序。
+        conn.execute("UPDATE PartOperations SET unit_us=5400000000 WHERE id=?", (case.template_id,))
         conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('UNBOUND-UNREPORTED','P1',10)")
         conn.execute(
             "INSERT INTO BatchOperations(op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us) "
             "VALUES ('UNBOUND_01','UNBOUND-UNREPORTED',1,'T1','Turning','internal',0,3600000000)"
         )
-    conn.commit()
     result = calibration(case)
-    reasons = result["rows"][0]["exclusion_reasons"]
-    codes = [row["code"] for row in reasons]
-    assert codes == sorted(set(codes))
-    by_code = {row["code"]: row["count"] for row in reasons}
-    assert by_code["production_reports_missing"] == 3
+    reasons = result.rows[0].exclusion_reasons
+    assert [(row.code, row.count) for row in reasons] == [
+        ("production_reports_missing", 3),
+        ("template_lineage_missing", 2),
+        ("template_revision_mismatch", 1),
+    ]
 
 
 def test_quantity_split_preview_writes_nothing_and_confirm_splits_arrivals_and_carries_lineage(lineage_case):
