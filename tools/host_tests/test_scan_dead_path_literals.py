@@ -7,7 +7,7 @@ from tools.test_registry import scope_matches_path
 
 
 @pytest.mark.parametrize("literal", [
-    ".codestable/checkup/baseline.json",
+    ".codestable/checkup/latest/scip/metadata.json",
     ".limcode/skills/example/SKILL.md",
     "docs/panorama.css",
     "docs/panorama.js",

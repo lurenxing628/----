@@ -258,7 +258,6 @@ QUALITY_GATE_SOURCE_FILES = tuple(
             LEDGER_REL,
             QUALITY_GATE_PYRIGHT_GATE_CONFIG,
             QUALITY_GATE_PYRIGHT_TOOLS_CONFIG,
-            ".codestable/checkup/baseline.json",
             ".codestable/checkup/data_policy_baseline.json",
             ".codestable/checkup/dead_code_islands_baseline.json",
             ".codestable/checkup/dead_path_literal_baseline.json",
@@ -1368,13 +1367,8 @@ def build_quality_gate_check_specs(
                     "packaging/win7/*.cmd",
                     ".codex/hooks/**/*.py",
                     ".codex/hooks.json",
-                    ".codestable/architecture/**/*.md",
-                    ".codestable/requirements/**/*.md",
-                    "evidence/README.md",
-                    "evidence/current/README.md",
                     ".github/workflows/*.yml",
                     ".gitignore",
-                    "开发文档/**/*.md",
                 )
             ),
             config_file_scopes=(

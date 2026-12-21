@@ -11,7 +11,7 @@
 
 ## 入口与按需读取
 
-- 项目注意事项读 `.codestable/attention.md`（本轮未变则复用），按需读 `.codestable/architecture/`（4 份现状架构地图）、`.codestable/requirements/` 与 `开发文档/README.md`；行为以源码和运行证据为准，缺辅助文档不阻断调查或局部实施。
+- 按需读 `.codestable/architecture/`（4 份现状架构地图）、`.codestable/requirements/` 与 `开发文档/README.md`；行为以源码和运行证据为准，缺辅助文档不阻断调查或局部实施。
 - 修改 `AGENTS.md` 或任何 `SKILL.md` 后必当场 `wc -l -c` 核实 `<= 36,000` 字节、`<= 700` 行并单独全文读取防截断。
 
 ## 项目硬约束与事实源
@@ -19,7 +19,7 @@
 - 目标环境为 Win7 x64、Python 3.8、离线单机（目标机免装 Python，静态资源随包交付，正式交付为含本地 Chrome 109 与 `tools/solver/aps-solver.exe` 的绿色便携包）；排产求解与时序投影位于纯标准库 Go 内核 `solver_go/`（`CGO_ENABLED=0`）。
 - 单机无网零篡改边界：运行在受信单机离线环境，严禁编写防篡改双拷贝、防软链替换或防覆写哈希代码；审查排除此类假设，存量与新写一律删除。
 - 禁防不可达合成极端数据：只对常规生产可达数据负责。严禁为违背前置准入的天文越界值、无限循环尾数、共享 SQLite 连接局部单步伪 I/O 故障、手工破坏受控中间态或 `< 1/10,000` 极端巧合写防御或假测试；存量与新写一并剥离。
-- 运行时分离：产品代码、测试与门禁一律用仓内 `.venv/bin/python`（Python 3.8），宿主维护工具用系统 `python3`（见 `.codestable/attention.md`），严禁把宿主依赖带入离线包。
+- 运行时分离：产品代码、测试与门禁一律用仓内 `.venv/bin/python`（Python 3.8），宿主维护工具用系统 `python3`，严禁把宿主依赖带入离线包。
 - `.codestable/` 与 `开发文档/` 按职责同步不整份互拷，脚本运行证据放 `evidence/`（按 `.gitignore` 规则不误提交）；重大技术选型变更须在 `开发文档/ADR/` 记录。
 - 查看结果不等于重跑，起服务不等于造样例。严禁在仓库内打开、修改或新建 `.db/.sqlite*`，临时库与 `APS_LOG_DIR` 一律放仓外 `/tmp`。
 

@@ -280,7 +280,7 @@ def _is_readme_path(path: str) -> bool:
 
 def _is_docs_only_path(path: str) -> bool:
     lowered = path.lower()
-    if _is_readme_path(path):
+    if _is_readme_path(path) or path == "DELIVERY_WIN7.md":
         return True
     if path.startswith(".codestable/"):
         return lowered.endswith(_CODESTABLE_CONTENT_EXTENSIONS)

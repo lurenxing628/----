@@ -24,8 +24,7 @@
       "data/repositories/workbench_run_repo.py"
     ],
     "docs": [
-      "static/docs/scheduler_manual.md",
-      "static/docs/aps_three_gap_user_guide.md"
+      "static/docs/scheduler_manual.md"
     ]
   },
   "banned": [

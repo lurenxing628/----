@@ -931,7 +931,7 @@ def test_daily_gate_runs_scanners_whose_declared_scopes_match_non_python_changes
 
     # 源码字面量可能引用 `开发文档/` 下的文件：增删改这些文档时 pytest 仍按文档改动处理，只跑 dead_path_literals。
     dead_path_cmd = [sys.executable, "-m", "tools.scan_dead_path_literals", "--fail-on-new", "--quiet-when-clean"]
-    doc_path = "开发文档/ADR/0002-python38-依赖锁定.md"
+    doc_path = "开发文档/ADR/0010-ext-group-id-快照策略.md"
     doc_scope = _plan([doc_path])
     assert doc_scope.impact_plan.reason == "documentation-only changed paths"
     assert doc_scope.ruff_plan == scope_tools.RuffPlan(
@@ -1057,6 +1057,7 @@ def test_daily_gate_runs_debt_ledger_sync_when_its_declared_scopes_change():
     )
     assert daily._commands(flow_scope, specs) == [staged_artifacts, dead_path, focused]
     assert not _plan(["README.md"]).debt_ledger_sync
+    assert _plan(["DELIVERY_WIN7.md"]).impact_plan == flow_scope.impact_plan
 
     # 规格内的 Python 源码（启动链 web/bootstrap 与工具）：七个扫描器步骤不变，台账同步检查紧随其后。
     for python_path in ("web/bootstrap/factory.py", "tools/quality_gate_operations.py"):
@@ -1798,7 +1799,7 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     doc_impact = runner.explain_long_gate_impact(specs, runner._current_impact_paths(ctx), repo_root=ctx.repo_root)
     assert doc_impact["changed_paths"] == [doc_rel]
     doc_entries = {row["entry_id"]: row for row in doc_impact["entries"]}
-    assert doc_entries["full_test_debt"]["matched_categories"] == ["input"]
+    assert doc_entries["full_test_debt"]["affected"] is False
     assert doc_entries["ruff_check_full"]["affected"] is False
     # 台账同步检查只读台账与 Python 源码：普通开发文档不影响它，台账本身才影响。
     assert doc_entries["debt_ledger_sync"]["affected"] is False
@@ -1832,6 +1833,7 @@ def test_git_nul_path_decoding_classifies_non_ascii_docs_and_code_with_quotepath
     code_impact = runner.explain_long_gate_impact(specs, runner._current_impact_paths(ctx), repo_root=ctx.repo_root)
     assert code_impact["changed_paths"] == ["core/services/scheduler/schedule_lock.py"]
     code_entries = {row["entry_id"]: row for row in code_impact["entries"]}
+    assert code_entries["full_test_debt"]["affected"] is True
     assert code_entries["ruff_check_full"]["affected"] is True
     assert code_entries["pyright_gate_full"]["affected"] is True
     git("commit", "-m", "Modify scheduler code")

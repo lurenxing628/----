@@ -1,1 +1,0 @@
-OK: project .venv has no networkx

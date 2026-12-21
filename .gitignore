@@ -55,7 +55,7 @@ dist/
 # Optional dependency drop-in folders (keep placeholder if needed)
 vendor/**
 !vendor/.gitkeep
-# Win7 离线交付依赖:随仓库提交,保证离线包含 NetworkX 可复现可审(深审 finding-22)
+# 离线依赖 wheel
 !vendor/wheels/
 !vendor/wheels/*.whl
 
@@ -63,17 +63,6 @@ vendor/**
 tools/Chrome.109.0.5414.120.x64/
 tools/Chrome.109.0.5414.120.x64_Portable.7z
 
-# 复杂 Excel 用例验收证据:保留可读报告和汇总 JSON,忽略每次运行产生的大量明细。
-evidence/ComplexExcelCases/**
-!evidence/ComplexExcelCases/complex_cases_report.md
-!evidence/ComplexExcelCases/complex_cases_summary.json
-
-# Real DB replay evidence (heavy per-run artifacts including DB copies)
-evidence/RealDbReplay/
-
-# Local scratch outputs (temporary runs during development)
-evidence/ComplexExcelCases_CLI/
-evidence/ComplexExcelCases_Extreme*/
 tmp_round*_check/
 
 # Local editor/agent artifacts
@@ -81,7 +70,6 @@ tmp_round*_check/
 # 仅保留活跃常驻目录与体检基线入口，忽略本机历史归档压缩包与草稿产物。
 .codestable/*
 .codestable/archives/
-!.codestable/attention.md
 !.codestable/architecture/
 !.codestable/architecture/**
 !.codestable/reference/
@@ -92,7 +80,6 @@ tmp_round*_check/
 !.codestable/checkup/
 .codestable/checkup/*
 !.codestable/checkup/README.md
-!.codestable/checkup/baseline.json
 !.codestable/checkup/*_baseline.json
 !.codestable/checkup/scripts/
 !.codestable/checkup/scripts/**
@@ -118,34 +105,6 @@ tmp_round*_check/
 /audit/
 /evidence/*
 !/evidence/README.md
-!/evidence/current/
-/evidence/current/*
-!/evidence/current/README.md
-!/evidence/failures/
-/evidence/failures/*
-!/evidence/failures/README.md
-!/evidence/archive/
-/evidence/archive/*
-!/evidence/archive/README.md
-!/evidence/baseline_pip_freeze_before_networkx.txt
-!/evidence/ComplexExcelCases/
-/evidence/ComplexExcelCases/*
-!/evidence/ComplexExcelCases/complex_cases_report.md
-!/evidence/ComplexExcelCases/complex_cases_summary.json
-!/evidence/scheduler_baseline/
-/evidence/scheduler_baseline/*
-!/evidence/scheduler_baseline/*.txt
-!/evidence/scheduler_baseline/*.md
-!/evidence/scheduler_baseline/case_001_normal_result.json
-!/evidence/scheduler_baseline/case_002_urgent_result.json
-!/evidence/scheduler_baseline/case_003_external_result.json
-!/evidence/scheduler_graph/
-/evidence/scheduler_graph/*
-!/evidence/scheduler_graph/performance_2000_nodes.txt
-!/evidence/scheduler_graph/phase1/
-/evidence/scheduler_graph/phase1/*
-!/evidence/scheduler_graph/phase1/dependency_validation.md
-!/evidence/scheduler_graph/phase1/networkx_3_1_wheel_manifest.txt
 /reports/
 
 # 旧说明书审计、改稿蓝本、流程图和样机，仅作本机历史参考
@@ -165,28 +124,6 @@ logs/aps_runtime.lock
 *.lock.guard
 logs/aps_secret_key.txt
 
-# Full self-test runner logs (keep report file)
-evidence/FullSelfTest/logs/
-evidence/QualityGate/quality_gate_manifest.json
-evidence/QualityGate/receipts/
-evidence/QualityGate/logs/
-evidence/QualityGate/long_gate/
-evidence/QualityGate/collect_nodeids.json
-evidence/QualityGate/v4/
-evidence/QualityGate/collect_nodeids.v2.json
-evidence/QualityGate/current_full_test_debt.json
-evidence/QualityGate/current_full_test_debt.failed.json
-evidence/QualityGate/full_test_debt_summary.json
-evidence/QualityGate/full_test_debt_node_cache.json
-evidence/QualityGate/architecture_scan_cache.json
-evidence/QualityGate/startup_runtime_regressions.json
-evidence/QualityGate/required_regressions.json
-evidence/QualityGate/required_regressions/
-evidence/QualityGate/debt_ledger_sync.json
-evidence/QualityGate/ruff_check_full.json
-evidence/QualityGate/pyright_gate_full.json
-evidence/QualityGate/pyright_tools_full.json
-evidence/QualityGate/silent_fallback_inventory_acceptance/
 tmp_binding_probe/
 
 # Raw test/benchmark console output (binary encoding, only keep formatted reports)
@@ -245,10 +182,8 @@ reports/quality_gate_long_cache_13_rounds_speedup.html
 
 # Semantic Debt Radar (audit-only)
 .venv-semantic/
-evidence/SemanticDebt/drift/drift-baseline.json
 # 漂移雷达扫描缓存（parse 树 / signals / history 等机器生成物，不作为审计证据纳入版本控制）
 .drift-cache/
-# 体检调用图扫描脚本和最新快照都纳入版本控制，避免审计证据被隐藏
 # SCIP 深度索引是本机生成的大二进制，metadata 会记录本机绝对路径；不入库，按需本地重建。
 .codestable/checkup/latest/scip/*.scip
 
