@@ -25,7 +25,8 @@ from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_plan_scope import PLAN_READ_TTL_SECONDS, PlanCatalogScope, PlanReadScope
-from core.services.workbench.facts.history_documents import OfficialVersionGraphArtifact
+from core.services.workbench import messages
+from core.services.workbench.facts.history_documents import group_frozen_segments
 from core.services.workbench.facts.source_revisions import (
     PLAN_CATALOG_SOURCE_KEYS,
     PLAN_SOURCE_KEYS,
@@ -37,8 +38,8 @@ from core.services.workbench.plan.queries import (
     PlanWindowIndex,
     WorkbenchPlanQueryService,
     open_window_seed_snapshot,
-    read_window_index_seed_rows,
-    resolve_plan_versions,
+    read_window_index_inputs,
+    resolve_plan_version,
 )
 from core.services.workbench.plan.read_context import PlanReadContext
 from core.shared.local_datetime import LocalWindow
@@ -49,7 +50,13 @@ from web.api_responses import (
     query_success_issued_bytes,
 )
 from web.public_token_registry import issue_public_token, resolve_public_token
-from web.read_cache import CachedValue, PrivateRequestAbort, WorkbenchReadCache, get_read_cache
+from web.read_cache import (
+    CachedValue,
+    OfficialVersionDeliveryCache,
+    PrivateRequestAbort,
+    WorkbenchReadCache,
+    get_read_cache,
+)
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
@@ -63,7 +70,6 @@ from .read_context import (
     resolve_read_snapshot,
 )
 from .request_json import single_value_arguments
-from .version_graph_cache import get_official_version_graph
 
 _CURSOR_SCOPE = "workbench-plan-catalog-cursor-v1"
 _TOO_LARGE_MESSAGE = "这次要读的计划数据太多，系统没有给出不完整结果。请缩小日期范围后点「刷新」。"
@@ -74,6 +80,14 @@ class _CachedPlanEntry:
     data_bytes: bytes
     scope_text: str
     state_fingerprint: Tuple[str, bytes]
+
+    def encoded_byte_count(self) -> int:
+        return (
+            len(self.data_bytes)
+            + len(self.scope_text.encode("utf-8"))
+            + len(self.state_fingerprint[0])
+            + len(self.state_fingerprint[1])
+        )
 
 
 def _arguments(allowed):
@@ -103,26 +117,26 @@ def _get_plan_window_index(
     conn: Any,
     version: int,
     window: LocalWindow,
-    artifact: OfficialVersionGraphArtifact,
+    *,
+    expected_revisions: Mapping[str, int],
 ) -> PlanWindowIndex:
     """槽外按 ``("plan_window_index", version, window.bounds_us)`` 缓存时间窗有序行锚点与全窗跨度。"""
     ver = int(version)
     key = ("plan_window_index", ver, window.bounds_us)
 
-    def load(repo: Any, _publish_binding: Any) -> Tuple[List[Dict[str, Any]], FrozenSet[str]]:
-        extra_ops = artifact.frozen_segment_window_ops(window.start, window.end)
-        seed_rows = read_window_index_seed_rows(
-            repo,
-            version=ver,
-            window=window,
-            extra_operation_refs=extra_ops,
-        )
-        return seed_rows, extra_ops
+    def load(
+        repo: Any, _publish_binding: Callable[[Any], Any]
+    ) -> Tuple[List[Dict[str, Any]], FrozenSet[str], List[Dict[str, Any]]]:
+        if read_source_revisions(repo.conn, PLAN_SOURCE_KEYS) != expected_revisions:
+            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+        return read_window_index_inputs(repo, version=ver, window=window)
 
-    def project(loaded: Tuple[List[Dict[str, Any]], FrozenSet[str]]) -> PlanWindowIndex:
-        seed_rows, extra_ops = loaded
+    def project(
+        loaded: Tuple[List[Dict[str, Any]], FrozenSet[str], List[Dict[str, Any]]],
+    ) -> PlanWindowIndex:
+        seed_rows, extra_ops, frozen_rows = loaded
         anchors = tuple((row["start_us"], row["id"]) for row in seed_rows)
-        task_span = PlanReadContext.rows_span(seed_rows, artifact.parsed_frozen_segments)
+        task_span = PlanReadContext.rows_span(seed_rows, group_frozen_segments(frozen_rows))
         return PlanWindowIndex(anchors=anchors, task_span=task_span, extra_operation_refs=extra_ops)
 
     return cache.get_or_compute(
@@ -132,7 +146,7 @@ def _get_plan_window_index(
         read_actual_key=lambda _repo: key,
         load=load,
         project=project,
-        encode=CachedValue,
+        encode=CachedValue.structured_snapshot,
     )
 
 
@@ -143,7 +157,6 @@ def _cached_plan_read(
     *,
     token: Optional[str],
     load_fn: Callable[[WorkbenchPlanQueryService, PlanReadContext, Optional[PlanWindowIndex]], PlanReadLoad],
-    preload_baseline: bool = False,
     preload_window_index: bool = False,
 ):
     as_of_text = current_snapshot_time().isoformat(timespec="seconds") if token is None else ""
@@ -156,49 +169,45 @@ def _cached_plan_read(
     if cached_entry is not None:
         entry = cached_entry
     else:
-        version, baseline_version = resolve_plan_versions(g.db, scope.plan_ref, logger=current_app.logger)
+        version = resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
+        scope_text = content_text(scope.scope())
         if token is not None:
             binding = resolve_read_snapshot(token)
-            rebind_read_facts_text(content_text(scope.scope()), fact_value(probe_state), token, binding=binding)
-        artifact = get_official_version_graph(
-            cache, g.db, version, slot_budget=PLAN_READ_SLOTS, logger=current_app.logger
-        )
-        version_graphs: Dict[int, OfficialVersionGraphArtifact] = {version: artifact}
-        if preload_baseline and baseline_version is not None:
-            version_graphs[baseline_version] = get_official_version_graph(
-                cache, g.db, baseline_version, slot_budget=PLAN_READ_SLOTS, logger=current_app.logger
-            )
+            rebind_read_facts_text(scope_text, fact_value(probe_state), token, binding=binding)
         window_index: Optional[PlanWindowIndex] = (
-            _get_plan_window_index(cache, g.db, version, scope.window, artifact)
+            _get_plan_window_index(
+                cache,
+                g.db,
+                version,
+                scope.window,
+                expected_revisions=probe_state,
+            )
             if preload_window_index and scope.window is not None
             else None
         )
-        reader = WorkbenchPlanQueryService(g.db, current_app.logger, version_graphs=version_graphs)
+        reader = WorkbenchPlanQueryService(
+            g.db, current_app.logger, delivery_cache=OfficialVersionDeliveryCache(cache)
+        )
 
-        admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
+        admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], Any]] = None
         if token is not None:
             req_token = token
 
-            def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
+            def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> Any:
                 fact_scope_text, fact_fp = binding_fact
-                rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding)
+                return rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding)
 
             admit_binding = _admit_binding
 
         def load(
             ctx: PlanReadContext,
-            publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
+            publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], Any],
         ) -> Tuple[PlanReadLoad, str, Tuple[str, bytes]]:
-            scope_text = content_text(scope.scope())
             state_fp = fact_value(ctx.state)
             binding_fact = (scope_text, state_fp)
             if token is not None:
                 ctx.resolve(scope.plan_ref)
                 publish_binding(binding_fact)
-                try:
-                    rebind_read_facts_text(scope_text, state_fp, token, binding=binding)
-                except WorkbenchCommandRejected as exc:
-                    raise PrivateRequestAbort(exc) from None
                 return load_fn(reader, ctx, window_index), scope_text, state_fp
             loaded = load_fn(reader, ctx, window_index)
             publish_binding(binding_fact)
@@ -218,7 +227,7 @@ def _cached_plan_read(
                 scope_text=scope_text,
                 state_fingerprint=state_fp,
             )
-            return CachedValue(payload=cached)
+            return CachedValue.encoded_bytes(cached)
 
         entry = cache.get_or_compute(
             probe_key,
@@ -298,7 +307,6 @@ def plan_workspace(plan_ref):
         (scope.plan_ref, scope.range_start, scope.range_end),
         token=token,
         load_fn=lambda reader, context, _window_index: reader.workspace(context, scope),
-        preload_baseline=scope.window is not None,
     )
 
 
@@ -323,7 +331,6 @@ def plan_baseline(plan_ref):
         load_fn=lambda reader, context, _window_index: reader.baseline_comparison(
             context, scope, page=page, size=size
         ),
-        preload_baseline=True,
     )
 
 
@@ -391,21 +398,18 @@ def plan_export(plan_ref):
     if fmt not in ("csv", "xlsx") or not token:
         raise WorkbenchCommandRejected("invalid_input", "没有选好导出格式，或数据已更新，没有开始下载。请点「刷新」后重新点「导出计划」。", 400)
     scope = PlanReadScope(plan_ref, request.args.get("range_start"), request.args.get("range_end"))
-    version, _ = resolve_plan_versions(g.db, scope.plan_ref, logger=current_app.logger)
+    resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
     scope_text = content_text(scope.scope())
     binding = resolve_read_snapshot(token)
     probe_state = read_source_revisions(g.db, PLAN_SOURCE_KEYS)
     rebind_read_facts_text(scope_text, fact_value(probe_state), token, binding=binding)
-    artifact = get_official_version_graph(
-        get_read_cache(current_app),
+    reader = WorkbenchPlanQueryService(
         g.db,
-        version,
-        slot_budget=PLAN_READ_SLOTS,
-        logger=current_app.logger,
+        current_app.logger,
+        delivery_cache=OfficialVersionDeliveryCache(get_read_cache(current_app)),
     )
-    reader = WorkbenchPlanQueryService(g.db, current_app.logger)
     with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot(version_graphs={version: artifact}) as context:
+        with reader.read_snapshot() as context:
             context.resolve(scope.plan_ref)
             snapshot = rebind_read_facts_text(scope_text, fact_value(context.state), token, binding=binding)
             loaded = reader.export_workspace(context, scope)

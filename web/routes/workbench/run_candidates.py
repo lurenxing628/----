@@ -25,14 +25,19 @@ from core.services.workbench.run.candidates import (
     build_candidate_workspace_base,
     project_candidate_workspace_from_base,
 )
-from web.api_responses import encode_json_bytes, query_success_issued_bytes, query_success_issued_chunks
+from web.api_responses import (
+    encode_json_bytes,
+    encode_object_with_preencoded_field,
+    query_success_issued_bytes,
+    query_success_issued_chunks,
+)
 from web.read_cache import CachedValue, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
 from .read_context import DeferredReadSnapshot, snapshot_binder
 from .request_json import single_value_arguments
-from .run_decision import encode_object_with_preencoded_field, register_run_decision_routes
+from .run_decision import register_run_decision_routes
 
 WORKSPACE_ARGS = ("range_start", "range_end", "batch_ref", "sort", "order", "snapshot_ref")
 ARGUMENTS_REJECTED = "候选方案的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
@@ -120,11 +125,11 @@ def run_candidate_workspace(candidate_ref):
         ) -> CachedValue[_CachedCandidateWorkspaceBase]:
             compact_base, raw_gantt_graph = raw
             graph_bytes = encode_json_bytes(raw_gantt_graph)
-            return CachedValue(
-                payload=_CachedCandidateWorkspaceBase(
+            return CachedValue.structured_snapshot(
+                _CachedCandidateWorkspaceBase(
                     base=compact_base,
                     gantt_graph_bytes=graph_bytes,
-                ),
+                )
             )
 
         cached = cache.get_or_compute(

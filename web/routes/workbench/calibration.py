@@ -9,10 +9,13 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_execution_input import public_ref
 from core.services.workbench import messages
 from core.services.workbench.calibration.export import export_calibration
+from core.services.workbench.calibration.samples import (
+    EMPTY_SELECTED_EXPORT_EVIDENCE,
+    populate_selected_revisions,
+)
 from core.services.workbench.calibration.service import (
     WorkbenchCalibrationService,
     calibration_workspace,
-    export_rows,
     export_suggestions,
     suggestion_detail,
 )
@@ -92,11 +95,10 @@ def _list():
         scope_dict=query.scope(),
     )
     data = calibration_workspace(
-        chassis.facts,
+        chassis.evaluation,
         query,
         clamp_page=binding is None,
         check_suggestion_ref=check_suggestion_ref,
-        cell_cache=chassis.cells_by_ref,
         generated_at=as_of_text,
     )
     return query_success_issued_bytes(
@@ -124,23 +126,24 @@ def _export():
         scope_dict=query.scope(),
     )
     assert snapshot is not None
-    rows = export_suggestions(chassis.facts, query, cell_cache=chassis.cells_by_ref)
-    sample_refs = [ref for row in rows for ref in row["sample_refs"]]
+    rows = export_suggestions(chassis.evaluation, query)
+    sample_refs = [ref for row in rows for ref in row.sample_refs]
     if sample_refs:
         service = WorkbenchCalibrationService(g.db)
 
         def bind(content):
             return rebind_read_snapshot(query.scope(), content, token, binding=binding)
 
-        # 只为筛选命中的样本开一次窄续读：先按同一快照编号核对来源没变（变了就是快照过期），再点查它们的报工版本。
+        # 只为筛选命中的样本开一次窄续读：先按同一快照编号核对来源没变（变了就是快照过期），再点查它们的报工版本与样本证据。
         with PLAN_READ_SLOTS.slot():
             with service.read_snapshot():
-                revision_refs = service.read_selected_reports(sample_refs, bind_snapshot=bind)
+                evidence = service.read_selected_export_evidence(sample_refs, bind_snapshot=bind)
     else:
         # 命中的建议都没有选中样本：第一段读取已按快照编号核对过，不必为空清单再开续读。
-        revision_refs = {}
-    rows = export_rows(chassis.facts, rows, revision_refs, snapshot=snapshot)
-    file = export_calibration(query.scope(), chassis.facts["source_constraints"], rows, snapshot, format_name)
+        evidence = EMPTY_SELECTED_EXPORT_EVIDENCE
+    exported_rows = populate_selected_revisions(rows, evidence, snapshot=snapshot)
+    source_constraints = [item.to_dict() for item in chassis.evaluation.source_constraints]
+    file = export_calibration(query.scope(), source_constraints, exported_rows, snapshot, format_name)
     response = send_file(
         file.data,
         mimetype=file.content_type,

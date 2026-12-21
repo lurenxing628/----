@@ -1,6 +1,6 @@
 """Exclusive route hook. Mainline owns registration, receipt endpoint and schema."""
 
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from flask import current_app, g, request
 
@@ -31,7 +31,7 @@ from web.api_responses import (
     json_response,
     query_envelope_tail,
 )
-from web.read_cache import CachedValue, PrivateRequestAbort, get_read_cache
+from web.read_cache import CachedValue, OfficialVersionDeliveryCache, PrivateRequestAbort, get_read_cache
 from web.runtime_host import wall_clock
 
 from .api_responses import api_endpoint
@@ -114,6 +114,17 @@ class _ChassisMismatch(Exception):
         self.actual_revs = actual_revs
 
 
+def _admit_dashboard_revisions(binding) -> Optional[Callable[[Mapping[str, int]], None]]:
+    if binding is None:
+        return None
+
+    def admit(full_revs: Mapping[str, int]) -> None:
+        if binding.revisions != full_revs:
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+
+    return admit
+
+
 def _get_dashboard_board(
     reader: WorkbenchDashboardService,
     cache,
@@ -132,6 +143,7 @@ def _get_dashboard_board(
         as_of_text,
     )
     actual_revs: Dict[str, int] = {}
+    admit_binding = _admit_dashboard_revisions(binding)
 
     def read_actual_key(_ctx):
         actual_revs.clear()
@@ -142,9 +154,8 @@ def _get_dashboard_board(
             as_of_text,
         )
 
-    def load(_ctx, _publish_binding):
-        if binding is not None and binding.revisions != actual_revs:
-            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+    def load(_ctx, publish_binding):
+        publish_binding(dict(actual_revs))
         if {key: actual_revs[key] for key in BASE_SOURCE_KEYS} != chassis.base_revisions:
             raise PrivateRequestAbort(_ChassisMismatch(dict(actual_revs)))
         return capture_dashboard_board(g.db, chassis, as_of, dict(actual_revs))
@@ -153,7 +164,9 @@ def _get_dashboard_board(
         return build_dashboard_board(capture, chassis)
 
     def encode(board: DashboardBoard) -> CachedValue[DashboardBoard]:
-        return CachedValue(payload=board, allow_lru=not board.analysis_error_5xx)
+        if board.analysis_error_5xx:
+            return CachedValue.wave_only(board)
+        return CachedValue.structured_snapshot(board)
 
     return cache.get_or_compute(
         board_probe_key,
@@ -163,6 +176,7 @@ def _get_dashboard_board(
         load=load,
         project=project,
         encode=encode,
+        admit_binding=admit_binding,
         lane=lane,
         lane_seq=lane_seq,
     )
@@ -184,7 +198,10 @@ def _read_paired_board_fallback(
             if binding is not None and binding.revisions != revs:
                 raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
             base_revs = {key: revs[key] for key in BASE_SOURCE_KEYS}
-            facts = capture_plan_chassis_facts(g.db)
+            facts = capture_plan_chassis_facts(
+                g.db,
+                delivery_cache=OfficialVersionDeliveryCache(get_read_cache(current_app)),
+            )
             capture = capture_dashboard_board_from_facts(g.db, facts, as_of, revs)
         chassis = build_plan_chassis(facts, base_revs)
         board = build_dashboard_board(capture, chassis)
@@ -214,9 +231,14 @@ def _read_list():
     cache = get_read_cache(current_app)
 
     # Step 1: shared version-invariant plan chassis (slot released before Step 2).
-    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs, lane=lane, lane_seq=lane_seq)
+    chassis_expected: Dict[str, Any] = {"expected_revisions": binding.revisions} if binding is not None else {}
+    chassis = get_dashboard_plan_chassis(
+        g.db, probe_revisions=probe_revs, lane=lane, lane_seq=lane_seq, **chassis_expected
+    )
     if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
         raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499)
+    if binding is not None and {key: probe_revs[key] for key in BASE_SOURCE_KEYS} != chassis.base_revisions:
+        raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
     # Step 2: decoupled board keyed by (full 40 source revisions, as_of_text) with request-local chassis pairing.
     board = None
@@ -240,7 +262,7 @@ def _read_list():
                 break
             step_probe_revs = mismatch.actual_revs
             chassis = get_dashboard_plan_chassis(
-                g.db, probe_revisions=step_probe_revs, lane=lane, lane_seq=lane_seq
+                g.db, probe_revisions=step_probe_revs, lane=lane, lane_seq=lane_seq, **chassis_expected
             )
             if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
                 raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499) from None
@@ -252,7 +274,7 @@ def _read_list():
             break
         if attempt == 0:
             chassis = get_dashboard_plan_chassis(
-                g.db, probe_revisions=board.plan_source_revisions, lane=lane, lane_seq=lane_seq
+                g.db, probe_revisions=board.plan_source_revisions, lane=lane, lane_seq=lane_seq, **chassis_expected
             )
             if lane and PLAN_READ_SLOTS.is_lane_superseded(lane, lane_seq):
                 raise WorkbenchCommandRejected("request_superseded", "筛选条件已更新，前一次读取已取消。", 499)

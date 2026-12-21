@@ -7,6 +7,7 @@ from flask import current_app, g, request
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_RESPONSE_BYTES
 from core.models.workbench_report import reference
+from core.services.workbench import messages
 from core.services.workbench.report.columns import public_columns
 from core.services.workbench.report.exports import export_table
 from core.services.workbench.report.facts import WorkbenchReportFacts, project_report_facts
@@ -22,6 +23,21 @@ from .read_budget import PLAN_READ_SLOTS
 from .read_context import DeferredReadSnapshot
 from .report_request import arguments, download_response
 from .reports_catalog import cached_report_facts, register_report_catalog_routes
+
+
+class _ReportSnapshotAdvanced(Exception):
+    """Raised when source revisions advance between cached analytics facts and page record hydration."""
+
+
+def _hydrate_record_page(reader: WorkbenchReportFacts, report_refs, *, expected_revisions):
+    with PLAN_READ_SLOTS.slot():
+        hydrated = reader.load_page_reports(
+            report_refs,
+            expected_revisions=expected_revisions,
+        )
+    if hydrated is None:
+        raise _ReportSnapshotAdvanced()
+    return hydrated
 
 
 def _read(export=False, operation_ref=None):
@@ -71,9 +87,24 @@ def _read(export=False, operation_ref=None):
             export_table(reader.engine, data, rows, snapshot, format_name, decision), snapshot
         )
     else:
-        facts, resolved_scope = cached_report_facts(reader, scope, snap, include_choices=True)
-        scoped_facts = {**facts, "scope": resolved_scope}
-        data = report_workspace(scoped_facts, snap.as_of, topic, page)
+        for _ in range(3):
+            facts = cached_report_facts(reader, scope, snap, include_choices=True)
+            hydrate = (
+                (lambda rep_refs, revs=facts["revisions"]: _hydrate_record_page(
+                    reader, rep_refs, expected_revisions=revs
+                ))
+                if topic == "records"
+                else None
+            )
+            try:
+                data = report_workspace(facts, snap.as_of, topic, page, hydrate_records=hydrate)
+            except _ReportSnapshotAdvanced:
+                if snap.token is not None:
+                    raise WorkbenchCommandRejected("snapshot_stale", messages.STALE) from None
+                continue
+            break
+        else:
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         data["columns"] = public_columns(topic)
         data["exports"] = {"url": "/api/workbench/v1/analytics/export", "formats": ["csv", "xlsx"], "scope": "all_filtered_rows"}
     return query_success_issued_bytes(

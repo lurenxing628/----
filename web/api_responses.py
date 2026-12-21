@@ -6,7 +6,7 @@ web 根辅助模块：依赖 Flask 与中立 JSON/错误合同，供 routes / bo
 from __future__ import annotations
 
 import uuid
-from typing import Any, Callable, Iterable, Mapping, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Mapping, Optional, Tuple
 
 from flask import Response
 
@@ -18,6 +18,29 @@ from web.public_token_registry import PUBLIC_TOKEN_LENGTH
 def encode_json_bytes(value) -> bytes:
     """Encode ``value`` into canonical compact UTF-8 JSON bytes."""
     return canonical_json(value).encode("utf-8")
+
+
+def encode_object_with_preencoded_field(
+    data_without_field: Mapping[str, Any],
+    field_name: str,
+    field_bytes: bytes,
+) -> Tuple[bytes, ...]:
+    """Assemble canonical compact UTF-8 JSON object chunks splicing pre-encoded ``field_bytes`` at ``field_name``."""
+    before = {key: value for key, value in data_without_field.items() if key < field_name}
+    after = {key: value for key, value in data_without_field.items() if key > field_name}
+    field_key_bytes = encode_json_bytes(field_name) + b":"
+    chunks: List[bytes] = []
+    if before:
+        chunks.append(encode_json_bytes(before)[:-1])
+        chunks.append(b"," + field_key_bytes)
+    else:
+        chunks.append(b"{" + field_key_bytes)
+    chunks.append(field_bytes)
+    if after:
+        chunks.append(b"," + encode_json_bytes(after)[1:])
+    else:
+        chunks.append(b"}")
+    return tuple(chunks)
 
 
 def json_response(payload, *, byte_limit=None, too_large_code="query_too_large",

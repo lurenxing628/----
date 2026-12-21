@@ -68,13 +68,14 @@ from web.api_responses import (
     checked_query_response,
     deferred_envelope_tail,
     encode_json_bytes,
+    encode_object_with_preencoded_field,
     query_envelope_chunks,
     query_envelope_tail,
     query_success_bytes,
     query_success_issued_bytes,
     query_success_issued_chunks,
 )
-from web.read_cache import CachedRejection, CachedValue, PrivateRequestAbort, get_read_cache
+from web.read_cache import CachedRejection, CachedValue, get_read_cache
 
 from .api_responses import api_endpoint, rejection_payload
 from .read_budget import PLAN_READ_SLOTS
@@ -108,6 +109,14 @@ class _CachedDecisionEntry:
     scope_text: str
     state_fingerprint: Tuple[str, bytes]
 
+    def encoded_byte_count(self) -> int:
+        return (
+            len(self.data_bytes)
+            + len(self.scope_text.encode("utf-8"))
+            + len(self.state_fingerprint[0])
+            + len(self.state_fingerprint[1])
+        )
+
 
 @dataclass(frozen=True)
 class _CachedResourceWorkspaceEntry:
@@ -125,35 +134,33 @@ class _CachedResourceWorkspaceEntry:
     resource_view_error: Optional[CachedRejection]
     resource_error_bytes: Optional[bytes]
 
+    def encoded_byte_count(self) -> int:
+        total = (
+            len(self.prefix_bytes)
+            + len(self.mid_bytes)
+            + len(self.suffix_bytes)
+            + len(self.summary_scope_text.encode("utf-8"))
+            + len(self.state_fingerprint[0])
+            + len(self.state_fingerprint[1])
+            + len(self.eq_prefix_bytes)
+            + len(self.eq_suffix_bytes)
+        )
+        if self.resource_scope_text is not None:
+            total += len(self.resource_scope_text.encode("utf-8"))
+        if self.resource_data_bytes is not None:
+            total += len(self.resource_data_bytes)
+        if self.resource_view_error is not None:
+            total += len(self.resource_view_error.message.encode("utf-8"))
+            if self.resource_view_error.conflicts_json is not None:
+                total += len(self.resource_view_error.conflicts_json.encode("utf-8"))
+        return total
+
 
 @dataclass(frozen=True)
 class _CachedReferenceWorkspaceBase:
     base: ReferenceWorkspaceBase
     state_fp: Tuple[str, bytes]
     gantt_graph_bytes: bytes
-
-
-def encode_object_with_preencoded_field(
-    data_without_field: Mapping[str, Any],
-    field_name: str,
-    field_bytes: bytes,
-) -> Tuple[bytes, ...]:
-    """Assemble canonical compact UTF-8 JSON object chunks splicing pre-encoded ``field_bytes`` at ``field_name``."""
-    before = {key: value for key, value in data_without_field.items() if key < field_name}
-    after = {key: value for key, value in data_without_field.items() if key > field_name}
-    field_key_bytes = encode_json_bytes(field_name) + b":"
-    chunks: List[bytes] = []
-    if before:
-        chunks.append(encode_json_bytes(before)[:-1])
-        chunks.append(b"," + field_key_bytes)
-    else:
-        chunks.append(b"{" + field_key_bytes)
-    chunks.append(field_bytes)
-    if after:
-        chunks.append(b"," + encode_json_bytes(after)[1:])
-    else:
-        chunks.append(b"}")
-    return tuple(chunks)
 
 
 def _query(allowed) -> Dict[str, str]:
@@ -325,33 +332,26 @@ def _cached_decision_read(
         defaults=defaults,
     )
     probe_key = _decision_cache_key(projection_id, probe_version, base_key, extra_key)
-    admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
+    admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], Optional[Dict[str, Any]]]] = None
     if token is not None:
         req_token = token
 
-        def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
+        def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> Dict[str, Any]:
             fact_scope_text, fact_fp = binding_fact
-            rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding)
+            return rebind_read_facts_text(fact_scope_text, fact_fp, req_token, binding=binding)
 
         admit_binding = _admit_binding
 
     def load(
         _ctx: Any,
-        publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
+        publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], Optional[Dict[str, Any]]],
     ) -> Tuple[DecisionLoad, Tuple[Dict[str, Any], str, Tuple[str, bytes]]]:
         captured: List[Tuple[Dict[str, Any], str, Tuple[str, bytes]]] = []
 
         def capture(scope: Dict[str, Any], state: Any) -> Optional[Dict[str, Any]]:
             scope_text = content_text(scope)
             state_fp = fact_value(state)
-            binding_fact = (scope_text, state_fp)
-            publish_binding(binding_fact)
-            snapshot: Optional[Dict[str, Any]] = None
-            if token is not None:
-                try:
-                    snapshot = rebind_read_facts_text(scope_text, state_fp, token, binding=binding)
-                except WorkbenchCommandRejected as exc:
-                    raise PrivateRequestAbort(exc) from None
+            snapshot = publish_binding((scope_text, state_fp))
             captured.append((scope, scope_text, state_fp))
             return snapshot
 
@@ -387,8 +387,8 @@ def _cached_decision_read(
             store_key = _decision_cache_key(
                 projection_id, probe_version, canonical_base_key, extra_key
             )
-        return CachedValue(
-            payload=cached_entry,
+        return CachedValue.encoded_bytes(
+            cached_entry,
             store_key=store_key,
             run_defaults=observed_defaults if observed_defaults is not None else defaults,
             version_key=probe_version,
@@ -714,28 +714,76 @@ def run_decision_reference_workspace(run_ref):
         if CandidateStore(g.db).candidate_run(selected_ref) != run_ref:
             reject("invalid_input", "比较候选属于另一轮排产，请选择本次排产中的方案。", 422)
 
-        def _load_base(_ctx: Any, _publish_binding: Any) -> DecisionLoad:
+        admit_ref_binding: Optional[
+            Callable[[Tuple[Dict[str, Any], str, str, Tuple[str, bytes]]], Any]
+        ] = None
+        if token is not None:
+            req_token = token
+            req_window = admitted_query.window
+
+            def _admit_ref_binding(
+                binding_fact: Tuple[Dict[str, Any], str, str, Tuple[str, bytes]],
+            ) -> Any:
+                fact_scope_template, fact_default_start, fact_default_end, fact_state_fp = binding_fact
+                if req_window is not None:
+                    req_start = req_window.start.isoformat()
+                    req_end = req_window.end.isoformat()
+                else:
+                    req_start = fact_default_start
+                    req_end = fact_default_end
+                req_scope_text = content_text(
+                    {
+                        "kind": "run-decision-reference",
+                        **fact_scope_template,
+                        "selected_candidate_ref": selected_ref,
+                        "range_start": req_start,
+                        "range_end": req_end,
+                        "batch_ref": batch_ref,
+                    }
+                )
+                return rebind_read_facts_text(req_scope_text, fact_state_fp, req_token, binding=binding)
+
+            admit_ref_binding = _admit_ref_binding
+
+        def _load_base(
+            _ctx: Any,
+            publish_binding: Callable[[Tuple[Dict[str, Any], str, str, Tuple[str, bytes]]], Any],
+        ) -> DecisionLoad:
+            def _admit_default_scope(
+                scope_template: Dict[str, Any],
+                default_start: str,
+                default_end: str,
+                state_dict: Dict[str, Any],
+            ) -> Tuple[str, bytes]:
+                state_fp = fact_value(state_dict)
+                publish_binding((scope_template, default_start, default_end, state_fp))
+                return state_fp
+
             return load_reference_workspace_base(
                 g.db,
                 run_ref,
                 resource_view=admitted_query.resource_view,
+                admit_default_scope=_admit_default_scope,
             )
 
-        def _project_base(loaded: DecisionLoad) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any]]:
-            return loaded.project()
+        def _project_base(
+            loaded: DecisionLoad,
+        ) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any], Tuple[str, bytes]]:
+            compact_base, raw_gantt_graph = loaded.project()
+            return compact_base, raw_gantt_graph, loaded.snapshot
 
         def _encode_base(
-            raw: Tuple[ReferenceWorkspaceBase, Dict[str, Any]],
+            raw: Tuple[ReferenceWorkspaceBase, Dict[str, Any], Tuple[str, bytes]],
         ) -> CachedValue[_CachedReferenceWorkspaceBase]:
-            compact_base, raw_gantt_graph = raw
+            compact_base, raw_gantt_graph, state_fp = raw
             graph_bytes = encode_json_bytes(raw_gantt_graph)
             payload = _CachedReferenceWorkspaceBase(
                 base=compact_base,
-                state_fp=fact_value(compact_base.state_dict),
+                state_fp=state_fp,
                 gantt_graph_bytes=graph_bytes,
             )
-            return CachedValue(
-                payload=payload,
+            return CachedValue.structured_snapshot(
+                payload,
                 version_key=probe_version,
             )
 
@@ -747,6 +795,7 @@ def run_decision_reference_workspace(run_ref):
             load=_load_base,
             project=_project_base,
             encode=_encode_base,
+            admit_binding=admit_ref_binding,
         )
 
     ref_base = cached_entry.base
@@ -1035,19 +1084,19 @@ def run_decision_resource_workspace(run_ref):
         probe_key: Tuple[Any, ...],
         defaults: Optional[Tuple[Optional[str], ...]],
     ) -> _CachedResourceWorkspaceEntry:
-        admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], None]] = None
+        admit_binding: Optional[Callable[[Tuple[str, Tuple[str, bytes]]], Optional[Dict[str, Any]]]] = None
         if summary_token is not None:
             req_summary_token = summary_token
 
-            def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> None:
+            def _admit_binding(binding_fact: Tuple[str, Tuple[str, bytes]]) -> Dict[str, Any]:
                 fact_scope_text, fact_fp = binding_fact
-                rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token, binding=summary_binding)
+                return rebind_read_facts_text(fact_scope_text, fact_fp, req_summary_token, binding=summary_binding)
 
             admit_binding = _admit_binding
 
         def load(
             _ctx: Any,
-            publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], None],
+            publish_binding: Callable[[Tuple[str, Tuple[str, bytes]]], Optional[Dict[str, Any]]],
         ) -> Tuple[ResourceWorkspaceLoad, Tuple[str, Optional[str], Tuple[str, bytes]], bool]:
             captured: List[Tuple[str, Optional[str], Tuple[str, bytes]]] = []
             inner_stale = False
@@ -1056,13 +1105,7 @@ def run_decision_resource_workspace(run_ref):
                 nonlocal inner_stale
                 summary_scope_text = content_text(scope)
                 state_fp = fact_value(state)
-                publish_binding((summary_scope_text, state_fp))
-                summary_snapshot = None
-                if summary_token is not None:
-                    try:
-                        summary_snapshot = rebind_read_facts_text(summary_scope_text, state_fp, summary_token, binding=summary_binding)
-                    except WorkbenchCommandRejected as exc:
-                        raise PrivateRequestAbort(exc) from None
+                summary_snapshot = publish_binding((summary_scope_text, state_fp))
                 res_filters = resource[0] if resource is not None else None
                 effective_res_token = resource[1] if resource is not None else None
                 resource_scope_text = (
@@ -1164,9 +1207,10 @@ def run_decision_resource_workspace(run_ref):
                 store_key = _decision_cache_key(
                     "resource_workspace", probe_version, canonical_base_key, saved_view_key
                 )
-            return CachedValue(
-                payload=cached_entry,
-                allow_lru=allow_lru,
+            if not allow_lru:
+                return CachedValue.wave_only(cached_entry)
+            return CachedValue.encoded_bytes(
+                cached_entry,
                 store_key=store_key,
                 run_defaults=observed_defaults if observed_defaults is not None else defaults,
                 version_key=probe_version,

@@ -10,7 +10,11 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import MAX_BYTES, DashboardAnalysisQuery, reference
 from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench import messages
-from core.services.workbench.dashboard.analysis import load_analysis_section_narrow, read_dashboard_analysis
+from core.services.workbench.dashboard.analysis import (
+    load_analysis_section_narrow,
+    prepare_analysis_section_narrow,
+    read_dashboard_analysis,
+)
 from core.services.workbench.dashboard.analysis_projection import project_dashboard_analysis_from_chassis
 from core.services.workbench.dashboard.chassis import (
     BASE_SOURCE_KEYS,
@@ -19,10 +23,14 @@ from core.services.workbench.dashboard.chassis import (
     capture_plan_chassis_facts,
 )
 from core.services.workbench.dashboard.facts import DashboardFacts
-from core.services.workbench.facts.source_revisions import dashboard_analysis_source_keys, read_source_revisions
+from core.services.workbench.facts.source_revisions import (
+    DASHBOARD_SOURCE_KEYS,
+    dashboard_analysis_source_keys,
+    read_source_revisions,
+)
 from core.services.workbench.run.candidate_comparison import read_candidate_comparison
 from web.api_responses import encode_json_bytes, query_success_issued_bytes
-from web.read_cache import CachedValue, get_read_cache
+from web.read_cache import CachedValue, OfficialVersionDeliveryCache, PrivateRequestAbort, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
@@ -30,28 +38,36 @@ from .read_context import DeferredReadSnapshot, bind_revision_snapshot, page_int
 from .request_json import single_value_arguments
 
 _ARGUMENTS_REJECTED = "分析的查询条件有重复或不支持的项，当前范围没有变化。请点「刷新分析」后重试。"
-_MICRO_READ_SECTIONS = frozenset(("material", "downtime", "actual"))
+_MICRO_READ_SECTIONS = frozenset(("material", "downtime", "actual", "resource_days"))
 
 
 def get_dashboard_plan_chassis(
     conn,
     *,
     probe_revisions: Mapping[str, int],
+    expected_revisions: Optional[Mapping[str, int]] = None,
     lane: Optional[str] = None,
     lane_seq: Optional[int] = None,
 ) -> DashboardPlanChassis:
     """Fetch the version-invariant ``DashboardPlanChassis`` via Singleflight + LRU (slot released on return)."""
     cache = get_read_cache(current_app)
     probe_key = ("dashboard_plan_chassis", tuple(probe_revisions[key] for key in BASE_SOURCE_KEYS))
-    actual_revs: Dict[str, int] = {}
+    full_actual_revs: Dict[str, int] = {}
 
     def read_actual_key(_ctx) -> Tuple[Any, ...]:
-        actual_revs.clear()
-        actual_revs.update(read_source_revisions(conn, BASE_SOURCE_KEYS))
-        return ("dashboard_plan_chassis", tuple(actual_revs[key] for key in BASE_SOURCE_KEYS))
+        full_actual_revs.clear()
+        full_actual_revs.update(read_source_revisions(conn, DASHBOARD_SOURCE_KEYS))
+        return ("dashboard_plan_chassis", tuple(full_actual_revs[key] for key in BASE_SOURCE_KEYS))
 
     def load(_ctx, _publish_binding):
-        return capture_plan_chassis_facts(conn), dict(actual_revs)
+        if expected_revisions is not None and any(
+            full_actual_revs[key] != expected_val for key, expected_val in expected_revisions.items()
+        ):
+            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+        return (
+            capture_plan_chassis_facts(conn, delivery_cache=OfficialVersionDeliveryCache(cache)),
+            {key: full_actual_revs[key] for key in BASE_SOURCE_KEYS},
+        )
 
     def project(loaded):
         facts, base_revs = loaded
@@ -64,7 +80,7 @@ def get_dashboard_plan_chassis(
         read_actual_key=read_actual_key,
         load=load,
         project=project,
-        encode=CachedValue,
+        encode=CachedValue.structured_snapshot,
         lane=lane,
         lane_seq=lane_seq,
     )
@@ -81,7 +97,9 @@ def _read_micro_section(
     binding,
     section_source_keys,
 ):
+    expected_revisions = binding.revisions if binding is not None else None
     for attempt in range(2):
+        narrow_plan = prepare_analysis_section_narrow(chassis, query=query)
         narrow = None
         revisions = None
         matched = False
@@ -97,13 +115,17 @@ def _read_micro_section(
                         raise WorkbenchCommandRejected(
                             "snapshot_stale", "原正式计划已变化或无法读取，未切换到其他计划。", 409
                         )
-                    narrow = load_analysis_section_narrow(conn, chassis, query=query, as_of=as_of)
+                    narrow = load_analysis_section_narrow(
+                        conn, chassis, query=query, as_of=as_of, narrow_plan=narrow_plan
+                    )
                     matched = True
         if matched:
             data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of, narrow=narrow)
             return data, as_of.isoformat(timespec="seconds"), revisions
         if attempt == 0:
-            chassis = get_dashboard_plan_chassis(conn, probe_revisions=current_base)
+            chassis = get_dashboard_plan_chassis(
+                conn, probe_revisions=current_base, expected_revisions=expected_revisions
+            )
         else:
             with PLAN_READ_SLOTS.slot():
                 return read_dashboard_analysis(conn, plan_ref, query=query, as_of=as_of, binding=binding)
@@ -133,7 +155,8 @@ def dashboard_analysis():
     if binding is not None and binding.revisions != probe_revs:
         raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
 
-    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs)
+    expected_revisions = binding.revisions if binding is not None else None
+    chassis = get_dashboard_plan_chassis(g.db, probe_revisions=probe_revs, expected_revisions=expected_revisions)
     if query.section in _MICRO_READ_SECTIONS:
         data, resolved_as_of, revisions = _read_micro_section(
             g.db,
@@ -147,11 +170,7 @@ def dashboard_analysis():
         )
     else:
         if binding is not None and binding.revisions != chassis.base_revisions:
-            latest_revs = read_source_revisions(g.db, BASE_SOURCE_KEYS)
-            if latest_revs != chassis.base_revisions:
-                chassis = get_dashboard_plan_chassis(g.db, probe_revisions=latest_revs)
-            if binding.revisions != chassis.base_revisions:
-                raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
+            raise WorkbenchCommandRejected("snapshot_stale", messages.STALE)
         if plan_ref is not None and (chassis.plan is None or chassis.plan["plan_ref"] != plan_ref):
             raise WorkbenchCommandRejected("snapshot_stale", "原正式计划已变化或无法读取，未切换到其他计划。", 409)
         data = project_dashboard_analysis_from_chassis(chassis, query=query, as_of=as_of)

@@ -1,11 +1,13 @@
 """The shell owner calls register_actual_gantt_routes(bp); no write endpoints."""
 
 from io import BytesIO
+from typing import Any, Callable, Mapping, Optional
 
 from flask import current_app, g, send_file
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.services.workbench import messages
 from core.services.workbench.execution.actual_gantt import (
     MAX_ACTUAL_RESPONSE_BYTES,
     ActualGanttService,
@@ -20,10 +22,20 @@ from core.services.workbench.execution.actual_gantt_scope import (
     admit_actual_gantt_view,
 )
 from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_KEYS, read_source_revisions
-from core.services.workbench.plan.queries import resolve_plan_versions
+from core.services.workbench.plan.queries import (
+    OfficialGanttGraphInputs,
+    open_window_seed_snapshot,
+    read_actual_version_gantt_inputs,
+    resolve_plan_version,
+)
 from core.shared.key_sets import keys_conform
-from web.api_responses import encode_json_bytes, query_success_issued_bytes
-from web.read_cache import get_read_cache
+from web.api_responses import (
+    encode_json_bytes,
+    encode_object_with_preencoded_field,
+    query_success_issued_bytes,
+    query_success_issued_chunks,
+)
+from web.read_cache import CachedValue, PrivateRequestAbort, WorkbenchReadCache, get_read_cache
 
 from .api_responses import api_endpoint
 from .read_budget import PLAN_READ_SLOTS
@@ -34,7 +46,6 @@ from .read_context import (
     rebind_read_snapshot,
 )
 from .request_json import BodyTexts, read_json_body, rejecter
-from .version_graph_cache import get_official_version_graph, peek_official_version_graph
 
 _REJECTED = "现场甘特的筛选条件有重复或不支持的项，当前筛选没有变化。请刷新页面后重新选择。"
 _TOO_LARGE_MESSAGE = (
@@ -52,34 +63,82 @@ def _request(export=False):
     return body, ActualGanttScope.parse({key: body[key] for key in COHORT_KEYS if key in body})
 
 
+def _get_actual_version_gantt_bytes(
+    cache: WorkbenchReadCache,
+    conn: Any,
+    version: int,
+    *,
+    logger: Any = None,
+    expected_revisions: Optional[Mapping[str, int]] = None,
+) -> bytes:
+    """槽外按 ``("actual_version_gantt_bytes", version)`` 缓存已合成正时长预约的全版静态甘特图 JSON 字节。"""
+    ver = int(version)
+    key = ("actual_version_gantt_bytes", ver)
+
+    def load(repo: Any, _publish_binding: Callable[[Any], Any]) -> OfficialGanttGraphInputs:
+        if (
+            expected_revisions is not None
+            and read_source_revisions(repo.conn, ACTUAL_GANTT_SOURCE_KEYS) != expected_revisions
+        ):
+            raise PrivateRequestAbort(WorkbenchCommandRejected("snapshot_stale", messages.STALE))
+        return read_actual_version_gantt_inputs(repo, ver)
+
+    return cache.get_or_compute(
+        key,
+        slot_budget=PLAN_READ_SLOTS,
+        open_snapshot=lambda: open_window_seed_snapshot(conn, logger=logger),
+        read_actual_key=lambda _repo: key,
+        load=load,
+        project=lambda inputs: inputs.project(),
+        encode=lambda graph: CachedValue.encoded_bytes(encode_json_bytes(graph)),
+    )
+
+
 @api_endpoint
 def actual_gantt_workspace():
     body, scope = _request()
     token = body.get("snapshot_ref")
     as_of, binding = read_snapshot_time(token)
-    version, _ = resolve_plan_versions(g.db, scope.plan_ref, logger=current_app.logger)
+    version = resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
+    probe_revs: Optional[Mapping[str, int]] = None
     if token is not None:
-        probe_state = content_text({"revisions": read_source_revisions(g.db, ACTUAL_GANTT_SOURCE_KEYS)})
+        probe_revs = read_source_revisions(g.db, ACTUAL_GANTT_SOURCE_KEYS)
+        probe_state = content_text({"revisions": probe_revs})
         rebind_read_snapshot(scope.scope(), probe_state, token, binding=binding)
-    artifact = get_official_version_graph(
-        get_read_cache(current_app),
-        g.db,
-        version,
-        slot_budget=PLAN_READ_SLOTS,
-        logger=current_app.logger,
+    use_full_graph_cache = scope.task_ref is None and not scope.batch_ids
+    gantt_graph_bytes: Optional[bytes] = (
+        _get_actual_version_gantt_bytes(
+            get_read_cache(current_app),
+            g.db,
+            version,
+            logger=current_app.logger,
+            expected_revisions=probe_revs,
+        )
+        if use_full_graph_cache
+        else None
     )
     reader = ActualGanttService(g.db, current_app.logger)
     snapshot = None
     with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot(version_graphs={version: artifact}) as gantt_scope:
+        with reader.read_snapshot() as gantt_scope:
             if token is not None:
                 gantt_scope.plan_context.resolve(scope.plan_ref)
                 snapshot = rebind_read_snapshot(
                     scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding
                 )
-            data, state = reader.workspace(gantt_scope, scope, artifact=artifact)
+            data, state = reader.workspace(gantt_scope, scope, include_gantt_graph=not use_full_graph_cache)
     as_of_text = snapshot["as_of"] if snapshot is not None else as_of.isoformat(timespec="seconds")
     data = bind_axis_time(data, as_of_text)
+    if gantt_graph_bytes is not None:
+        chunks = encode_object_with_preencoded_field(data, "gantt_graph", gantt_graph_bytes)
+        return query_success_issued_chunks(
+            chunks,
+            snapshot=snapshot,
+            as_of_text=as_of_text,
+            issue_snapshot=lambda: issue_read_facts(scope.scope(), fact_value(state), as_of=as_of_text),
+            byte_limit=MAX_ACTUAL_RESPONSE_BYTES,
+            too_large_message=_TOO_LARGE_MESSAGE,
+        )
     return query_success_issued_bytes(
         encode_json_bytes(data),
         snapshot=snapshot,
@@ -97,14 +156,12 @@ def actual_gantt_export():
     if not token or body.get("format") != "csv":
         raise WorkbenchCommandRejected("invalid_input", "数据已更新，没有开始下载。请点「刷新」后重新点「导出」，再点「下载 CSV」。", 400)
     _, binding = read_snapshot_time(token)
-    version, _ = resolve_plan_versions(g.db, scope.plan_ref, logger=current_app.logger)
+    resolve_plan_version(g.db, scope.plan_ref, logger=current_app.logger)
     probe_state = content_text({"revisions": read_source_revisions(g.db, ACTUAL_GANTT_SOURCE_KEYS)})
     rebind_read_snapshot(scope.scope(), probe_state, token, binding=binding)
-    artifact = peek_official_version_graph(get_read_cache(current_app), version)
-    version_graphs = {version: artifact} if artifact is not None else None
     reader = ActualGanttService(g.db, current_app.logger)
     with PLAN_READ_SLOTS.slot():
-        with reader.read_snapshot(version_graphs=version_graphs) as gantt_scope:
+        with reader.read_snapshot() as gantt_scope:
             gantt_scope.plan_context.resolve(scope.plan_ref)
             snapshot = rebind_read_snapshot(
                 scope.scope(), reader.snapshot_state(gantt_scope), token, binding=binding
