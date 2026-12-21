@@ -329,8 +329,8 @@ def test_plan_export_expands_multi_segment_execution_seeds(candidate_case):
     assert csv_resp.headers["X-Workbench-Row-Count"] == "3"
     csv_rows = list(csv.DictReader(StringIO(csv_resp.data.decode("utf-8-sig"))))
     assert len(csv_rows) == 3
-    # 正式计划导出 31 列，计划类型列写中文“正式计划”；时刻写空格分隔（读取时间、安排起止同一写法）。
-    assert all(len(row) == 31 and row["计划类型"] == "'正式计划" for row in csv_rows)
+    # 正式计划 CSV 导出 35 列（31 列计划任务 + 4 列批次超期核对），计划类型列写中文“正式计划”；时刻写空格分隔。
+    assert all(len(row) == 35 and row["计划类型"] == "'正式计划" for row in csv_rows)
     assert {row["读取时间"] for row in csv_rows} == {"'" + ws["meta"]["as_of"].replace("T", " ")}
     seed_csv = [row for row in csv_rows if row["任务编号"] == "'" + seed_task_ref]
     res_labels = {item["ref"]: item["label"] for item in ws["data"]["resources"]}

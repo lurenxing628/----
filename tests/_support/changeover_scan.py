@@ -7,9 +7,10 @@ decodes it, and ``scan`` / ``changeovers`` scan one window of that saved side th
 from datetime import datetime
 
 from core.models.content import read_stored_json
+from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
 from core.services.workbench.facts.changeover_scans import ChangeoverScans
 from core.services.workbench.facts.changeovers import EMPTY_ACTUAL_BACKGROUND, SideOccupancy, encode_side_occupancy
-from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+from core.services.workbench.facts.decision_read_models import expand_resource_tasks
 from core.shared.strict_json import canonical_json
 
 DAY = "2026-09-09"
@@ -41,7 +42,20 @@ def intervals_of(rows):
 
 def occupancy_of(rows, actual=None):
     """The rows' resource occupancy rows and intervals, as every changeover reader builds them."""
-    occupancy, intervals, _ = expand_resource_tasks(rows, build_segments_by_row(rows, intervals_of(rows), actual or {}))
+    actual_map = actual or {}
+    intervals_by_row = intervals_of(rows)
+    segments_by_row = {
+        row["row_ref"]: arrangement_segments(
+            source=row["source"],
+            retention_reason=row["retention_reason"],
+            interval=intervals_by_row[row["row_ref"]],
+            machine=row["machine"],
+            operator=row["operator"],
+            history=tuple(HistorySegment(s, e, m, o) for s, e, m, o in actual_map.get(row["row_ref"], ())),
+        )
+        for row in rows
+    }
+    occupancy, intervals, _ = expand_resource_tasks(rows, segments_by_row)
     return occupancy, intervals
 
 

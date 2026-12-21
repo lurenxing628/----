@@ -101,7 +101,6 @@ def test_full_app_explicit_registration_only_temporary_connections(candidate_cas
 
     from core.services.workbench.facts import candidate_read_source
     from core.services.workbench.run import candidate_export
-    from core.services.workbench.run import candidates as run_candidates_service
     from web.routes.workbench import run_candidates
 
     with monkeypatch.context() as patch:
@@ -115,11 +114,6 @@ def test_full_app_explicit_registration_only_temporary_connections(candidate_cas
             candidate_read_source,
             "candidate_gantt_graph",
             lambda *_, **__: pytest.fail("Candidate export must not build gantt graph"),
-        )
-        patch.setattr(
-            run_candidates_service,
-            "candidate_full_delivery",
-            lambda *_, **__: pytest.fail("Candidate export must not compute delivery risks"),
         )
         for fmt in ("csv", "xlsx"):
             response = client.get(BASE + "/candidates/" + refs[0] + "/export", query_string={"format": fmt, "snapshot_ref": token})
@@ -786,8 +780,25 @@ def test_candidate_delivery_marks_closed_out_batch_as_actual_without_counting_sc
     assert b1["planned_finish"] == "2026-09-09T10:00:00"
     assert b1["risk"] == "overdue" and b1["delay_hours"] == 10.0
     assert b1["last_operations"] == []
+    b1_op_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=? AND active=1", (str(case.op_id),)
+    ).fetchone()[0]
+    b1_report_ref = case.conn.execute(
+        "SELECT report_ref FROM WorkbenchProductionReports WHERE operation_ref=?", (b1_op_ref,)
+    ).fetchone()[0]
+    b1_diag = b1["delay_diagnosis"]
+    assert b1_diag is not None
+    assert b1_diag["kind"] == "actual_overdue" and b1_diag["basis"] == "run_admission", b1_diag
+    b1_refs = b1_diag["confirmed_items"][0]["references"]
+    assert {"label": "工序编号", "value": b1_op_ref} in b1_refs, b1_refs
+    assert {"label": "报工编号", "value": b1_report_ref} in b1_refs, b1_refs
+    assert any(
+        t["view"] == "field" and t["context"].get("operation_ref") == b1_op_ref
+        for t in b1_diag["check_targets"]
+    ), b1_diag["check_targets"]
     assert b2["delivery_source"] == "planned"
     assert b2["scheduled_operation_count"] == 1 and b2["schedule_complete"] is True
+    assert b2["delay_diagnosis"] is None
     assert delivery["summary"]["complete_batch_count"] == 1
     assert delivery["summary"]["closed_out_batch_count"] == 1
     assert delivery["summary"]["incomplete_batch_count"] == 0

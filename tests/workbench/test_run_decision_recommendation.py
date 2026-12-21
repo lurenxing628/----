@@ -499,7 +499,7 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
     csv_response = client.get(path, query_string=dict(query, section="recommendation", format="csv"))
     assert csv_response.status_code == 200, csv_response.get_data(as_text=True)
     rows = list(csv.DictReader(io.StringIO(csv_response.data.decode("utf-8-sig"))))
-    assert rows and tuple(rows[0]) == RECOMMENDATION_CSV_HEADERS and len(rows[0]) == 93
+    assert rows and tuple(rows[0]) == RECOMMENDATION_CSV_HEADERS and len(rows[0]) == 97
     # 公共列：比较模式、基准类型、资源视角写页面叫法，读取时间与范围起止写空格；编号与版本照原值（读取编号以“-”开头，加撇）。
     assert "T" in document["meta"]["as_of"] and "T" in data["scope"]["range_start"]
     identity = {"排产编号": run_ref, "归档编号": data["capture_ref"], "读取编号": snapshot,
@@ -607,7 +607,7 @@ def test_recommendation_exports_include_complete_remaining_work_and_preserve_vie
     try:
         assert book.sheetnames == ["推荐说明", "工序安排", "剩余需求", "指标计算方式", "比较范围"]
         header_lists = {"推荐说明": RECOMMENDATION_HEADERS, "工序安排": COMPLETION_HEADERS, "剩余需求": REMAINING_HEADERS}
-        assert [len(headers) for headers in header_lists.values()] == [36, 35, 58]
+        assert [len(headers) for headers in header_lists.values()] == [36, 39, 58]
         explanation_rows = book["推荐说明"].iter_rows(min_row=2, max_col=len(RECOMMENDATION_HEADERS))
         index = {field: i for i, field in enumerate(RECOMMENDATION_HEADERS)}
         fixed_cells = {}

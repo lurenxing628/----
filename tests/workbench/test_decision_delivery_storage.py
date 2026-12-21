@@ -48,7 +48,8 @@ def test_candidate_delivery_is_each_batch_saved_row_in_permanent_batch_order(can
         request, facts, tasks, batch_refs, deferred_refs=source.deferred_refs,
         incomplete_batch_ids=frozenset(incomplete), intervals=source.task_intervals(candidate_ref),
         closed_out=closed_out_delivery(facts, source.closed_out_operation_refs), actual_refs=captured_actual_operation_refs(facts))
-    assert delivery == request.project().rows(indices)
+    assert [{k: v for k, v in row.items() if k != "delay_diagnosis"} for row in delivery] == request.project().rows(indices)
+    assert next(row for row in delivery if row["batch_ref"] == case.ref("batch", "B2"))["delay_diagnosis"]["kind"] == "incomplete"
     assert [row["batch_ref"] for row in delivery] == batch_refs
     # 未齐套没排上的批次，完工、拖期与风险仍是未知，不是零。
     unscheduled = next(row for row in delivery if row["batch_ref"] == case.ref("batch", "B2"))
@@ -259,7 +260,13 @@ def test_whole_admission_reads_reuse_archived_delivery_summaries_and_summarize_o
         group = request.summary(indices)
     projected = request.project()
     whole = workspace("full_candidate", None)
-    assert (whole["items"], whole["summary"]) == (projected.rows(indices), projected.summary(group))
+    assert all(isinstance(row["last_operations"], list) for row in whole["items"])
+    assert (
+        [{k: v for k, v in row.items() if k not in ("delay_diagnosis", "last_operations")} for row in whole["items"]],
+        whole["summary"],
+    ) == (
+        projected.rows(indices), projected.summary(group),
+    )
 
 
 def test_whole_admission_archived_delivery_summary_is_the_kernel_summary_of_its_saved_rows(candidate_case):
@@ -478,7 +485,7 @@ def test_official_side_narrow_read_decodes_only_requested_batches(candidate_case
     (b3_frame,) = delivery_frames
     assert b3_frame[0] == 1 and b3_frame[1] > 0
 
-    # 正式版还有本轮没受理的批次（撤出的 B3）：整版视图按这一版自己的归档一次投影全部批次，不读受理侧保存行。
+    # 正式版还有本轮没受理的批次（撤出的 B3）：已受理批次窄读正式侧已存行，仅未受理额外批次（B3）按版本归档补算并同帧汇总。
     projected_batches.clear()
     delivery_frames.clear()
     ws_whole, _ = read_view(load_reference_workspace,
@@ -486,7 +493,7 @@ def test_official_side_narrow_read_decodes_only_requested_batches(candidate_case
     )
     whole_refs = sorted([b1_ref, b2_ref, b3_ref])
     assert [row["batch_ref"] for row in ws_whole["delivery_risks"]["items"]] == whole_refs
-    assert ref_reads == [] and projected_batches == [whole_refs]
+    assert ref_reads == [("delivery", "official", sorted([b1_ref, b2_ref]))] and projected_batches == [[b3_ref]]
     (whole_frame,) = delivery_frames
     assert whole_frame[0] == 3 and whole_frame[1] > 0
 

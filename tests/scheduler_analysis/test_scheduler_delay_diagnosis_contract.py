@@ -127,7 +127,7 @@ def test_overdue_official_source_remains_strict(tmp_path):
 
 
 def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_path):
-    from core.services.workbench.facts.delivery_projection import project_overdue_items
+    from core.services.workbench.facts.delivery_projection import project_overdue_entries
 
     conn = _seed_db(tmp_path)
     try:
@@ -165,7 +165,7 @@ def test_overdue_allow_points_recognizes_zero_duration_point_event_batches(tmp_p
         assert by_batch["B_PURE_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 12, 0))
         assert by_batch["B_TAIL_POINT"]["finish_us"] == datetime_to_us(datetime(2026, 5, 4, 15, 30))
 
-        items = project_overdue_items(rows, as_of=datetime.fromisoformat(AS_OF_TIME))
+        items = [entry for entry, _b, _d in project_overdue_entries(rows, as_of=datetime.fromisoformat(AS_OF_TIME))]
         by_label = {}
         for item in items:
             by_label.setdefault(item["bucket_label"], set()).add(item["batch_id"])

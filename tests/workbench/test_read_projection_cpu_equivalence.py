@@ -7,6 +7,7 @@ import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.execution.ledger_reader import project_loaded_fact_map
+from core.services.workbench.facts.arrangement_segments import arrangement_segments
 from core.services.workbench.facts.candidate_archive import prove_adoption_scope, read_adoption_candidate
 from core.services.workbench.facts.candidate_baseline import AdmissionBaseline
 from core.services.workbench.facts.candidate_delivery import (
@@ -23,11 +24,18 @@ from core.services.workbench.facts.candidate_tasks import (
     validate_candidate_tasks,
 )
 from core.services.workbench.facts.decision_delivery import admit_decision_delivery
-from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+from core.services.workbench.facts.decision_read_models import expand_resource_tasks
+from core.services.workbench.facts.delay_diagnosis import DelayDiagnosisRequest
+from core.services.workbench.facts.delay_diagnosis_sources import (
+    project_archived_calendar_delivery_and_diagnosis,
+    register_run_candidate_delay,
+    run_process_relations,
+)
 from core.services.workbench.facts.delivery_projection import DeliveryRequest
 from core.services.workbench.facts.resource_intervals import resource_cohort
 from core.services.workbench.run.candidate_baseline import _comparison_labels
 from core.services.workbench.run.decision_source import DecisionSource
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 from tests.workbench.batch_support import delete_batch, withdraw_batch
 from tests.workbench.execution_ledger_support import all_rows
@@ -249,15 +257,53 @@ def test_archived_labels_and_arrangements_keep_saved_work_without_formula_replay
     saved_intervals = again.task_intervals
     assert again.scheduled_op_ids == validated.scheduled_op_ids
     assert validated.raw_tasks is rows and saved_intervals == intervals
+    batch_refs = capture["input"].settings["batch_refs"]
+    actual_refs = captured_actual_operation_refs(original)
+    closed_out = closed_out_delivery(original, frozenset())
+    segments_by_row = {
+        row["row_ref"]: arrangement_segments(
+            source=row["source"],
+            retention_reason=row["retention_reason"],
+            interval=saved_intervals[row["row_ref"]],
+            machine=row["machine"],
+            operator=row["operator"],
+            history=(),
+        )
+        for row in repeated
+    }
     request = DeliveryRequest()
     indices = admit_decision_delivery(
-        request, original, repeated, capture["input"].settings["batch_refs"], deferred_refs=frozenset(),
+        request, original, repeated, batch_refs, deferred_refs=frozenset(),
         incomplete_batch_ids=frozenset(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"]),
-        intervals=saved_intervals, closed_out=closed_out_delivery(original, frozenset()), actual_refs=captured_actual_operation_refs(original),
+        intervals=saved_intervals, closed_out=closed_out, actual_refs=actual_refs,
     )
-    delivery = request.project().rows(indices)
+    diag_request = DelayDiagnosisRequest()
+    register_run_candidate_delay(
+        diag_request,
+        facts=original,
+        settings=capture["input"].settings,
+        anchor_us=datetime_to_us(capture["input"].dates.start),
+        tasks=repeated,
+        intervals=saved_intervals,
+        segments_by_row=segments_by_row,
+        batch_indices=dict(zip(batch_refs, indices)),
+        disposition=scope,
+        deferred_refs=frozenset(),
+        actual_refs=actual_refs,
+        closed_out_refs=frozenset(),
+        closed_out_actuals_by_batch={},
+        occupied_by_op={},
+        efforts_by_op={},
+        relations_cache=run_process_relations(original),
+        key_by_ref=original.archived_capture.entity_keys_by_ref,
+        defer_reason_by_op_id={},
+    )
+    projected_dlv, projected_diag = project_archived_calendar_delivery_and_diagnosis(
+        request, diag_request, facts=original, source_ref=run_ref
+    )
+    delivery = [{**projected_dlv.row(idx), "delay_diagnosis": projected_diag.stored(idx)} for idx in indices]
     source = DecisionSource(store, run_ref)
-    occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, build_segments_by_row(repeated, intervals, {}))
+    occupancy, occupancy_intervals, _ = expand_resource_tasks(repeated, segments_by_row)
     assert source.resource_cohort["resources"] == resource_cohort([occupancy], task_intervals=[occupancy_intervals])
     assert source.delivery(candidate["candidate_ref"]) == delivery
     scheduled_reads, read_scheduled = [], candidate_projection.scheduled_ids

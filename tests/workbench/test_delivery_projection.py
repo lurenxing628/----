@@ -17,7 +17,7 @@ from core.services.workbench.batch.materials import WorkbenchBatchMaterialServic
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.plan.export import HEADERS, write_plan_export
+from core.services.workbench.plan.export import CSV_HEADERS, HEADERS, write_plan_export
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
 from core.services.workbench.run.candidates import (
@@ -84,7 +84,7 @@ def test_unspecified_candidate_analysis_and_adopted_plan_share_projection(candid
     exported = write_plan_export(plan, snapshot, "csv")
     rows = list(csv.DictReader(StringIO(exported.content.decode("utf-8-sig"))))
     assert len(rows) == exported.row_count == plan["task_count"]
-    assert tuple(rows[0]) == HEADERS
+    assert tuple(rows[0]) == CSV_HEADERS
     for row in rows:
         assert row["交付风险"] == "'未指定交期"
         assert row["预计完工"] == "'" + item["planned_finish"].replace("T", " ")

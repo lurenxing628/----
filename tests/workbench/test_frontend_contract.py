@@ -2599,6 +2599,10 @@ _FRONTEND_TERM_TABLES = {
         "DECISION_PREPARATION_SORT_LABELS": "Object.fromEntries(prepSorts)",
         "DECISION_CHANGEOVER_SORT_LABELS": "Object.fromEntries(eventSorts)",
     },
+    "WorkbenchDelayDiagnosis.jsx": {
+        "DELAY_DIAGNOSIS_EXPORT_HEADERS": "DELAY_DIAGNOSIS_EXPORT_HEADERS",
+        "DELAY_DIAGNOSIS_SECTION_LABELS": "DELAY_DIAGNOSIS_SECTION_LABELS",
+    },
 }
 
 #: 外协确认状态：前端 OutsourcingContract.js 与后端 core.models.workbench_outsourcing 各写一份，由同一个测试钉住。
@@ -2628,7 +2632,8 @@ def test_backend_export_terms_copy_the_frontend_tables_word_for_word():
     )
     expected = {name: getattr(workbench_terms, name) for expressions in _FRONTEND_TERM_TABLES.values() for name in expressions}
     for name, table in expected.items():
-        assert report[name] == table, name
+        actual = tuple(report[name]) if isinstance(table, tuple) else report[name]
+        assert actual == table, name
     # 保留原因列由 CHECK 约束取值，导出按码直接查表：词表覆盖全部取值。
     assert tuple(workbench_terms.RETENTION_REASON_LABELS) == RETENTION_REASON_VALUES
     assert report["OUTSOURCING_STATE_LABELS"] == workbench_outsourcing.STATE_LABELS
@@ -3985,7 +3990,7 @@ def test_v52_r4_react18_snapshot_ticket_and_frontend_contracts():
                   catalogReads.push({ kind, input });
                   return {
                     meta: { snapshot_ref: tok('c') },
-                    data: { columns: [{ key: 'batch_label', label: '批次' }], data_gaps: [], scope: {}, page: { number: input.page, size: 10, pages: 3, total: 25, sort: [{ field: 'batch_label', direction: 'asc' }] } },
+                    data: { columns: [{ key: 'batch_label', label: '批次' }], rows: [], data_gaps: [], scope: {}, page: { number: input.page, size: 10, pages: 3, total: 25, sort: [{ field: 'batch_label', direction: 'asc' }] } },
                   };
                 },
                 download: async () => ({ filename: 'x.xlsx' }),
@@ -5306,7 +5311,7 @@ def test_v52_r5_frontend_replay_merge_and_minor_contracts():
                   reads.push({ kind, input: { ...input } });
                   return {
                     meta: { snapshot_ref: 'child-' + reads.length },
-                    data: { columns: [], data_gaps: [], scope: {}, page: { number: input.page, size: 10, total: 20, sort: [{ field: 'batch_label', direction: 'asc' }] } },
+                    data: { columns: [], rows: [], data_gaps: [], scope: {}, page: { number: input.page, size: 10, total: 20, sort: [{ field: 'batch_label', direction: 'asc' }] } },
                   };
                 },
                 download: async () => ({ filename: 'x.xlsx' }),

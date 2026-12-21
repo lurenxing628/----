@@ -100,7 +100,28 @@ def test_trial_draft_and_save_produce_plan_impacts_and_drop_comparison_batches(t
     ))
     assert "batches" not in saved["comparison"]
     assert saved["impact_summary"] == {"red": 1, "orange": 0, "yellow": 0, "green": 0, "neutral": 0}
-    assert saved["impacts"] == updated["impacts"]
+    def _without_diag_basis(rows):
+        out = []
+        for row in rows:
+            item = dict(row)
+            for side_key in ("before", "after"):
+                side = item[side_key]
+                if side is not None and side.get("delay_diagnosis") is not None:
+                    diag = {k: v for k, v in side["delay_diagnosis"].items() if k not in ("basis", "check_targets")}
+                    diag["confirmed_items"] = [
+                        {
+                            **entry,
+                            "references": [r for r in entry["references"] if r["label"] not in ("任务编号", "安排编号")],
+                        }
+                        for entry in diag["confirmed_items"]
+                    ]
+                    item[side_key] = {**side, "delay_diagnosis": diag}
+            out.append(item)
+        return out
+
+    assert _without_diag_basis(saved["impacts"]) == _without_diag_basis(updated["impacts"])
+    assert updated["impacts"][0]["after"]["delay_diagnosis"]["basis"] == "trial_live"
+    assert saved["impacts"][0]["after"]["delay_diagnosis"]["basis"] == "trial_saved"
 
     # 核查物理账单表与编码快照排除。
     persisted = WorkbenchPlanImpactsRepository(case.conn).list_impacts(

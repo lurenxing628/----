@@ -72,6 +72,10 @@ def test_native_report_xlsx_exporters_reject_overlong_cells_instead_of_truncatin
         "as_of_time": "2026-10-02 10:00",
         "delay_days": 1,
         "delay_hours": 10.0,
+        "delay_summary": "",
+        "delay_explanation": "",
+        "delay_gap_text": "",
+        "delay_suggestion": "",
     }
     utilization_machine = {
         "machine_id": "M1",
@@ -139,6 +143,10 @@ def test_native_xlsx_preserves_raw_text_without_extra_apostrophe_and_rejects_con
                 "as_of_time": "2026-10-02 10:00",
                 "delay_days": 1,
                 "delay_hours": 10.0,
+                "delay_summary": "",
+                "delay_explanation": "",
+                "delay_gap_text": "",
+                "delay_suggestion": "",
             }
         ],
         summary_rows=[
@@ -196,6 +204,10 @@ def test_write_only_xlsx_rejection_cleans_up_openpyxl_temp_files(openpyxl_temp_d
         "as_of_time": "2026-10-02 10:00",
         "delay_days": 1,
         "delay_hours": 10.0,
+        "delay_summary": "",
+        "delay_explanation": "",
+        "delay_gap_text": "",
+        "delay_suggestion": "",
     }
     before_tracked = set(ALL_TEMP_FILES)
 
@@ -221,6 +233,10 @@ def test_write_only_xlsx_save_oserror_is_not_masked_by_cleanup_and_leaves_no_tem
         "as_of_time": "2026-10-02 10:00",
         "delay_days": 1,
         "delay_hours": 10.0,
+        "delay_summary": "",
+        "delay_explanation": "",
+        "delay_gap_text": "",
+        "delay_suggestion": "",
     }
 
     def fail_archive_write(self, filename, arcname=None, compress_type=None, compresslevel=None):
@@ -251,6 +267,10 @@ def test_write_only_xlsx_first_sheet_cleanup_failure_neither_masks_rejection_nor
         "as_of_time": "2026-10-02 10:00",
         "delay_days": 1,
         "delay_hours": 10.0,
+        "delay_summary": "",
+        "delay_explanation": "",
+        "delay_gap_text": "",
+        "delay_suggestion": "",
     }
     orig_cleanup = WorksheetWriter.cleanup
     cleanup_writers = []
@@ -297,6 +317,10 @@ def test_write_only_xlsx_writer_close_oserror_still_cleans_up_temp_files_and_pre
         "as_of_time": "2026-10-02 10:00",
         "delay_days": 1,
         "delay_hours": 10.0,
+        "delay_summary": "",
+        "delay_explanation": "",
+        "delay_gap_text": "",
+        "delay_suggestion": "",
     }
     orig_close = WorksheetWriter.close
     closed_writers = []
@@ -354,6 +378,10 @@ def test_report_and_calibration_xlsx_exporters_preserve_cr_and_crlf(
                 "as_of_time": "2026-10-02 10:00",
                 "delay_days": 1,
                 "delay_hours": 10.0,
+                "delay_summary": "",
+                "delay_explanation": "",
+                "delay_gap_text": "",
+                "delay_suggestion": "",
             }
         ],
         summary_rows=[["说明", cr_text]],
@@ -508,6 +536,10 @@ def test_report_write_only_rollover_efbig_detaches_zip_and_closes_spool_without_
             "as_of_time": "2026-10-02 10:00",
             "delay_days": 1,
             "delay_hours": 10.0,
+            "delay_summary": "",
+            "delay_explanation": "",
+            "delay_gap_text": "",
+            "delay_suggestion": "",
         }
         for idx in range(60)
     ]

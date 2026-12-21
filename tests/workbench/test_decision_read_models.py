@@ -269,9 +269,10 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
 
     from core.models.workbench_command import WorkbenchCommandRejected
     from core.services.workbench.facts import decision_read_models
+    from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
     from core.services.workbench.facts.calendar_inputs import unread_calendar_encoder
     from core.services.workbench.facts.decision_read_model import _arrangements
-    from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+    from core.services.workbench.facts.decision_read_models import expand_resource_tasks
     from core.services.workbench.facts.project_frame import ProjectFrame
     from core.services.workbench.facts.resource_intervals import (
         OccupancyQueries,
@@ -319,7 +320,17 @@ def test_actual_occupancies_roundtrip_expand_and_reject_corrupt(monkeypatch):
     }
     saved = _arrangements([multi_row, single_row, point_row, wip_row], actual_map)
     rows, intervals = analysis_arrangements(saved)
-    segments_by_row = build_segments_by_row(rows, intervals, actual_map)
+    segments_by_row = {
+        row["row_ref"]: arrangement_segments(
+            source=row["source"],
+            retention_reason=row["retention_reason"],
+            interval=intervals[row["row_ref"]],
+            machine=row["machine"],
+            operator=row["operator"],
+            history=tuple(HistorySegment(s, e, m, o) for s, e, m, o in actual_map.get(row["row_ref"], ())),
+        )
+        for row in rows
+    }
     assert [
         [(seg.role, seg.start, seg.end, seg.machine, seg.operator) for seg in segments_by_row[row["row_ref"]]]
         for row in rows

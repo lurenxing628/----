@@ -220,7 +220,7 @@ def cold_navigation_samples():
                                   "workbench/scheduling_preferences_contract.cjs", "workbench/gantt_graph_contract.cjs",
                                   "workbench/decision_comparison_contract.cjs", "workbench/decision_resource_contract.cjs",
                                   "workbench/decision_preparation_contract.cjs", HISTORY_CONTRACT,
-                                  "workbench/system_source_contract.cjs"))
+                                  "workbench/system_source_contract.cjs", "workbench/delay_diagnosis_contract.cjs"))
 def test_shared_ui_node_contract(name, tmp_path_factory):
     # 导航契约读后端唯一的受控导航声明，不在测试里另存一份；冷链接样本经后端地址准入；历史契约的条件字段取自真实历史响应；
     # 词表契约的执行主体说法取自后端计划资源格的真实输出。

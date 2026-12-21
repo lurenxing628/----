@@ -973,7 +973,14 @@ def test_unchosen_candidate_reference_is_projected_on_demand_from_the_admitted_w
     assert frames == [BIT_DELIVERY_VERDICT]
     delivery = source.delivery("reference")
     assert frames == [BIT_DELIVERY_VERDICT] and source.delivery("reference") is delivery
-    assert delivery == official["delivery"]
+    assert [{k: v for k, v in row.items() if k != "delay_diagnosis"} for row in delivery] == [
+        {k: v for k, v in row.items() if k != "delay_diagnosis"} for row in official["delivery"]
+    ]
+    assert all(
+        row["delay_diagnosis"]["kind"] == "unresolved" and isinstance(row["delay_diagnosis"]["check_targets"], list)
+        for row in delivery
+    )
+    assert all("check_targets" not in row["delay_diagnosis"] for row in official["delivery"])
     assert source.batch_refs and [row["batch_ref"] for row in delivery] == source.batch_refs
     assert all(row["completion_state"] == "unknown" and "no_admission_baseline" in row["issues"] for row in delivery)
     # 正式侧的完成度另带受理时的可排覆盖，其余字段与现算的参照逐字段一致。
@@ -2195,8 +2202,9 @@ def test_single_period_export_expands_its_period_after_the_read_snapshot_closes(
 
 def test_frozen_occupancies_excludes_planned_tail_segments_and_overview_exposes_reference_attributions(candidate_case):
     """B5-C7/C10：_frozen_occupancies 只收 role='actual' 历史段不重复计入计划尾段；概览输出真实 reference_attributions。"""
+    from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
     from core.services.workbench.facts.decision_read_model import _frozen_occupancies
-    from core.services.workbench.facts.decision_read_models import build_segments_by_row, expand_resource_tasks
+    from core.services.workbench.facts.decision_read_models import expand_resource_tasks
     from tests.workbench.run_candidate_adoption_support import INTENT, preview, service
 
     m1 = {"ref": "1" * 48, "label": "M1"}
@@ -2216,20 +2224,23 @@ def test_frozen_occupancies_excludes_planned_tail_segments_and_overview_exposes_
             {"role": "planned", "start": "2026-09-09T13:00:00", "end": "2026-09-09T17:00:00", "machine": m1, "operator": o1},
         ],
     }
-    actual_occ = _frozen_occupancies([wip_row])
+    segments_by_row = {
+        wip_row["row_ref"]: arrangement_segments(
+            source=wip_row["source"],
+            retention_reason=wip_row["retention_reason"],
+            interval=(datetime(2026, 9, 9, 13, 0), datetime(2026, 9, 9, 17, 0)),
+            machine=m1,
+            operator=o1,
+            history=(HistorySegment(datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0), m1, o1),),
+        )
+    }
+    actual_occ = _frozen_occupancies([wip_row], segments_by_row)
     assert actual_occ == {
         wip_row["row_ref"]: (
             (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0), m1, o1),
         )
     }
-    occ_tasks, occ_intervals, actual_refs = expand_resource_tasks(
-        [wip_row],
-        build_segments_by_row(
-            [wip_row],
-            {wip_row["row_ref"]: (datetime(2026, 9, 9, 13, 0), datetime(2026, 9, 9, 17, 0))},
-            actual_occ,
-        ),
-    )
+    occ_tasks, occ_intervals, actual_refs = expand_resource_tasks([wip_row], segments_by_row)
     assert len(occ_tasks) == 2
     assert actual_refs == frozenset({(wip_row["row_ref"], 0)})
     assert occ_intervals[(wip_row["row_ref"], 0)] == (datetime(2026, 9, 9, 8, 0), datetime(2026, 9, 9, 12, 0))

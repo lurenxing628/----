@@ -17,7 +17,7 @@ from core.services.workbench.facts.delivery_projection import (
     delivery_summary,
     empty_delivery_summary,
     known_delivery_batch_refs,
-    project_overdue_items,
+    project_overdue_entries,
 )
 from core.shared.local_datetime import datetime_to_us
 
@@ -241,7 +241,7 @@ def test_overdue_report_buckets_boundaries_and_order():
         _report_row("OPEN", "2026-10-13"),
         _report_row("OPEN-LATER", "2026-10-14"),
     ]
-    items = project_overdue_items(rows, as_of=deadline)
+    items = [entry for entry, _b, _d in project_overdue_entries(rows, as_of=deadline)]
     assert [(item["batch_id"], item["bucket_label"]) for item in items] == [
         ("EXACT", "预计超期"), ("LATE", "实际超期"), ("BAD", "交期写法异常"), ("BAD-OPEN", "交期写法异常"),
         ("BAD-SPACE", "交期写法异常"), ("BAD-TIME", "交期写法异常"), ("OPEN", "未排程超期")]
@@ -255,14 +255,14 @@ def test_overdue_report_buckets_boundaries_and_order():
     assert by_id["BAD-OPEN"]["finish_time"] is None
     assert by_id["OPEN"]["as_of_time"] == "2026-10-14 00:00:00" and by_id["OPEN"]["finish_time"] is None
     assert by_id["OPEN"]["delay_hours"] == 0.0
-    assert [item["batch_id"] for item in project_overdue_items(rows, as_of=deadline - tick)
+    assert [item["batch_id"] for item, _b, _d in project_overdue_entries(rows, as_of=deadline - tick)
             if item["bucket_label"] == "未排程超期"] == []
-    later = project_overdue_items(rows, as_of=datetime(2026, 10, 16, 6, 30, 15))
+    later = [entry for entry, _b, _d in project_overdue_entries(rows, as_of=datetime(2026, 10, 16, 6, 30, 15))]
     unscheduled = {item["batch_id"]: item for item in later if item["bucket_label"] == "未排程超期"}
     assert set(unscheduled) == {"OPEN", "OPEN-LATER"} and "NONE-OPEN" not in {item["batch_id"] for item in later}
     assert unscheduled["OPEN"]["as_of_time"] == "2026-10-16 06:30:15"
     assert (unscheduled["OPEN"]["delay_hours"], unscheduled["OPEN-LATER"]["delay_hours"]) == (54.5, 30.5)
-    assert project_overdue_items([], as_of=deadline) == []
+    assert project_overdue_entries([], as_of=deadline) == []
 
 
 def test_overdue_report_rounds_delays_once_from_exact_microseconds():
@@ -271,6 +271,6 @@ def test_overdue_report_rounds_delays_once_from_exact_microseconds():
     deadline = datetime(2026, 10, 14)
     rows = [_report_row("HALF-DAY", "2026-10-13", deadline + timedelta(hours=11, minutes=24), "planned"),
             _report_row("HALF-HOUR", "2026-10-13", deadline + timedelta(seconds=90), "actual")]
-    by_id = {item["batch_id"]: item for item in project_overdue_items(rows, as_of=deadline)}
+    by_id = {item["batch_id"]: item for item, _b, _d in project_overdue_entries(rows, as_of=deadline)}
     assert (by_id["HALF-DAY"]["delay_hours"], by_id["HALF-DAY"]["delay_days"]) == (11.4, 0.48)
     assert (by_id["HALF-HOUR"]["delay_hours"], by_id["HALF-HOUR"]["delay_days"]) == (0.02, 0.0)
