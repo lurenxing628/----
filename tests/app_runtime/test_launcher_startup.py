@@ -1149,7 +1149,7 @@ def test_local_http_clients_bypass_system_proxy_for_loopback(tmp_path, monkeypat
     """M11: 配置系统 HTTP 代理时，健康探测、运行时停机、样例 HTTP 客户端及样例导出下载全部直连本机回环。"""
     import urllib.request
 
-    from core.services.workbench.plan.export import HEADERS as PLAN_EXPORT_HEADERS
+    from core.services.workbench.plan.export import CSV_HEADERS as PLAN_EXPORT_HEADERS
     from web.bootstrap.launcher_health import probe_runtime_health_result
     from web.bootstrap.launcher_stop import _request_runtime_shutdown
     from web.bootstrap.sample_exports import _download as sample_download_export

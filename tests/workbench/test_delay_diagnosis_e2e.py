@@ -3827,3 +3827,85 @@ def test_r6_m2_m3_calendar_date_across_carriers_and_five_button_priority_dedupe(
         "查看设备资料（第1序 车削，第2段）",
         "在候选甘特定位工序（第1序 车削，第1段）",
     ], seg_targets
+
+
+def test_overdue_zero_duration_point_trial_skips_downtime_read_and_produces_planned_overdue(
+    trial_case, monkeypatch
+):
+    """已超期的纯零工时自制点工序在试调保存、方案采用预检与一步保存并采用预检中不物化 MachineDowntimes，
+    且仍经内核 BIT_DELAY_DIAGNOSIS 产出 planned_overdue 超期诊断。"""
+    from core.services.workbench.facts.production_capture import ProductionFactsCapture
+    from core.services.workbench.trial.adoption import WorkbenchTrialSaveAndAdoptService
+    from tests.workbench.compute_business_support import downtime
+    from tests.workbench.trial_support import connect
+    from web.routes.workbench.write_context import admit_write_context, issue_write_context
+
+    case = trial_case
+    case.batch("B2", due_date="2026-09-08")
+    case.operation("B2", setup_us=0, unit_us=0)
+    case.conn.commit()
+
+    _, refs = compute(case, case.settings("B2"))
+    assert refs
+    adopter = adoption_service(case.conn)
+    cand_preview = adopter.preview(refs[0])
+    assert cand_preview["validation"]["can_adopt"], cand_preview["validation"]
+    adopted = adopter.adopt(refs[0], cand_preview["write_context"]["write_token"], "diag-point-adopt-01", INTENT)
+    assert adopted["result"] == "committed", adopted
+    plan_ref = adopted["data"]["official_plan"]["plan_ref"]
+
+    base = {"base": {"plan_ref": plan_ref}}
+    kept = create(case, base, key="diag-point-kept-draft")
+    editing = create(case, base, key="diag-point-editing-draft")
+    downtime(case, "M1", datetime(2026, 9, 9, 9, 0), datetime(2026, 9, 9, 10, 0))
+    case.conn.commit()
+
+    downtime_reads = []
+    original_read_table = ProductionFactsCapture._read_table
+
+    def observed_read_table(capture, name):
+        if name == "MachineDowntimes":
+            downtime_reads.append(name)
+        return original_read_table(capture, name)
+
+    monkeypatch.setattr(ProductionFactsCapture, "_read_table", observed_read_table)
+
+    saved = written_scenario(
+        trial_service(case.conn),
+        trial_service(case.conn).save(
+            kept["draft_ref"],
+            {"name": "Overdue point"},
+            kept["write_context"]["write_token"],
+            "diag-point-save-01",
+        ),
+    )
+    b2_task = next(task for task in saved["tasks"] if task["batch_id"] == "B2")
+    assert b2_task["start"] == b2_task["end"], b2_task
+    b2_impact = next(row for row in saved["impacts"] if row["batch_id"] == "B2")
+    _assert_public_diagnosis(
+        b2_impact["before"]["delay_diagnosis"],
+        expected_kind="planned_overdue",
+        expected_basis="trial_saved",
+    )
+    _assert_public_diagnosis(
+        b2_impact["after"]["delay_diagnosis"],
+        expected_kind="planned_overdue",
+        expected_basis="trial_saved",
+    )
+
+    conn = connect(case.path)
+    try:
+        scenario_preview = trial_adoption_service(conn).preview(saved["scenario_ref"])
+        one_step_preview = WorkbenchTrialSaveAndAdoptService(
+            conn,
+            integration_enabled=True,
+            context_factory=issue_write_context,
+            context_admitter=admit_write_context,
+            clock=datetime.now,
+        ).preview_save_and_adopt(editing["draft_ref"], expected_revision=editing["revision"])
+    finally:
+        conn.close()
+
+    for checked in (scenario_preview, one_step_preview):
+        assert checked["validation"]["can_adopt"] is True, checked["validation"]
+    assert downtime_reads == []

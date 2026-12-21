@@ -9,7 +9,7 @@ from core.models.workbench_run_candidate import RunCandidateReadScope
 from core.services.workbench.facts.gantt_graph import build_gantt_graph
 from core.services.workbench.facts.history_documents import build_official_version_graph_artifact
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
-from core.services.workbench.plan.export import HEADERS, write_plan_export
+from core.services.workbench.plan.export import CSV_HEADERS, write_plan_export
 from core.services.workbench.plan.queries import (
     WorkbenchPlanQueryService,
     open_window_seed_snapshot,
@@ -195,7 +195,7 @@ def test_zero_duration_split_and_join_are_graph_nodes_after_adoption(trial_case,
     assert terminal
     snapshot = {"snapshot_ref": "point-plan-export", "as_of": "2026-09-10T12:00:00"}
     full = list(csv.DictReader(StringIO(write_plan_export(plan, snapshot, "csv").content.decode("utf-8-sig"))))
-    assert tuple(full[0]) == HEADERS
+    assert tuple(full[0]) == CSV_HEADERS
     assert "范围终点（不含）" not in full[0] and "范围终点" in full[0]
     assert len(full) == plan["task_count"]
     assert all(row["时间计算方式"] == "'包含末端零工时工序" for row in full)

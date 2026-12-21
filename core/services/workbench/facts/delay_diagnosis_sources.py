@@ -965,14 +965,18 @@ def build_official_plan_diagnosis_frame(
     return run_delivery_and_diagnosis_frame(delivery_request, diag_request, calendar_encoder=encoder)
 
 
-def _trial_live_calendar_encoder(live: Mapping[str, Any]) -> Any:
+def _trial_live_calendar_encoder(live: Mapping[str, Any], *, needs_downtimes: bool) -> Any:
     """Build the trial diagnosis calendar encoder from the check's live capture (same stamp, live K & downtimes)."""
     capture = live["capture"]
     machines_by_id = {row["machine_id"]: row for row in capture.table("Machines")}
     operators_by_id = {row["operator_id"]: row for row in capture.table("Operators")}
     if not all(capture.holds(name) for name in _CALENDAR_CAPTURE_TABLES):
         return unread_calendar_encoder(machines_by_id, operators_by_id)
-    downtimes = live["preflight_facts"].captured_tables(("MachineDowntimes",))["MachineDowntimes"]
+    downtimes = (
+        live["preflight_facts"].captured_tables(("MachineDowntimes",))["MachineDowntimes"]
+        if needs_downtimes
+        else ()
+    )
     cal_rows = CalendarRows(
         defaults=capture.table("WorkbenchCalendarDefaults"),
         global_days=capture.table("WorkCalendar"),
@@ -1122,7 +1126,8 @@ def attach_trial_delay_diagnosis(
         side_tasks: Mapping[str, Sequence[DeliveryTask]],
         *,
         is_after: bool,
-    ) -> None:
+    ) -> bool:
+        side_needs_downtimes = False
         source_members: List[DelaySourceMember] = []
         covered_ops: Set[str] = set()
         nodes_by_batch: Dict[str, List[DelayNodeSpec]] = defaultdict(list)
@@ -1195,6 +1200,11 @@ def attach_trial_delay_diagnosis(
                 ))
             if batch_ref not in indices:
                 continue
+            if not is_external and any(
+                not spec.is_actual and spec.machine_key is not None and spec.end_us > spec.start_us
+                for spec in seg_specs
+            ):
+                side_needs_downtimes = True
             gates: List[Tuple[int, int]] = []
             if is_after:
                 paused = paused_remainders.get(op_ref)
@@ -1416,8 +1426,12 @@ def attach_trial_delay_diagnosis(
                 actual_candidates=actual_candidates,
                 unresolved_reason=unresolved_reasons_by_batch.get(batch_ref) if is_after else None,
             )
+        return side_needs_downtimes
 
-    _register_side(rows, before_indices, before_tasks, is_after=False)
-    _register_side(evaluation.active_rows, after_indices, after_tasks, is_after=True)
-    encoder = _trial_live_calendar_encoder(live)
+    before_needs_downtimes = _register_side(rows, before_indices, before_tasks, is_after=False)
+    after_needs_downtimes = _register_side(evaluation.active_rows, after_indices, after_tasks, is_after=True)
+    encoder = _trial_live_calendar_encoder(
+        live,
+        needs_downtimes=before_needs_downtimes or after_needs_downtimes,
+    )
     return run_delivery_and_diagnosis_frame(delivery_request, diag_request, calendar_encoder=encoder)
