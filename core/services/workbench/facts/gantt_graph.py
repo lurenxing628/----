@@ -17,15 +17,14 @@ from core.infrastructure.wire_codec import (
     ProjectRequest,
 )
 from core.models.workbench_piece_adoption import PieceAdoptionBlocked
-from core.shared.local_datetime import datetime_to_us
+from core.shared.local_datetime import datetime_to_us, us_to_datetime
 
 from .arrangement_segments import arrangement_segments, frozen_history_segments
 from .calendar_inputs import static_operator_row
+from .history_documents import frozen_segment_to_dict
 from .piece_scope import build_piece_operation_work
 
 _EDGE_TYPES = {GANTT_EDGE_PROCESS: "process", GANTT_EDGE_MACHINE: "machine", GANTT_EDGE_OPERATOR: "operator"}
-#: 正式版节点上可选的冻结执行字段（``history_documents.FrozenNodeExecution``）：发布写入哪些，节点就带哪些。
-GANTT_NODE_EXECUTION_KEYS = ("entry_report_ref", "exit_report_ref", "pause_ref", "first_actual_start", "segments")
 
 
 def frozen_process_relations(operations, batches, refs):
@@ -52,7 +51,7 @@ def _critical_edge_dto(tasks, edge):
 
 
 def _node_dto(task, predecessor_refs):
-    node = {
+    return {
         **{
             key: task[key]
             for key in (
@@ -68,10 +67,6 @@ def _node_dto(task, predecessor_refs):
         },
         "predecessor_operation_refs": predecessor_refs,
     }
-    for key in ("basis_kind", *GANTT_NODE_EXECUTION_KEYS):
-        if key in task:
-            node[key] = task[key]
-    return node
 
 
 def _resource_slot(indexes, resource):
@@ -132,11 +127,18 @@ def _critical_chain(tasks, relations, task_intervals, operators_by_key):
             [_critical_edge_dto(tasks, edge) for edge in response.gantt_critical_edges])
 
 
+def compute_critical_chain(tasks, relations, *, task_intervals, operators):
+    """计算排程任务的关键链任务编号与关键边；空排程返回空列表且不发内核帧。"""
+    if not tasks:
+        return [], []
+    return _critical_chain(tasks, relations, task_intervals, operators)
+
+
 def build_gantt_graph(tasks, relations, *, scope, task_intervals, operators):
     """The available graph over ``tasks``; an empty schedule has no chain and sends no kernel frame.
     ``operators`` maps each segment operator key to its static operator record (status + max_concurrent_machines)."""
-    critical_task_refs, critical_edges = (
-        _critical_chain(tasks, relations, task_intervals, operators) if tasks else ([], [])
+    critical_task_refs, critical_edges = compute_critical_chain(
+        tasks, relations, task_intervals=task_intervals, operators=operators
     )
     return {"state": "available", "reason": None, "scope": scope,
             "nodes": [_node_dto(task, relations[task["operation_ref"]]) for task in tasks],
@@ -157,49 +159,59 @@ def gantt_graph_summary(scope, node_count, *, nodes_complete):
     }
 
 
-def _clone_graph_node(node):
-    cloned = {**node, "predecessor_operation_refs": list(node["predecessor_operation_refs"])}
-    if "segments" in node:
-        cloned["segments"] = [dict(seg) for seg in node["segments"]]
-    return cloned
-
-
-def project_scoped_gantt_graph(full_graph, scoped_batch_ids):
-    """An official plan's stored graph (``build_gantt_graph`` output, always available) scoped to
-    ``scoped_batch_ids`` plus the critical chain's tasks; None keeps the full plan."""
-    if scoped_batch_ids is None:
-        scoped = [_clone_graph_node(node) for node in full_graph["nodes"]]
-    else:
-        batches = set(scoped_batch_ids)
-        critical_refs = set(full_graph["critical_task_refs"])
-        scoped = [
-            _clone_graph_node(node)
-            for node in full_graph["nodes"]
-            if node["batch_id"] in batches or node["task_ref"] in critical_refs
-        ]
+def project_official_gantt_graph(
+    rows,
+    *,
+    relations,
+    frozen_segments,
+    critical_task_refs,
+    critical_edges,
+    include_reservations=False,
+):
+    """从正式版 ``Schedule`` 节点列、冻结分段、冻结工艺前驱与关键链投影公开甘特关系图（计划甘特与现场实际甘特共用）。"""
+    nodes = []
+    for row in rows:
+        op_ref = row["operation_ref"]
+        node = {
+            "task_ref": row["task_ref"],
+            "operation_ref": op_ref,
+            "batch_id": row["batch_id"],
+            "piece_id": row["piece_id"],
+            "sequence": row["seq"],
+            "process_label": row["op_type_name"],
+            "start": us_to_datetime(row["start_us"]).isoformat(),
+            "end": us_to_datetime(row["end_us"]).isoformat(),
+            "predecessor_operation_refs": list(relations[op_ref]),
+            "basis_kind": row["basis_kind"],
+        }
+        if row["entry_report_ref"] is not None:
+            node["entry_report_ref"] = row["entry_report_ref"]
+        if row["exit_report_ref"] is not None:
+            node["exit_report_ref"] = row["exit_report_ref"]
+        if row["pause_ref"] is not None:
+            node["pause_ref"] = row["pause_ref"]
+        if row["first_actual_start_us"] is not None:
+            node["first_actual_start"] = us_to_datetime(row["first_actual_start_us"]).isoformat()
+        segs = frozen_segments.get(op_ref)
+        if segs:
+            node["segments"] = [frozen_segment_to_dict(seg) for seg in segs]
+        if include_reservations and row["basis_kind"] == "planned" and row["is_point_event"] == 0:
+            node["reservation"] = {
+                "start": row["start_time"],
+                "end": row["end_time"],
+                "machine_ref": row["machine_ref"],
+                "operator_ref": row["operator_ref"],
+                "retention_reason": row["retention_reason"],
+            }
+        nodes.append(node)
     return {
         "state": "available",
         "reason": None,
-        "scope": full_graph["scope"],
-        "nodes": scoped,
-        "critical_task_refs": list(full_graph["critical_task_refs"]),
-        "critical_edges": [dict(edge) for edge in full_graph["critical_edges"]],
+        "scope": "full_plan",
+        "nodes": nodes,
+        "critical_task_refs": list(critical_task_refs),
+        "critical_edges": [dict(edge) for edge in critical_edges],
     }
-
-
-def project_actual_gantt_graph(full_graph, scoped_batch_ids, *, reservations_by_task_ref):
-    """Official plan graph for the actual Gantt: scoped identically to ``project_scoped_gantt_graph``,
-    with each node carrying this version's own positive-duration reservation (start/end, permanent
-    machine/operator refs and retention reason) when present; seeds, zero-duration points and merged
-    external derived nodes receive no fabricated reservation."""
-    scoped = project_scoped_gantt_graph(full_graph, scoped_batch_ids)
-    if not reservations_by_task_ref:
-        return scoped
-    for node in scoped["nodes"]:
-        reservation = reservations_by_task_ref.get(node["task_ref"])
-        if reservation is not None:
-            node["reservation"] = dict(reservation)
-    return scoped
 
 
 def _graph_node(task, batch_id, piece_id, resource_segments):
@@ -271,9 +283,11 @@ def _resource_ref(resource):
 
 def official_gantt_graph(tasks, facts, *, task_intervals):
     """The admission's official plan as a graph over its arranged tasks (``read_decision_baseline``), all read from the
-    baseline version's own archive: each task's batch and piece as published and the process relations that version
-    froze in its gantt graph (``GenerationFacts.baseline_relations``), so an operation deleted or replaced since still
-    joins its chain. Internal tasks expand through ``arrangement_segments`` by permanent ref."""
+    baseline version's own archive: each task's batch and piece as published, its frozen history segments
+    (``ScheduleFrozenSegments``) and the frozen process relations from ``ScheduleVersionRelations``
+    (``GenerationFacts.baseline_archive.relations``), computing the critical chain (matching ``ScheduleCriticalChain``), so
+    an operation deleted or replaced since still joins its chain. Internal tasks expand through
+    ``arrangement_segments`` by permanent ref."""
     frozen_by_op = facts.baseline["frozen_segments"]
     nodes = []
     for task in tasks:
@@ -304,6 +318,6 @@ def official_gantt_graph(tasks, facts, *, task_intervals):
         if kind == "operator" and key in facts.tables["Operators"]
     }
     return build_gantt_graph(
-        nodes, facts.baseline_relations, scope="admission_official",
+        nodes, facts.baseline_archive.relations, scope="admission_official",
         task_intervals=task_intervals, operators=operators_by_ref,
     )

@@ -7,7 +7,7 @@ from typing import Any, Mapping, Optional, Tuple
 from core.models.enums import OperationRequirementRole, OperationSetupState, RetentionReason, ScheduleBasisKind
 from core.models.workbench_trial_adoption import TrialAdoptionBlocked
 from core.services.workbench.facts.history_documents import (
-    EMPTY_FROZEN_NODE_EXECUTION,
+    frozen_node_execution_from_row,
     project_frozen_node_execution,
 )
 from core.services.workbench.facts.retention import retention_reason
@@ -110,21 +110,24 @@ def check_trial_adoptable_work(prepared, payload, deferred_reasons, live, *, ado
         if proposed_simple != current_simple:
             return
 
-    history_docs = live["preflight_facts"].history_documents(version)
+    frozen_segments = archive.frozen_segments
     execution_facts = prepared.execution_guard.execution_facts
     entity_refs = prepared.facts.refs
-    current_executions = history_docs.frozen_node_executions
     for op_ref, proposed_row in proposed_by_ref.items():
+        current_execution = frozen_node_execution_from_row(
+            current_by_ref[op_ref],
+            frozen_segments.get(op_ref, ()),
+        )
         proposed_execution = project_frozen_node_execution(
             execution_facts.get(proposed_row.op_id),
             source=proposed_row.source,
             basis_kind=prepared.basis_kind_by_op_id[proposed_row.op_id],
             entity_refs=entity_refs,
         )
-        if proposed_execution != current_executions.get(op_ref, EMPTY_FROZEN_NODE_EXECUTION):
+        if proposed_execution != current_execution:
             return
 
-    current_efforts = history_docs.operation_effort
+    current_efforts = live["preflight_facts"].history_documents(version).operation_effort
     target_refs = proposed_by_ref.keys() | proposed_deferred.keys()
     proposed_efforts = (
         None

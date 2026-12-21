@@ -15,7 +15,6 @@ from typing import (
     FrozenSet,
     Iterator,
     List,
-    Mapping,
     Optional,
     Protocol,
     Set,
@@ -26,19 +25,21 @@ from typing import (
 
 from core.infrastructure.connection_guards import query_only
 from core.infrastructure.transaction import TransactionManager
+from core.models.content import StoredJsonCorrupt, read_stored_json
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS
 from core.models.workbench_plan_reference import WorkbenchPlanReferenceError
 from core.models.workbench_plan_scope import PlanReadScope
+from core.services.workbench.facts.gantt_graph import project_official_gantt_graph
 from core.services.workbench.facts.history_documents import (
-    FrozenSegment,
     HistoryDocuments,
-    OfficialVersionGraphArtifact,
+    group_frozen_segments,
 )
 from core.shared.local_datetime import LocalWindow
 from core.shared.pagination import page_count
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 
@@ -51,7 +52,7 @@ from .baseline import (
 )
 from .calendar import PlanCalendarRead, read_plan_calendar
 from .calendar_context import SelectedPlanContext
-from .delivery import PlanDeliveryAdmission, admit_plan_delivery
+from .delivery import OfficialDeliveryCache, PlanDeliveryAdmission, admit_plan_delivery
 from .occupancy import VersionOccupancy
 from .projection import (
     occupancy_resource_entries,
@@ -64,7 +65,6 @@ from .projection import (
 from .read_context import PlanReadContext, paused_efforts
 from .workspace_dto import (
     plan_capacity_projections,
-    plan_gantt_graph,
     plan_process_order,
     read_gantt_node_count,
     workspace_projections,
@@ -97,7 +97,6 @@ class PlanWorkspaceLoad:
     rows: List[Dict[str, Any]]
     resources: Dict[str, Dict[str, Any]]
     occupancy: VersionOccupancy
-    frozen_by_op: Mapping[str, Tuple[FrozenSegment, ...]]
     efforts: _Efforts
     baseline: PlanBaselineSummaryRead
     selected: SelectedPlanContext
@@ -134,7 +133,7 @@ class PlanWorkspaceLoad:
             "scope": scope.scope(),
             "time_scope": scope.time_scope(self.span),
             "plan_span": self.span,
-            "task_span": PlanReadContext.rows_span(rows, self.frozen_by_op),
+            "task_span": PlanReadContext.rows_span(rows, occupancy.frozen_by_op),
             "tasks": sliced_tasks,
             "task_count": total,
             "tasks_complete": len(sliced_tasks) == total,
@@ -154,19 +153,115 @@ class PlanWindowIndex:
     extra_operation_refs: FrozenSet[str]
 
 
-def resolve_plan_versions(conn: Any, plan_ref: str, *, logger: Any = None) -> Tuple[int, Optional[int]]:
-    """按永久计划编号解析正式版本号与其基线版本号（不存在时抛 404）。"""
+@dataclass(frozen=True)
+class OfficialGanttGraphInputs:
+    """在只读快照内取出的正式版甘特关系图原始结构化行与 JSON 原文，供快照外纯投影复用。"""
+
+    rows: List[Dict[str, Any]]
+    frozen_rows: List[Dict[str, Any]]
+    raw_relations: Optional[str]
+    critical_task_refs: List[str]
+    raw_critical_edges: Optional[str]
+    include_reservations: bool
+
+    def project(self) -> Dict[str, Any]:
+        relations = read_stored_json(self.raw_relations, dict)
+        critical_edges = read_stored_json(self.raw_critical_edges, list)
+        frozen_by_op = group_frozen_segments(self.frozen_rows)
+        return project_official_gantt_graph(
+            self.rows,
+            relations=relations,
+            frozen_segments=frozen_by_op,
+            critical_task_refs=self.critical_task_refs,
+            critical_edges=critical_edges,
+            include_reservations=self.include_reservations,
+        )
+
+
+def read_official_gantt_graph_inputs(
+    repo: SchedulePlanQueryRepository,
+    archive: ScheduleVersionArchiveRepository,
+    version: int,
+    *,
+    scoped_batch_ids: Optional[Collection[str]] = None,
+    include_reservations: bool = False,
+) -> OfficialGanttGraphInputs:
+    """在只读快照内读取正式版 ``version`` 甘特关系图的结构化输入（全版或命中批次 ∪ 关键链窄读）。"""
+    ver = int(version)
+    chain_raw = archive.get_critical_chain_json(ver)
+    if chain_raw is None:
+        raise StoredJsonCorrupt()
+    raw_critical_refs, raw_critical_edges = chain_raw
+    critical_task_refs = read_stored_json(raw_critical_refs, list)
+    rows = repo.list_gantt_graph_rows(
+        ver,
+        scoped_batch_ids=scoped_batch_ids,
+        critical_task_refs=critical_task_refs,
+        include_reservations=include_reservations,
+    )
+    raw_relations = archive.get_version_relations_json(ver)
+    frozen_rows = (
+        archive.list_frozen_segments(ver)
+        if scoped_batch_ids is None
+        else archive.list_frozen_segments(ver, operation_refs=[row["operation_ref"] for row in rows])
+    )
+    return OfficialGanttGraphInputs(
+        rows=rows,
+        frozen_rows=frozen_rows,
+        raw_relations=raw_relations,
+        critical_task_refs=critical_task_refs,
+        raw_critical_edges=raw_critical_edges,
+        include_reservations=include_reservations,
+    )
+
+
+def read_actual_version_gantt_inputs(
+    repo: SchedulePlanQueryRepository,
+    version: int,
+) -> OfficialGanttGraphInputs:
+    """在只读快照内读取正式版 ``version`` 全版现场实际甘特图输入（含正时长计划预约）。"""
+    return read_official_gantt_graph_inputs(
+        repo,
+        ScheduleVersionArchiveRepository(repo.conn, logger=repo.logger),
+        version,
+        scoped_batch_ids=None,
+        include_reservations=True,
+    )
+
+
+def read_window_index_inputs(
+    repo: SchedulePlanQueryRepository,
+    *,
+    version: int,
+    window: LocalWindow,
+) -> Tuple[List[Dict[str, Any]], FrozenSet[str], List[Dict[str, Any]]]:
+    """在只读快照内读取时间窗索引所需的种子行、窗口命中冻结段工序与对应冻结分段行。"""
+    ver = int(version)
+    archive_repo = ScheduleVersionArchiveRepository(repo.conn, logger=repo.logger)
+    start_us, end_us = window.bounds_us
+    extra_ops = archive_repo.frozen_segment_window_ops(ver, start_us, end_us)
+    seed_rows = read_window_index_seed_rows(
+        repo,
+        version=ver,
+        window=window,
+        extra_operation_refs=extra_ops,
+    )
+    internal_ops = [row["operation_ref"] for row in seed_rows if row["source"] == "internal"]
+    frozen_rows = archive_repo.list_frozen_segments(ver, operation_refs=internal_ops) if internal_ops else []
+    return seed_rows, extra_ops, frozen_rows
+
+
+def resolve_plan_version(conn: Any, plan_ref: str, *, logger: Any = None) -> int:
+    """按永久计划编号解析正式版本号（不存在时抛 404）。"""
     try:
-        row = WorkbenchPlanIdentityRepository(conn, logger=logger).fetch_plan_history_row(plan_ref)
+        return int(WorkbenchPlanIdentityRepository(conn, logger=logger).fetch_plan_version(plan_ref))
     except WorkbenchPlanReferenceError as exc:
         raise WorkbenchCommandRejected("entity_not_found", str(exc), 404) from exc
-    baseline_version = row["baseline_version"]
-    return int(row["version"]), (None if baseline_version is None else int(baseline_version))
 
 
 @contextmanager
 def open_window_seed_snapshot(conn: Any, *, logger: Any = None) -> Iterator[SchedulePlanQueryRepository]:
-    """开启仅读 SchedulePlanQueryRepository 的只读事务，供槽外窗口索引缓存加载种子行。"""
+    """开启仅读 SchedulePlanQueryRepository 的只读事务，供槽外窗口索引或版本图字节缓存加载结构化行。"""
     with TransactionManager(conn).transaction():
         with query_only(conn):
             yield SchedulePlanQueryRepository(conn, logger=logger)
@@ -187,18 +282,6 @@ def read_window_index_seed_rows(
     )
     _bound_window(len(seed_rows))
     return seed_rows
-
-
-def read_official_version_graph_inputs(
-    repo: SchedulePlanQueryRepository,
-    version: int,
-) -> Tuple[Optional[str], Dict[str, Dict[str, Any]]]:
-    """在只读快照内读取已发布正式版本的 ``gantt_graph_json`` 原文与本版正时长计划预约行。"""
-    ver = int(version)
-    return (
-        repo.get_history_document_column(ver, "gantt_graph_json"),
-        repo.list_version_reservations(ver),
-    )
 
 
 @dataclass(frozen=True)
@@ -238,15 +321,15 @@ class PlanTasksPageLoad:
 class PlanGanttGraphLoad:
     scope: PlanReadScope
     history: Dict[str, Any]
-    documents: HistoryDocuments
-    scoped_batch_ids: Optional[Set[str]]
+    graph_inputs: OfficialGanttGraphInputs
 
     def project(self) -> Dict[str, Any]:
+        graph = self.graph_inputs.project()
         return {
             "plan_ref": self.scope.plan_ref,
             "scope": self.scope.scope(),
             "process_order": plan_process_order(self.history),
-            "gantt_graph": plan_gantt_graph(self.documents, self.scoped_batch_ids),
+            "gantt_graph": {**graph, "node_count": len(graph["nodes"]), "nodes_complete": True},
         }
 
 
@@ -263,7 +346,7 @@ class PlanCapacityLoad:
         scope, selected = self.scope, self.selected
         calendar, occupancy_dto = plan_capacity_projections(
             self.calendar, scope=scope, resources=self.resources, selected=selected,
-            occupancy=self.occupancy, detailed=True
+            occupancy=self.occupancy,
         )
         return {
             "plan_ref": scope.plan_ref,
@@ -281,7 +364,6 @@ class PlanExportLoad:
     scope: PlanReadScope
     rows: List[Dict[str, Any]]
     occupancy: VersionOccupancy
-    efforts: _Efforts
     delivery: PlanDeliveryAdmission
 
     def project(self) -> Dict[str, Any]:
@@ -291,7 +373,7 @@ class PlanExportLoad:
             "scope": scope.scope(),
             "time_scope": scope.time_scope(self.span),
             "plan_span": self.span,
-            "tasks": project_tasks(scope.plan_ref, rows, occupancy, efforts=paused_efforts(self.efforts)),
+            "tasks": project_tasks(scope.plan_ref, rows, occupancy),
             "resources": resource_directory(
                 row_resource_entries(rows) + occupancy_resource_entries(occupancy)
             ),
@@ -300,27 +382,16 @@ class PlanExportLoad:
 
 
 class WorkbenchPlanQueryService:
-    def __init__(
-        self,
-        conn,
-        logger=None,
-        *,
-        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
-    ):
+    def __init__(self, conn, logger=None, *, delivery_cache: Optional[OfficialDeliveryCache] = None):
         self.conn = conn
         self.logger = logger
+        self.delivery_cache = delivery_cache
         self.references = WorkbenchPlanIdentityRepository(conn, logger=logger)
         self.entities = WorkbenchIdentityRepository(conn, logger=logger)
-        self._version_graphs = version_graphs
 
     @contextmanager
-    def read_snapshot(
-        self,
-        *,
-        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
-    ) -> Iterator[PlanReadContext]:
+    def read_snapshot(self) -> Iterator[PlanReadContext]:
         """The context is sealed when the snapshot closes: a projection reads only what its read step materialized."""
-        graphs = self._version_graphs if version_graphs is None else version_graphs
         try:
             scope = nullcontext() if self.conn.in_transaction else TransactionManager(self.conn).transaction()
             with scope:
@@ -329,7 +400,6 @@ class WorkbenchPlanQueryService:
                     self.logger,
                     references=self.references,
                     entities=self.entities,
-                    version_graphs=graphs,
                 )
                 with context.read_scope():
                     yield context
@@ -364,9 +434,16 @@ class WorkbenchPlanQueryService:
         rows = context.scoped_rows(entry, scope)
         _bound_window(len(rows))
         resources = context.resource_identities(rows)
-        # One version-occupancy read serves the tasks, the calendar and the occupancy of these rows.
-        occupancy = context.version_occupancy(entry.version, rows)
         selected = context.calendar_selection(entry, scope)
+        # 先准入交付诊断：若本版含超期批次，admit_plan_delivery 一次加载整版冻结段，供后续 version_occupancy 复用。
+        delivery = admit_plan_delivery(
+            context,
+            entry,
+            scope,
+            scoped_rows=selected.rows,
+            delivery_cache=self.delivery_cache,
+        )
+        occupancy = context.version_occupancy(entry.version, rows)
         scoped_batch_ids = {row["batch_id"] for row in selected.rows} if scope.range_start is not None else None
         return PlanWorkspaceLoad(
             entry,
@@ -375,12 +452,11 @@ class WorkbenchPlanQueryService:
             rows,
             resources,
             occupancy,
-            context.history_documents(entry.version).parsed_frozen_segments,
-            context.paused_remainder_efforts(entry.version, rows[:TASK_PAGE_SIZE], occupancy),
+            context.paused_remainder_efforts(entry.version, rows[:TASK_PAGE_SIZE]),
             read_plan_baseline_summary(entry=entry, scope=scope, context=context, resolution=baseline_resolution),
             selected,
             read_plan_calendar(self.conn, selected=selected, occupancy=occupancy),
-            admit_plan_delivery(context, entry, scope, scoped_rows=selected.rows),
+            delivery,
             read_gantt_node_count(context, entry.version, scoped_batch_ids),
         )
 
@@ -451,7 +527,7 @@ class WorkbenchPlanQueryService:
             task_span,
             page_rows,
             occupancy,
-            context.paused_remainder_efforts(entry.version, page_rows, occupancy),
+            context.paused_remainder_efforts(entry.version, page_rows),
             page,
             size,
             pages,
@@ -470,8 +546,14 @@ class WorkbenchPlanQueryService:
                 version=version, window=scope.window, extra_operation_refs=extra_ops
             )
             _bound_window(window_count)
-        documents = context.materialize_history_documents(version, ("gantt_graph_json",))
-        return PlanGanttGraphLoad(scope, history, documents, scoped_batch_ids)
+        graph_inputs = read_official_gantt_graph_inputs(
+            context.repo,
+            context.archive,
+            version,
+            scoped_batch_ids=scoped_batch_ids,
+            include_reservations=False,
+        )
+        return PlanGanttGraphLoad(scope, history, graph_inputs)
 
     def capacity_projections(self, context: PlanReadContext, scope: PlanReadScope) -> PlanCapacityLoad:
         entry, span = context.selected(scope.plan_ref)
@@ -489,6 +571,13 @@ class WorkbenchPlanQueryService:
         entry, span = context.selected(scope.plan_ref)
         rows = context.scoped_rows(entry, scope)
         _bound_window(len(rows))
+        delivery = admit_plan_delivery(
+            context,
+            entry,
+            scope,
+            scoped_rows=rows,
+            delivery_cache=self.delivery_cache,
+        )
         occupancy = context.version_occupancy(entry.version, rows)
         return PlanExportLoad(
             entry,
@@ -496,6 +585,5 @@ class WorkbenchPlanQueryService:
             scope,
             rows,
             occupancy,
-            context.paused_remainder_efforts(entry.version, rows, occupancy),
-            admit_plan_delivery(context, entry, scope, scoped_rows=rows),
+            delivery,
         )

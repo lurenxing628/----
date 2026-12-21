@@ -43,7 +43,7 @@ class ArrangementSegment:
 def frozen_history_segments(
     raw_segments: Optional[Sequence[Mapping[str, Any]]],
 ) -> Tuple[HistorySegment, ...]:
-    """Decode frozen ``gantt_graph`` historical segment dicts into typed ``HistorySegment`` items."""
+    """Decode frozen official-baseline historical segment dicts into typed ``HistorySegment`` items."""
     if not raw_segments:
         return ()
     return tuple(

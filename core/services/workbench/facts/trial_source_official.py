@@ -14,7 +14,7 @@ class PublishedVersion:
     read from the database again: each plan row's machine and operator names (``Schedule.machine_label`` /
     ``operator_label``, by the row's ``task_ref``; ``rows`` gives every plan row's ``task_ref`` and both labels) and
     each internal execution seed's frozen report segments (``frozen_segments`` gives them by operation ref as
-    ``history_documents.gantt_graph_frozen_segments`` reads them, decoded on first use from text already read): the
+    ``ScheduleFrozenSegments`` / ``history_documents.frozen_segment_dicts`` projects them): the
     periods and permanent resource refs that seed occupied and the machine and operator names they recorded. A plan
     row records the name its adopted source held and a frozen segment the name at publication, so one version may hold
     one resource under two names: each name is read where the version recorded it, never through one version-wide

@@ -27,7 +27,7 @@ from typing import (
 
 from core.infrastructure.schema_declaration import declared_tables
 from core.services.workbench.facts.captured_resources import RESOURCE_FACT_TABLES, CapturedResourceFacts
-from core.services.workbench.facts.history_documents import HistoryDocuments
+from core.services.workbench.facts.history_documents import HistoryDocuments, frozen_segment_dicts
 from core.services.workbench.facts.source_revisions import PREFLIGHT_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.facts.version_archive import (
     NO_ACTIVE_CHASSIS,
@@ -93,6 +93,8 @@ SCOPED_ARCHIVE_TABLES = frozenset(
         "ScheduleVersionBatches",
         "ScheduleDeferredOperations",
         "ScheduleBatchWithdrawals",
+        "ScheduleFrozenSegments",
+        "ScheduleVersionRelations",
     )
 )
 #: 运行归档按批次切片的表：忙工序落在绑定闭包之外时按扩大后的批次集另读。
@@ -100,9 +102,15 @@ _BATCH_SLICE_TABLES = (
     "WorkbenchEntityRefs", "Batches", "Parts", "BatchOperations", "WorkbenchPlanSourceRefs", "BatchMaterials",
     "BatchMaterialStages", "BatchMaterialArrivals", "BatchExternalContexts",
 )
-#: 正式版本的五张版本表：运行归档有基线时只装基线版本自身的行，没有基线时为空。
+#: 正式版本的七张业务版本表（不含纯展示关键链表 ``ScheduleCriticalChain``）：运行归档有基线时只装基线版本自身的行，没有基线时为空。
 VERSION_TABLES = (
-    "ScheduleHistory", "Schedule", "ScheduleVersionBatches", "ScheduleDeferredOperations", "ScheduleBatchWithdrawals",
+    "ScheduleHistory",
+    "Schedule",
+    "ScheduleVersionBatches",
+    "ScheduleDeferredOperations",
+    "ScheduleBatchWithdrawals",
+    "ScheduleFrozenSegments",
+    "ScheduleVersionRelations",
 )
 
 CORRUPT_ARCHIVE = "Corrupt production facts archive"
@@ -200,16 +208,17 @@ def latest_history(source) -> Optional[Dict[str, Any]]:
 
 def official_baseline_and_history(source) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     """The newest official plan in ``source`` paired with its ``ScheduleHistory`` row (or ``None`` when none was
-    adopted). The plan's rows are that version's own archive (``source.version_archive_scope``), its frozen
-    execution-seed segments its gantt graph (``source.history_documents``): ``source`` builds each version's archive
-    and decodes each history row once, so every reader of this plan in the same read source shares them. The plan is
-    a plain comparable document (``content.same``), which a trial admission also saves."""
+    adopted). The plan's rows and its frozen execution-seed segments (from ``ScheduleFrozenSegments``) come from that
+    version's own archive (``source.version_archive_scope``): ``source`` builds each version's archive once, so every
+    reader of this plan in the same read source shares them. The plan is a plain comparable document
+    (``content.same``), which a trial admission also saves."""
     latest = latest_history(source)
     if latest is None:
         return {"plan_ref": None, "version": None, "rows": (), "frozen_segments": {}}, None
-    rows = source.version_archive_scope(latest["version"]).rows
-    frozen_segments: Dict[str, List[Dict[str, Any]]] = (
-        source.history_documents(latest).frozen_segments if rows else {}
+    archive = source.version_archive_scope(latest["version"])
+    rows = archive.rows
+    frozen_segments: Dict[str, List[Dict[str, str]]] = (
+        frozen_segment_dicts(archive.frozen_segments) if rows else {}
     )
     return (
         {"plan_ref": latest["plan_ref"], "version": latest["version"], "rows": rows, "frozen_segments": frozen_segments},
@@ -226,7 +235,7 @@ def official_version(source) -> Optional[int]:
 
 def official_baseline(source) -> Dict[str, Any]:
     """The newest official plan in ``source``: its plan ref, version, Schedule rows by id and frozen execution-seed
-    segments (from ``ScheduleHistory.gantt_graph_json``), or no version when none was adopted. That version's batch
+    segments (from ``ScheduleFrozenSegments``), or no version when none was adopted. That version's batch
     heads and deferred operations are read through the same archive (``source.version_archive_scope``).
 
     ``source`` reads tables by name: this transaction's ``ProductionFactsCapture``, or an admitted run archive
@@ -508,7 +517,7 @@ class ProductionFactsCapture(FactsCaptureBase):
         target_batch_ids.update(extra_batch_ids)
         target_batch_ids.update(busy_operations.values())
         if baseline_version is None:
-            # 无基线时五张版本表不读，归档里是声明列的空表。
+            # 无基线时七张版本表不读，归档里是声明列的空表。
             archived_batch_refs: FrozenSet[str] = frozenset()
             archived_operation_refs: FrozenSet[str] = frozenset()
             version_tables: Dict[str, Iterable[Mapping[str, Any]]] = dict.fromkeys(VERSION_TABLES, ())
@@ -519,13 +528,16 @@ class ProductionFactsCapture(FactsCaptureBase):
             archived_batch_refs = frozenset(row["batch_ref"] for row in archive.batches.values())
             target_batch_ids.update(live_version_batches(archive, self.batch_ids_by_ref).values())
             archived_operation_refs = frozenset(row["operation_ref"] for row in archive.rows).union(archive.deferred)
-            # 这一版的排程行、批次头与待料工序就是它的版本归档（都是 rowid 序）；头行与撤出登记按版本切片。
+            # 这一版的排程行、批次头、待料工序与冻结分段就是它的版本归档（都是 rowid 序）；头行、撤出登记与关系按版本切片。
             version_tables = {
                 "ScheduleHistory": [row for row in self.table("ScheduleHistory") if row["version"] == baseline_version],
                 "Schedule": archive.rows,
                 "ScheduleVersionBatches": archive.batches.values(),
                 "ScheduleDeferredOperations": archive.deferred.values(),
                 "ScheduleBatchWithdrawals": [row for row in self.table("ScheduleBatchWithdrawals")
+                                             if row["version"] == baseline_version],
+                "ScheduleFrozenSegments": archive.frozen_segment_rows,
+                "ScheduleVersionRelations": [row for row in self.table("ScheduleVersionRelations")
                                              if row["version"] == baseline_version],
             }
         return ArchiveTargets(selected_batch_refs, frozenset(busy_operations), frozenset(target_batch_ids),
@@ -572,9 +584,9 @@ class ProductionFactsCapture(FactsCaptureBase):
         (``prepare_scoped_archive``: the batches selected by ``batch_refs``, ``extra_batch_ids``, the busy operations'
         batches and the still-live batches of ``baseline_version``'s batch heads), with their parts, operations, refs,
         materials and frozen external contexts, and that version's ``ScheduleHistory`` row, its own archive
-        (``version_archive_scope``: plan rows, batch heads and deferred operations) and its withdrawals, keeping the
-        permanent refs they name even after the batch or operation was deleted. Without a baseline the five version
-        tables are empty.
+        (``version_archive_scope``: plan rows, batch heads, deferred operations and frozen segments), its withdrawals
+        and its frozen process relations, keeping the permanent refs they name even after the batch or operation was
+        deleted. Without a baseline the seven version tables are empty.
 
         The capture is bound (``bind_scope``) to a closure holding ``baseline_version``. When a busy operation lies
         outside that closure (its finish reaching past the run start) the archive's batch slices are those read for the

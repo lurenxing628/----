@@ -1,8 +1,9 @@
 """An already validated complete plan, prepared with no transaction open and written in the caller's write lock.
 
-``prepare_official_plan`` builds every row, the gantt graph and the audit from the validated evidence, draws the
-plan's and tasks' random refs and encodes every row's insert parameters; ``write_official_plan_in_tx`` only allocates
-the version and writes them under it.
+``prepare_official_plan`` builds every row, the frozen history segments, the frozen process relations
+(``ScheduleVersionRelations``), the critical chain (``ScheduleCriticalChain``) and the audit from the validated
+evidence, draws the plan's and tasks' random refs and encodes every row's insert parameters;
+``write_official_plan_in_tx`` only allocates the version and writes them under it.
 """
 
 from __future__ import annotations
@@ -14,12 +15,15 @@ from typing import Any, Callable, Dict, Mapping, Optional, Tuple, TypedDict
 from core.infrastructure.operation_logging import OperationLogger
 from core.services.workbench.facts.arrangement_segments import HistorySegment, arrangement_segments
 from core.services.workbench.facts.candidate_facts import RESOURCE_TABLES
-from core.services.workbench.facts.gantt_graph import build_gantt_graph
-from core.services.workbench.facts.history_documents import frozen_node_meta
+from core.services.workbench.facts.gantt_graph import compute_critical_chain
+from core.services.workbench.facts.history_documents import (
+    FrozenExecutionSegment,
+    frozen_schedule_scalars,
+)
 from core.services.workbench.facts.production_capture import FactsCaptureBase
 from core.services.workbench.facts.retention import retention_reason
 from core.services.workbench.facts.scheduling_preferences import prune_batches
-from core.shared.local_datetime import format_local_iso
+from core.shared.local_datetime import datetime_to_us, format_local_iso
 from core.shared.refs import new_ref
 from core.shared.strict_json import canonical_json
 from data.repositories.schedule_history_repo import ScheduleHistoryRepository
@@ -28,8 +32,11 @@ from data.repositories.schedule_version_archive_repo import (
     VERSION_HEAD_FIELDS,
     ScheduleVersionArchiveRepository,
     encode_deferred_operations,
+    encode_frozen_segments,
     encode_version_batches,
 )
+
+_NO_FROZEN_SEGMENTS: Tuple[FrozenExecutionSegment, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +116,10 @@ class PreparedOfficialPlan:
     batch_rows: Tuple[Tuple[Any, ...], ...]
     deferred_rows: Tuple[Tuple[Any, ...], ...]
     schedule_rows: Tuple[Tuple[Any, ...], ...]
+    frozen_segment_rows: Tuple[Tuple[Any, ...], ...]
+    relations_json: str
+    critical_task_refs_json: str
+    critical_edges_json: str
     batch_refs: Tuple[str, ...]
     log_action: str
     log_detail: Dict[str, Any]
@@ -232,15 +243,13 @@ def prepare_official_plan(
     operation_names = adoption_labels["operation_names"]
     ops_by_id = {op.id: op for op in prepared.operations}
     dispositions_by_op_id = {item["op_id"]: item for item in prepared.dispositions}
-    relations = {
-        item["operation_ref"]: item["predecessor_refs"]
-        for item in prepared.dispositions
-    }
 
     # 候选生成与试调采用准入均已剔除结案批次行，payload.schedule_rows 即为写入新正式计划的排程行。
     retained = payload.schedule_rows
     rows = []
-    graph_tasks = []
+    frozen_segment_items = []
+    version_relations = {}
+    chain_tasks = []
     task_intervals = {}
     plan_start = retained[0].start_time
     plan_end = retained[0].end_time
@@ -263,6 +272,7 @@ def prepare_official_plan(
             retention_source=prepared.seeds.retention_source_by_op_id[row.op_id],
         )
         task_ref = new_ref()
+        exec_fact = execution_facts.get(row.op_id)
         rows.append(
             {
                 "task_ref": task_ref,
@@ -297,22 +307,26 @@ def prepare_official_plan(
                 "supplier_label": snapshot["supplier_label"],
                 "retention_reason": row_retention,
                 "basis_kind": basis_kind,
+                **frozen_schedule_scalars(exec_fact, source=row.source, basis_kind=basis_kind),
             }
         )
-        exec_fact = execution_facts.get(row.op_id)
-        frozen_raw = () if exec_fact is None else exec_fact.execution_frozen_segments
-        for seg_start, seg_end, _, _, _ in frozen_raw:
+        version_relations[operation_ref] = disposition["predecessor_refs"]
+        frozen_raw = _NO_FROZEN_SEGMENTS if exec_fact is None else exec_fact.execution_frozen_segments
+        for segment_index, (seg_start, seg_end, m_id, o_id, seg_report_ref) in enumerate(frozen_raw):
             if seg_start < plan_start:
                 plan_start = seg_start
             if seg_end > plan_end:
                 plan_end = seg_end
-        frozen_segments = []
-        for seg_start, seg_end, m_id, o_id, seg_report_ref in frozen_raw:
             machine, operator = frozen_resource("machine", m_id), frozen_resource("operator", o_id)
-            frozen_segments.append({
-                "start": seg_start.isoformat(), "end": seg_end.isoformat(),
-                "machine_ref": machine.ref, "machine_label": machine.label,
-                "operator_ref": operator.ref, "operator_label": operator.label,
+            frozen_segment_items.append({
+                "operation_ref": operation_ref,
+                "segment_index": segment_index,
+                "start_us": datetime_to_us(seg_start),
+                "end_us": datetime_to_us(seg_end),
+                "machine_ref": machine.ref,
+                "machine_label": machine.label,
+                "operator_ref": operator.ref,
+                "operator_label": operator.label,
                 "report_ref": seg_report_ref,
             })
         if row.source == "internal":
@@ -335,28 +349,16 @@ def prepare_official_plan(
                 if row.start_time == row.end_time
                 else ((row.start_time, row.end_time, row.machine_id, row.operator_id),)
             )
-        graph_node = {
+        chain_tasks.append({
             "task_ref": task_ref,
             "operation_ref": operation_ref,
-            "batch_id": op.batch_id,
-            "piece_id": op.piece_id,
-            "sequence": op.seq,
-            "process_label": operation_names[row.op_id],
-            "start": row.start_time.isoformat(),
-            "end": row.end_time.isoformat(),
-            "basis_kind": basis_kind,
             "resource_segments": resource_segments,
-            **frozen_node_meta(exec_fact, source=row.source, basis_kind=basis_kind),
-        }
-        if frozen_segments:
-            graph_node["segments"] = frozen_segments
-        graph_tasks.append(graph_node)
+        })
         task_intervals[task_ref] = (row.start_time, row.end_time)
 
-    gantt_graph = build_gantt_graph(
-        graph_tasks,
-        relations,
-        scope="full_plan",
+    critical_task_refs, critical_edges = compute_critical_chain(
+        chain_tasks,
+        version_relations,
         task_intervals=task_intervals,
         operators=prepared.facts.capture.resource_facts().operators,
     )
@@ -442,8 +444,6 @@ def prepare_official_plan(
         "plan_start_time": plan_start_time,
         "plan_end_time": plan_end_time,
         "end_includes_point": end_includes_point,
-        "gantt_node_count": len(gantt_graph["nodes"]),
-        "gantt_graph_json": canonical_json(gantt_graph),
     }
     log_detail.update(
         plan_ref=plan_ref,
@@ -466,6 +466,10 @@ def prepare_official_plan(
         batch_rows=encode_version_batches(version_batches),
         deferred_rows=encode_deferred_operations(deferred_rows),
         schedule_rows=encode_schedule_rows(rows),
+        frozen_segment_rows=encode_frozen_segments(frozen_segment_items),
+        relations_json=canonical_json(version_relations),
+        critical_task_refs_json=canonical_json(critical_task_refs),
+        critical_edges_json=canonical_json(critical_edges),
         batch_refs=tuple(row["batch_ref"] for row in version_batches),
         log_action=action,
         log_detail=log_detail,
@@ -478,10 +482,19 @@ def write_official_plan_in_tx(conn, plan: PreparedOfficialPlan) -> OfficialPlanW
         raise RuntimeError("Official plan persistence requires the caller's write transaction")
     history = ScheduleHistoryRepository(conn)
     version = history.allocate_next_version()
-    # 写入顺序跟外键走：头行先写，版本批头按版本引用头行，排程行与待料工序再按版本批头引用它。
+    # 写入顺序跟外键走：头行先写，版本批头按版本引用头行，排程行与待料工序再按版本批头引用它；
+    # 冻结历史分段引用排程行 (version, operation_ref)，因此与工艺前驱、关键链在排程行之后写入。
     schedule_time = history.create(version, plan.head)
-    ScheduleVersionArchiveRepository(conn).create(version, plan.batch_rows, plan.deferred_rows)
+    archive = ScheduleVersionArchiveRepository(conn)
+    archive.create(version, plan.batch_rows, plan.deferred_rows)
     ScheduleRepository(conn).bulk_create(version, plan.schedule_rows)
+    archive.create_post_schedule(
+        version,
+        frozen_segments=plan.frozen_segment_rows,
+        relations_json=plan.relations_json,
+        critical_task_refs_json=plan.critical_task_refs_json,
+        critical_edges_json=plan.critical_edges_json,
+    )
     prune_batches(conn, plan.batch_refs)
     OperationLogger(conn).info(
         "scheduler",

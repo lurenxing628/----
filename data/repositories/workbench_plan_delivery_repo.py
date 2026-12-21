@@ -27,7 +27,8 @@ class WorkbenchPlanDeliveryRepository(BaseRepository):
             "SELECT s.id, s.task_ref, s.batch_id, s.operation_ref, s.seq, s.op_type_name, s.piece_id, "
             "s.source, s.start_us, s.end_us, s.machine_id, s.machine_ref, s.machine_label, "
             "s.operator_id, s.operator_ref, s.operator_label, s.supplier_id, "
-            "s.retention_reason, s.basis_kind, s.setup_us, s.unit_us, s.quantity, s.remaining_quantity "
+            "s.retention_reason, s.basis_kind, s.entry_report_ref, s.exit_report_ref, "
+            "s.pause_ref, s.first_actual_start_us, s.setup_us, s.unit_us, s.quantity, s.remaining_quantity "
             "FROM Schedule s WHERE s.version = ? ORDER BY s.start_us, s.id",
             (int(version),),
         )

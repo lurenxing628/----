@@ -591,15 +591,10 @@ def register_run_official_delay(
     )
     source_idx = diag_request.add_source(anchor_us, members)
 
-    relations = facts.baseline_relations
-    first_starts = docs.frozen_first_actual_starts
-    pause_refs = docs.frozen_pause_refs
-    efforts = docs.operation_effort or {}
-    exit_reports = {
-        node["operation_ref"]: node.get("exit_report_ref")
-        for node in docs.gantt_graph.get("nodes", ())
-    }
     archive = facts.baseline_archive
+    relations = archive.relations
+    efforts = docs.operation_effort or {}
+    rows_by_op = {row["operation_ref"]: row for row in archive.rows}
     archive_heads_by_ref = {head["batch_ref"]: head for head in archive.batches.values()}
     deferred_by_op = archive.deferred
     tasks_by_batch: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
@@ -621,10 +616,11 @@ def register_run_official_delay(
         for task in batch_tasks:
             op_ref = task["operation_ref"]
             row_ref = task["row_ref"]
+            sched_row = rows_by_op[op_ref]
             start_dt, end_dt = intervals[row_ref]
             segs, _last_actual = segs_by_op[op_ref]
             is_seed = op_ref in seed_op_refs
-            is_paused = op_ref in pause_refs
+            is_paused = sched_row["pause_ref"] is not None
             if is_paused:
                 missing_mask |= DELAY_MISSING_EXECUTION
             role = _node_role_from_run(
@@ -640,14 +636,12 @@ def register_run_official_delay(
                 if role in _PROVEN_WORK_ROLES
                 and task["source"] == SourceType.INTERNAL.value
                 and eff is not None
-                and type(eff.get("required_standard_us")) is int
-                and eff["required_standard_us"] >= 0
+                and eff["required_standard_us"] is not None
                 else None
             )
             if role in _PROVEN_WORK_ROLES and task["source"] == SourceType.INTERNAL.value and work_us is None:
                 missing_mask |= DELAY_MISSING_EFFORT
-            first_raw = first_starts.get(op_ref)
-            first_start_us = datetime_to_us(datetime.fromisoformat(first_raw)) if first_raw else None
+            first_start_us = sched_row["first_actual_start_us"]
             m_info = task["machine"]
             o_info = task["operator"]
             m_ref = m_info["ref"] if m_info is not None else None
@@ -661,7 +655,7 @@ def register_run_official_delay(
                 operator_key=key_by_ref.get(("operator", o_ref)) if o_ref else None,
                 role=role,
                 urgent=urgent,
-                predecessor_op_refs=tuple(relations.get(op_ref, ())),
+                predecessor_op_refs=tuple(relations[op_ref]),
                 gates=(),
                 group_key=_merged_external_group_key_from_effort(task["source"], eff, task.get("piece_id")),
                 work_us=work_us,
@@ -674,7 +668,7 @@ def register_run_official_delay(
                 operator_label=o_info["label"] if o_info is not None else None,
                 task_ref=task["task_ref"],
                 row_ref=row_ref,
-                report_ref=exit_reports.get(op_ref),
+                report_ref=sched_row["exit_report_ref"],
             ))
 
         deferred_ops = [
@@ -754,23 +748,13 @@ def build_official_plan_diagnosis_frame(
     batch_heads_by_ref: Mapping[str, Mapping[str, Any]],
     version_rows: Sequence[Mapping[str, Any]],
     deferred_rows: Sequence[Mapping[str, Any]],
-    gantt_graph: Mapping[str, Any],
+    relations: Mapping[str, Sequence[str]],
     parsed_frozen_segments: Mapping[str, Sequence[FrozenSegment]],
     operation_effort: Optional[Mapping[str, Mapping[str, Any]]],
     base_missing: int,
 ) -> Tuple[DeliveryProjection, DelayDiagnosisProjection]:
     """Run official-plan delivery + delay diagnosis in its own historical frame (separate from live capacity)."""
     diag_request = DelayDiagnosisRequest()
-    nodes_by_op = {node["operation_ref"]: node for node in gantt_graph.get("nodes", ())}
-    relations = {op_ref: node.get("predecessor_operation_refs", ()) for op_ref, node in nodes_by_op.items()}
-    pause_refs = {op_ref: node["pause_ref"] for op_ref, node in nodes_by_op.items() if "pause_ref" in node}
-    first_starts = {
-        op_ref: node["first_actual_start"] for op_ref, node in nodes_by_op.items() if "first_actual_start" in node
-    }
-    exit_reports = {
-        op_ref: node.get("exit_report_ref")
-        for op_ref, node in nodes_by_op.items()
-    }
 
     members: List[DelaySourceMember] = []
     segs_by_op: Dict[str, Tuple[DelayNodeSegmentSpec, ...]] = {}
@@ -780,8 +764,8 @@ def build_official_plan_diagnosis_frame(
     for row in version_rows:
         op_ref = row["operation_ref"]
         rows_by_batch[row["batch_id"]].append(row)
-        row_m_ref = row.get("machine_ref")
-        row_o_ref = row.get("operator_ref")
+        row_m_ref = row["machine_ref"]
+        row_o_ref = row["operator_ref"]
         if row_m_ref:
             machine_refs.add(row_m_ref)
         specs: List[DelayNodeSegmentSpec] = []
@@ -800,8 +784,8 @@ def build_official_plan_diagnosis_frame(
                 source=row["source"],
                 retention_reason=row["retention_reason"],
                 interval=(us_to_datetime(row["start_us"]), us_to_datetime(row["end_us"])),
-                machine=None if row_m_ref is None else {"ref": row_m_ref, "label": row.get("machine_label")},
-                operator=None if row_o_ref is None else {"ref": row_o_ref, "label": row.get("operator_label")},
+                machine=None if row_m_ref is None else {"ref": row_m_ref, "label": row["machine_label"]},
+                operator=None if row_o_ref is None else {"ref": row_o_ref, "label": row["operator_label"]},
                 history=history,
             )
             public_segments = has_public_segments(expanded)
@@ -840,14 +824,14 @@ def build_official_plan_diagnosis_frame(
                     False,
                     resources=DelaySegmentResources(
                         row_m_ref,
-                        row.get("machine_label"),
+                        row["machine_label"],
                         row_o_ref,
-                        row.get("operator_label"),
+                        row["operator_label"],
                         segment_index=None,
                     ),
                 ))
         segs_by_op[op_ref] = tuple(specs)
-        label = _op_label(row["seq"], row.get("op_type_name"), row.get("piece_id"))
+        label = _op_label(row["seq"], row["op_type_name"], row["piece_id"])
         for spec in specs:
             if spec.end_us <= spec.start_us:
                 continue
@@ -867,7 +851,7 @@ def build_official_plan_diagnosis_frame(
     for drow in deferred_rows:
         deferred_by_batch[drow["batch_ref"]].append({
             "operation_ref": drow["operation_ref"],
-            "label": _op_label(drow["seq"], drow.get("op_type_name"), drow.get("piece_id")),
+            "label": _op_label(drow["seq"], drow["op_type_name"], drow["piece_id"]),
             "reason": drow["reason"],
             "material_ready_date": None,
         })
@@ -883,7 +867,7 @@ def build_official_plan_diagnosis_frame(
             op_ref = row["operation_ref"]
             segs = segs_by_op[op_ref]
             is_seed = row["basis_kind"] == ScheduleBasisKind.EXECUTION_SEED.value
-            pause_ref = pause_refs.get(op_ref)
+            pause_ref = row["pause_ref"]
             if pause_ref is not None:
                 missing_mask |= DELAY_MISSING_EXECUTION
             role = _node_role_from_run(
@@ -896,46 +880,43 @@ def build_official_plan_diagnosis_frame(
             eff = efforts.get(op_ref)
             work_us: Optional[int] = None
             if role in _PROVEN_WORK_ROLES and row["source"] == SourceType.INTERNAL.value:
-                if eff is not None and type(eff.get("required_standard_us")) is int and eff["required_standard_us"] >= 0:
+                if eff is not None and eff["required_standard_us"] is not None:
                     work_us = eff["required_standard_us"]
                 elif (
                     role != DELAY_ROLE_PAUSED
                     and op_ref not in parsed_frozen_segments
-                    and type(row.get("setup_us")) is int
-                    and type(row.get("unit_us")) is int
-                    and type(row.get("quantity")) is int
+                    and row["quantity"] is not None
                 ):
                     std_us = row["setup_us"] + row["unit_us"] * row["quantity"]
                     if std_us >= 0:
                         work_us = std_us
                 if work_us is None:
                     missing_mask |= DELAY_MISSING_EFFORT
-            first_raw = first_starts.get(op_ref)
-            first_start_us = datetime_to_us(datetime.fromisoformat(first_raw)) if first_raw else None
-            row_m_ref = row.get("machine_ref")
-            row_o_ref = row.get("operator_ref")
+            first_start_us = row["first_actual_start_us"]
+            row_m_ref = row["machine_ref"]
+            row_o_ref = row["operator_ref"]
             nodes.append(DelayNodeSpec(
                 operation_ref=op_ref,
-                label=_op_label(row["seq"], row.get("op_type_name"), row.get("piece_id")),
+                label=_op_label(row["seq"], row["op_type_name"], row["piece_id"]),
                 start_us=row["start_us"],
                 end_us=row["end_us"],
                 machine_key=row_m_ref,
                 operator_key=row_o_ref,
                 role=role,
                 urgent=urgent,
-                predecessor_op_refs=tuple(relations.get(op_ref, ())),
+                predecessor_op_refs=tuple(relations[op_ref]),
                 gates=(),
-                group_key=_merged_external_group_key_from_effort(row["source"], eff, row.get("piece_id")),
+                group_key=_merged_external_group_key_from_effort(row["source"], eff, row["piece_id"]),
                 work_us=work_us,
                 first_start_us=first_start_us,
                 segments=segs,
                 source=row["source"],
                 machine_ref=row_m_ref,
-                machine_label=row.get("machine_label"),
+                machine_label=row["machine_label"],
                 operator_ref=row_o_ref,
-                operator_label=row.get("operator_label"),
-                task_ref=row.get("task_ref"),
-                report_ref=exit_reports.get(op_ref),
+                operator_label=row["operator_label"],
+                task_ref=row["task_ref"],
+                report_ref=row["exit_report_ref"],
             ))
         actual_candidates = [
             (

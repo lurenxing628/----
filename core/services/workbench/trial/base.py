@@ -13,13 +13,14 @@ from core.models.workbench_trial import issue, reject
 from core.services.workbench.facts.candidate_projection import candidate_completeness
 from core.services.workbench.facts.candidate_read_source import read_candidate_source
 from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.history_documents import frozen_segment_dicts
 from core.services.workbench.facts.production_capture import official_baseline, scope_at_version
 from core.services.workbench.facts.trial_origin import TrialOrigin, TrialSource
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.trial_source_official import OfficialTrialSource, PublishedVersion
 from core.services.workbench.plan.projection import project_official_plan
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
-from core.shared.local_datetime import row_interval
+from core.shared.local_datetime import row_interval, us_to_datetime
 from core.shared.refs import new_ref
 from core.shared.stored_dates import stored_day
 from data.repositories.schedule_version_archive_repo import VERSION_HEAD_FIELDS
@@ -176,8 +177,8 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
     # 第二次是最终闭包（``LivePreflightFacts.bind_scope``，同时按最新正式头注入台账的当前正式计划）。
     versions = scope_at_version(conn, latest, extra_versions=(version,))
     capture.bind_scope(versions)
-    # 这一版的计划头行取捕获自己读的那一行：它的文档按版本只建一次，同版建稿时与随后的正式基准
-    # （official_baseline）共用同一份，甘特图只解码一次；发布来源也读这一行。
+    # 这一版的计划头行取捕获自己读的那一行：头行文档按版本惰性解码缓存一次，冻结分段与排程归档读自
+    # version_archive_scope；同版建稿时与随后的正式基准（official_baseline）共用同一份，发布来源也读这一行。
     history = next(row for row in capture.table("ScheduleHistory") if row["version"] == version)
     documents = capture.history_documents(history)
     # 原安排、批次与待料工序都按这一版自己的归档（铁律①）：仍是现场同一永久身份的取现场原样，之后已删除或被替换
@@ -198,14 +199,7 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
         archive, retired, refs, capture.index("Batches", "batch_id"), capture.index("Parts", "part_no")
     )
     result = []
-    frozen_segments = documents.frozen_segments
-    pause_refs = documents.frozen_pause_refs
-    first_actual_starts = documents.frozen_first_actual_starts
-    exit_report_refs = {
-        node["operation_ref"]: node["exit_report_ref"]
-        for node in documents.gantt_graph["nodes"]
-        if node.get("exit_report_ref")
-    }
+    frozen_segments = frozen_segment_dicts(archive.frozen_segments)
     for raw_row in schedule_rows:
         op_ref = raw_row["operation_ref"]
         op = operations[live_op_ids[op_ref]] if op_ref in live_op_ids else retired[op_ref][0]
@@ -230,12 +224,12 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
         orig["source_retention_reason"] = raw_row["retention_reason"]
         if raw_row["basis_kind"] != ScheduleBasisKind.EXECUTION_SEED.value and op_ref in frozen_segments:
             orig["source_frozen_segments"] = frozen_segments[op_ref]
-        if op_ref in pause_refs:
-            orig["source_pause_ref"] = pause_refs[op_ref]
-        if op_ref in first_actual_starts:
-            orig["source_first_actual_start"] = first_actual_starts[op_ref]
-        if op_ref in exit_report_refs:
-            orig["source_exit_report_ref"] = exit_report_refs[op_ref]
+        if raw_row["pause_ref"] is not None:
+            orig["source_pause_ref"] = raw_row["pause_ref"]
+        if raw_row["first_actual_start_us"] is not None:
+            orig["source_first_actual_start"] = us_to_datetime(raw_row["first_actual_start_us"]).isoformat()
+        if raw_row["exit_report_ref"] is not None:
+            orig["source_exit_report_ref"] = raw_row["exit_report_ref"]
         if raw_row["is_point_event"] == 1:
             orig["point_work"] = _official_point_work(raw_row)
     # 仍有效的待料工序按准入闭包读；之后已删除或被替换的留来源存档的原样与所在批次。

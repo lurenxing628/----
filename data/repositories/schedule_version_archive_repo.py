@@ -1,10 +1,11 @@
-"""正式版本自有归档的两张版本表：批次头 ``ScheduleVersionBatches`` 与待料工序 ``ScheduleDeferredOperations``，以及
-版本上的撤出登记 ``ScheduleBatchWithdrawals``。
+"""正式版本自有归档的版本表：批次头 ``ScheduleVersionBatches``、待料工序 ``ScheduleDeferredOperations``、
+冻结历史报工分段 ``ScheduleFrozenSegments``、冻结工艺前驱 ``ScheduleVersionRelations``、关键链
+``ScheduleCriticalChain``，以及版本上的撤出登记 ``ScheduleBatchWithdrawals``。
 
-两张版本表的写侧只有正式计划落库一处，与 ``ScheduleHistory`` 头行同事务；撤出登记的写侧只有“从当前计划撤出”命令一处
-（``record_withdrawal``），与命令回执同事务。读侧批次头按版本整份读出或按批次号、批次永久编号成批点查，待料工序按批次
-永久编号成批点查（只取批次与工序两列身份），回看历史版本不反查活表。版本批次头冻结的字段清单、SQL 读取侧“批次头身份
-仍有效”与在用底盘判定（再扣登记撤出）也只在这里写一次，供落库、回看与各仓储拼接共用。
+五张版本归档表的写侧只有正式计划落库一处，与 ``ScheduleHistory`` 头行同事务（批次头与待料工序先于排程行写入，
+冻结分段、工艺前驱与关键链紧随排程行写入以满足外键约束）；撤出登记的写侧只有“从当前计划撤出”命令一处
+（``record_withdrawal``），与命令回执同事务。读侧按版本整份或窄条件直查，回看历史版本不反查活表。版本批次头冻结的
+字段清单、SQL 读取侧“批次头身份仍有效”与在用底盘判定（再扣登记撤出）也只在这里写一次，供落库、回看与各仓储拼接共用。
 """
 
 from __future__ import annotations
@@ -27,6 +28,11 @@ _DEFERRED_ROW_COLUMNS = (
     "reason",
 )
 DEFERRED_OPERATION_COLUMNS = ("version",) + _DEFERRED_ROW_COLUMNS
+_FROZEN_SEGMENT_ROW_COLUMNS = (
+    "operation_ref", "segment_index", "start_us", "end_us",
+    "machine_ref", "machine_label", "operator_ref", "operator_label", "report_ref",
+)
+FROZEN_SEGMENT_COLUMNS = ("version",) + _FROZEN_SEGMENT_ROW_COLUMNS
 
 #: 版本批次头 ``v`` 里批次身份仍有效的那些批次的当前批次号：按永久编号主键点查身份（有效标记加一元 + 不参与选索引）。
 #: 拼接方紧接着写自己对 ``v.version`` 的条件（``= ?`` 或 ``IN (...)``）。
@@ -70,7 +76,19 @@ _INSERT_DEFERRED_SQL = (
     "INSERT INTO ScheduleDeferredOperations (" + ", ".join(DEFERRED_OPERATION_COLUMNS) + ") VALUES ("
     + ", ".join("?" for _ in DEFERRED_OPERATION_COLUMNS) + ")"
 )
+_INSERT_FROZEN_SEGMENT_SQL = (
+    "INSERT INTO ScheduleFrozenSegments (" + ", ".join(FROZEN_SEGMENT_COLUMNS) + ") VALUES ("
+    + ", ".join("?" for _ in FROZEN_SEGMENT_COLUMNS) + ")"
+)
+_INSERT_VERSION_RELATIONS_SQL = (
+    "INSERT INTO ScheduleVersionRelations (version, predecessor_refs_json) VALUES (?, ?)"
+)
+_INSERT_CRITICAL_CHAIN_SQL = (
+    "INSERT INTO ScheduleCriticalChain (version, critical_task_refs_json, critical_edges_json) VALUES (?, ?, ?)"
+)
 _VERSION_BATCH_SELECT = "SELECT " + ", ".join(VERSION_BATCH_COLUMNS) + " FROM ScheduleVersionBatches WHERE version = ?"
+_FROZEN_SEGMENT_SELECT_COLS = ", ".join(FROZEN_SEGMENT_COLUMNS)
+_FROZEN_SEGMENT_ALIASED_COLS = ", ".join("s." + col for col in FROZEN_SEGMENT_COLUMNS)
 
 
 def encode_version_batches(batches: Sequence[Mapping[str, Any]]) -> Tuple[Tuple[Any, ...], ...]:
@@ -83,12 +101,32 @@ def encode_deferred_operations(deferred: Sequence[Mapping[str, Any]]) -> Tuple[T
     return tuple(tuple(row[c] for c in _DEFERRED_ROW_COLUMNS) for row in deferred)
 
 
+def encode_frozen_segments(segments: Sequence[Mapping[str, Any]]) -> Tuple[Tuple[Any, ...], ...]:
+    """冻结历史报工分段除版本号外的插入参数（``FROZEN_SEGMENT_COLUMNS`` 去掉版本号），在写锁之外编码。"""
+    return tuple(tuple(row[c] for c in _FROZEN_SEGMENT_ROW_COLUMNS) for row in segments)
+
+
 class ScheduleVersionArchiveRepository(BaseRepository):
     def create(self, version: int, batches: Sequence[Tuple[Any, ...]], deferred: Sequence[Tuple[Any, ...]]) -> None:
         """写入正式版 ``version`` 的批次头与待料工序（``encode_version_batches`` / ``encode_deferred_operations`` 编好的
         参数，这里只补版本号）；批次头先写，排程行与待料工序都按版本引用它。"""
         self.executemany(_INSERT_VERSION_BATCH_SQL, ((version, *row) for row in batches))
         self.executemany(_INSERT_DEFERRED_SQL, ((version, *row) for row in deferred))
+
+    def create_post_schedule(
+        self,
+        version: int,
+        *,
+        frozen_segments: Sequence[Tuple[Any, ...]],
+        relations_json: str,
+        critical_task_refs_json: str,
+        critical_edges_json: str,
+    ) -> None:
+        """在 ``Schedule`` 行写入之后，写入正式版 ``version`` 的冻结历史报工分段、冻结工艺前驱与关键链。"""
+        if frozen_segments:
+            self.executemany(_INSERT_FROZEN_SEGMENT_SQL, ((version, *row) for row in frozen_segments))
+        self.execute(_INSERT_VERSION_RELATIONS_SQL, (version, relations_json))
+        self.execute(_INSERT_CRITICAL_CHAIN_SQL, (version, critical_task_refs_json, critical_edges_json))
 
     def record_withdrawal(
         self,
@@ -137,3 +175,102 @@ class ScheduleVersionArchiveRepository(BaseRepository):
         for batch_ref, operation_ref in rows:
             grouped[batch_ref].add(operation_ref)
         return {batch_ref: frozenset(refs) for batch_ref, refs in grouped.items()}
+
+    def list_frozen_segments(
+        self,
+        version: int,
+        *,
+        operation_refs: Optional[Collection[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """读取正式版 ``version`` 的冻结历史报工分段（按工序与 ``segment_index`` 升序）；指定 ``operation_refs`` 时仅点查目标工序。"""
+        ver = int(version)
+        if operation_refs is None:
+            return self.fetchall(
+                f"SELECT {_FROZEN_SEGMENT_SELECT_COLS} FROM ScheduleFrozenSegments "
+                "WHERE version = ? ORDER BY operation_ref ASC, segment_index ASC",
+                (ver,),
+            )
+        refs = list(dict.fromkeys(operation_refs))
+        if not refs:
+            return []
+        return self.fetchall(
+            f"SELECT {_FROZEN_SEGMENT_ALIASED_COLS} "
+            "FROM json_each(?) AS op "
+            "CROSS JOIN ScheduleFrozenSegments s ON s.version = ? AND s.operation_ref = op.value "
+            "ORDER BY s.operation_ref ASC, s.segment_index ASC",
+            (json.dumps(refs), ver),
+        )
+
+    def list_frozen_segments_for_operation(self, version: int, operation_ref: str) -> List[Dict[str, Any]]:
+        """按 ``(version, operation_ref)`` 主键前缀点查单道工序的冻结历史报工分段（按 ``segment_index`` 升序）。"""
+        return self.fetchall(
+            f"SELECT {_FROZEN_SEGMENT_SELECT_COLS} FROM ScheduleFrozenSegments "
+            "WHERE version = ? AND operation_ref = ? ORDER BY segment_index ASC",
+            (int(version), operation_ref),
+        )
+
+    def frozen_segment_window_ops(self, version: int, start_us: int, end_us: int) -> FrozenSet[str]:
+        """沿 ``idx_schedule_frozen_segments_version_span(version, end_us, start_us)`` 直查与半开窗 ``[start_us, end_us)`` 相交的工序永久编号。"""
+        rows = self.execute(
+            "SELECT DISTINCT operation_ref FROM ScheduleFrozenSegments "
+            "WHERE version = ? AND end_us > ? AND start_us < ?",
+            (int(version), int(start_us), int(end_us)),
+        )
+        return frozenset(row[0] for row in rows)
+
+    def frozen_segment_resource_labels(
+        self,
+        version: int,
+        *,
+        machine_refs: Collection[str],
+        operator_refs: Collection[str],
+    ) -> Dict[str, str]:
+        """窄查正式版 ``version`` 的冻结历史报工分段中指定永久设备与人员在发布时冻结的名称（按 ``Schedule.id, segment_index`` 序）。"""
+        machines = tuple(dict.fromkeys(machine_refs))
+        operators = tuple(dict.fromkeys(operator_refs))
+        if not machines and not operators:
+            return {}
+        conditions: List[str] = []
+        params: List[Any] = [int(version)]
+        if machines:
+            conditions.append("f.machine_ref IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(machines))
+        if operators:
+            conditions.append("f.operator_ref IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(operators))
+        rows = self.conn.execute(
+            "SELECT f.machine_ref, f.machine_label, f.operator_ref, f.operator_label "
+            "FROM ScheduleFrozenSegments f "
+            "JOIN Schedule s ON s.version = f.version AND s.operation_ref = f.operation_ref "
+            f"WHERE f.version = ? AND ({' OR '.join(conditions)}) "
+            "ORDER BY s.id ASC, f.segment_index ASC",
+            tuple(params),
+        ).fetchall()
+        machine_set = set(machines)
+        operator_set = set(operators)
+        target_count = len(machine_set | operator_set)
+        labels: Dict[str, str] = {}
+        for machine_ref, machine_label, operator_ref, operator_label in rows:
+            if machine_ref in machine_set and machine_ref not in labels:
+                labels[machine_ref] = machine_label
+            if operator_ref in operator_set and operator_ref not in labels:
+                labels[operator_ref] = operator_label
+            if len(labels) == target_count:
+                break
+        return labels
+
+    def get_version_relations_json(self, version: int) -> Optional[str]:
+        """读取正式版 ``version`` 冻结工艺前驱关系 JSON 原文。"""
+        return self.fetchvalue(
+            "SELECT predecessor_refs_json FROM ScheduleVersionRelations WHERE version = ?",
+            (int(version),),
+            default=None,
+        )
+
+    def get_critical_chain_json(self, version: int) -> Optional[Tuple[str, str]]:
+        """读取正式版 ``version`` 关键链任务号与关键边 JSON 原文。"""
+        row = self.conn.execute(
+            "SELECT critical_task_refs_json, critical_edges_json FROM ScheduleCriticalChain WHERE version = ?",
+            (int(version),),
+        ).fetchone()
+        return None if row is None else (row[0], row[1])

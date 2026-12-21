@@ -8,13 +8,14 @@ from functools import cached_property, partial
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union, cast
 
 from core.infrastructure.connection_guards import query_only
+from core.models.content import read_stored_json
 from core.models.schedule_plan_resolution import SchedulePlanResolution
 from core.services.common.plan_catalog import PlanCatalog, PlanIdentityBindings
 from core.services.common.plan_query import SchedulePlanQueryService
 from core.services.workbench.facts.history_documents import (
     FrozenSegment,
     HistoryDocuments,
-    OfficialVersionGraphArtifact,
+    group_frozen_segments,
 )
 from core.services.workbench.facts.source_revisions import PLAN_SOURCE_KEYS, read_source_revisions
 from core.shared.local_datetime import LocalWindow, us_to_iso
@@ -22,7 +23,7 @@ from data.repositories.schedule_version_archive_repo import ScheduleVersionArchi
 from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
 from .calendar_context import SelectedPlanContext
-from .occupancy import VersionOccupancy, build_version_occupancy
+from .occupancy import EMPTY_VERSION_OCCUPANCY, VersionOccupancy, build_version_occupancy
 from .projection import is_paused_remainder_row
 
 
@@ -71,7 +72,6 @@ class PlanReadContext:
         *,
         references=None,
         entities=None,
-        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
     ):
         self.catalog = PlanCatalog(conn, logger=logger, references=references)
         self.conn, self.logger = conn, logger
@@ -86,13 +86,12 @@ class PlanReadContext:
         self._entity_by_ref: Dict[str, Any] = {}
         self._calendar_selections: Dict[Tuple[str, Optional[LocalWindow]], SelectedPlanContext] = {}
         self._history_documents: Dict[int, HistoryDocuments] = {}
-        self._version_graphs: Dict[int, OfficialVersionGraphArtifact] = (
-            dict(version_graphs) if version_graphs else {}
-        )
         self._history_columns = _HistoryColumns(self.repo)
         self._frozen_window_ops: Dict[Tuple[int, LocalWindow], FrozenSet[str]] = {}
         self.archive = ScheduleVersionArchiveRepository(conn, logger=logger)
         self._version_batches: Dict[int, Dict[str, Dict[str, Any]]] = {}
+        self._version_frozen_segments: Dict[int, Dict[str, Tuple[FrozenSegment, ...]]] = {}
+        self._version_relations: Dict[int, Dict[str, List[str]]] = {}
 
     @property
     def bindings(self) -> PlanIdentityBindings:
@@ -163,25 +162,17 @@ class PlanReadContext:
         """这一版的计划头行；仓储按版本缓存，同一读作用域每个版本只查一次。"""
         return self.repo.get_history_row(version)
 
-    def version_graph(self, version: int) -> Optional[OfficialVersionGraphArtifact]:
-        """返回槽外预载的正式版本不可变甘特图制品（未预载时为 None）。"""
-        return self._version_graphs.get(version)
-
     def history_documents(self, version: int) -> HistoryDocuments:
         """已选中版本的 History 文档：同一读作用域每个版本一份，按需仅查所读单列，每份文档最多解码一次。"""
         if version not in self._history_documents:
             self._history_documents[version] = HistoryDocuments(
                 partial(self._history_columns.read, version),
-                graph_artifact=self._version_graphs.get(version),
             )
         return self._history_documents[version]
 
     def materialize_history_documents(self, version: int, columns: Iterable[str]) -> HistoryDocuments:
         """读快照内先取出投影要解码的文档原文，解码留给读快照外的投影。"""
-        has_graph_artifact = version in self._version_graphs
         for column in columns:
-            if column == "gantt_graph_json" and has_graph_artifact:
-                continue
             self._history_columns.read(version, column)
         return self.history_documents(version)
 
@@ -191,13 +182,29 @@ class PlanReadContext:
             self._version_batches[version] = self.archive.list_batches(version)
         return self._version_batches[version]
 
+    def version_frozen_segments(self, version: int) -> Dict[str, Tuple[FrozenSegment, ...]]:
+        """这一版全量的冻结历史报工分段（``ScheduleFrozenSegments``），按工序永久编号缓存。"""
+        if version not in self._version_frozen_segments:
+            self._version_frozen_segments[version] = group_frozen_segments(
+                self.archive.list_frozen_segments(version)
+            )
+        return self._version_frozen_segments[version]
+
+    def version_relations(self, version: int) -> Dict[str, List[str]]:
+        """这一版冻结的工艺前驱关系（``ScheduleVersionRelations``），同一读作用域按版本只解码一次。"""
+        if version not in self._version_relations:
+            self._version_relations[version] = read_stored_json(
+                self.archive.get_version_relations_json(version), dict
+            )
+        return self._version_relations[version]
+
     @property
     def plan_query(self) -> SchedulePlanQueryService:
         return self.catalog.plan_query
 
-    def has_cached_schedule_rows(self, version: int) -> bool:
-        """这一版完整排程行是否已在本读作用域加载到内存。"""
-        return version in self._version_rows
+    def cached_schedule_rows(self, version: int) -> Optional[List[Dict[str, Any]]]:
+        """若这一版完整排程行已在本读作用域加载到内存，返回缓存列表；否则返回 None。"""
+        return self._version_rows.get(version)
 
     def schedule_rows(self, version: int) -> List[Dict[str, Any]]:
         if version not in self._version_rows:
@@ -205,33 +212,36 @@ class PlanReadContext:
         return self._version_rows[version]
 
     def frozen_window_ops(self, version: int, window: Optional[LocalWindow]) -> FrozenSet[str]:
-        """版本 ``version`` 中至少有一条冻结历史段与 ``window`` 相交的工序永久编号集合（同读快照按版本与窗口复用）。"""
+        """版本 ``version`` 中至少有一条冻结历史段与 ``window`` 相交的工序永久编号集合（走 ``ScheduleFrozenSegments`` 索引直查）。"""
         if window is None:
             return frozenset()
         key = (version, window)
         if key not in self._frozen_window_ops:
-            self._frozen_window_ops[key] = self.history_documents(version).frozen_segment_window_ops(
-                window.start, window.end
-            )
+            start_us, end_us = window.bounds_us
+            self._frozen_window_ops[key] = self.archive.frozen_segment_window_ops(version, start_us, end_us)
         return self._frozen_window_ops[key]
 
     def version_occupancy(self, version: int, rows: Sequence[Mapping[str, Any]]) -> VersionOccupancy:
-        """一版正式计划的冻结历史实占段与资源身份（同读快照按版本共享已缓存的甘特文档）。"""
-        return build_version_occupancy(
-            self.history_documents(version).parsed_frozen_segments,
-            rows,
-            self.identities_by_refs,
-        )
+        """一版正式计划的冻结历史实占段与资源身份：优先复用已加载的版本冻结分段，否则按目标行自制工序窄查 ``ScheduleFrozenSegments``。"""
+        if version in self._version_frozen_segments:
+            frozen_by_op = self._version_frozen_segments[version]
+        else:
+            internal_ops = [row["operation_ref"] for row in rows if row["source"] == "internal"]
+            if not internal_ops:
+                return EMPTY_VERSION_OCCUPANCY
+            frozen_by_op = group_frozen_segments(
+                self.archive.list_frozen_segments(version, operation_refs=internal_ops)
+            )
+        return build_version_occupancy(frozen_by_op, rows, self.identities_by_refs)
 
     def paused_remainder_efforts(
         self,
         version: int,
         rows: Sequence[Mapping[str, Any]],
-        occupancy: Optional[VersionOccupancy],
     ) -> Optional[HistoryDocuments]:
         """仅当当前页/切片存在暂停余段行时在读快照内取出该版工时账原文，交出该版文档，由投影（``paused_efforts``）
         解码；普通计划完全不触碰 operation_effort_json，交出 None。"""
-        if not any(is_paused_remainder_row(row, occupancy) for row in rows):
+        if not any(is_paused_remainder_row(row) for row in rows):
             return None
         return self.materialize_history_documents(version, ("operation_effort_json",))
 
@@ -323,8 +333,8 @@ class PlanReadContext:
             return None
         min_start_us = rows[0]["start_us"]
         max_end_us = rows[0]["end_us"]
-        min_frozen: Optional[str] = None
-        max_frozen: Optional[str] = None
+        min_frozen: Optional[datetime] = None
+        max_frozen: Optional[datetime] = None
         for row in rows:
             if row["start_us"] < min_start_us:
                 min_start_us = row["start_us"]
@@ -332,15 +342,17 @@ class PlanReadContext:
                 max_end_us = row["end_us"]
             if frozen_by_op and row["source"] == "internal":
                 for seg in frozen_by_op.get(row["operation_ref"], ()):
-                    if min_frozen is None or seg.start_iso < min_frozen:
-                        min_frozen = seg.start_iso
-                    if max_frozen is None or seg.end_iso > max_frozen:
-                        max_frozen = seg.end_iso
+                    if min_frozen is None or seg.start < min_frozen:
+                        min_frozen = seg.start
+                    if max_frozen is None or seg.end > max_frozen:
+                        max_frozen = seg.end
         start_iso = us_to_iso(min_start_us)
         end_iso = us_to_iso(max_end_us)
+        min_frozen_iso = None if min_frozen is None else min_frozen.isoformat()
+        max_frozen_iso = None if max_frozen is None else max_frozen.isoformat()
         return {
-            "start": min_frozen if min_frozen is not None and min_frozen < start_iso else start_iso,
-            "end": max_frozen if max_frozen is not None and max_frozen > end_iso else end_iso,
+            "start": min_frozen_iso if min_frozen_iso is not None and min_frozen_iso < start_iso else start_iso,
+            "end": max_frozen_iso if max_frozen_iso is not None and max_frozen_iso > end_iso else end_iso,
         }
 
     def calendar_selection(self, entry, scope) -> SelectedPlanContext:

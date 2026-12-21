@@ -1,6 +1,5 @@
 """Draft and scenario rulings over WorkbenchTrialRepository facts; the repository itself never rejects."""
 
-from functools import partial
 from typing import Any, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.models.content import StoredJsonCorrupt, read_stored_json
@@ -14,7 +13,7 @@ from core.models.workbench_trial_scenario_archive import (
 )
 from core.services.workbench.facts.archived_capture import ArchivedFactsCapture
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.history_documents import decode_frozen_segments
+from core.services.workbench.facts.history_documents import frozen_segment_dicts, group_frozen_segments
 from core.services.workbench.facts.production_capture import validate_production_archive
 from core.services.workbench.facts.trial_origin import TRIAL_FACTS_INVALID, TrialSource
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
@@ -24,6 +23,7 @@ from core.services.workbench.facts.trial_source_official import (
     settles_seed_segments,
 )
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 
 _CURRENT_FIELDS = frozenset(ARRANGEMENT_GEOMETRY_KEYS)
 _SOURCE_BASIS_KINDS = ("planned", "execution_seed", "group_actual_derived")
@@ -34,9 +34,9 @@ _SCENARIO_BAD_CURRENT = "试调方案安排字段不完整。"
 _SCENARIO_BAD_ROWS = "试调方案任务的永久行或原始顺序不完整。请刷新后重试。"
 _SCENARIO_NOT_FOUND = "未找到指定试调场景。"
 REFRESH_CANDIDATE_ROOT = "这份试调来自排产候选，请重新排产后再试调。"
-#: 草稿准入存下的正式基准：身份与它的冻结实绩段。它的排程行就是同一份归档的 ``Schedule`` 表（``scoped_archive`` 按基准
-#: 版本只留这一版的全部排程行），不另存一份；读回时由 ``admit_draft_header`` 从那里派生。
-_STORED_BASELINE_KEYS = ("plan_ref", "version", "frozen_segments")
+#: 草稿准入只存正式基准身份；排程行与冻结实绩段已在同一份归档的 ``Schedule`` 与 ``ScheduleFrozenSegments`` 表中
+#: （``scoped_archive`` 按基准版本只留这一版），不另存一份，读回时由 ``admit_draft_header`` 从那里派生。
+_STORED_BASELINE_KEYS = ("plan_ref", "version")
 
 
 class AdmittedDraftScalars(NamedTuple):
@@ -88,10 +88,9 @@ def _official_source(conn, head, rows: Sequence[Mapping[str, Any]], *, names: bo
     segments): a base that was the newest official plan at the draft's creation takes it from the plan the admission
     captured (``admission["baseline"]``). An older one reads, in the caller's read transaction, only what this reading
     uses from that version's permanent archive: its plan rows' names when the reading names the original side
-    (``names``) of an admitted row that holds a machine or an operator there (``_names_plan_row``), and the text of its
-    gantt graph when one of the admitted ``rows`` settles its seed segments (``settles_seed_segments``); its frozen
-    segments are decoded from that text (``decode_frozen_segments``) where they are first used, after the read
-    transaction ends."""
+    (``names``) of an admitted row that holds a machine or an operator there (``_names_plan_row``), and the frozen
+    segments from ``ScheduleFrozenSegments`` for the admitted ``rows`` that settle seed segments
+    (``settles_seed_segments``)."""
     document = head["admission"]["source"]
     version, baseline = document["identity"]["version"], head["admission"]["baseline"]
     if baseline["version"] == version:
@@ -102,10 +101,14 @@ def _official_source(conn, head, rows: Sequence[Mapping[str, Any]], *, names: bo
         if names and any(_names_plan_row(row["original"]) for row in rows)
         else ()
     )
-    if not any(settles_seed_segments(row["original"]) for row in rows):
+    seed_op_refs = [row["operation_ref"] for row in rows if settles_seed_segments(row["original"])]
+    if not seed_op_refs:
         return OfficialTrialSource.of(document, PublishedVersion(labels, dict))
-    raw_graph = repo.get_history_document_column(version, "gantt_graph_json")
-    return OfficialTrialSource.of(document, PublishedVersion(labels, partial(decode_frozen_segments, raw_graph)))
+    raw_segments = ScheduleVersionArchiveRepository(conn).list_frozen_segments(version, operation_refs=seed_op_refs)
+    return OfficialTrialSource.of(
+        document,
+        PublishedVersion(labels, lambda: frozen_segment_dicts(group_frozen_segments(raw_segments))),
+    )
 
 
 def load_draft_source(store: CandidateStore, head, rows: Sequence[Mapping[str, Any]], *, names: bool) -> TrialSource:
@@ -157,8 +160,9 @@ def admitted_draft_scalars(repo, draft_ref) -> AdmittedDraftScalars:
 
 def stored_admission(admission: Mapping[str, Any], facts: Dict[str, Any]) -> Dict[str, Any]:
     """The form a draft stores its ``admission`` in: ``facts`` (its scoped archive at the admission's baseline version,
-    ``ProductionFactsCapture.scoped_archive``) in place of the live tables, and the baseline without the plan rows that
-    archive's ``Schedule`` table already holds (``admit_draft_header`` derives them back)."""
+    ``ProductionFactsCapture.scoped_archive``) in place of the live tables, and the baseline identity only without the
+    plan rows or frozen segments that archive's ``Schedule`` and ``ScheduleFrozenSegments`` tables already hold
+    (``admit_draft_header`` derives both back)."""
     baseline = admission["baseline"]
     return {**admission, "facts": facts, "baseline": {key: baseline[key] for key in _STORED_BASELINE_KEYS}}
 
@@ -167,8 +171,9 @@ def admit_draft_header(raw):
     """Pure decode of one fetched draft header row (its ``admission_json``); rejects missing or corrupt storage. The
     admitted ``facts`` archive is handed on as its one decoded ``ArchivedFactsCapture``: the origin
     (``TrialOrigin.saved``), the live capture still matching it (``ProductionFactsCapture.use_admitted_tables``) and
-    the adopted suppliers all read that one instance. The baseline's plan rows are its ``Schedule`` rows
-    (``stored_admission``), so every reader of the stored admission sees the baseline its creation captured."""
+    the adopted suppliers all read that one instance. The baseline's plan rows and frozen segments are derived back
+    from its ``Schedule`` and ``ScheduleFrozenSegments`` archive tables (``stored_admission``), so every reader of the
+    stored admission sees the baseline its creation captured."""
     if raw is None:
         reject("entity_not_found", "未找到指定草稿，未改查其他草稿或最新计划。", 404)
     head = dict(raw)
@@ -180,7 +185,15 @@ def admit_draft_header(raw):
     except ValueError:
         reject("trial_snapshot_invalid", TRIAL_FACTS_INVALID)
     facts = admission["facts"] = ArchivedFactsCapture(admission["facts"])
-    admission["baseline"]["rows"] = tuple(facts.table("Schedule"))
+    baseline = admission["baseline"]
+    rows = tuple(facts.table("Schedule"))
+    baseline["rows"] = rows
+    baseline_version = baseline["version"]
+    baseline["frozen_segments"] = (
+        frozen_segment_dicts(facts.version_archive_scope(baseline_version).frozen_segments)
+        if baseline_version is not None and rows
+        else {}
+    )
     document = admission.get("source")
     identity = document.get("identity") if type(document) is dict else None
     kind = identity.get("kind") if type(identity) is dict else None

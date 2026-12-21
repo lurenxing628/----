@@ -27,8 +27,6 @@ class WorkspaceGap(NamedTuple):
 
 class WorkspaceSegment(NamedTuple):
     role: str
-    start: str
-    end: str
     start_dt: datetime
     end_dt: datetime
     machine: Optional[WorkspaceResource]
@@ -37,8 +35,8 @@ class WorkspaceSegment(NamedTuple):
     def to_dict(self) -> Dict[str, Any]:
         return {
             "role": self.role,
-            "start": self.start,
-            "end": self.end,
+            "start": self.start_dt.isoformat(),
+            "end": self.end_dt.isoformat(),
             "machine": None if self.machine is None else self.machine.to_dict(),
             "operator": None if self.operator is None else self.operator.to_dict(),
         }
@@ -173,8 +171,6 @@ class CandidateTaskRow(NamedTuple):
     process_type_ref: Optional[str]
     process_type_label: Optional[str]
     row_ref: str
-    start: str
-    end: str
     is_point: bool
     retention_reason: Optional[str]
     machine: Optional[WorkspaceResource]
@@ -196,8 +192,8 @@ class CandidateTaskRow(NamedTuple):
         if sort == "sequence":
             return self.sequence, self.operation_ref
         if sort == "start":
-            return self.start, self.operation_ref
-        return self.end, self.operation_ref
+            return self.start_dt, self.operation_ref
+        return self.end_dt, self.operation_ref
 
     def to_dict(self) -> Dict[str, Any]:
         task: Dict[str, Any] = {
@@ -222,8 +218,8 @@ class CandidateTaskRow(NamedTuple):
             "process_type_ref": self.process_type_ref,
             "process_type_label": self.process_type_label,
             "row_ref": self.row_ref,
-            "start": self.start,
-            "end": self.end,
+            "start": self.start_dt.isoformat(),
+            "end": self.end_dt.isoformat(),
             "retention_reason": self.retention_reason,
             "machine": None if self.machine is None else self.machine.to_dict(),
             "operator": None if self.operator is None else self.operator.to_dict(),
@@ -257,8 +253,6 @@ class ReferenceTaskRow(NamedTuple):
     process_type_ref: Optional[str]
     process_type_label: Optional[str]
     row_ref: str
-    start: str
-    end: str
     is_point: bool
     elapsed_hours: float
     effective_processing_hours: Optional[float]
@@ -304,8 +298,8 @@ class ReferenceTaskRow(NamedTuple):
             "process_type_ref": self.process_type_ref,
             "process_type_label": self.process_type_label,
             "row_ref": self.row_ref,
-            "start": self.start,
-            "end": self.end,
+            "start": self.start_dt.isoformat(),
+            "end": self.end_dt.isoformat(),
             "elapsed_hours": self.elapsed_hours,
             "effective_processing_hours": self.effective_processing_hours,
             "retention_reason": self.retention_reason,
@@ -576,8 +570,6 @@ class WorkspaceRowInterner:
         return tuple(
             WorkspaceSegment(
                 role=self.intern_req_str(seg["role"]),
-                start=seg["start"],
-                end=seg["end"],
                 start_dt=datetime.fromisoformat(seg["start"]),
                 end_dt=datetime.fromisoformat(seg["end"]),
                 machine=self.intern_resource(seg["machine"]),
@@ -615,8 +607,6 @@ class WorkspaceRowInterner:
             process_type_ref=self.intern_str(row["process_type_ref"]),
             process_type_label=self.intern_str(row["process_type_label"]),
             row_ref=row["row_ref"],
-            start=row["start"],
-            end=row["end"],
             is_point="event_kind" in row,
             retention_reason=self.intern_str(row["retention_reason"]),
             machine=self.intern_resource(row["machine"]),
@@ -658,8 +648,6 @@ class WorkspaceRowInterner:
             process_type_ref=self.intern_str(row["process_type_ref"]),
             process_type_label=self.intern_str(row["process_type_label"]),
             row_ref=row["row_ref"],
-            start=row["start"],
-            end=row["end"],
             is_point="event_kind" in row,
             elapsed_hours=row["elapsed_hours"],
             effective_processing_hours=row["effective_processing_hours"],
@@ -713,16 +701,16 @@ def compact_task_span(
 ) -> Optional[Dict[str, str]]:
     if not tasks:
         return None
-    min_start = tasks[0].start
-    max_end = tasks[0].end
+    min_start = tasks[0].start_dt
+    max_end = tasks[0].end_dt
     for row in tasks:
-        if row.start < min_start:
-            min_start = row.start
-        if row.end > max_end:
-            max_end = row.end
+        if row.start_dt < min_start:
+            min_start = row.start_dt
+        if row.end_dt > max_end:
+            max_end = row.end_dt
         for seg in row.occupied_segments:
-            if seg.start < min_start:
-                min_start = seg.start
-            if seg.end > max_end:
-                max_end = seg.end
-    return {"start": min_start, "end": max_end}
+            if seg.start_dt < min_start:
+                min_start = seg.start_dt
+            if seg.end_dt > max_end:
+                max_end = seg.end_dt
+    return {"start": min_start.isoformat(), "end": max_end.isoformat()}

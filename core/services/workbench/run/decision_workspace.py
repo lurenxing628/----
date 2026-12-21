@@ -4,7 +4,7 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
 from core.models.enums import DeferredOperationReason
 from core.models.workbench_run_candidate import reject
@@ -44,7 +44,6 @@ class ReferenceWorkspaceBase:
     default_range_start: str
     default_range_end: str
     default_window_bounds: Tuple[datetime, datetime]
-    state_dict: Dict[str, Any]
     batch_refs: Tuple[str, ...]
     batch_ref_set: FrozenSet[str]
     operation_refs_union: Tuple[str, ...]
@@ -63,6 +62,7 @@ def load_reference_workspace_base(
     run_ref: str,
     *,
     resource_view: str,
+    admit_default_scope: Callable[[Dict[str, Any], str, str, Dict[str, Any]], Any],
 ) -> DecisionLoad:
     """在调用方只读快照内加载受理时正式基准底盘所需归档，密封后由 ``project()`` 构建不可变 ``ReferenceWorkspaceBase``。"""
     admitted_query = AdmittedDecisionQuery(
@@ -75,9 +75,6 @@ def load_reference_workspace_base(
     source = decision_source(conn, run_ref, admitted_query=admitted_query)
     if source.baseline["state"] != "available":
         reject("entity_not_found", "这次排产受理时没有正式计划，所选候选仍可查看。", 404)
-    full_view = source.resource_view == "full_candidate"
-    if not full_view:
-        source.preload_official()
     state_dict = source.state()
     base_scope = source.scope
     scope_template = {
@@ -87,6 +84,10 @@ def load_reference_workspace_base(
     }
     default_range_start = base_scope["range_start"]
     default_range_end = base_scope["range_end"]
+    state_fp = admit_default_scope(scope_template, default_range_start, default_range_end, state_dict)
+    full_view = source.resource_view == "full_candidate"
+    if not full_view:
+        source.preload_official()
     default_window_bounds = source.window_bounds
     valid_candidate_refs = frozenset(row["candidate_ref"] for row in source.rows)
     _ = source.saved_run
@@ -94,14 +95,13 @@ def load_reference_workspace_base(
     saved_deliveries = _saved_deliveries(source, None)
     return sealed_load(
         source,
-        None,
+        state_fp,
         _build_reference_workspace_base,
         valid_candidate_refs,
         scope_template,
         default_range_start,
         default_range_end,
         default_window_bounds,
-        state_dict,
         saved_deliveries,
     )
 
@@ -243,7 +243,6 @@ def _build_reference_workspace_base(
     default_range_start: str,
     default_range_end: str,
     default_window_bounds: Tuple[datetime, datetime],
-    state_dict: Dict[str, Any],
     saved_deliveries,
 ) -> Tuple[ReferenceWorkspaceBase, Dict[str, Any]]:
     facts = source.facts
@@ -282,7 +281,9 @@ def _build_reference_workspace_base(
 
     task_intervals = source.task_intervals("reference")
     interner = WorkspaceRowInterner()
-    sorted_raw_tasks = sorted(all_tasks_raw, key=lambda row: (row["start"], row["operation_ref"], row["row_ref"]))
+    sorted_raw_tasks = sorted(
+        all_tasks_raw, key=lambda row: (task_intervals[row["row_ref"]][0], row["operation_ref"], row["row_ref"])
+    )
     all_tasks: Tuple[ReferenceTaskRow, ...] = tuple(
         interner.pack_reference_task(
             row,
@@ -318,7 +319,6 @@ def _build_reference_workspace_base(
         default_range_start=default_range_start,
         default_range_end=default_range_end,
         default_window_bounds=default_window_bounds,
-        state_dict=state_dict,
         batch_refs=tuple(batch_refs),
         batch_ref_set=frozenset(batch_refs),
         operation_refs_union=tuple(sorted(arranged | operation_refs)),

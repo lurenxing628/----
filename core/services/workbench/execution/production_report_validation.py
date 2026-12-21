@@ -19,9 +19,9 @@ from core.services.execution.projection import (
     report_resource_segments,
     retained_resource_refs,
 )
-from core.services.workbench.facts.history_documents import FrozenSegment, HistoryDocuments
+from core.services.workbench.facts.history_documents import FrozenSegment, frozen_segment_from_row
 from core.shared.local_datetime import us_to_datetime, us_to_iso
-from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
+from data.repositories.schedule_version_archive_repo import ScheduleVersionArchiveRepository
 
 from .production_report_dependencies import ReportDependencies
 
@@ -378,18 +378,15 @@ def read_now(reader: Callable[[], Any]) -> Any:
 
 
 def frozen_segments_loader(conn: Any, plan_version: int, read: DeferredRead) -> FrozenSegmentsLoader:
-    """按需延迟加载 ``plan_version`` 冻结段的共享回调：仅当跨版开放原单补齐终点时才经 ``read`` 读历史文档的冻结段列，
-    读出后再解析。"""
-    cached: Optional[Dict[str, Tuple[FrozenSegment, ...]]] = None
+    """按需按 ``(version, operation_ref)`` 主键点查 ``plan_version`` 冻结段的共享回调：仅当跨版开放原单补齐终点时才经 ``read`` 查询。"""
+    cached: Dict[str, Tuple[FrozenSegment, ...]] = {}
 
     def load(op_ref: str) -> Tuple[FrozenSegment, ...]:
-        nonlocal cached
-        if cached is None:
-            repo = SchedulePlanQueryRepository(conn)
-            cached = HistoryDocuments(
-                lambda column: read(partial(repo.get_history_document_column, plan_version, column))
-            ).parsed_frozen_segments
-        return cached.get(op_ref, ())
+        if op_ref not in cached:
+            repo = ScheduleVersionArchiveRepository(conn)
+            rows = read(partial(repo.list_frozen_segments_for_operation, plan_version, op_ref))
+            cached[op_ref] = tuple(frozen_segment_from_row(row) for row in rows)
+        return cached[op_ref]
 
     return load
 
@@ -447,17 +444,20 @@ def _adopted_before_view(
     aligned_ends: Dict[str, str] = {}
     for report, rev in closed_open:
         seg = frozen_by_ref.get(report.report_ref)
+        if seg is None:
+            continue
+        seg_start = seg.start.isoformat()
+        seg_end = seg.end.isoformat()
         if (
-            seg is not None
-            and report.actual_start == seg.start_iso
+            report.actual_start == seg_start
             and report.actual_machine_ref == seg.machine_ref
             and report.actual_operator_ref == seg.operator_ref
-            and rev.actual_start == seg.start_iso
-            and rev.actual_end == seg.end_iso
+            and rev.actual_start == seg_start
+            and rev.actual_end == seg_end
             and rev.actual_machine_ref == seg.machine_ref
             and rev.actual_operator_ref == seg.operator_ref
         ):
-            aligned_ends[report.report_ref] = seg.end_iso
+            aligned_ends[report.report_ref] = seg_end
     if not aligned_ends:
         return before
     return replace(

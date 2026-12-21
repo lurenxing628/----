@@ -7,8 +7,7 @@ from typing import Any, Dict, Optional, Set, Tuple
 from core.infrastructure.wire_codec import ProjectResponse
 from core.services.workbench.facts.calendar_days import CalendarDayQueries
 from core.services.workbench.facts.calendar_inputs import facts_calendar_encoder, unread_calendar_encoder
-from core.services.workbench.facts.gantt_graph import gantt_graph_summary, project_scoped_gantt_graph
-from core.services.workbench.facts.history_documents import HistoryDocuments
+from core.services.workbench.facts.gantt_graph import gantt_graph_summary
 from core.services.workbench.facts.project_frame import ProjectFrame
 
 from .baseline import PlanBaselineFacts, PlanBaselineSummaryRead, project_plan_baseline_summary
@@ -27,23 +26,16 @@ def plan_process_order(history: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def read_gantt_node_count(context, version: int, scoped_batch_ids: Optional[Set[str]]) -> int:
-    """The summary's node count read without fetching or decoding ``gantt_graph_json``: the history head's count for
-    the full plan, else the version's rows on the scoped batches (None: the full plan)."""
+    """The summary's node count: the history head's ``op_count`` for the full plan, else the version's rows on
+    ``scoped_batch_ids`` unioned with ``ScheduleCriticalChain``."""
     if scoped_batch_ids is None:
-        return context.history(version)["gantt_node_count"]
+        return context.history(version)["op_count"]
     return context.repo.count_scoped_gantt_nodes(version, scoped_batch_ids)
 
 
 def plan_gantt_summary(node_count: int, *, scoped: bool) -> Dict[str, Any]:
     """``scoped``: the count covers a time range's batches, complete when it has none; a full plan's never is."""
     return gantt_graph_summary("full_plan", node_count, nodes_complete=scoped and node_count == 0)
-
-
-def plan_gantt_graph(documents: HistoryDocuments, scoped_batch_ids: Optional[Set[str]]) -> Dict[str, Any]:
-    """The official gantt graph, scoped to ``scoped_batch_ids`` (None: the full plan); ``documents`` already hold the
-    version's ``gantt_graph_json`` text."""
-    graph = project_scoped_gantt_graph(documents.gantt_graph, scoped_batch_ids)
-    return {**graph, "node_count": len(graph["nodes"]), "nodes_complete": True}
 
 
 class _CapacityFrame:
@@ -77,9 +69,9 @@ class _CapacityFrame:
 
 
 def plan_capacity_projections(calendar: PlanCalendarRead, *, scope, resources, selected: SelectedPlanContext,
-                              occupancy: VersionOccupancy, detailed: bool) -> _Capacity:
+                              occupancy: VersionOccupancy) -> _Capacity:
     """The selection's calendar and occupancy DTOs from one kernel frame of their own (``_CapacityFrame``)."""
-    capacity = _CapacityFrame(calendar, selected=selected, occupancy=occupancy, detailed=detailed)
+    capacity = _CapacityFrame(calendar, selected=selected, occupancy=occupancy, detailed=True)
     return capacity.dtos(capacity.frame.run(), scope=scope, resources=resources)
 
 
@@ -101,9 +93,20 @@ def workspace_projections(
         baseline, scope=scope, registered_resource_keys=registered_resource_keys
     )
     capacity = _CapacityFrame(calendar, selected=selected, occupancy=occupancy, detailed=False)
-    response = capacity.frame.run()
-    calendar_dto, occupancy_dto = capacity.dtos(response, scope=scope, resources=resources)
-    delivery_dto = plan_delivery_view(scope, delivery.project())
+    if delivery.cached_version_bytes is None and delivery.diagnosis_evidence is None:
+        planned = delivery.request()
+        planned.request.contribute(capacity.frame)
+        response = capacity.frame.run()
+        calendar_dto, occupancy_dto = capacity.dtos(response, scope=scope, resources=resources)
+        plan_delivery = planned.delivery(planned.request.decode(response))
+        for item in plan_delivery.items:
+            item["delay_diagnosis"] = None
+        delivery.store_projected_no_diagnosis(plan_delivery)
+    else:
+        response = capacity.frame.run()
+        calendar_dto, occupancy_dto = capacity.dtos(response, scope=scope, resources=resources)
+        plan_delivery = delivery.project()
+    delivery_dto = plan_delivery_view(scope, plan_delivery)
     state = delivery_dto["summary"]["state"]
     delivery_dto = dict(delivery_dto, state="available" if state == "complete" else state)
     public = {

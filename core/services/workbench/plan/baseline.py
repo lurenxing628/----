@@ -4,7 +4,7 @@ The workspace summary counts the compared operations in SQL over the requested w
 registers only out-of-scope current live entries plus baseline-only frozen entries; the on-demand detail paginates
 ``operation_ref ASC`` in SQL and rejoins both versions by ``(operation_ref, version)`` without window clipping,
 projecting only the requested page. Both sides of positive-duration internal ``execution_seed`` rows read their
-own version's frozen ``gantt_graph_json`` segments while merging adjacent identical resources.
+own version's frozen ``ScheduleFrozenSegments`` while merging adjacent identical resources.
 """
 
 from __future__ import annotations
@@ -92,8 +92,8 @@ def _ordered_resources(
 ) -> Dict[str, List[Dict[str, Optional[str]]]]:
     """Ordered resource sequence of one arrangement side: adjacent identical segment resources merged.
 
-    Both ``before`` and ``after`` consume their own version's frozen ``segments`` (``machine_label`` /
-    ``operator_label``) from ``gantt_graph_json`` via ``VersionOccupancy`` and the version's own frozen
+    Both ``before`` and ``after`` consume their own version's frozen segments (``machine_label`` /
+    ``operator_label``) from ``ScheduleFrozenSegments`` via ``VersionOccupancy`` and the version's own frozen
     row labels (``machine_ref``/``machine_label``, ``operator_ref``/``operator_label``).
     """
     if row is None:
@@ -191,7 +191,7 @@ def _available_envelope(
 
 def _items(scope, loaded: PlanBaselinePageLoad, base_ref: str) -> List[Dict[str, Any]]:
     """The page's compared operations with their display tasks: only this page's rows are projected, and each
-    version's occupancy segments come from its own frozen gantt_graph."""
+    version's occupancy segments come from its own ``ScheduleFrozenSegments``."""
     page = loaded.pairs
     before_rows = [pair.before for pair in page if pair.before is not None]
     out_of_scope_rows = [pair.after for pair in page if pair.after is not None and not pair.after_in_scope]
@@ -377,6 +377,6 @@ def load_plan_baseline_page(
     return PlanBaselinePageLoad(
         scope, resolution.history, resolution.resolved, page_dto, total, pairs,
         before_occupancy, after_occupancy,
-        context.paused_remainder_efforts(base_version, before_rows, before_occupancy),
-        context.paused_remainder_efforts(entry.version, out_of_scope_rows, after_occupancy),
+        context.paused_remainder_efforts(base_version, before_rows),
+        context.paused_remainder_efforts(entry.version, out_of_scope_rows),
     )

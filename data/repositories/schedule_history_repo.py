@@ -32,8 +32,6 @@ _HEAD_COLUMNS = (
     "plan_start_time",
     "plan_end_time",
     "end_includes_point",
-    "gantt_node_count",
-    "gantt_graph_json",
 )
 _INSERT_COLUMNS = ("version",) + _HEAD_COLUMNS
 

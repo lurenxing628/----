@@ -58,6 +58,10 @@ _ROW_COLUMNS = (
     "supplier_label",
     "retention_reason",
     "basis_kind",
+    "entry_report_ref",
+    "exit_report_ref",
+    "pause_ref",
+    "first_actual_start_us",
 )
 
 _INSERT_COLUMNS = ("version",) + _ROW_COLUMNS + STORED_INSTANT_COLUMNS

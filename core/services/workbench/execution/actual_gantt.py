@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import fsum
-from typing import Dict, Iterator, Mapping, Optional
+from typing import Dict, Iterator, Optional
 
 from core.models.content import content_text
 from core.models.hours import exact_hours_text
@@ -16,11 +16,6 @@ from core.services.execution.ledger_reader import (
     project_archived_operation,
 )
 from core.services.workbench.facts.execution_values import execution_deviation
-from core.services.workbench.facts.gantt_graph import project_actual_gantt_graph
-from core.services.workbench.facts.history_documents import (
-    OfficialVersionGraphArtifact,
-    frozen_segment_labels,
-)
 from core.services.workbench.facts.source_revisions import ACTUAL_GANTT_SOURCE_KEYS, read_source_revisions
 from core.services.workbench.plan.projection import (
     project_plan,
@@ -28,7 +23,10 @@ from core.services.workbench.plan.projection import (
     resource_directory,
     row_resource_entries,
 )
-from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from core.services.workbench.plan.queries import (
+    WorkbenchPlanQueryService,
+    read_official_gantt_graph_inputs,
+)
 from core.services.workbench.plan.read_context import PlanReadContext
 from data.repositories.schedule_planned_basis_repo import SchedulePlannedBasisRepository
 
@@ -106,10 +104,12 @@ def _merge_resources(
     frozen_labels: Dict[str, str] = {}
     if machine_refs or operator_refs:
         frozen_labels = version_labels_loader(machine_refs=machine_refs, operator_refs=operator_refs)
-        all_refs = (*machine_refs, *operator_refs)
-        if any(ref not in frozen_labels for ref in all_refs):
-            for ref, label in frozen_segment_labels_loader().items():
+        missing_machines = [ref for ref in machine_refs if ref not in frozen_labels]
+        missing_operators = [ref for ref in operator_refs if ref not in frozen_labels]
+        if missing_machines or missing_operators:
+            for ref, label in frozen_segment_labels_loader(missing_machines, missing_operators).items():
                 frozen_labels.setdefault(ref, label)
+            all_refs = (*machine_refs, *operator_refs)
             missing_refs = [ref for ref in all_refs if ref not in frozen_labels and ref not in actual_labels]
             if missing_refs:
                 for row in live_resources_loader(missing_refs):
@@ -220,12 +220,8 @@ class ActualGanttService:
         self.planned_basis = SchedulePlannedBasisRepository(conn, logger)
 
     @contextmanager
-    def read_snapshot(
-        self,
-        *,
-        version_graphs: Optional[Mapping[int, OfficialVersionGraphArtifact]] = None,
-    ) -> Iterator[ActualGanttReadScope]:
-        with self.plans.read_snapshot(version_graphs=version_graphs) as plan_context:
+    def read_snapshot(self) -> Iterator[ActualGanttReadScope]:
+        with self.plans.read_snapshot() as plan_context:
             with self.ledger.read_snapshot(plan_catalog=plan_context.catalog) as ledger_scope:
                 yield ActualGanttReadScope(plan_context=plan_context, ledger_scope=ledger_scope)
 
@@ -297,8 +293,6 @@ class ActualGanttService:
         version: int,
         planned_resources,
         actual_resources,
-        *,
-        artifact: Optional[OfficialVersionGraphArtifact],
     ):
         context = gantt_scope.plan_context
         ledger_scope = gantt_scope.ledger_scope
@@ -308,10 +302,10 @@ class ActualGanttService:
                 version, machine_refs=machine_refs, operator_refs=operator_refs
             )
 
-        def frozen_segment_labels_loader():
-            if artifact is not None:
-                return artifact.frozen_segment_labels
-            return frozen_segment_labels(context.history_documents(version).frozen_segments)
+        def frozen_segment_labels_loader(missing_machines, missing_operators):
+            return context.archive.frozen_segment_resource_labels(
+                version, machine_refs=missing_machines, operator_refs=missing_operators
+            )
 
         def live_resources_loader(refs):
             return self.ledger.resources(ledger_scope, refs)
@@ -325,18 +319,17 @@ class ActualGanttService:
         )
 
     def export_workspace(self, gantt_scope: ActualGanttReadScope, scope):
-        """CSV 导出只读当前筛选范围的计划基准与执行投影，不强制加载整份版本甘特图制品。"""
+        """CSV 导出只读当前筛选范围的计划基准与执行投影，不加载甘特关系图。"""
         entry, _, _, selected, projection, state = self._load_scoped_projection(
             gantt_scope, scope, include_window_resources=False
         )
         tasks = project_tasks(scope.plan_ref, selected, None)
         planned_resources = resource_directory(row_resource_entries(selected))
-        artifact = gantt_scope.plan_context.version_graph(entry.version)
         return {
             "scope": scope.scope(),
             "items": _items(tasks, projection),
             "resources": self._merge_version_resources(
-                gantt_scope, entry.version, planned_resources, projection["resources"], artifact=artifact
+                gantt_scope, entry.version, planned_resources, projection["resources"]
             ),
         }, state
 
@@ -345,9 +338,10 @@ class ActualGanttService:
         gantt_scope: ActualGanttReadScope,
         scope,
         *,
-        artifact: OfficialVersionGraphArtifact,
+        include_gantt_graph: bool = True,
     ):
-        """完整现场实际甘特工作区：直接复用槽外预载的 ``OfficialVersionGraphArtifact`` 制品。"""
+        """现场实际甘特工作区：``include_gantt_graph=False`` 时由路由层拼接版本级静态图字节缓存，
+        否则在同快照内按命中批次 ∪ 关键链窄读并投影 ``gantt_graph``。"""
         entry, span, rows, selected, projection, state = self._load_scoped_projection(
             gantt_scope, scope, include_window_resources=True
         )
@@ -357,21 +351,36 @@ class ActualGanttService:
         planned_resources = resource_directory(row_resource_entries(rows))
         items = _items(tasks, projection)
         resources_directory = self._merge_version_resources(
-            gantt_scope, entry.version, planned_resources, projection["resources"], artifact=artifact
+            gantt_scope, entry.version, planned_resources, projection["resources"]
         )
         _add_exact_hours(items)
-        graph_batches = {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
-        gantt_graph = project_actual_gantt_graph(
-            artifact.gantt_graph,
-            graph_batches,
-            reservations_by_task_ref=artifact.reservations_by_task_ref,
-        )
-        data = {"plan": project_plan(entry, scope.plan_ref), "scope": scope.scope(), "plan_span": span,
-                "axis_span": _span(span, items),
-                "items": items, "task_count": len(items),
-                "report_count": sum(len(item["execution"]["reports"]) for item in items),
-                "resources": resources_directory, "gantt_graph": gantt_graph,
-                "semantics": {"cohort": "plan_finish_date_and_plan_overlap", "resources": "planned_or_actual",
-                              "reports": "all_effective_reports_of_selected_operations", "local_filters": "search_late_feedback_selected",
-                              "export": "full_snapshot_cohort_or_explicit_local_view", "time_basis": "factory_local"}}
+        data = {
+            "plan": project_plan(entry, scope.plan_ref),
+            "scope": scope.scope(),
+            "plan_span": span,
+            "axis_span": _span(span, items),
+            "items": items,
+            "task_count": len(items),
+            "report_count": sum(len(item["execution"]["reports"]) for item in items),
+            "resources": resources_directory,
+            "semantics": {
+                "cohort": "plan_finish_date_and_plan_overlap",
+                "resources": "planned_or_actual",
+                "reports": "all_effective_reports_of_selected_operations",
+                "local_filters": "search_late_feedback_selected",
+                "export": "full_snapshot_cohort_or_explicit_local_view",
+                "time_basis": "factory_local",
+            },
+        }
+        if include_gantt_graph:
+            graph_batches = {row["batch_id"] for row in rows} if scope.task_ref is not None else (scope.batch_ids or None)
+            context = gantt_scope.plan_context
+            graph_inputs = read_official_gantt_graph_inputs(
+                context.repo,
+                context.archive,
+                entry.version,
+                scoped_batch_ids=graph_batches,
+                include_reservations=True,
+            )
+            data["gantt_graph"] = graph_inputs.project()
         return data, state

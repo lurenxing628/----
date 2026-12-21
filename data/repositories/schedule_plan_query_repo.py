@@ -18,7 +18,7 @@ HISTORY_HEADER_COLUMNS = (
     "application_operator, reason, source_kind, source_ref, source_label, run_ref, "
     "draft_ref, accepted_at, finished_at, baseline_version, baseline_ref, "
     "baseline_kind, baseline_captured_at, baseline_captured_task_count, "
-    "plan_start_time, plan_end_time, end_includes_point, gantt_node_count"
+    "plan_start_time, plan_end_time, end_includes_point"
 )
 
 _ADOPTION_AUDIT_H_COLUMNS = (
@@ -64,7 +64,6 @@ def official_adoption_entry(
 
 _HISTORY_DOCUMENT_COLUMNS = frozenset({
     "algorithm_json",
-    "gantt_graph_json",
     "material_policy_json",
     "operation_effort_json",
 })
@@ -85,11 +84,23 @@ def schedule_row_columns(plan_alias: str) -> str:
         f"{p}.machine_id, {p}.machine_ref, {p}.machine_label, "
         f"{p}.operator_id, {p}.operator_ref, {p}.operator_label, "
         f"{p}.supplier_id, {p}.supplier_ref, {p}.supplier_label, "
-        "s.retention_reason, s.basis_kind, s.created_at"
+        "s.retention_reason, s.basis_kind, "
+        "s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.first_actual_start_us, "
+        "s.created_at"
     )
 
 
 _SCHEDULE_SELF_CONTAINED_COLUMNS = schedule_row_columns("s")
+
+_GANTT_NODE_COLUMNS = (
+    "s.task_ref, s.operation_ref, s.batch_id, s.piece_id, s.seq, s.op_type_name, "
+    "s.start_us, s.end_us, s.basis_kind, "
+    "s.entry_report_ref, s.exit_report_ref, s.pause_ref, s.first_actual_start_us"
+)
+_GANTT_NODE_RESERVATION_COLUMNS = (
+    _GANTT_NODE_COLUMNS
+    + ", s.is_point_event, s.start_time, s.end_time, s.machine_ref, s.operator_ref, s.retention_reason"
+)
 
 _WINDOW_SEED_COLUMNS = "s.id, s.operation_ref, s.source, s.basis_kind, s.start_us, s.end_us"
 
@@ -218,8 +229,7 @@ class SchedulePlanQueryRepository(BaseRepository):
         return row[column]
 
     def count_scoped_gantt_nodes(self, version: int, scoped_batch_ids: Collection[str]) -> int:
-        """窄时间窗工作区首屏节点计数：按 ``scoped_batch_ids`` 覆盖索引计数并与 ``critical_task_refs`` 节点任务号取并集去重，
-        与 ``project_scoped_gantt_graph`` 裁剪谓词完全一致，免拉取并解码整列 ``gantt_graph_json``。"""
+        """窄时间窗工作区首屏节点计数：按 ``scoped_batch_ids`` 覆盖索引计数并与 ``ScheduleCriticalChain`` 关键链任务号取并集去重。"""
         ver = int(version)
         row = self.conn.execute(
             """
@@ -228,9 +238,9 @@ class SchedulePlanQueryRepository(BaseRepository):
             ),
             critical_tasks(task_ref) AS (
                 SELECT c.value
-                FROM ScheduleHistory h
-                CROSS JOIN json_each(h.gantt_graph_json, '$.critical_task_refs') AS c
-                WHERE h.version = ?
+                FROM ScheduleCriticalChain cc
+                CROSS JOIN json_each(cc.critical_task_refs_json) AS c
+                WHERE cc.version = ?
             )
             SELECT COUNT(*)
             FROM (
@@ -247,24 +257,42 @@ class SchedulePlanQueryRepository(BaseRepository):
         ).fetchone()
         return int(row[0])
 
-    def list_version_reservations(self, version: int) -> Dict[str, Dict[str, Any]]:
-        """读取正式版本 ``version`` 全部正时长计划预约行（按 ``task_ref``），供版本级不可变甘特图制品跨请求复用。"""
-        rows = self.conn.execute(
-            "SELECT task_ref, start_time, end_time, machine_ref, operator_ref, retention_reason "
-            "FROM Schedule "
-            "WHERE version = ? AND basis_kind = 'planned' AND is_point_event = 0",
-            (int(version),),
-        ).fetchall()
-        return {
-            row[0]: {
-                "start": row[1],
-                "end": row[2],
-                "machine_ref": row[3],
-                "operator_ref": row[4],
-                "retention_reason": row[5],
-            }
-            for row in rows
-        }
+    def list_gantt_graph_rows(
+        self,
+        version: int,
+        *,
+        scoped_batch_ids: Optional[Collection[str]] = None,
+        critical_task_refs: Collection[str],
+        include_reservations: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """按发布行序（``s.id ASC``）读取正式版 ``version`` 甘特关系图节点列；指定 ``scoped_batch_ids`` 时仅读命中批次与关键链并集。"""
+        ver = int(version)
+        columns = _GANTT_NODE_RESERVATION_COLUMNS if include_reservations else _GANTT_NODE_COLUMNS
+        if scoped_batch_ids is None:
+            return self.fetchall(
+                f"SELECT {columns} FROM Schedule s WHERE s.version = ? ORDER BY s.id ASC",
+                (ver,),
+            )
+        batches = list(dict.fromkeys(scoped_batch_ids))
+        critical = list(dict.fromkeys(critical_task_refs))
+        return self.fetchall(
+            f"""
+            WITH target_ids(id) AS (
+                SELECT s.id
+                FROM Schedule s
+                WHERE s.version = ? AND s.batch_id IN (SELECT value FROM json_each(?))
+                UNION
+                SELECT s.id
+                FROM json_each(?) AS ct
+                CROSS JOIN Schedule s ON s.task_ref = ct.value AND s.version = ?
+            )
+            SELECT {columns}
+            FROM target_ids t
+            CROSS JOIN Schedule s ON s.id = t.id
+            ORDER BY s.id ASC
+            """,
+            (ver, json.dumps(batches), json.dumps(critical), ver),
+        )
 
     def list_schedule_window_seed_rows(
         self,

@@ -76,8 +76,7 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "application_operator", "reason", "source_kind", "source_ref", "source_label", "run_ref", "draft_ref",
         "accepted_at", "finished_at", "algorithm_json", "baseline_version", "baseline_ref", "baseline_kind",
         "baseline_captured_at", "baseline_captured_task_count", "material_policy_json",
-        "operation_effort_json", "plan_start_time", "plan_end_time", "end_includes_point", "gantt_node_count",
-        "gantt_graph_json")),
+        "operation_effort_json", "plan_start_time", "plan_end_time", "end_includes_point")),
     ("schedule_history", "ScheduleVersionBatches", ("version", "batch_ref", "batch_id", "plan_code", "part_no",
         "part_name", "quantity", "due_date", "priority")),
     ("schedule_history", "ScheduleDeferredOperations", ("version", "operation_ref", "op_code", "batch_ref",
@@ -85,6 +84,10 @@ _ORDINARY_SOURCE_TABLES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
         "unit_us", "ext_us", "quantity", "batch_quantity", "quantity_basis", "quantity_reason", "supplier_id",
         "supplier_ref", "supplier_label", "reason")),
     ("schedule_history", "ScheduleBatchWithdrawals", ()),
+    ("schedule_history", "ScheduleFrozenSegments", ("version", "operation_ref", "segment_index", "start_us",
+        "end_us", "machine_ref", "machine_label", "operator_ref", "operator_label", "report_ref")),
+    ("schedule_history", "ScheduleVersionRelations", ("version", "predecessor_refs_json")),
+    ("schedule_history", "ScheduleCriticalChain", ("version", "critical_task_refs_json", "critical_edges_json")),
     ("schedule_config", "ScheduleConfig", ("id", "config_key", "config_value", "description", "updated_at")),
     # 执行、外协、看板、校准、运行、试调
     # 报工身份列（编号、工序、所报任务与计划、来源、登记时刻）建后不可改（wb_execution_reports_identity_immutable），
@@ -136,6 +139,7 @@ _SCHEDULE_COLUMNS = (
     "op_type_label", "source", "setup_us", "unit_us", "quantity", "remaining_quantity", "batch_quantity",
     "quantity_basis", "quantity_reason", "machine_id", "machine_ref", "machine_label", "operator_id",
     "operator_ref", "operator_label", "supplier_id", "supplier_ref", "supplier_label", "retention_reason", "basis_kind",
+    "entry_report_ref", "exit_report_ref", "pause_ref", "first_actual_start_us",
     "created_at",
 )
 SOURCE_REVISION_KEYS: Tuple[str, ...] = tuple(

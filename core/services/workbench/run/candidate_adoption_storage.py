@@ -37,9 +37,15 @@ from .reported_execution import load_execution, reported_since
 #: 范围外报工）。
 MATCHED, CHANGED = "matched", "changed"
 
-#: 同版两条路读的正式版本表：正式计划比对（头行与本版排程行）、在用底盘（批次头与撤出登记）与工作范围核对（撤出登记）。
-#: 本版待料工序（``ScheduleDeferredOperations``）只有排产受理归档与读侧投影读，采用核对不读。
-_ADMISSION_VERSION_TABLES = ("ScheduleHistory", "Schedule", "ScheduleVersionBatches", "ScheduleBatchWithdrawals")
+#: 同版两条路读的正式版本表：正式计划比对（头行、排程行与冻结分段）、在用底盘（批次头与撤出登记）与工作范围核对（撤出登记）。
+#: 本版待料工序（``ScheduleDeferredOperations``）与冻结工艺前驱（``ScheduleVersionRelations``）只有排产受理归档与读侧投影读，采用核对不读。
+_ADMISSION_VERSION_TABLES = (
+    "ScheduleHistory",
+    "Schedule",
+    "ScheduleVersionBatches",
+    "ScheduleBatchWithdrawals",
+    "ScheduleFrozenSegments",
+)
 
 _BASELINE_CHANGED = "排产时的正式计划已经变了，这次没有采用，正式计划没有改动。请重新做排产检查。"
 _STALE_FACTS_MESSAGE = (

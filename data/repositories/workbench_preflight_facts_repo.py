@@ -41,6 +41,8 @@ SCOPED_TABLE_PREDICATES: Dict[str, str] = {
     "ScheduleVersionBatches": _VERSIONS,
     "ScheduleDeferredOperations": _VERSIONS,
     "ScheduleBatchWithdrawals": _VERSIONS,
+    "ScheduleFrozenSegments": _VERSIONS,
+    "ScheduleVersionRelations": _VERSIONS,
     "Batches": "batch_id IN " + _BATCHES,
     "Parts": 'part_no IN (SELECT part_no FROM "Batches" WHERE batch_id IN ' + _BATCHES + ")",
     "BatchOperations": "batch_id IN " + _BATCHES,

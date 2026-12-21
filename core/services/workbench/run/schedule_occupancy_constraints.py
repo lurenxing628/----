@@ -4,12 +4,10 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime
-from functools import partial
 from typing import (
     TYPE_CHECKING,
     AbstractSet,
     Any,
-    Callable,
     Dict,
     Iterable,
     List,
@@ -214,16 +212,10 @@ def _occupy_segments(
                 ids.get(("operator", operator_ref)), operation, task, role)
 
 
-def _baseline_frozen_pause_refs(live: Mapping[str, Any]) -> Mapping[str, str]:
-    """当前正式计划发布时冻结的暂停事件编号，只在真有范围外暂停工序要比对同一次暂停时才取（``LivePreflightFacts.history_documents``
-    同一份，甘特图只读一次、只解码一次）。"""
-    return live["preflight_facts"].history_documents(live["baseline"]["version"]).frozen_pause_refs
-
-
 def _occupy_outside_wip(
     segments: List[OccupiedSegment], placed: Set[str], ref: str, row: Mapping[str, Any], parsed: Any,
     ids: Mapping[Tuple[str, Any], Any], fact: Any, tail: Optional[Segment],
-    get_frozen_pause_refs: Callable[[], Mapping[str, str]], *, release_planned: bool,
+    *, release_planned: bool,
 ) -> None:
     if tail is not None:
         for seg_start, seg_end, m_id, o_id in fact.execution_resource_segments:
@@ -240,7 +232,7 @@ def _occupy_outside_wip(
         if (
             not row["is_point_event"] and not release_planned
             and row["start_us"] >= datetime_to_us(fact.pause_release_at)
-            and get_frozen_pause_refs().get(ref) == fact.open_pause_ref
+            and row["pause_ref"] == fact.open_pause_ref
         ):
             _occupy(segments, row["start_us"], row["end_us"], row["machine_id"], row["operator_id"], ref, None,
                     OCC_ROLE_OUTSIDE_PLANNED)
@@ -262,7 +254,6 @@ def _outside_occupancy(
     refs = live["preflight_facts"].operation_refs
     operations = live["execution_operations"]
     released = live["origin"].released_deferred_refs
-    get_frozen_pause_refs = partial(_baseline_frozen_pause_refs, live)
     for op_id, row in chassis_rows.items():
         ref = refs[op_id]
         if ref in active_refs or operations[ref]["source"] == "external":
@@ -275,7 +266,7 @@ def _outside_occupancy(
         elif state in ("started", "partial"):
             _occupy_outside_wip(
                 segments, placed, ref, row, parsed, ids, chassis_facts.get(op_id), tails.get(op_id),
-                get_frozen_pause_refs, release_planned=ref in released,
+                release_planned=ref in released,
             )
         elif not row["is_point_event"] and ref not in released:
             _occupy(segments, row["start_us"], row["end_us"], row["machine_id"], row["operator_id"], ref, None,

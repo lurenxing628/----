@@ -170,13 +170,6 @@ class GenerationFacts:
         return result
 
     @cached_property
-    def baseline_relations(self) -> Dict[str, List[str]]:
-        """Each arranged operation's process predecessors as the baseline version froze them in its gantt graph
-        (``ScheduleHistory.gantt_graph_json``, written once at publication from the adopted operations' relations)."""
-        graph = self.history_documents(cast(Dict[str, Any], self.baseline_history)).gantt_graph
-        return {node["operation_ref"]: node["predecessor_operation_refs"] for node in graph["nodes"]}
-
-    @cached_property
     def operation_ids_by_batch(self) -> Dict[str, FrozenSet[int]]:
         grouped: Dict[str, List[int]] = defaultdict(list)
         for operation in self.tables["BatchOperations"].values():

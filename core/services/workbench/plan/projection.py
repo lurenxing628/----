@@ -132,15 +132,9 @@ def _occupied_segments(
     return occupancy.task_segments(row)
 
 
-def is_paused_remainder_row(row: Mapping[str, Any], occupancy: Optional[VersionOccupancy]) -> bool:
-    """判定该正式计划行是否为暂停余段：非执行种子、非在制续占，且带冻结历史实占段或剩余件数小于目标件数。"""
-    if row["basis_kind"] != "planned" or row["retention_reason"] == "wip_continuation":
-        return False
-    if occupancy is not None and bool(occupancy.actual_segments(row)):
-        return True
-    remaining = row["remaining_quantity"]
-    quantity = row["quantity"]
-    return remaining is not None and quantity is not None and remaining < quantity
+def is_paused_remainder_row(row: Mapping[str, Any]) -> bool:
+    """判定该正式计划行是否为暂停余段：唯一事实源为 ``Schedule.pause_ref`` 非空（表级 CHECK 约束其必为内制非在制续占 planned 行）。"""
+    return row["pause_ref"] is not None
 
 
 def _build_task_dto(
@@ -154,7 +148,7 @@ def _build_task_dto(
     start_iso = us_to_iso(row["start_us"])
     effort = (
         efforts.get(row["operation_ref"])
-        if efforts is not None and is_paused_remainder_row(row, occupancy)
+        if efforts is not None and is_paused_remainder_row(row)
         else None
     )
     task = {
@@ -172,7 +166,7 @@ def _build_task_dto(
         "quantity_basis": row["quantity_basis"],
         "quantity_reason": row["quantity_reason"],
         "retention_reason": row["retention_reason"],
-        "slot_quantity": None if effort is None else effort.get("slot_quantity"),
+        "slot_quantity": None if effort is None else effort["slot_quantity"],
         "required_standard_hours": None if effort is None else hours_or_none(effort["required_standard_us"]),
         # 槽位与外协供应商名称取本行冻结的名称（试调采用的保留安排为建稿名、新槽为保存名）；同一资源在别的段上可以另有名称。
         "machine_ref": row["machine_ref"],

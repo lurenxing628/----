@@ -21,9 +21,9 @@ from .occupancy import ReportedExecution, reported_projection
 # 试调草稿读票只绑定生产输入与试调记录，不绑 run_jobs：受理新排产不让打开的试调草稿读票失效。
 TRIAL_DRAFT_READ_SOURCE_KEYS = tuple(key for key in TRIAL_SOURCE_KEYS if key != "run_jobs")
 #: 读事务结束后试调核对、投影与采用核对还要读的现场表，封存前预读（``materialize_trial_checks``）：当前侧交付核对的
-#: 撤出批次，以及无待排工序时比对在用底盘的待料工序。停机只在某行真按计划占设备时、正式计划的文档只在真要比对时按同一写入标记补读
+#: 撤出批次，以及无待排工序时比对在用底盘的待料工序与冻结历史分段。停机只在某行真按计划占设备时、正式计划的文档只在真要比对时按同一写入标记补读
 #: （``LivePreflightFacts.captured_tables`` / ``LivePreflightFacts.history_documents``），不在这里预读。
-TRIAL_CHECK_TABLES = ("ScheduleBatchWithdrawals", "ScheduleDeferredOperations")
+TRIAL_CHECK_TABLES = ("ScheduleBatchWithdrawals", "ScheduleDeferredOperations", "ScheduleFrozenSegments")
 #: 内核评估帧按日历推算时读的日历表（``EvalCalendar.work``）里预检表之外的那几张：人员班次绑定
 #: （``WorkbenchOperatorProfiles``）随预检表在 ``read_live_context`` 里已读。
 _TRIAL_CALENDAR_TABLES = tuple(name for name in CAPTURE_CALENDAR_TABLES if name not in PREFLIGHT_TABLES)
