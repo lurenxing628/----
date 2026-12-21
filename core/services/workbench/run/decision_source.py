@@ -48,6 +48,7 @@ from core.services.workbench.facts.decision_read_models import (
     resource_catalog,
 )
 from core.services.workbench.facts.decision_selection import selection_basis
+from core.services.workbench.facts.delay_diagnosis_copy import admit_public_delay_diagnosis
 from core.services.workbench.facts.delivery_projection import DELIVERY_SOURCES
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.preparation_projection import preparation_summary
@@ -242,6 +243,7 @@ class DecisionSource:
         self._archive: Optional[Tuple[SavedRun, Dict[str, Dict[str, Any]]]] = None
         self._official_full: Optional[Dict[str, Any]] = None
         self._official_summary: Optional[Dict[str, Any]] = None
+        self._reference_delivery: Optional[List[Dict[str, Any]]] = None
         self._pair_impact_aggregates: Dict[str, Dict[str, Any]] = {}
         self._batch_impacts: Dict[Tuple[str, Tuple[str, ...]], Dict[str, Dict[str, Any]]] = {}
         self._supporting_operations: Dict[Tuple[str, str], List[Tuple[str, bool, str]]] = {}
@@ -710,6 +712,32 @@ class DecisionSource:
                 "run_options": self.context["run_options"],
                 "resource_refs": {kind: self.resource_cohort[kind + "_refs"] for kind in ("machine", "operator")}}
 
+    def _delivery_nav_context(self, side_key: str, batch_ref: str) -> Dict[str, Any]:
+        if side_key == "official":
+            return {
+                "side_kind": "official",
+                "plan_ref": self.baseline.get("plan_ref"),
+                "batch_ref": batch_ref,
+            }
+        return {
+            "side_kind": "candidate",
+            "run_ref": self.run["run_ref"],
+            "candidate_ref": side_key,
+            "batch_ref": batch_ref,
+        }
+
+    def _admit_delivery_row(self, side_key: str, row: Any) -> Dict[str, Any]:
+        if type(row) is not dict or row.get("delivery_source") not in DELIVERY_SOURCES:
+            corrupt()
+        admitted = dict(row)
+        admitted["delay_diagnosis"] = admit_public_delay_diagnosis(
+            row,
+            basis="run_admission",
+            carrier="decision",
+            nav_context=self._delivery_nav_context(side_key, row["batch_ref"]),
+        )
+        return admitted
+
     def batch_detail(self, side_key: str, batch_ref: str, raw: str) -> Dict[str, Any]:
         """The saved batch detail ``raw`` that ``side_key`` holds for ``batch_ref`` (``WorkbenchRunSideBatches.detail_json``),
         decoded once per request: a side's whole delivery, its single-batch read and the paged comparison rows share it,
@@ -717,8 +745,10 @@ class DecisionSource:
         key = side_key, batch_ref
         if key not in self._batch_details:
             decoded = read_stored_json(raw, dict)
+            admitted_delivery = self._admit_delivery_row(side_key, decoded["delivery"])
+            decoded["delivery"] = admitted_delivery
             self._batch_details[key] = decoded
-            self._batch_deliveries[key] = decoded["delivery"]
+            self._batch_deliveries[key] = admitted_delivery
         return self._batch_details[key]
 
     @staticmethod
@@ -735,10 +765,14 @@ class DecisionSource:
         gives them back."""
         comp = self.computation_key(key)
         if comp == "reference":
-            rows = self._checked_delivery(self._saved_projection(comp, "delivery"))
-            if self.comparison_mode == "admission_official":
-                self._batch_deliveries.update((("official", row["batch_ref"]), row) for row in rows)
-            return rows
+            if self._reference_delivery is None:
+                side = self.side_key("reference")
+                raw_rows = self._checked_delivery(self._saved_projection(comp, "delivery"))
+                rows = [self._admit_delivery_row(side, row) for row in raw_rows]
+                if self.comparison_mode == "admission_official":
+                    self._batch_deliveries.update((("official", row["batch_ref"]), row) for row in rows)
+                self._reference_delivery = rows
+            return self._reference_delivery
         if all((comp, ref) in self._batch_deliveries for ref in self.batch_refs):
             return self._checked_delivery([self._batch_deliveries[comp, ref] for ref in self.batch_refs])
         return self._checked_delivery(
@@ -775,7 +809,7 @@ class DecisionSource:
             if len(fetched) != len(missing):
                 corrupt()
             for ref, raw in fetched.items():
-                row = read_stored_json(raw, dict)
+                row = self._admit_delivery_row(side, read_stored_json(raw, dict))
                 self._batch_deliveries[side, ref] = row
                 result[ref] = row
         self._checked_delivery(result.values())

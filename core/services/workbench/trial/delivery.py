@@ -4,13 +4,17 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import AbstractSet, Any, Dict, FrozenSet, Mapping
+from typing import AbstractSet, Any, Dict, FrozenSet, Mapping, Optional, Set, Tuple
 
+from core.services.workbench.facts.delay_diagnosis_sources import attach_trial_delay_diagnosis
 from core.services.workbench.facts.delivery_projection import DeliveryBatch, DeliveryRequest, DeliveryTask
 from core.services.workbench.facts.plan_closeout import is_valid_completed_execution
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.run.schedule_row_constraints import COMPLETED_ACTUAL
 from core.shared.local_datetime import datetime_to_us
+
+from .arrangements import TrialLabels
+from .occupancy import admission_actuals, closed_out_actuals
 
 
 @dataclass(frozen=True)
@@ -140,26 +144,30 @@ def _stops_delivery(item) -> bool:
     )
 
 
-def _blocked_delivery_batches(checked, rows, whole_actual):
-    """The batches the blockers stop delivering, ``None`` for every batch; rows are indexed only when one names a task.
+def _blocked_delivery_batches(checked, rows, whole_actual) -> Tuple[Set[Optional[str]], Set[Optional[str]]]:
+    """The batches the blockers stop delivering (``None`` for every batch) and the subset stopped by
+    ``precedence_violation``; rows are indexed only when one names a task.
 
     A batch the current side delivers wholly by completed actuals that still stand at their admitted finish
     (``whole_actual``, ``CurrentDelivery.whole_actual_batch_ids``) keeps that finish when a row's completed anchor no
     longer matches its reports (``scenario_execution_anchor_outdated``: the same finish on other resources or split
     otherwise): its delivery is history, not the anchored arrangement. Every other blocker still stops it."""
     if checked["constraints_status"] != "blocked":
-        return set()
+        return set(), set()
     blockers = [item for item in checked["issues"] if _stops_delivery(item)]
     keys = ("task_ref", "related_task_ref")
     batch_of = ({row["task_ref"]: row["original"]["batch"]["batch_id"] for row in rows}
                 if any(key in item for item in blockers for key in keys) else {})
-    blocked = set()
+    blocked: Set[Optional[str]] = set()
+    precedence_blocked: Set[Optional[str]] = set()
     for item in blockers:
         named = [batch_of[item[key]] for key in keys if item.get(key) in batch_of] or [item.get("batch_id")]
         if item["code"] == "scenario_execution_anchor_outdated":
             named = [batch_id for batch_id in named if batch_id not in whole_actual]
         blocked.update(named)
-    return blocked
+        if item["code"] == "precedence_violation":
+            precedence_blocked.update(named)
+    return blocked, precedence_blocked
 
 
 def delivery_sides(
@@ -167,8 +175,10 @@ def delivery_sides(
     origin,
     *,
     evaluation,
-    live_execution: Mapping[str, Mapping[str, Any]],
+    live: Mapping[str, Any],
+    labels: TrialLabels,
     closed_out_unarranged_refs: AbstractSet[str],
+    basis: str = "trial_live",
 ) -> TrialDelivery:
     """Both sides' delivery by batch ref (``_delivery_side``) in one delivery request, each batch over all its source
     members, every current batch paired with its source side and each side summarized:
@@ -178,6 +188,7 @@ def delivery_sides(
     an ordinary unscheduled member, and waiting for material only on an effective source-deferred member not closed
     out since; unknown for every batch blockers stop or whose delivery live work no longer vouches for
     (``TrialLiveWork.current_delivery``). ``rows`` locate the tasks blockers name."""
+    live_execution = live["execution"]
     trial_rows = evaluation.trial_intervals.rows
     if isinstance(origin.source, CandidateTrialSource):
         before_tasks, before_actual = _candidate_before_tasks(rows, origin, trial_rows)
@@ -208,9 +219,11 @@ def delivery_sides(
     )
     effective = evaluation.effective_refs
     verdict = evaluation.live_work.current_delivery
-    blocked = (
-        _blocked_delivery_batches(evaluation.validation, rows, verdict.whole_actual_batch_ids) | verdict.stale_batch_ids
+    constraint_blocked, precedence_blocked = _blocked_delivery_batches(
+        evaluation.validation, rows, verdict.whole_actual_batch_ids
     )
+    blocked = constraint_blocked | verdict.stale_batch_ids
+    after_batch_refs = {ref for ref, refs in members.items() if refs & effective}
     after = _delivery_side(
         request,
         origin,
@@ -218,16 +231,55 @@ def delivery_sides(
         after_actual,
         (origin.source_deferred & effective) - closed_out_unarranged_refs,
         blocked,
-        batch_refs={ref for ref, refs in members.items() if refs & effective},
+        batch_refs=after_batch_refs,
         members=members,
         closed_out_refs=after_closed_out_refs,
     )
+    unresolved_reasons_by_batch: Dict[str, str] = {}
+    for ref in after_batch_refs:
+        batch_id = origin.batches[ref]["batch_id"]
+        if None in precedence_blocked or batch_id in precedence_blocked:
+            unresolved_reasons_by_batch[ref] = "precedence_violation"
+        elif batch_id in verdict.stale_batch_ids:
+            unresolved_reasons_by_batch[ref] = "stale_batch"
+        elif None in constraint_blocked or batch_id in constraint_blocked:
+            unresolved_reasons_by_batch[ref] = "constraints_blocked"
     pairs = {ref: request.pair(before[ref], index) for ref, index in after.items()}
     before_group, after_group = request.summary(before.values()), request.summary(after.values())
-    projected = request.project()
+    before_extra_actuals = (
+        *closed_out_actuals(origin),
+        *admission_actuals(origin, {row["operation_ref"] for row in rows}),
+    )
+    projected, diagnosis = attach_trial_delay_diagnosis(
+        delivery_request=request,
+        before_indices=before,
+        after_indices=after,
+        before_tasks=before_tasks,
+        after_tasks=after_tasks,
+        members=members,
+        rows=rows,
+        evaluation=evaluation,
+        origin=origin,
+        live=live,
+        labels=labels,
+        before_extra_actuals=before_extra_actuals,
+        closed_out_unarranged_refs=set(closed_out_unarranged_refs),
+        unresolved_reasons_by_batch=unresolved_reasons_by_batch,
+        basis=basis,
+    )
+    before_rows = {}
+    for ref, index in before.items():
+        row = projected.row(index)
+        row["delay_diagnosis"] = diagnosis.stored(index)
+        before_rows[ref] = row
+    after_rows = {}
+    for ref, index in after.items():
+        row = projected.row(index)
+        row["delay_diagnosis"] = diagnosis.stored(index)
+        after_rows[ref] = row
     return TrialDelivery(
-        before={ref: projected.row(index) for ref, index in before.items()},
-        after={ref: projected.row(index) for ref, index in after.items()},
+        before=before_rows,
+        after=after_rows,
         impacts={ref: projected.impact(index, pairs[ref]) for ref, index in after.items()},
         before_summary=projected.summary(before_group),
         after_summary=projected.summary(after_group),

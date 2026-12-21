@@ -1,5 +1,6 @@
 """Read the admission's original official timeline for comparison drill-down."""
 
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,8 +9,14 @@ from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 from core.models.enums import DeferredOperationReason
 from core.models.workbench_run_candidate import reject
 from core.models.workbench_run_effort import public_operation_effort
+from core.services.workbench.facts.candidate_delivery import last_operations
 from core.services.workbench.facts.candidate_tasks import operation_labels, operation_sequence_order, task_span
 from core.services.workbench.facts.decision_delivery import admit_official_delivery
+from core.services.workbench.facts.delay_diagnosis import DelayDiagnosisRequest
+from core.services.workbench.facts.delay_diagnosis_sources import (
+    project_archived_calendar_delivery_and_diagnosis,
+    register_run_official_delay,
+)
 from core.services.workbench.facts.delivery_projection import DeliveryRequest, delivery_summary
 from core.services.workbench.facts.gantt_graph import official_gantt_graph
 
@@ -124,25 +131,26 @@ def load_reference_workspace(
 
 
 def _saved_deliveries(source, batch_ref):
-    """The reference deliveries the workspace shows as saved, with their summary: an admitted batch's, or every
-    admitted batch's in the selected-batch view, and in the whole-version view while the official version holds no
-    batch this run did not admit (read by batch ref, ``side_delivery_rows``, without the official projection); None
-    when it projects them from the official version's own archive. Rows of the run's whole admission come with the
-    summary archived with them (``side_delivery_summary``); one batch of several with None, the kernel summarizing it
-    after the read."""
+    """Read every admitted batch's saved official delivery row inside the read snapshot, keyed by ``batch_ref``.
+
+    Admitted batches always come from ``WorkbenchRunSideBatches`` (or the run's saved reference projection) so
+    existing legacy runs keep their saved judgment; only baseline batches outside this run's admission are
+    re-projected with ``DelayDiagnosisRequest`` outside the transaction.
+    """
     if batch_ref is not None:
         if batch_ref not in source.batch_refs:
-            return None
-        rows = [source.side_deliveries("reference", (batch_ref,))[batch_ref]]
-    elif source.resource_view == "full_candidate":
-        if not source.facts.baseline_batch_refs <= set(source.batch_refs):
-            return None
-        rows_by_ref = source.side_delivery_rows("reference", source.batch_refs)
-        rows = [rows_by_ref[ref] for ref in source.batch_refs]
-    else:
-        rows = source.completion.delivery("reference")
-    whole = frozenset(row["batch_ref"] for row in rows) == frozenset(source.batch_refs)
-    return rows, source.side_delivery_summary("reference") if whole else None
+            return {}, None
+        rows_by_ref = {batch_ref: source.side_deliveries("reference", (batch_ref,))[batch_ref]}
+        whole = len(source.batch_refs) == 1
+        return rows_by_ref, source.side_delivery_summary("reference") if whole else None
+    if source.resource_view == "full_candidate":
+        rows_by_ref = source.side_deliveries("reference", source.batch_refs)
+        whole = source.facts.baseline_batch_refs <= set(source.batch_refs)
+        return rows_by_ref, source.side_delivery_summary("reference") if whole else None
+    rows = source.completion.delivery("reference")
+    rows_by_ref = {row["batch_ref"]: row for row in rows}
+    whole = frozenset(rows_by_ref) == frozenset(source.batch_refs)
+    return rows_by_ref, source.side_delivery_summary("reference") if whole else None
 
 
 #: 原正式版本按版本归档记的延后原因说明它保留的待料工序。
@@ -157,25 +165,75 @@ def _unplanned(labels, status, code, message):
             "occupied_machine_refs": [], "occupied_operator_refs": [], "occupied_segments": []}
 
 
+def _attach_reference_delivery_fields(rows, all_tasks):
+    tasks_by_batch: Dict[str, List[Mapping[str, Any]]] = defaultdict(list)
+    for task in all_tasks:
+        tasks_by_batch[task["batch_ref"]].append(task)
+    enriched = []
+    for row in rows:
+        item = dict(row)
+        item["issues"] = list(item.get("issues") or ())
+        item["last_operations"] = last_operations(item, tasks_by_batch.get(item["batch_ref"], ()))
+        enriched.append(item)
+    return enriched
+
+
 def _delivery_risks(source, batch_ref, batch_refs, all_tasks, saved_deliveries):
-    """The workspace's reference deliveries and their summary (``_saved_deliveries``): saved rows with their archived
-    summary as they are, other saved rows summarized by the kernel (``delivery_summary``), and otherwise the official
-    version's own rows of the viewed batch (or of every batch, the version holding one this run did not admit)
-    projected with their summary in one frame."""
-    if saved_deliveries is not None:
-        rows, summary = saved_deliveries
-        return rows, delivery_summary(rows) if summary is None else summary
+    """Assemble reference deliveries by ``batch_ref``: admitted batches keep their saved rows, while baseline-only
+    batches are projected outside SQLite via ``DeliveryRequest + DelayDiagnosisRequest`` in one archived frame."""
+    saved_by_ref, saved_summary = saved_deliveries
+    target_refs = [batch_ref] if batch_ref is not None else list(batch_refs)
+    extra_refs = [ref for ref in target_refs if ref not in saved_by_ref]
+    if not extra_refs:
+        rows = [saved_by_ref[ref] for ref in target_refs]
+        summary = delivery_summary(rows) if saved_summary is None else saved_summary
+        return _attach_reference_delivery_fields(rows, all_tasks), summary
+
     request = DeliveryRequest()
-    if batch_ref is not None:
-        indices = admit_official_delivery(request, source.facts, all_tasks, (batch_ref,), admitted_batch_refs=frozenset(),
-                                          intervals=source.task_intervals("reference"))
-    else:
-        indices = admit_official_delivery(request, source.facts, all_tasks, batch_refs,
-                                          admitted_batch_refs=frozenset(source.batch_refs),
-                                          intervals=source.task_intervals("reference"))
-    group = request.summary(indices)
-    projected = request.project()
-    return projected.rows(indices), projected.summary(group)
+    diag_request = DelayDiagnosisRequest()
+    all_indices: List[int] = []
+    for ref in target_refs:
+        if ref in saved_by_ref:
+            all_indices.append(request.saved(saved_by_ref[ref]))
+    extra_tasks = source.official_details["tasks"]
+    extra_intervals = source.task_intervals("reference")
+    extra_indices = admit_official_delivery(
+        request,
+        source.facts,
+        extra_tasks,
+        extra_refs,
+        admitted_batch_refs=frozenset(),
+        intervals=extra_intervals,
+    )
+    all_indices.extend(extra_indices)
+    extra_index_by_ref = dict(zip(extra_refs, extra_indices))
+    register_run_official_delay(
+        diag_request,
+        facts=source.facts,
+        official_details=source.official_details,
+        batch_indices=extra_index_by_ref,
+    )
+    group = request.summary(all_indices)
+    projected, diagnosis = project_archived_calendar_delivery_and_diagnosis(
+        request,
+        diag_request,
+        facts=source.facts,
+        source_ref=source.run["run_ref"],
+    )
+    rows = []
+    for ref in target_refs:
+        if ref in saved_by_ref:
+            rows.append(saved_by_ref[ref])
+        else:
+            idx = extra_index_by_ref[ref]
+            row = projected.row(idx)
+            row["delay_diagnosis"] = diagnosis.public(
+                idx,
+                carrier="decision",
+                nav_context=source._delivery_nav_context("official", ref),
+            )
+            rows.append(row)
+    return _attach_reference_delivery_fields(rows, all_tasks), projected.summary(group)
 
 
 def _build_reference_workspace_base(
@@ -357,6 +415,7 @@ def project_reference_workspace_from_base(
             "summary": summary,
             "state": summary["state"],
             "batch_count": len(deliveries),
+            "issues": [],
         },
     }
 
@@ -420,4 +479,10 @@ def _reference_workspace(source, batch_ref, saved_deliveries):
             "batch_ref": batch_ref, "time_scope": {"range_start": source.scope["range_start"], "range_end": source.scope["range_end"],
                 "interval": "half_open_overlap", "time_basis": "factory_local", "unplanned_policy": "included_without_time_interval"},
             "data_gaps": gaps,
-            "delivery_risks": {"items": deliveries, "summary": summary, "state": summary["state"], "batch_count": len(deliveries)}}
+            "delivery_risks": {
+                "items": deliveries,
+                "summary": summary,
+                "state": summary["state"],
+                "batch_count": len(deliveries),
+                "issues": [],
+            }}

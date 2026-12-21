@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterator, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Iterator, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.models.schedule_arrangement import SchedulePointEvidence
 
@@ -113,23 +113,6 @@ class PredecessorNode:
 class PredecessorViolation:
     kind: str
     op_id: int
-
-
-def _late_material_day(material_day: Optional[str], start: datetime) -> Optional[str]:
-    # SQLite DECLTYPES returns date objects in the application; snapshots use ISO text.
-    # batch_model has already rejected invalid dates using the same parser.
-    return material_day if material_day and start < datetime.fromisoformat(material_day) else None
-
-
-def readiness_issues(
-    checks: Any,
-    batch: Any,
-    op: Any,
-    start: datetime,
-    policy: Mapping[str, Any],
-) -> Tuple[List[Dict[str, Any]], Optional[str]]:
-    problems, material_day = checks.operation_readiness(batch, op, policy)
-    return problems, _late_material_day(material_day, start)
 
 
 def merged_external_group_key(original: Mapping[str, Any]) -> Optional[Tuple[Any, Any, Any]]:

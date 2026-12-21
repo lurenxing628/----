@@ -57,22 +57,25 @@ def delivery_source_revision(head, batch_schedule_rows):
 
 
 def build_delivery_observation(item_plan_ref, head, batch_schedule_rows, row):
-    active = row["is_overdue"]
-    unspecified = row["due_state"] == DueState.UNSPECIFIED.value
+    delay_diagnosis = row["delay_diagnosis"]
+    # 铁律：delay_diagnosis 只挂在 DashboardItem 公开顶层，绝不进入 item["source"] 或 item["_guard"]。
+    evaluation_row = {key: value for key, value in row.items() if key != "delay_diagnosis"}
+    active = evaluation_row["is_overdue"]
+    unspecified = evaluation_row["due_state"] == DueState.UNSPECIFIED.value
     source = {
         "kind": "planned_delivery",
-        "batch_ref": row["batch_ref"],
+        "batch_ref": evaluation_row["batch_ref"],
         "plan_ref": item_plan_ref,
-        "delivery_source": row["delivery_source"],
-        "evaluation": row,
+        "delivery_source": evaluation_row["delivery_source"],
+        "evaluation": evaluation_row,
         "time_basis": "factory_local",
         "due_boundary": "next_day_exclusive",
     }
-    actual_delivery = row["delivery_source"] != "planned"
-    return observation(
+    actual_delivery = evaluation_row["delivery_source"] != "planned"
+    obs = observation(
         "delivery",
-        row["batch_ref"],
-        row["batch_id"] + " · " + (row["part_label"] or "未填写名称"),
+        evaluation_row["batch_ref"],
+        evaluation_row["batch_id"] + " · " + (evaluation_row["part_label"] or "未填写名称"),
         source,
         active,
         (
@@ -95,6 +98,8 @@ def build_delivery_observation(item_plan_ref, head, batch_schedule_rows, row):
         ),
         delivery_source_revision(head, batch_schedule_rows),
     )
+    obs["delay_diagnosis"] = delay_diagnosis
+    return obs
 
 
 def delivery_category_summary(plan_state, plan_issues, delivery_items, delivery_view):

@@ -195,6 +195,10 @@ class PlanReadContext:
     def plan_query(self) -> SchedulePlanQueryService:
         return self.catalog.plan_query
 
+    def has_cached_schedule_rows(self, version: int) -> bool:
+        """这一版完整排程行是否已在本读作用域加载到内存。"""
+        return version in self._version_rows
+
     def schedule_rows(self, version: int) -> List[Dict[str, Any]]:
         if version not in self._version_rows:
             self._version_rows[version] = self.repo.list_schedule_rows(version=version)

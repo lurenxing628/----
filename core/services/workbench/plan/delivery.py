@@ -11,17 +11,43 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Collection, Dict, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
+from core.infrastructure.wire_codec import (
+    DELAY_MISSING_CALENDAR,
+    DELAY_MISSING_CAPACITY,
+    DELAY_MISSING_DOWNTIME,
+    DELAY_MISSING_RELEASE,
+)
 from core.models.batch import parse_stored_due_date
+from core.models.enums import DueState
 from core.models.workbench_plan_scope import PlanReadScope
+from core.models.workbench_preflight import admit_run_window
+from core.services.workbench.facts.delay_diagnosis_sources import build_official_plan_diagnosis_frame
 from core.services.workbench.facts.delivery_projection import (
     DeliveryBatch,
     DeliveryProjection,
     DeliveryRequest,
     DeliveryTask,
 )
+from core.services.workbench.facts.history_documents import FrozenSegment
+from core.shared.local_datetime import datetime_to_us
 from data.repositories.workbench_plan_delivery_repo import WorkbenchPlanDeliveryRepository
 
 from .read_context import PlanReadContext
+
+
+@dataclass(frozen=True)
+class OfficialPlanDelayEvidence:
+    """Version-owned archive evidence materialized inside the read snapshot for official-plan delay diagnosis."""
+
+    plan_ref: str
+    anchor_us: int
+    batch_heads_by_ref: Mapping[str, Mapping[str, Any]]
+    version_rows: Tuple[Mapping[str, Any], ...]
+    deferred_rows: Tuple[Mapping[str, Any], ...]
+    gantt_graph: Mapping[str, Any]
+    parsed_frozen_segments: Mapping[str, Tuple[FrozenSegment, ...]]
+    operation_effort: Optional[Mapping[str, Mapping[str, Any]]]
+    base_missing: int
 
 
 @dataclass(frozen=True)
@@ -56,6 +82,7 @@ class PlanDeliveryAdmission:
     batches: Tuple[DeliveryBatch, ...]
     deferred_operation_refs: FrozenSet[str]
     rows: Sequence[Mapping[str, Any]]
+    diagnosis_evidence: Optional[OfficialPlanDelayEvidence] = None
 
     def request(self) -> PlanDeliveryRequest:
         """Every selected batch admitted into one delivery request, with their summary."""
@@ -63,10 +90,88 @@ class PlanDeliveryAdmission:
         indices = [request.batch(item, deferred_operation_refs=self.deferred_operation_refs) for item in self.batches]
         return PlanDeliveryRequest(request, indices, request.summary(indices))
 
-    def project(self) -> PlanDelivery:
-        """Every selected batch's delivery and their summary, in a kernel frame of its own outside the read snapshot."""
+    def project(self, *, carrier: str = "official_plan") -> PlanDelivery:
+        """Every selected batch's delivery, diagnosis and summary in a historical frame of its own outside SQLite."""
         planned = self.request()
-        return planned.delivery(planned.request.project())
+        evidence = self.diagnosis_evidence
+        if evidence is None:
+            delivery = planned.delivery(planned.request.project())
+            for item in delivery.items:
+                item["delay_diagnosis"] = None
+            return delivery
+        batch_indices = {batch.batch_ref: idx for batch, idx in zip(self.batches, planned.indices)}
+        dlv_proj, diag_proj = build_official_plan_diagnosis_frame(
+            planned.request,
+            anchor_us=evidence.anchor_us,
+            batch_indices=batch_indices,
+            batch_heads_by_ref=evidence.batch_heads_by_ref,
+            version_rows=evidence.version_rows,
+            deferred_rows=evidence.deferred_rows,
+            gantt_graph=evidence.gantt_graph,
+            parsed_frozen_segments=evidence.parsed_frozen_segments,
+            operation_effort=evidence.operation_effort,
+            base_missing=evidence.base_missing,
+        )
+        items: List[Dict[str, Any]] = []
+        for idx in planned.indices:
+            item = dlv_proj.row(idx)
+            item["delay_diagnosis"] = diag_proj.public(
+                idx,
+                carrier=carrier,
+                nav_context={"plan_ref": evidence.plan_ref, "batch_ref": item["batch_ref"]},
+            )
+            items.append(item)
+        return PlanDelivery(items, dlv_proj.summary(planned.group))
+
+
+def _needs_diagnosis_evidence(batches: Sequence[DeliveryBatch]) -> bool:
+    """Fast superset check inside the read snapshot so all-on-time versions skip historical archive reads."""
+    for item in batches:
+        _raw_due, deadline, due_state, _issue = item.due
+        if due_state == DueState.INVALID.value or item.incomplete or item.batch_issues:
+            return True
+        if len(item.tasks) < len(item.operation_refs) or not item.tasks:
+            return True
+        if deadline is not None and max(task.finish_us for task in item.tasks) >= datetime_to_us(deadline):
+            return True
+    return False
+
+
+def _load_official_delay_evidence(
+    context: PlanReadContext,
+    version: int,
+    batches: Sequence[DeliveryBatch],
+) -> Optional[OfficialPlanDelayEvidence]:
+    if not _needs_diagnosis_evidence(batches):
+        return None
+    history = context.history(version)
+    if history is None:
+        return None
+    docs = context.materialize_history_documents(
+        version, ("material_policy_json", "gantt_graph_json", "operation_effort_json")
+    )
+    dates, _hold = admit_run_window(docs.material_policy)
+    anchor_us = datetime_to_us(dates.start)
+
+    delivery_repo = WorkbenchPlanDeliveryRepository(context.conn, logger=context.logger)
+    if context.has_cached_schedule_rows(version):
+        version_rows = tuple(context.schedule_rows(version))
+    else:
+        version_rows = tuple(delivery_repo.list_version_diagnosis_rows(version))
+    deferred_rows = tuple(delivery_repo.list_version_deferred_rows(version))
+    base_missing = DELAY_MISSING_CALENDAR | DELAY_MISSING_DOWNTIME | DELAY_MISSING_CAPACITY | DELAY_MISSING_RELEASE
+
+    return OfficialPlanDelayEvidence(
+        plan_ref=history["plan_ref"],
+        anchor_us=anchor_us,
+        batch_heads_by_ref={item.batch_ref: item.batch for item in batches},
+        version_rows=version_rows,
+        deferred_rows=deferred_rows,
+        gantt_graph=docs.gantt_graph,
+        parsed_frozen_segments=docs.parsed_frozen_segments,
+        operation_effort=docs.operation_effort,
+        base_missing=base_missing,
+    )
 
 
 def _admit(
@@ -74,6 +179,8 @@ def _admit(
     version: int,
     heads: Collection[Mapping[str, Any]],
     rows: Sequence[Mapping[str, Any]],
+    *,
+    include_diagnosis: bool = True,
 ) -> PlanDeliveryAdmission:
     """``heads`` are batch heads of ``version`` in batch order, ``rows`` the version's full plan rows of these batches
     in ``(start_us, id)`` order; their deferred operation refs are read by the version's ``(version, batch_ref)``
@@ -98,16 +205,24 @@ def _admit(
                 row["operation_ref"] for row in batch_rows if row["basis_kind"] == "execution_seed"
             ),
         ))
-    return PlanDeliveryAdmission(tuple(batches), frozenset().union(*deferred.values()), rows)
+    batch_tuple = tuple(batches)
+    evidence = _load_official_delay_evidence(context, version, batch_tuple) if include_diagnosis else None
+    return PlanDeliveryAdmission(batch_tuple, frozenset().union(*deferred.values()), rows, evidence)
 
 
-def _admit_batches(context: PlanReadContext, version: int, heads: Sequence[Mapping[str, Any]]) -> PlanDeliveryAdmission:
+def _admit_batches(
+    context: PlanReadContext,
+    version: int,
+    heads: Sequence[Mapping[str, Any]],
+    *,
+    include_diagnosis: bool = True,
+) -> PlanDeliveryAdmission:
     """``heads`` are some batch heads of ``version`` in batch order, admitted over the version's full plan rows of them
     by its ``(version, batch_id)`` index, nothing else of the version."""
     rows = WorkbenchPlanDeliveryRepository(context.conn, logger=context.logger).list_batch_rows(
         version, [head["batch_id"] for head in heads]
     )
-    return _admit(context, version, heads, rows)
+    return _admit(context, version, heads, rows, include_diagnosis=include_diagnosis)
 
 
 def admit_plan_delivery(
@@ -130,13 +245,19 @@ def admit_plan_delivery(
     return _admit(context, version, context.version_batches(version).values(), scoped_rows)
 
 
-def admit_plan_delivery_batch(context: PlanReadContext, version: int, batch_ref: str) -> Optional[PlanDeliveryAdmission]:
+def admit_plan_delivery_batch(
+    context: PlanReadContext,
+    version: int,
+    batch_ref: str,
+    *,
+    include_diagnosis: bool = True,
+) -> Optional[PlanDeliveryAdmission]:
     """One batch of ``version`` by its permanent ref, or None when the version neither arranges nor defers it: its head
     by primary key, then the same per-batch reads as a time range."""
     head = context.archive.get_batch(version, batch_ref)
     if head is None:
         return None
-    return _admit_batches(context, version, [head])
+    return _admit_batches(context, version, [head], include_diagnosis=include_diagnosis)
 
 
 def plan_delivery_view(scope: PlanReadScope, delivery: PlanDelivery) -> Dict[str, Any]:

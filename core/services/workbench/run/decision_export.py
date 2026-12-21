@@ -15,6 +15,7 @@ from core.models.workbench_terms import (
     DECISION_ARRANGEMENT_STATE_LABELS,
     DECISION_CHANGE_KIND_LABELS,
     DECISION_FILTER_FIELD_LABELS,
+    DELAY_DIAGNOSIS_EXPORT_HEADERS,
     DELIVERY_ISSUE_LABELS,
     DUE_ISSUE_LABELS,
     DUE_STATE_LABELS,
@@ -43,6 +44,7 @@ from core.services.workbench.facts.export_cells import (
     batch_risk_label,
     boolean_text,
     csv_cell,
+    delay_diagnosis_cells,
     local_time_text,
 )
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
@@ -113,7 +115,7 @@ BATCH_HEADERS = ("排产编号", "查看基准永久编号", "所选方案编号
                  "基准其他未安排工序数", "所选其他未安排工序数", "所选缺料未安排工序编号", "所选其他未安排工序编号", "基准缺项", "所选缺项")
 BATCH_HEADERS += ("当前待处理类别", "已确认变化工序数", "变化待确认工序数", "工序变化覆盖状态",
                   "影响档位", "距交期余量（小时）", "换设备工序数", "是否钉死",
-                  "仍超期", "交期已改", "差值归因", "调整原因")
+                  "仍超期", "交期已改", "差值归因", "调整原因") + DELAY_DIAGNOSIS_EXPORT_HEADERS
 OPERATION_HEADERS = ("排产编号", "查看基准永久编号", "所选方案编号", "批次永久编号", "批次编号", "工序永久编号", "零件名称", "工序号",
                      "工序名称", "单件编号", "数量", "基准开始", "所选开始", "开始变化（小时）", "基准结束", "所选结束", "结束变化（小时）",
                      "基准设备编号", "基准设备", "所选设备编号", "所选设备", "设备变化", "基准人员编号", "基准人员", "所选人员编号", "所选人员", "人员变化",
@@ -188,7 +190,8 @@ def batch_rows(data):
             boolean_text(row["is_pinned"]), boolean_text(row["still_overdue"]),
             boolean_text(row["due_date_changed"]),
             "" if row["attribution_kind"] is None else PLAN_IMPACT_ATTRIBUTION_LABELS[row["attribution_kind"]],
-            None if row["reason_code"] is None else PLAN_IMPACT_REASON_LABELS[row["reason_code"]]]
+            None if row["reason_code"] is None else PLAN_IMPACT_REASON_LABELS[row["reason_code"]],
+            *delay_diagnosis_cells(after.get("delay_diagnosis"))]
 
 
 def _resources(row, kind):

@@ -5,6 +5,7 @@ from typing import Any, Dict, List, NamedTuple
 from core.models.workbench_run_effort import public_effort_ledger
 from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.trial_origin import invalid_trial_snapshot
+from core.services.workbench.facts.trial_policy import root_base
 from core.services.workbench.facts.trial_scenario_archive import SavedTrialScenario, saved_effective_members
 from data.repositories.workbench_trial_repo import ChangeRow, public_change_history
 
@@ -61,12 +62,15 @@ def scenario_view(loaded: LoadedScenario) -> Dict[str, Any]:
     # 对比汇总按保存时落盘的持久影响账单重建；换型与资源占用的当前侧按保存时仍有效的成员重算：
     # 没有试调行的结案成员实绩照常占用设备，换型的前序还读当前侧没有行的全部准入完工实绩（occupancy.admission_actuals）。
     result["comparison"] = comparison_from_impacts(persisted_impacts)
-    result["impacts"] = [project_trial_impact_row(row) for row in persisted_impacts]
+    root = root_base(admission)
+    nav_ctx: Dict[str, Any] = {"plan_ref": root["plan_ref"]} if "plan_ref" in root else {}
+    result["impacts"] = [
+        project_trial_impact_row(row, nav_context=nav_ctx, basis="trial_saved")
+        for row in persisted_impacts
+    ]
     result["impact_summary"] = impact_color_summary(persisted_impacts)
     member_ids = {ref: ctx["operation"]["id"] for ref, ctx in contexts.items()}
-    before_efforts = saved_operation_efforts(
-        admission["source"]["operation_effort"], known_identities=member_ids, on_corrupt=invalid_trial_snapshot
-    )
+    before_efforts = origin.before_efforts
     saved_efforts = saved_operation_efforts(
         saved["operation_effort"], identities=member_ids, on_corrupt=invalid_trial_snapshot
     )

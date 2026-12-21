@@ -12,7 +12,6 @@ from core.services.workbench.facts.piece_scope import batch_piece_work, piece_ad
 from core.services.workbench.facts.preflight_dependencies import material_deferred_ids
 
 if TYPE_CHECKING:
-    from core.services.workbench.facts.preflight_checks import PreflightChecks
     from core.services.workbench.run.preflight_facts import LivePreflightFacts
 
 
@@ -58,7 +57,11 @@ class TrialPieceWork:
 
 
 def evaluate_trial_piece_scope(
-    rows, effective_refs, live, settings, readiness_end_for: Callable[[str], str]
+    rows,
+    effective_refs,
+    live,
+    settings,
+    readiness_for: Callable[[str, int], Tuple[List[Dict[str, Any]], Optional[str]]],
 ) -> Tuple[Optional[TrialPieceWork], List[Dict[str, Any]]]:
     """The split scope of the batches still taking part in the trial at one check, or the issues that break it, each
     naming its batch or task so only that batch's delivery is blocked.
@@ -69,7 +72,7 @@ def evaluate_trial_piece_scope(
     closeout ``project_live`` judged, ``live["closeout_by_batch"]``), so a batch arranged only up to its common work
     still has its split stages checked. Only a split batch (one with a piece operation) is checked, each on its own:
     its structure, then the work its rows (``rows``, the participating rows at that check) leave out that a stage plan
-    does not still leave waiting for material on the day ``readiness_end_for`` judges it by
+    does not still leave waiting for material on the day ``readiness_for`` judges it by
     (``trial.materials.trial_readiness_end``), then its rows' predecessors. Without a split batch there is no split
     work; without an issue the work is the split batches' with the plain batches selected with them, whose scope the
     adoption builds (``TrialPieceWork.scope``)."""
@@ -95,7 +98,7 @@ def evaluate_trial_piece_scope(
     works, issues = split_batch_work(split)
     split_rows = [row for row in rows if row["original"]["batch"]["batch_id"] in works]
     expected = predecessor_refs(chain.from_iterable(works.values()), facts.operation_refs)
-    incomplete = _incomplete_batches(split_rows, expected, live, operations, settings, readiness_end_for)
+    incomplete = _incomplete_batches(split_rows, expected, operations, settings, readiness_for)
     issues.extend(
         dict(
             issue("piece_scope_incomplete", "试调要包含全部共同工序和分件工序，现在有缺漏。请点「刷新当前试调」重新试调。"),
@@ -120,19 +123,15 @@ def evaluate_trial_piece_scope(
     return TrialPieceWork(tuple(chain.from_iterable(works.values())), plain), []
 
 
-def _incomplete_batches(rows, expected, live, operations, settings, readiness_end_for) -> FrozenSet[str]:
+def _incomplete_batches(rows, expected, operations, settings, readiness_for) -> FrozenSet[str]:
     """The batches with scope work (``expected``) that ``rows`` leave out and that is not work a stage plan
     still leaves waiting for material."""
     missing = expected.keys() - {row["original"]["operation"]["id"] for row in rows}
     if missing and settings["material_strategy"] == "stage":
-        facts: LivePreflightFacts = live["preflight_facts"]
-        checks: PreflightChecks = facts.checks()
-        batches = live["capture"].index("Batches", "batch_id")
         deferred = []
         for op_id in missing:
             op = operations[op_id]
-            judged = {**settings, "end_date": readiness_end_for(facts.operation_refs[op_id])}
-            problems, _day = checks.operation_readiness(batches[op["batch_id"]], op, judged)
+            problems, _day = readiness_for(op["batch_id"], op_id)
             deferred.append({"op_id": op_id, "status": "skipped", "issues": problems})
         missing -= material_deferred_ids(deferred, settings)
     return frozenset(operations[op_id]["batch_id"] for op_id in missing)

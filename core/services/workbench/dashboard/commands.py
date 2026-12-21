@@ -34,7 +34,7 @@ class WorkbenchDashboardCommandService:
             with self.reader.read_snapshot():
                 identity = self.reader.item_identity(item_ref)
                 now = self.clock().replace(microsecond=0)
-                captured = self.reader.load_command_item(item_ref, identity, now)
+                captured = self.reader.load_command_item(item_ref, identity, now, include_diagnosis=False)
                 stamp = write_stamp(self.conn)
             item = self.reader.project_command_item(captured)
             ticket.confirm(item["_guard"])

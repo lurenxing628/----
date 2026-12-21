@@ -246,7 +246,7 @@ def _load_draft_save_and_adopt(
         with LivePreflightFacts.open(conn) as facts:
             early_adoption_gate(facts, admitted, latest_head)
             archives = repo.draft_archives(draft_ref)
-            head, rows, source = load_draft(repo, {**header, **archives}, names=False)
+            head, rows, source = load_draft(repo, {**header, **archives}, names=True)
             origin = TrialOrigin.saved(head["admission"], rows, source)
             bind_admitted_capture(facts, head["admission"], origin, latest_head)
             read = read_live_context(facts, origin, baseline=head["admission"]["baseline"], evaluated_at=evaluated_at)

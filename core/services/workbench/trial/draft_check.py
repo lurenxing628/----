@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from itertools import chain
 from typing import (
@@ -13,6 +14,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     List,
     Mapping,
     Optional,
@@ -46,6 +48,7 @@ from core.infrastructure.wire_codec import (
     EvalResponse,
 )
 from core.models.content import content_text
+from core.models.enums import DeferredOperationReason
 from core.models.workbench_trial import issue, reject
 from core.services.workbench.facts.archived_calendar import planned_machine_span
 from core.services.workbench.facts.eval_frame import EvalFrame, qual_issue, qualification_fields
@@ -56,7 +59,6 @@ from core.services.workbench.run.schedule_row_constraints import (
     WIP_CONTINUATION,
     WIP_UNPROVEN,
     TrialIntervals,
-    readiness_issues,
 )
 from core.shared.local_datetime import datetime_to_us
 
@@ -88,13 +90,61 @@ _OCCUPANCY_ISSUES = {
 _Pending = Tuple[str, int, Any]
 
 
+@dataclass(frozen=True)
+class TrialUnarrangedMaterial:
+    """Live material readiness check for one participating unarranged source-deferred operation."""
+
+    reason: str
+    ready_date: Optional[str]
+
+
+def check_unarranged_deferred_materials(
+    validator: TrialValidator,
+    *,
+    effective_refs: FrozenSet[str],
+    settings: Mapping[str, Any],
+    readiness_for: Callable[[str, int], Tuple[List[Dict[str, Any]], Optional[str]]],
+) -> Dict[str, TrialUnarrangedMaterial]:
+    """Check live material readiness for participating unarranged source-deferred operations without touching issues."""
+    if not settings["ready_check"]:
+        return {}
+    origin = validator.origin
+    targets = [
+        (op_ref, member)
+        for op_ref, member in origin.unarranged.items()
+        if op_ref in origin.source_deferred
+        and op_ref in effective_refs
+        and op_ref in origin.participating_refs
+    ]
+    if not targets:
+        return {}
+    evaluated_day = validator.live["evaluated_at"].date().isoformat()
+    result: Dict[str, TrialUnarrangedMaterial] = {}
+    for op_ref, member in targets:
+        op = member["operation"]
+        problems, material_day = readiness_for(op["batch_id"], op["id"])
+        codes = {item["code"] for item in problems}
+        if DeferredOperationReason.MATERIAL_AFTER_WINDOW.value in codes:
+            reason = DeferredOperationReason.MATERIAL_AFTER_WINDOW.value
+        elif DeferredOperationReason.MATERIAL_NOT_READY.value in codes:
+            reason = DeferredOperationReason.MATERIAL_NOT_READY.value
+        elif problems:
+            reason = "material_readiness_unconfirmed"
+        elif material_day is not None and material_day > evaluated_day:
+            reason = "material_scheduled_in_window"
+        else:
+            reason = "source_deferred_now_ready"
+        result[op_ref] = TrialUnarrangedMaterial(reason=reason, ready_date=material_day)
+    return result
+
+
 class _DraftCheck:
     """一次草稿核对的内核查询，按问题出来的先后记下；``issues`` 用内核的判定把它们装回问题。"""
 
-    def __init__(self, validator: TrialValidator, intervals: TrialIntervals, *, settings, readiness_end_for, edited,
+    def __init__(self, validator: TrialValidator, intervals: TrialIntervals, *, settings, readiness_for, edited,
                  row_protections) -> None:
         self.validator, self.checks, self.intervals = validator, validator.checks, intervals
-        self.settings, self.readiness_end_for = settings, readiness_end_for
+        self.settings, self.readiness_for = settings, readiness_for
         self.edited: Mapping[str, EditedRow] = edited
         self.row_protections: Mapping[str, List[Dict[str, Any]]] = row_protections
         self.machines: Set[str] = set()
@@ -106,6 +156,7 @@ class _DraftCheck:
         self.downtime: List[Tuple[str, int, int]] = []
         self.bound: List[Tuple[int, int]] = []
         self.parts: List[Union[Dict[str, Any], _Pending]] = []
+        self.material_ready_days: Dict[str, str] = {}
 
     def row(self, row: Mapping[str, Any]) -> None:
         """One live row by the role its current side holds (``TrialSide.role``): its protection issues, then its
@@ -210,14 +261,13 @@ class _DraftCheck:
                 self.downtime.append((machine, datetime_to_us(start), datetime_to_us(end)))
 
     def _readiness(self, row: Mapping[str, Any], start: datetime) -> None:
-        policy = {**self.settings, "end_date": self.readiness_end_for(row["operation_ref"])}
-        live_batch = self.validator.live["capture"].index("Batches", "batch_id")[row["original"]["batch"]["batch_id"]]
-        problems, late_material_day = readiness_issues(
-            self.checks, live_batch, row["original"]["operation"], start, policy,
-        )
+        op = row["original"]["operation"]
+        problems, material_day = self.readiness_for(row["original"]["batch"]["batch_id"], op["id"])
+        if material_day is not None:
+            self.material_ready_days[row["operation_ref"]] = material_day
         self.parts.extend(issue(item["code"], item["message"], row["task_ref"]) for item in problems)
-        if late_material_day is not None:
-            message = "安排早于本序物料到齐日期，请后移至 " + late_material_day + " 或之后。"
+        if material_day and start < datetime.fromisoformat(material_day):
+            message = "安排早于本序物料到齐日期，请后移至 " + material_day + " 或之后。"
             self.parts.append(issue("before_material_date", message, row["task_ref"]))
 
     def fields(self, frame: EvalFrame) -> Dict[str, Any]:
@@ -370,13 +420,13 @@ def draft_constraint_issues(
     intervals: TrialIntervals,
     *,
     settings: Mapping[str, Any],
-    readiness_end_for: Callable[[str], str],
+    readiness_for: Callable[[str, int], Tuple[List[Dict[str, Any]], Optional[str]]],
     edited: Mapping[str, EditedRow],
     row_protections: Mapping[str, List[Dict[str, Any]]],
     topology: DraftPredecessorTopology,
     base_issues: Sequence[Dict[str, Any]],
     piece_issues: Sequence[Dict[str, Any]],
-) -> Tuple[Dict[str, Any], ...]:
+) -> Tuple[Tuple[Dict[str, Any], ...], occupancy_constraints.DraftOccupancy, Dict[str, str]]:
     """A trial draft's constraint issues over its live rows (``TrialValidator.row_identities.active_rows``), each
     reported once: every row's issues and the precedence issues are deduplicated by content with ``base_issues`` and
     ``piece_issues`` in their order; the occupancy issues come out of the kernel already unique and share no code with
@@ -390,7 +440,7 @@ def draft_constraint_issues(
     rows = validator.row_identities.active_rows
     since = _occupancy_since(live, rows, intervals)
     check = _DraftCheck(
-        validator, intervals, settings=settings, readiness_end_for=readiness_end_for, edited=edited,
+        validator, intervals, settings=settings, readiness_for=readiness_for, edited=edited,
         row_protections=row_protections,
     )
     for row in rows:
@@ -422,4 +472,4 @@ def draft_constraint_issues(
         content_text(item): item
         for item in chain(base_issues, check.issues(response), predecessors.issues(response), piece_issues)
     }
-    return (*unique.values(), *occupancy_issues)
+    return (*unique.values(), *occupancy_issues), occupancy.occupancy, check.material_ready_days

@@ -96,16 +96,14 @@ def workspace_projections(
     registered_resource_keys: Set[Tuple[str, str]],
 ) -> Tuple[Dict[str, Any], PlanBaselineFacts, Dict[str, Any]]:
     """``occupancy`` is this version's frozen occupancy segments of its scoped rows, the calendar selection's rows.
-    The calendar, task feasibility, occupancy and delivery summaries share one kernel frame."""
+    所选范围的日历、工序可行性与占用共用现场容量帧；交付按版本资料独立投影，有诊断依据时同帧计算超期核对。"""
     baseline_dto, baseline_facts = project_plan_baseline_summary(
         baseline, scope=scope, registered_resource_keys=registered_resource_keys
     )
     capacity = _CapacityFrame(calendar, selected=selected, occupancy=occupancy, detailed=False)
-    planned = delivery.request()
-    planned.request.contribute(capacity.frame)
     response = capacity.frame.run()
     calendar_dto, occupancy_dto = capacity.dtos(response, scope=scope, resources=resources)
-    delivery_dto = plan_delivery_view(scope, planned.delivery(planned.request.decode(response)))
+    delivery_dto = plan_delivery_view(scope, delivery.project())
     state = delivery_dto["summary"]["state"]
     delivery_dto = dict(delivery_dto, state="available" if state == "complete" else state)
     public = {

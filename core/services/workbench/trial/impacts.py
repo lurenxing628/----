@@ -11,6 +11,7 @@ from core.models.enums import (
     PlanImpactReferenceKind,
     PlanImpactTargetKind,
 )
+from core.services.workbench.facts.delay_diagnosis_copy import admit_public_delay_diagnosis
 from core.services.workbench.facts.plan_impacts import (
     BatchImpactHeader,
     BatchOperationChangeSummary,
@@ -204,11 +205,40 @@ def build_trial_impacts(
     return classified
 
 
-def project_trial_impact_row(row: Mapping[str, Any]) -> Dict[str, Any]:
+def project_trial_impact_row(
+    row: Mapping[str, Any],
+    *,
+    nav_context: Mapping[str, Any],
+    basis: str,
+) -> Dict[str, Any]:
     """Project one classified or persisted trial impact row to its public DTO shape."""
     details = row["details"]
-    before = details["before"]
-    after = details["after"]
+    batch_ref = row["batch_ref"]
+    row_nav = {**nav_context, "batch_ref": batch_ref}
+    raw_before = details["before"]
+    raw_after = details["after"]
+    before = {
+        **raw_before,
+        "delay_diagnosis": admit_public_delay_diagnosis(
+            raw_before,
+            basis=basis,
+            carrier="trial",
+            nav_context=row_nav,
+        ),
+    }
+    after = (
+        None
+        if raw_after is None
+        else {
+            **raw_after,
+            "delay_diagnosis": admit_public_delay_diagnosis(
+                raw_after,
+                basis=basis,
+                carrier="trial",
+                nav_context=row_nav,
+            ),
+        }
+    )
     meta_side = before if after is None else after
     return {
         "batch_ref": row["batch_ref"],

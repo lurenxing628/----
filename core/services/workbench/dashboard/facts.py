@@ -419,15 +419,15 @@ class DashboardFacts:
         )
         return [project_material_batch_observation(batch_row, availability, mat_rows, day)]
 
-    def load_plan_item(self, identity):
+    def load_plan_item(self, identity, *, include_diagnosis: bool = True):
         """Read only the official plan header and the single item's source closure."""
         with query_only(self.conn):
             self.repo = DashboardSourceRepository(self.conn)
             self.context = PlanReadContext(self.conn)
             with self.context.read_scope():
-                self._load_scoped_plan_item(self.context, identity)
+                self._load_scoped_plan_item(self.context, identity, include_diagnosis=include_diagnosis)
 
-    def _load_scoped_plan_item(self, context, identity):
+    def _load_scoped_plan_item(self, context, identity, *, include_diagnosis: bool = True):
         history = context.repo.latest_history_row()
         if history is None:
             self.plan_issues = [source_issue("no_official_plan", "当前没有正式计划，未改读候选结果。")]
@@ -437,7 +437,7 @@ class DashboardFacts:
         self.item_plan_ref = ref
         category_name = identity["category"]
         if category_name == "delivery":
-            self._load_delivery_item(context, entry, identity["batch_ref"])
+            self._load_delivery_item(context, entry, identity["batch_ref"], include_diagnosis=include_diagnosis)
         else:
             self._load_task_item(context, entry, category_name, identity["task_ref"])
 
@@ -486,10 +486,10 @@ class DashboardFacts:
         self.raw["version_batches"] = {item.batch["batch_id"]: item.batch for item in admission.batches}
         self._delivery_admission = admission
 
-    def _load_delivery_item(self, context, entry, batch_ref):
+    def _load_delivery_item(self, context, entry, batch_ref, *, include_diagnosis: bool = True):
         """One batch's delivery under the same per-batch rule as the list; nothing is read for a batch the plan
         neither arranges nor defers."""
-        admission = admit_plan_delivery_batch(context, entry.version, batch_ref)
+        admission = admit_plan_delivery_batch(context, entry.version, batch_ref, include_diagnosis=include_diagnosis)
         if admission is None:
             return
         self.raw["Schedule"] = admission.rows

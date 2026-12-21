@@ -6,7 +6,20 @@ from dataclasses import dataclass
 from datetime import datetime
 from functools import cached_property, partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 from core.models.workbench_preflight import AdmittedRunInput
 from core.models.workbench_run_effort import OperationEffort
@@ -20,10 +33,15 @@ from core.services.scheduler.execution.execution_fact_provider import ExecutionF
 from core.services.workbench.facts.eval_frame import EvalCalendar
 from core.services.workbench.facts.trial_origin import IDENTITY_CHANGED
 from core.services.workbench.run.input_runtime import RetainedArrangements
+from core.services.workbench.run.schedule_occupancy_constraints import DraftOccupancy
 from core.services.workbench.run.schedule_row_constraints import TrialIntervals, TrialRowFacts
 
 from .constraints import admitted_spans, build_trial_intervals, settle_archived_rows
-from .draft_check import draft_constraint_issues
+from .draft_check import (
+    TrialUnarrangedMaterial,
+    check_unarranged_deferred_materials,
+    draft_constraint_issues,
+)
 from .effort import SlotWorkCache, WorkRejection, original_duration
 from .evaluate import Adjustment, EditedRow, EditPlan, OriginalInterval, SlotWork, slot_work
 from .execution_anchors import ExecutionAnchors, PausedRemainder, resolve_execution_anchors
@@ -71,6 +89,9 @@ class TrialEvaluation:
     dispositions: Mapping[int, ExecutionFact]
     paused_remainders: Mapping[str, PausedRemainder]
     prepared_slot_work: SlotWorkCache
+    draft_occupancy: DraftOccupancy
+    material_ready_days: Mapping[str, str]
+    unarranged_materials: Mapping[str, TrialUnarrangedMaterial]
 
     @cached_property
     def validation(self) -> Dict[str, Any]:
@@ -199,7 +220,23 @@ class TrialValidator:
             admitted_paused_ops=self.resolved.paused_remainders.keys(), pre_settled=pre_settled,
         )
         hold = self._hold(intervals.current_bounds)
+        settings = hold.run_input.settings
         readiness_end_for = partial(trial_readiness_end, self.source.settings["end_date"], intervals.rows)
+        live_batches = self.live["capture"].index("Batches", "batch_id")
+        live_operations = self.live["capture"].index("BatchOperations", "id")
+        live_op_refs = self.live["preflight_facts"].operation_refs
+        readiness_cache: Dict[Tuple[str, int], Tuple[List[Dict[str, Any]], Optional[str]]] = {}
+
+        def readiness_for(batch_id: str, op_id: int) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+            key = (batch_id, op_id)
+            cached = readiness_cache.get(key)
+            if cached is not None:
+                return cached
+            policy = {**settings, "end_date": readiness_end_for(live_op_refs[op_id])}
+            result = self.checks.operation_readiness(live_batches[batch_id], live_operations[op_id], policy)
+            readiness_cache[key] = result
+            return result
+
         row_blocks = {
             row["row_ref"]: (None if row["row_ref"] in edited else self.check_protection(row))
             for row in self.rows
@@ -232,7 +269,7 @@ class TrialValidator:
         # 资源与约束核对照常读整批结案的实绩行；分件完整性与前后关系只核仍有有效参与成员的参与批次，整批结案的批次不再排。
         piece_work, piece_issues = evaluate_trial_piece_scope(
             (row for row in active_rows if row["operation_ref"] in self.origin.participating_refs),
-            effective_refs, self.live, hold.run_input.settings, readiness_end_for,
+            effective_refs, self.live, settings, readiness_for,
         )
         base_issues.extend(self.resolved.problems)
         predecessor_topology = draft_predecessor_topology(
@@ -241,10 +278,16 @@ class TrialValidator:
             inactive_rows=self.row_identities.inactive_rows,
             get_predecessors=lambda: self.source_predecessors, group_keys=self.source_group_keys,
         )
-        issues = draft_constraint_issues(
-            self, intervals, settings=hold.run_input.settings, readiness_end_for=readiness_end_for,
+        issues, draft_occ, material_ready_days = draft_constraint_issues(
+            self, intervals, settings=settings, readiness_for=readiness_for,
             edited=edited, row_protections=row_protections, topology=predecessor_topology,
             base_issues=base_issues, piece_issues=piece_issues,
+        )
+        unarranged_materials = check_unarranged_deferred_materials(
+            self,
+            effective_refs=effective_refs,
+            settings=settings,
+            readiness_for=readiness_for,
         )
         return TrialEvaluation(
             issues=issues, trial_intervals=intervals, row_blocks=row_blocks,
@@ -254,6 +297,9 @@ class TrialValidator:
             batch_ready_dates=self.batch_ready_dates, readiness_end_for=readiness_end_for,
             dispositions=self.resolved.dispositions, paused_remainders=self.paused_remainders,
             prepared_slot_work=self.prepared_slot_work,
+            draft_occupancy=draft_occ,
+            material_ready_days=material_ready_days,
+            unarranged_materials=unarranged_materials,
         )
 
     def _row_protection(self, row, protected, hold, span, kept_frozen):

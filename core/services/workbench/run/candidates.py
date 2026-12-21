@@ -5,9 +5,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple
 
+from core.models.content import read_stored_json
 from core.models.workbench_run_candidate import RunCandidateReadScope, blocked_reasons, reference, reject
 from core.models.workbench_run_effort import public_operation_effort
-from core.services.workbench.facts.candidate_delivery import candidate_full_delivery
 from core.services.workbench.facts.candidate_projection import (
     algorithm_facts,
     baseline_capture,
@@ -28,9 +28,11 @@ from core.services.workbench.facts.candidate_tasks import (
     sort_scoped_tasks_and_unplanned,
     validate_candidate_tasks,
 )
+from core.services.workbench.facts.delay_diagnosis_copy import admit_public_delay_diagnosis
 from core.services.workbench.facts.delivery_projection import delivery_summary, empty_delivery_summary
 from core.services.workbench.facts.run_history_projection import scope_input_values
 from core.shared.pagination import page_dict
+from data.repositories.workbench_run_repo import WorkbenchRunRepository
 
 from .decision_source import DecisionSource
 from .workspace_rows import (
@@ -120,28 +122,43 @@ class WorkbenchRunCandidateQueryService:
     def load_workspace_source(self, candidate_ref: str) -> Tuple[CandidateReadSource, Dict[str, Any]]:
         """在调用方已持有的只读快照内读取单个候选的完整工作区源数据（不含投影与内核调用）。"""
         saved, candidate = load_saved_candidate(self.store, candidate_ref)
+        saved_batch_details = {
+            batch_ref: read_stored_json(raw, dict)
+            for batch_ref, raw in self.store.run_repo.side_batch_details(candidate["run_ref"], candidate_ref)
+        }
         source = CandidateReadSource.of(
-            saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
+            saved,
+            candidate,
+            validate_candidate_tasks(self.store, candidate, saved.facts),
+            saved_batch_details=saved_batch_details,
         )
         candidate_dto = saved_candidate_catalog(self.store, candidate)
         return source, candidate_dto
 
     def export_workspace(self, scope, *, bind_snapshot):
         """Lightweight candidate export read: bind snapshot first, push single-batch and/or narrow-window filters to SQLite."""
+        saved_by_ref: Dict[str, Dict[str, Any]] = {}
         with self.store.snapshot():
             saved, candidate, snapshot = load_scoped_candidate(
                 self.store, scope, bind_snapshot=bind_snapshot, continuation=True
             )
-            if scope.batch_ref is not None and scope.batch_ref not in saved.capture["input"].settings["batch_refs"]:
+            admitted_refs_all = list(saved.capture["input"].settings["batch_refs"])
+            admitted_set = frozenset(admitted_refs_all)
+            if scope.batch_ref is not None and scope.batch_ref not in admitted_set:
                 reject("entity_not_found", "该批次不在候选方案中，请重新选择。", 404)
             if scope.batch_ref is None and scope.window is None:
-                source = CandidateReadSource.of(
+                loaded_full = CandidateReadSource.of(
                     saved, candidate, validate_candidate_tasks(self.store, candidate, saved.facts)
                 )
-                tasks, unplanned = sort_scoped_tasks_and_unplanned(source.tasks, source.unplanned, scope)
-                disposition = source.disposition
-                scheduled_op_ids = source.scheduled_op_ids
-                closed_out_ids = source.closed_out_op_ids
+                tasks, unplanned = sort_scoped_tasks_and_unplanned(loaded_full.tasks, loaded_full.unplanned, scope)
+                disposition = loaded_full.disposition
+                scheduled_op_ids = loaded_full.scheduled_op_ids
+                closed_out_ids = loaded_full.closed_out_op_ids
+                raw_batch_refs = (
+                    admitted_refs_all
+                    + [row["batch_ref"] for row in tasks]
+                    + [row["batch_ref"] for row in unplanned]
+                )
             else:
                 disposition = saved.disposition
                 scheduled_op_ids = scheduled_ids(candidate)
@@ -154,6 +171,27 @@ class WorkbenchRunCandidateQueryService:
                     scheduled_op_ids=scheduled_op_ids,
                     closed_out_ids=closed_out_ids,
                 )
+                raw_batch_refs = (
+                    ([scope.batch_ref] if scope.batch_ref is not None else [])
+                    + [row["batch_ref"] for row in tasks]
+                    + [row["batch_ref"] for row in unplanned]
+                )
+            batch_refs = sorted(set(raw_batch_refs), key=saved.facts.batch_id)
+            run_ref = candidate["run_ref"]
+            cand_ref = candidate["candidate_ref"]
+            if batch_refs:
+                raw_map = WorkbenchRunRepository(self.store.conn).side_batch_deliveries_for_refs(
+                    run_ref, cand_ref, batch_refs
+                )
+                for ref, raw in raw_map.items():
+                    row = read_stored_json(raw, dict)
+                    row["delay_diagnosis"] = admit_public_delay_diagnosis(
+                        row,
+                        basis="run_admission",
+                        carrier="candidate",
+                        nav_context={"run_ref": run_ref, "candidate_ref": cand_ref, "batch_ref": ref},
+                    )
+                    saved_by_ref[ref] = row
             accepted_at = saved.run["accepted_at"]
             data = {
                 "candidate": {
@@ -172,8 +210,9 @@ class WorkbenchRunCandidateQueryService:
                 "task_count": len(tasks),
                 "unplanned_operations": unplanned,
                 "time_scope": {"range_start": scope.range_start, "range_end": scope.range_end},
+                "delivery_risks": {"items": [saved_by_ref[ref] for ref in batch_refs]},
             }
-            return data, snapshot
+        return data, snapshot
 
 
 def _delivery_actual_basis(summary: Mapping[str, Any]) -> str:
@@ -233,15 +272,27 @@ def build_candidate_workspace_base(
     unplanned_by_batch = {ref: tuple(items) for ref, items in unplanned_grouped.items()}
 
     candidate_ref = source.candidate["candidate_ref"]
-    delivery_items, full_delivery_summary = candidate_full_delivery(
-        source.candidate,
-        facts,
-        all_tasks_raw,
-        source.capture["input"].settings,
-        intervals=intervals,
-        closed_out_ids=source.closed_out_op_ids,
-        deferred_reasons=source.material_deferred_reasons,
+    run_ref = source.run["run_ref"]
+    settings = source.capture["input"].settings
+    saved_details = source.saved_batch_details
+    all_batch_keys = sorted(
+        {facts.operation(task["operation_ref"])["batch_id"] for task in all_tasks_raw}
+        | {facts.batch_id(ref) for ref in settings["batch_refs"]}
     )
+    all_batch_refs = [facts.entity_ref("batch", key) for key in all_batch_keys]
+    delivery_items: List[Dict[str, Any]] = []
+    for ref in all_batch_refs:
+        detail = saved_details[ref]
+        item = dict(detail["delivery"])
+        item["last_operations"] = list(detail["last_operations"])
+        item["delay_diagnosis"] = admit_public_delay_diagnosis(
+            item,
+            basis="run_admission",
+            carrier="candidate",
+            nav_context={"run_ref": run_ref, "candidate_ref": candidate_ref, "batch_ref": ref},
+        )
+        delivery_items.append(item)
+    full_delivery_summary = delivery_summary(delivery_items) if delivery_items else empty_delivery_summary()
     delivery_items_by_batch_ref = {item["batch_ref"]: item for item in delivery_items}
     delivery_batch_order = tuple(item["batch_ref"] for item in delivery_items)
     business_fields = business_candidate_fields(source.candidate["artifact"])

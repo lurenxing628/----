@@ -8,6 +8,7 @@ from contextlib import suppress
 from functools import lru_cache
 from typing import Any, BinaryIO, Dict, List, Optional, Sequence, cast
 
+from core.models.workbench_terms import DELAY_DIAGNOSIS_EXPORT_HEADERS
 from core.services.common.excel_templates import (
     mark_xlsx_text_cell,
     preserve_xlsx_archive_carriage_returns,
@@ -131,7 +132,10 @@ def close_workbook(wb, *, saved: bool = False) -> None:
         raise cleanup_error
 
 
-_OVERDUE_HEADERS = ["类别", "批次号", "图号", "名称", "数量", "交期", "完工/截至时间", "超期(天)", "超期(小时)"]
+_OVERDUE_HEADERS = [
+    "类别", "批次号", "图号", "名称", "数量", "交期", "完工/截至时间", "超期(天)", "超期(小时)",
+    *DELAY_DIAGNOSIS_EXPORT_HEADERS,
+]
 _EXECUTION_REVIEW_HEADERS = [
     "批次",
     "工序",
@@ -192,7 +196,9 @@ def export_overdue_xlsx(
             append(ws, [item["bucket_label"], item["batch_id"], item["part_no"],
                         item["part_name"], item["quantity"], item["due_date"],
                         item["finish_time"] or item["as_of_time"],
-                        item["delay_days"], item["delay_hours"]])
+                        item["delay_days"], item["delay_hours"],
+                        item["delay_summary"], item["delay_explanation"],
+                        item["delay_gap_text"], item["delay_suggestion"]])
         if not write_only:
             _format_sheet(ws)
 

@@ -319,7 +319,7 @@ class WorkbenchTrialService:
             self.repo.change_rows(scenario.head["draft_ref"], through_revision=header["revision"]),
         )
 
-    def _edit(self, action, ref, intent, token, key, prepare, mutate):
+    def _edit(self, action, ref, intent, token, key, prepare, mutate, *, names: bool = False):
         """A write to an editing draft: its scalar head is checked against the ticket before the draft's archives or the
         execution ledger are read, then ``prepare(head, rows, live)`` computes the write with no transaction open."""
         reference(ref)
@@ -341,7 +341,7 @@ class WorkbenchTrialService:
                     source_state=trial_source_state(self.conn),
                     latest=latest,
                     evaluated_at=self.clock(),
-                    names=False,
+                    names=names,
                 )
             live = project_live(read)
             return prepare(head, rows, live), live["preflight_facts"].stamp
@@ -393,7 +393,7 @@ class WorkbenchTrialService:
                 "committed", {"draft_ref": write.draft_ref, "scenario_ref": write.scenario_ref, "name": write.name}
             )
 
-        return self._edit(SAVE, draft_ref, intent, write_token, request_key, prepare, mutate)
+        return self._edit(SAVE, draft_ref, intent, write_token, request_key, prepare, mutate, names=True)
 
     def discard(self, draft_ref, value, write_token, request_key):
         intent = discard_input(value)

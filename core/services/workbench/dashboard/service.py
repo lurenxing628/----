@@ -212,7 +212,14 @@ class WorkbenchDashboardService:
             raise self._not_found()
         return identity
 
-    def load_command_item(self, item_ref, identity, as_of) -> CommandItemCapture:
+    def load_command_item(
+        self,
+        item_ref,
+        identity,
+        as_of,
+        *,
+        include_diagnosis: bool = True,
+    ) -> CommandItemCapture:
         """Read the rest of one item's source closure under the snapshot its ``identity`` (``item_identity``) was read
         in; project_command_item() needs no SQLite."""
         raw_saved = self.repo.stored_by_ref(item_ref)
@@ -235,7 +242,7 @@ class WorkbenchDashboardService:
             observations = DashboardFacts(self.conn, as_of).load_material_item(identity["batch_ref"])
             return MaterialItemCapture(item_ref, as_of, identity, saved, observations)
         facts = DashboardFacts(self.conn, as_of)
-        facts.load_plan_item(identity)
+        facts.load_plan_item(identity, include_diagnosis=include_diagnosis)
         return PlanItemCapture(item_ref, as_of, identity, saved, facts)
 
     def load_detail_item(self, item_ref, as_of, query) -> CommandItemCapture:

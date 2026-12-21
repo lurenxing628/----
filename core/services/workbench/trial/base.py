@@ -199,7 +199,13 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
     )
     result = []
     frozen_segments = documents.frozen_segments
+    pause_refs = documents.frozen_pause_refs
     first_actual_starts = documents.frozen_first_actual_starts
+    exit_report_refs = {
+        node["operation_ref"]: node["exit_report_ref"]
+        for node in documents.gantt_graph["nodes"]
+        if node.get("exit_report_ref")
+    }
     for raw_row in schedule_rows:
         op_ref = raw_row["operation_ref"]
         op = operations[live_op_ids[op_ref]] if op_ref in live_op_ids else retired[op_ref][0]
@@ -224,8 +230,12 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
         orig["source_retention_reason"] = raw_row["retention_reason"]
         if raw_row["basis_kind"] != ScheduleBasisKind.EXECUTION_SEED.value and op_ref in frozen_segments:
             orig["source_frozen_segments"] = frozen_segments[op_ref]
+        if op_ref in pause_refs:
+            orig["source_pause_ref"] = pause_refs[op_ref]
         if op_ref in first_actual_starts:
             orig["source_first_actual_start"] = first_actual_starts[op_ref]
+        if op_ref in exit_report_refs:
+            orig["source_exit_report_ref"] = exit_report_refs[op_ref]
         if raw_row["is_point_event"] == 1:
             orig["point_work"] = _official_point_work(raw_row)
     # 仍有效的待料工序按准入闭包读；之后已删除或被替换的留来源存档的原样与所在批次。
@@ -254,6 +264,7 @@ def _plan_capture(facts: LivePreflightFacts, ref, latest: Mapping[str, Any]):
                 for head in archive.batches.values()
             },
             "deferred_operation_refs": deferred_refs,
+            "deferred_reasons": {op_ref: archive.deferred[op_ref]["reason"] for op_ref in deferred_refs},
             "retired_deferred": retired_deferred,
         }, PublishedVersion(schedule_rows, lambda: frozen_segments)),
         published,

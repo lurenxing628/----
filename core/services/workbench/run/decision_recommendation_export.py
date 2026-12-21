@@ -9,6 +9,7 @@ from core.models.workbench_terms import (
     ADMISSION_STATUS_LABELS,
     BASELINE_KIND_LABELS,
     COMPARISON_MODE_LABELS,
+    DELAY_DIAGNOSIS_EXPORT_HEADERS,
     DELIVERY_ISSUE_LABELS,
     DUE_STATE_LABELS,
     METRIC_SCOPE_LABELS,
@@ -28,6 +29,7 @@ from core.services.workbench.facts.export_cells import (
     batch_finish_label,
     batch_risk_label,
     boolean_text,
+    delay_diagnosis_cells,
     local_time_text,
 )
 from core.services.workbench.facts.table_cells import percent_number
@@ -42,7 +44,7 @@ EXPLANATION_FIELDS = ("record_kind", "指标标识", "名称", "范围", "来源
                       "相关明细比较起点", "相关明细比较终点", "相关明细筛选字段", "相关明细筛选值", "说明", "指标版本")
 COMPLETION_FIELDS = ("record_kind", "安排组号", "安排来源类型", "候选永久编号", "候选名称", "来源可用", "批次永久编号", "批次编号",
                      "安排分类", "双方工序都已排齐", "批次工序安排状态", "交付状态", "交期状态", "交期", "预计完工", "已排部分预计结束", "拖期小时",
-                     "工序总数", "已排工序数", "其他未安排工序数", "缺料未安排工序数", "安排缺少资料")
+                     "工序总数", "已排工序数", "其他未安排工序数", "缺料未安排工序数", "安排缺少资料") + DELAY_DIAGNOSIS_EXPORT_HEADERS
 REMAINING_FIELDS = ("record_kind", "安排组号", "安排来源类型", "候选永久编号", "候选名称", "来源可用", "批次永久编号", "批次编号",
                     "工序永久编号", "零件名称", "工序号", "工序名称", "单件编号", "排产时安排状态", "排产时说明") + tuple(label for label, _ in EFFORT_FIELDS)
 RECOMMENDATION_HEADERS = COMMON_HEADERS + EXPLANATION_FIELDS
@@ -159,7 +161,8 @@ def recommendation_export_records(source, data):
                 "预计完工": batch_finish_label(row), "已排部分预计结束": local_time_text(row["partial_planned_finish"]),
                 "拖期小时": row["delay_hours"], "工序总数": row["operation_count"],
                 "已排工序数": row["scheduled_operation_count"], "其他未安排工序数": row["ordinary_unscheduled_operation_count"],
-                "缺料未安排工序数": row["deferred_operation_count"], "安排缺少资料": code_issue_text(row["issues"], DELIVERY_ISSUE_LABELS)})
+                "缺料未安排工序数": row["deferred_operation_count"], "安排缺少资料": code_issue_text(row["issues"], DELIVERY_ISSUE_LABELS),
+                **dict(zip(DELAY_DIAGNOSIS_EXPORT_HEADERS, delay_diagnosis_cells(row.get("delay_diagnosis"))))})
         for batch in scope["remaining_batches"]:
             for row in batch["operations"]:
                 record = {"record_kind": "remaining_work", **identity, "批次永久编号": row["batch_ref"], "批次编号": row["batch_label"],

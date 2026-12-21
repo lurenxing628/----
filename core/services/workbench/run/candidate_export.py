@@ -6,7 +6,11 @@ from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_action_values import FileDownload
 from core.models.workbench_run_baseline import occupied_resource_text
 from core.models.workbench_run_candidate import MAX_RESPONSE_BYTES
-from core.models.workbench_terms import CANDIDATE_STATUS_LABELS, RETENTION_REASON_LABELS
+from core.models.workbench_terms import (
+    CANDIDATE_STATUS_LABELS,
+    DELAY_DIAGNOSIS_EXPORT_HEADERS,
+    RETENTION_REASON_LABELS,
+)
 from core.services.common.excel_instruction_sheet import close_write_only_sheets
 from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell
 from core.services.workbench.facts.bounded_export_stream import (
@@ -15,7 +19,13 @@ from core.services.workbench.facts.bounded_export_stream import (
     write_utf8_csv_rows,
 )
 from core.services.workbench.facts.execution_projection import EXECUTION_STATE_TEXT
-from core.services.workbench.facts.export_cells import local_time_text, messages_text
+from core.services.workbench.facts.export_cells import (
+    BATCH_DIAGNOSIS_SHEET_NAME,
+    delay_diagnosis_cells,
+    local_time_text,
+    messages_text,
+    write_batch_diagnosis_sheet,
+)
 from core.services.workbench.facts.file_writer import export_row_values
 from core.services.workbench.facts.process_file_xml import preserve_carriage_returns
 
@@ -23,6 +33,7 @@ HEADERS = ("记录类型", "排产编号", "候选方案编号", "候选方案�
            "数据版本编号", "读取时间", "范围起点（含）", "范围终点（不含）", "行编号", "工序编号", "批次编号",
            "批次名称", "零件名称", "工序顺序", "工序名称", "数量", "交期", "安排开始", "安排结束",
            "任务来源", "保留原因", "设备名称", "人员名称", "供应商名称", "排产时报工状态", "未安排原因", "数据缺项")
+CSV_HEADERS = HEADERS + DELAY_DIAGNOSIS_EXPORT_HEADERS
 # 存的是英文代号，写进导出格子时换成用户看得懂的说法；代号本身留在接口里不动。
 RECORD_KINDS = {"task": "工序安排", "unplanned_operation": "未安排工序", "candidate": "空范围"}
 COMPLETENESS = {"complete": "完整", "partial": "不完整"}
@@ -35,13 +46,19 @@ def _text(texts, value):
     return None if value is None else texts[value]
 
 
-def export_rows(data, snapshot):
+def export_rows(data, snapshot, *, include_diagnosis: bool = False):
     candidate, generation = data["candidate"], data["generation"]
     common = [candidate["run_ref"], candidate["candidate_ref"], candidate["label"],
               CANDIDATE_STATUS_LABELS[candidate["status"]], COMPLETENESS[candidate["completeness"]],
               local_time_text(generation["accepted_at"]), snapshot["snapshot_ref"], local_time_text(snapshot["as_of"]),
               local_time_text(data["time_scope"]["range_start"]), local_time_text(data["time_scope"]["range_end"])]
     tasks, unplanned = data["tasks"], data["unplanned_operations"]
+    diagnosis_by_batch = (
+        {item["batch_ref"]: item.get("delay_diagnosis") for item in data["delivery_risks"]["items"]}
+        if include_diagnosis
+        else {}
+    )
+    seen_batches = set()
     records = (
         chain((("task", row) for row in tasks), (("unplanned_operation", row) for row in unplanned))
         if tasks or unplanned
@@ -60,6 +77,13 @@ def export_rows(data, snapshot):
         values.extend([_text(EXECUTION_STATE_TEXT, (row.get("execution_at_generation") or {}).get("execution_state")),
                        (row.get("reason") or {}).get("message"),
                        messages_text([gap["message"] for gap in row.get("data_gaps", ())])])
+        if include_diagnosis:
+            batch_ref = row.get("batch_ref")
+            if batch_ref is not None and batch_ref not in seen_batches:
+                seen_batches.add(batch_ref)
+                values.extend(delay_diagnosis_cells(diagnosis_by_batch.get(batch_ref)))
+            else:
+                values.extend(("", "", "", ""))
         yield values
 
 
@@ -79,9 +103,12 @@ def _export_stream():
 
 
 def _csv(data, snapshot):
-    rows = (export_row_values(row, number, "csv") for number, row in enumerate(export_rows(data, snapshot), 2))
+    rows = (
+        export_row_values(row, number, "csv")
+        for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=True), 2)
+    )
     with _export_stream() as buffer:
-        return write_utf8_csv_rows(buffer, HEADERS, rows)
+        return write_utf8_csv_rows(buffer, CSV_HEADERS, rows)
 
 
 def _xlsx(data, snapshot):
@@ -92,22 +119,31 @@ def _xlsx(data, snapshot):
     with _export_stream() as buffer:
         wb = openpyxl.Workbook(write_only=True)
         ws = wb.create_sheet("候选任务")
+        ws_diag = wb.create_sheet(BATCH_DIAGNOSIS_SHEET_NAME)
         try:
             widths = (52 if index in (2, 3, 8, 12, 13, 14) else 24 for index in range(1, len(HEADERS) + 1))
             configure_export_sheet(ws, widths)
+            bold = Font(bold=True)
             headers = [mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value) for value in HEADERS]
             for cell in headers:
-                cell.font = Font(bold=True)
+                cell.font = bold
             ws.append(headers)
-            for number, row in enumerate(export_rows(data, snapshot), 2):
+            for number, row in enumerate(export_rows(data, snapshot, include_diagnosis=False), 2):
                 ws.append(
                     [
                         mark_xlsx_text_cell(WriteOnlyCell(ws, value=value), value)
                         for value in export_row_values(row, number, "xlsx")
                     ]
                 )
+            write_batch_diagnosis_sheet(
+                ws_diag,
+                data["delivery_risks"]["items"],
+                cell_factory=WriteOnlyCell,
+                header_font=bold,
+            )
             preserve_carriage_returns(ws)
+            preserve_carriage_returns(ws_diag)
             return save_bounded_workbook(wb, buffer)
         finally:
-            close_write_only_sheets([ws])
+            close_write_only_sheets([ws, ws_diag])
             wb.close()

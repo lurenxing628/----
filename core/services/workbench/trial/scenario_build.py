@@ -11,8 +11,7 @@ from core.models.workbench_trial_scenario_archive import (
     encode_scenario,
     encode_scenario_resources,
 )
-from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
-from core.services.workbench.facts.trial_origin import TrialOrigin, invalid_trial_snapshot
+from core.services.workbench.facts.trial_origin import TrialOrigin
 from core.services.workbench.facts.trial_policy import load_draft, public_source_identity
 from core.services.workbench.facts.trial_scenario_archive import SavedTrialScenario, scenario_issue_refs
 from core.services.workbench.run.preflight_facts import LivePreflightFacts
@@ -21,6 +20,7 @@ from core.shared.refs import new_ref
 from data.repositories.workbench_plan_impacts_repo import EncodedImpactRow, WorkbenchPlanImpactsRepository
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 
+from .arrangements import TrialLabels
 from .delivery import delivery_sides
 from .effort import operation_effort_ledger
 from .facts import materialize_trial_checks, read_live_context, saved_capture, stored_trial_scope
@@ -125,16 +125,11 @@ def scenario_operation_effort(
     """Compute the scenario's requirement ledger once, reusing ``evaluation.prepared_slot_work``."""
     admission = head["admission"]
     origin = live["origin"]
-    member_ids = {row["operation_ref"]: row["original"]["operation"]["id"] for row in scenario_rows}
-    member_ids.update((ref, member["operation"]["id"]) for ref, member in origin.unarranged.items())
-    before_efforts = saved_operation_efforts(
-        admission["source"]["operation_effort"], known_identities=member_ids, on_corrupt=invalid_trial_snapshot
-    )
     return operation_effort_ledger(
         scenario_rows,
         admission,
         trial_rows=evaluation.trial_intervals.rows,
-        before_efforts=before_efforts,
+        before_efforts=origin.before_efforts,
         unarranged_refs=origin.unarranged,
         effective_refs=evaluation.effective_refs,
         dispositions=evaluation.dispositions,
@@ -175,15 +170,18 @@ def _adopt_archive_source(
         evaluation.unarranged_issues,
         closed_out_unarranged_refs=closed_out_unarranged,
     )
+    resources_data = scenario_resources_snapshot(live, resources_projection(live, option_rows=None))
+    labels = TrialLabels.live(origin, live["capture"])
     delivery = delivery_sides(
         scenario_rows,
         origin,
         evaluation=evaluation,
-        live_execution=live["execution"],
+        live=live,
+        labels=labels,
         closed_out_unarranged_refs=closed_out_unarranged,
+        basis="trial_saved",
     )
     impact_rows = build_trial_impacts(op_summaries_by_ref, delivery, origin)
-    resources_data = scenario_resources_snapshot(live, resources_projection(live, option_rows=None))
     archive_metadata = {
         "draft_ref": head["draft_ref"],
         "base": admission["input"]["base"],

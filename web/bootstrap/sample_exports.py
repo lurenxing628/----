@@ -11,12 +11,30 @@ from .sample_constraint_checks import require
 from .sample_http import SampleAPIError
 
 
-def _export_cells(document):
+def _export_cells(document, fmt):
+    include_diagnosis = fmt == "csv"
     if "candidate" in document["data"]:
-        from core.services.workbench.run.candidate_export import HEADERS, export_rows
+        from core.services.workbench.run.candidate_export import CSV_HEADERS, HEADERS, export_rows
     else:
-        from core.services.workbench.plan.export import HEADERS, export_rows
-    return HEADERS, list(export_rows(document["data"], document["meta"]))
+        from core.services.workbench.plan.export import CSV_HEADERS, HEADERS, export_rows
+    headers = CSV_HEADERS if include_diagnosis else HEADERS
+    return headers, list(export_rows(document["data"], document["meta"], include_diagnosis=include_diagnosis))
+
+
+def _expected_diagnosis_sheet(document):
+    from core.services.workbench.facts.export_cells import BATCH_DIAGNOSIS_HEADERS, batch_diagnosis_rows
+
+    if "candidate" in document["data"]:
+        delivery_items = document["data"]["delivery_risks"]["items"]
+    else:
+        delivery_items = document["data"]["projections"]["delivery_risks"]["items"]
+    return BATCH_DIAGNOSIS_HEADERS, list(batch_diagnosis_rows(delivery_items))
+
+
+def _xlsx_cell_value(cell):
+    if cell.data_type in ("s", "inlineStr") and cell.value is None:
+        return ""
+    return cell.value
 
 
 def _decoded_cell(value, fmt):
@@ -40,8 +58,10 @@ def _same_cell(actual, expected, fmt):
 
 def _read_export_rows(content, fmt):
     if fmt == "csv":
-        return list(csv.reader(io.StringIO(content.decode("utf-8-sig"))))
+        return list(csv.reader(io.StringIO(content.decode("utf-8-sig")))), None
     from openpyxl import load_workbook
+
+    from core.services.workbench.facts.export_cells import BATCH_DIAGNOSIS_SHEET_NAME
 
     require(content.startswith(b"PK"), "实际XLSX不是有效文件。")
     book = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
@@ -49,7 +69,11 @@ def _read_export_rows(content, fmt):
         sheet = book.active
         if sheet is None:
             raise RuntimeError("实际XLSX缺少工作表。")
-        return [list(row) for row in sheet.iter_rows(values_only=True)]
+        primary_rows = [[_xlsx_cell_value(cell) for cell in row] for row in sheet.iter_rows(values_only=False)]
+        require(BATCH_DIAGNOSIS_SHEET_NAME in book.sheetnames, "实际XLSX缺少批次超期核对工作表。")
+        diag_sheet = book[BATCH_DIAGNOSIS_SHEET_NAME]
+        diag_rows = [[_xlsx_cell_value(cell) for cell in row] for row in diag_sheet.iter_rows(values_only=False)]
+        return primary_rows, diag_rows
     finally:
         book.close()
 
@@ -67,20 +91,41 @@ def _download(client, path, fmt, document, folder, name):
     if folder is not None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / (name + "." + fmt)).write_bytes(content)
-    rows = _read_export_rows(content, fmt)
-    _check_export_rows(rows, document, fmt)
+    rows, diag_rows = _read_export_rows(content, fmt)
+    _check_export_rows(rows, diag_rows, document, fmt)
     return {"bytes": len(content), "rows": len(rows) - 1, "format": fmt,
             "content_type": headers.get("Content-Type"), "content_disposition": headers.get("Content-Disposition"),
             "operation_times_identical": True, "all_columns_match_real_scope": True,
             "file": str(folder / (name + "." + fmt)) if folder else None}
 
 
-def _check_export_rows(rows, document, fmt):
-    expected_header, expected_rows = _export_cells(document)
-    require(tuple(rows[0]) == expected_header and len(rows) - 1 == len(expected_rows), "导出列或行数与真实候选/正式计划范围不一致。")
+def _check_sheet_matches(rows, expected_header, expected_rows, fmt, *, mismatch_header_msg, mismatch_cell_msg):
+    require(tuple(rows[0]) == expected_header and len(rows) - 1 == len(expected_rows), mismatch_header_msg)
     decoded = [[_decoded_cell(value, fmt) for value in row] for row in rows[1:]]
     require(all(len(row) == len(wanted) and all(_same_cell(value, target, fmt) for value, target in zip(row, wanted))
-                for row, wanted in zip(decoded, expected_rows)), "导出列内容与本段真实快照的资料或派生结果不一致。")
+                for row, wanted in zip(decoded, expected_rows)), mismatch_cell_msg)
+
+
+def _check_export_rows(rows, diag_rows, document, fmt):
+    expected_header, expected_rows = _export_cells(document, fmt)
+    _check_sheet_matches(
+        rows,
+        expected_header,
+        expected_rows,
+        fmt,
+        mismatch_header_msg="导出列或行数与真实候选/正式计划范围不一致。",
+        mismatch_cell_msg="导出列内容与本段真实快照的资料或派生结果不一致。",
+    )
+    if fmt == "xlsx":
+        diag_header, expected_diag_rows = _expected_diagnosis_sheet(document)
+        _check_sheet_matches(
+            diag_rows,
+            diag_header,
+            expected_diag_rows,
+            fmt,
+            mismatch_header_msg="导出批次超期核对工作表列或行数与真实范围不一致。",
+            mismatch_cell_msg="导出批次超期核对工作表内容与本段真实快照不一致。",
+        )
 
 
 def _export_document(client, document, base, folder, name):

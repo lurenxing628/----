@@ -7,13 +7,11 @@ from typing import Any, Dict, Mapping, Sequence
 from core.models.workbench_run_effort import days_or_none, hours_or_none, public_effort_ledger
 from core.models.workbench_trial import ACTIONS, draft_write_snapshot, same_baseline_version
 from core.services.workbench.facts.delivery_projection import delivery_summaries
-from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.trial_origin import (
     BATCH_WITHDRAWN,
     IDENTITY_CHANGED,
-    invalid_trial_snapshot,
 )
-from core.services.workbench.facts.trial_policy import public_source_identity
+from core.services.workbench.facts.trial_policy import public_source_identity, root_base
 from core.services.workbench.facts.zero_duration import point_event_dto
 
 from .arrangements import TrialLabels, is_new_slot, trial_row_change
@@ -364,12 +362,12 @@ def public_scenario_resources(saved_resources):
     return {key: saved_resources[key] for key in ("machines", "operators", "authorizations")}
 
 
-def comparison(evaluation, rows, origin, *, live_execution, closed_out_unarranged_refs, op_summaries_by_ref):
+def comparison(evaluation, rows, origin, *, live, labels: TrialLabels, closed_out_unarranged_refs, op_summaries_by_ref):
     """The delivery comparison totals and batch-level impacts of every source batch (``TrialOrigin.delivery_batches``):
     the source side over all of them, the current side's totals over the batches still worked at this check
     (``current_delivery``). Each side's delivery is ``delivery_sides``'s."""
     delivery = delivery_sides(
-        rows, origin, evaluation=evaluation, live_execution=live_execution,
+        rows, origin, evaluation=evaluation, live=live, labels=labels,
         closed_out_unarranged_refs=closed_out_unarranged_refs,
     )
     classified_impacts = build_trial_impacts(op_summaries_by_ref, delivery, origin)
@@ -448,10 +446,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
     unplanned = unplanned_operations(
         contexts, evaluation.unarranged_issues, closed_out_unarranged_refs=closed_out_unarranged
     )
-    member_ids = {ref: ctx["operation"]["id"] for ref, ctx in contexts.items()}
-    before_efforts = saved_operation_efforts(
-        admission["source"]["operation_effort"], known_identities=member_ids, on_corrupt=invalid_trial_snapshot
-    )
+    before_efforts = origin.before_efforts
     ledger = operation_effort_ledger(
         rows, admission, trial_rows=trial_intervals.rows, before_efforts=before_efforts, unarranged_refs=origin.unarranged,
         effective_refs=evaluation.effective_refs, dispositions=evaluation.dispositions,
@@ -471,7 +466,7 @@ def draft_projection(head, rows, evaluation, live, context_factory):
         closed_out_unarranged_refs=closed_out_unarranged, trial_rows=trial_intervals.rows)
     apply_preparation(tasks, unplanned, pairs)
     compared, classified_impacts = comparison(
-        evaluation, rows, origin, live_execution=live["execution"],
+        evaluation, rows, origin, live=live, labels=labels,
         closed_out_unarranged_refs=closed_out_unarranged, op_summaries_by_ref=op_summaries_by_ref,
     )
     compared["preparation_common"] = preparation
@@ -491,6 +486,8 @@ def draft_projection(head, rows, evaluation, live, context_factory):
         active_rows=evaluation.active_rows,
         closed_out=closed_out_actuals(origin),
     )
+    root = root_base(admission)
+    trial_nav_ctx: Dict[str, Any] = {"plan_ref": root["plan_ref"]} if "plan_ref" in root else {}
     # The head, its admission and the ledger belong to this request, and nothing changes them after this projection.
     result = {"draft_ref": ref, "status": head["status"], "base": admission["input"]["base"],
             "base_identity": public_source_identity(admission["source"]), "derivation": admission["derivation"],
@@ -503,7 +500,14 @@ def draft_projection(head, rows, evaluation, live, context_factory):
             "resources": resources,
             "operation_effort": public_effort_ledger(ledger),
             "comparison": compared,
-            "impacts": [project_trial_impact_row(item) for item in classified_impacts],
+            "impacts": [
+                project_trial_impact_row(
+                    item,
+                    nav_context=trial_nav_ctx,
+                    basis="trial_live",
+                )
+                for item in classified_impacts
+            ],
             "impact_summary": impact_color_summary(classified_impacts),
             "capacity": capacity,
             "time_scope": {"start": capacity["start"], "end": capacity["end"],
