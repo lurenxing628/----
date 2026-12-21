@@ -11,6 +11,7 @@ import TrialGantt from './TrialGantt.jsx';
 import TrialAdoptionHistory from './TrialAdoptionHistory.jsx';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { ImpactSummaryStrip, ImpactBadges } from './WorkbenchPlanImpact.jsx';
+import { DelayDiagnosisSummary, DelayDiagnosisPanel, DELAY_DIAGNOSIS_SECTION_LABELS } from './WorkbenchDelayDiagnosis.jsx';
 import { failure } from './shared/contract/kit.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 
@@ -207,7 +208,19 @@ function Results({ data, adoptions, onSelect, onFocusGantt, onNavigate }) {
             [hasActual ? '试调工序安排 / 完工时间' : '试调工序安排 / 预计完工', r => r.after ? <Finish row={r.after} /> : '已退出本次试调', 'time'],
             ['完工变化', r => !r.after ? '已退出本次试调' : <>{finishChangeText(r)}{r.op_changes_state === 'complete' && r.op_changed > 0 && <div className="tt-muted">调整 {r.op_changed}/{r.op_total} 道</div>}</>, 'status'],
             [hasActual ? '交付状态' : '预计交付', r => r.after ? T.delivery_risk_label(r.after.risk, r.after.delivery_source) : '已退出本次试调', 'status'],
-            ['超期（小时）', r => !r.after || r.due_state === 'unspecified' ? '不适用' : U.number(r.after.delay_hours), 'qty']]} />}</>;
+            ['超期（小时）', r => {
+              if (!r.after || r.due_state === 'unspecified') return '不适用';
+              if (r.after.delay_hours === null || r.after.delay_hours === undefined) return '暂无数据';
+              const delay = WorkbenchFormat.hoursWithTitle(r.after.delay_hours, { unit: false });
+              return <span title={delay.title}>{delay.text}</span>;
+            }, 'qty'],
+            [DELAY_DIAGNOSIS_SECTION_LABELS.title, r => r.after && r.after.delay_diagnosis ? <div className="wb-delay-diag-cell">
+              <DelayDiagnosisSummary diagnosis={r.after.delay_diagnosis} />
+              <details className="wb-delay-diag-expand"><summary>{DELAY_DIAGNOSIS_SECTION_LABELS.title}</summary>
+                <DelayDiagnosisPanel diagnosis={r.after.delay_diagnosis}
+                  onNavigateTarget={target => onNavigate(target.view, target.context)} />
+              </details>
+            </div> : '—', 'name']]} />}</>;
       })()}
       {tab === 'capacity' && (() => {
         const common = data.capacity.resource_common;

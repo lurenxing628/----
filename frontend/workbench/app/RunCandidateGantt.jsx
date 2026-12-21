@@ -347,16 +347,26 @@ function RunCandidateGantt({ data, prepared: facts, busy, canCompare, changedOps
     }
     viewportMeta.current = { viewport, width, zoom, start: model.start, end: model.end };
   }, [width, viewport, model.start, model.end, zoom, printing]);
-  // 入口按资源收窄（resourceFocus）时把画板滚到该资源行，每次入口定位只消费一次：滚到过之后原地刷新、取消选中都不再把画板拉回资源行。
-  // 入口已带选中工序时由选中滚入负责，资源行定位直接记为已消费；资源行还不在画板里（如按批次查看）时等它出现再消费。
-  // 页内只会把 resourceFocus 清空，换资源入口时工作区按 resource_ref 换 key 重新挂载，所以按资源编号记已消费即可。
+  // 按资源收窄（resourceFocus）时把画板切到对应资源轴并滚到该资源行，每次新资源焦点只消费一次：滚到过之后原地刷新、取消选中不再拉回。
+  // 页内再次点击同一资源或切换设备/人员焦点时，父层传入新的 resourceFocus 对象，同步切轴并重置已消费标记。
+  // 已带选中工序时由选中滚入负责，资源行定位直接记为已消费；资源行还不在画板里（如按批次查看）时等它出现再消费。
   const consumedFocus = React.useRef(null);
+  const prevResourceFocus = React.useRef(resourceFocus);
+  const focusAxisMode = resourceFocus ? (resourceFocus.kind === 'operator' ? 'operator' : 'machine') : null;
+  const focusModeSwitchPending = Boolean(focusAxisMode && prevResourceFocus.current !== resourceFocus && mode !== focusAxisMode);
   React.useLayoutEffect(() => {
-    if (!resourceFocus || consumedFocus.current === resourceFocus.ref || printing) return;
+    if (prevResourceFocus.current === resourceFocus) return;
+    prevResourceFocus.current = resourceFocus;
+    if (!resourceFocus) return;
+    consumedFocus.current = null;
+    if (mode !== focusAxisMode) setMode(focusAxisMode);
+  }, [resourceFocus]);
+  React.useLayoutEffect(() => {
+    if (!resourceFocus || focusModeSwitchPending || consumedFocus.current === resourceFocus.ref || printing) return;
     if (selected || chosen) { consumedFocus.current = resourceFocus.ref; return; }
     const row = model.rows.find(item => item.id === resourceFocus.ref), node = owner.current;
     if (row && node) { node.scrollTop = GanttViewport.scrollTopForRow({ rowTop: row.top, viewportHeight: node.clientHeight }); syncScroll(node); consumedFocus.current = resourceFocus.ref; }
-  }, [resourceFocus && resourceFocus.ref, model, selected, chosen, printing]);
+  }, [resourceFocus, model, selected, chosen, printing]);
   // 选中的条在视口外时滚到它（含缩放后横向在视口右侧的实占段）；条已在视口内时保持当前滚动。
   // 有显式定位待执行或跨页恢复尚未完成时让位，绝不提前改写画板滚动坐标。
   React.useLayoutEffect(() => {
@@ -425,7 +435,7 @@ function RunCandidateGantt({ data, prepared: facts, busy, canCompare, changedOps
   }
   React.useLayoutEffect(() => {
     const req = locateRequest || localLocate;
-    if (!req || printing) return;
+    if (!req || printing || focusModeSwitchPending) return;
     const isExternal = Boolean(locateRequest);
     if (isExternal && localLocate) setLocalLocate(null);
     if (req.crossPage && !scrollRestored) return;

@@ -2,13 +2,14 @@ import T from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import C from './TrialContract.js';
 import { booleanText, csvCell, localTimeText } from './shared/csv.js';
+import { DELAY_DIAGNOSIS_EXPORT_HEADERS } from './WorkbenchDelayDiagnosis.jsx';
 
 const headers = ['方案', '方案状态', '约束检查', '对比基准方案', T.changeover_count + '（次）',
   '批次', '产品', '数量（件）', '优先级', '交期（截至日）', '对比基准预计完工 / 报工确认完工', '试调预计完工 / 报工确认完工',
   '超期（小时）', '预计完工提前（小时，负数为延后）', '工序调整', '换设备', '调整工序数', '换设备工序数', '交付风险', '影响档位',
   '交期判定', '原工序安排', '试调工序安排', '原已安排部分预计完工', '试调已安排部分预计完工',
   '原其他未安排工序', '原缺料未安排工序', '试调其他未安排工序', '试调缺料未安排工序',
-  '草稿编号', '试调方案编号', '原来源编号', '试调方案保存时间', '核对提示'];
+  '草稿编号', '试调方案编号', '原来源编号', '试调方案保存时间', '核对提示', ...DELAY_DIAGNOSIS_EXPORT_HEADERS];
 
 function note(data) {
   return '对比方案：' + T.trial_source_label(data.base_identity) +
@@ -40,6 +41,10 @@ function csv(data) {
     const after = batch.after;
     const opComplete = batch.op_changes_state === 'complete';
     const improvement = batch.shift_hours === null ? null : -batch.shift_hours;
+    const diagnosis = after && after.delay_diagnosis;
+    const diagnosisCells = diagnosis
+      ? [diagnosis.summary, diagnosis.explanation, diagnosis.gap_text, diagnosis.suggestion]
+      : [null, null, null, null];
     return common.concat([batch.batch_id, batch.part_name, batch.quantity, T.batch_priorities[batch.priority],
       batch.due_date, finishText(batch.before, batch.old_finish_at), after ? finishText(after, batch.new_finish_at) : null,
       after ? after.delay_hours : null, improvement, opComplete ? booleanText(batch.op_changed > 0) : null, batch.machine_change_count === null ? null : booleanText(batch.machine_change_count > 0),
@@ -48,7 +53,7 @@ function csv(data) {
       T.due_date(batch.due_date, batch.due_state, batch.due_issue), T.delivery_completion_label(batch.before), after ? T.delivery_completion_label(after) : '已退出本次试调',
       localTimeText(batch.before.partial_planned_finish), after ? localTimeText(after.partial_planned_finish) : null,
       batch.before.ordinary_unscheduled_operation_count, batch.before.deferred_operation_count,
-      after ? after.ordinary_unscheduled_operation_count : null, after ? after.deferred_operation_count : null], evidence);
+      after ? after.ordinary_unscheduled_operation_count : null, after ? after.deferred_operation_count : null], evidence, diagnosisCells);
   });
   return document('方案试调对比.csv', headers, rows);
 }

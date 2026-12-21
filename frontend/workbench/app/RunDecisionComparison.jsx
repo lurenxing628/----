@@ -404,6 +404,14 @@ function Workspace({ initialContext, onNavigate, renderAdoption, renderTrial, na
     if (context.selected_row_ref || context.operation_ref) onNavigate('gantt', next, { locateBoard: true });
     else onNavigate('gantt', next);
   }
+  function navigateDiagnosisTarget(target) {
+    const ctx = target.context;
+    if (target.view === 'gantt' && (ctx.run_ref || ctx.candidate_ref)) {
+      drill(ctx);
+      return;
+    }
+    onNavigate(target.view, { ...ctx, return_to: back }, target.locate_board ? { locateBoard: true } : undefined);
+  }
   function support(target) {
     if (pinLocked) return;
     const context = target.drill, pane = tabAliases[context.comparison_tab] || context.comparison_tab;
@@ -712,7 +720,7 @@ function Workspace({ initialContext, onNavigate, renderAdoption, renderTrial, na
             : panel === 'differences' && subjectSwitching ? null
             : selected ? panel === 'resources' ? <RunDecisionResources.Pane result={result} stale={stale} query={leafQuery(panel)} onQuery={value => leafChange(panel, value)} onView={resourceView} onRange={changeRange} onDrill={drill} enabled={tab === panel} />
               : ['preparation', 'changeovers'].includes(panel) ? <RunDecisionPreparation.Pane result={result} stale={stale} section={panel} query={leafQuery(panel)} onQuery={value => leafChange(panel, value)} onDrill={drill} enabled={tab === panel} />
-                : <RunDecisionDetails.Pane result={result} stale={stale} subjectSwitching={subjectSwitching} section={panel === 'differences' ? 'differences' : 'delivery'} query={leafQuery(panel)} onQuery={value => leafChange(panel, value)} selectedBatchRef={selectedBatchRef} selectedBatch={currentAnchorBatch} selectedBatchWindowMatch={anchorWindowMatch} onSelectBatch={selectBatch} onHydrateBatch={hydrateBatch} closedOutIntent={panel === 'differences' ? closedOutIntent : null} pairSummary={currentPairSummary} onResolvePairSummary={resolvePairSummary} chainQuery={leafQuery(panel === 'differences' ? 'difference-chain' : 'delivery-chain')} onChainQuery={value => chainQuery(panel, value)} onDrill={drill} onPinBatch={pinBatch} onPinAndReplan={pinAndReplan} pinBusy={pinActionLocked} liveBatchState={liveBatchState} pinRevision={pinRevision} onReportPinRefs={reportPinRefs} onRefreshPinActions={bumpPinRevision} onChooseReference={() => { const target = referenceChoice.current && referenceChoice.current.querySelector('select'); if (target) target.focus(); }} enabled={tab === panel} />
+                : <RunDecisionDetails.Pane result={result} stale={stale} subjectSwitching={subjectSwitching} section={panel === 'differences' ? 'differences' : 'delivery'} query={leafQuery(panel)} onQuery={value => leafChange(panel, value)} selectedBatchRef={selectedBatchRef} selectedBatch={currentAnchorBatch} selectedBatchWindowMatch={anchorWindowMatch} onSelectBatch={selectBatch} onHydrateBatch={hydrateBatch} closedOutIntent={panel === 'differences' ? closedOutIntent : null} pairSummary={currentPairSummary} onResolvePairSummary={resolvePairSummary} chainQuery={leafQuery(panel === 'differences' ? 'difference-chain' : 'delivery-chain')} onChainQuery={value => chainQuery(panel, value)} onDrill={drill} onDiagnosisTarget={stale || pinLocked ? null : navigateDiagnosisTarget} onPinBatch={pinBatch} onPinAndReplan={pinAndReplan} pinBusy={pinActionLocked} liveBatchState={liveBatchState} pinRevision={pinRevision} onReportPinRefs={reportPinRefs} onRefreshPinActions={bumpPinRevision} onChooseReference={() => { const target = referenceChoice.current && referenceChoice.current.querySelector('select'); if (target) target.focus(); }} enabled={tab === panel} />
               : <div className="rc-empty"><p>请选择候选查看明细。</p></div>}
         </div>)}
       </div></section>

@@ -8,6 +8,7 @@ import { read as readAnalysis, isMachineTask } from './DashboardAnalysisAPI.js';
 import DashboardPanels from './DashboardPanels.jsx';
 import { number, risk } from './DashboardCandidatePanels.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import { DelayDiagnosisSummary } from './WorkbenchDelayDiagnosis.jsx';
 
 const display = v => v === null || v === undefined ? '未知' : typeof v === 'number' ? number(v) : String(v);
 const resourceLocalIssues = issues => issues.filter(i => !DashboardPanels.isCalendarLimitIssue(i));
@@ -29,7 +30,7 @@ function Delivery({ data, selected, disabled, onSelect, onCompare }) {
             <td><Batch row={row} selected={selected} disabled={disabled} onSelect={onSelect} /><small>{display(row.part_label)}</small></td><td>{T.due_date(row.due_date, row.due_state, row.due_issue)}</td>
             <td>{T.delivery_completion_label(row)}{row.planned_finish && <div>{actual ? '报工确认完工：' + M.timeLabel(row.planned_finish) : M.timeLabel(row.planned_finish)}</div>}
               {!actual && row.partial_planned_finish && <small>{T.arrangement_labels.partial_finish}：{M.timeLabel(row.partial_planned_finish)}</small>}{!actual && row.unscheduled_operation_count > 0 && <small>{T.missing_arrangements(row.ordinary_unscheduled_operation_count, row.deferred_operation_count)}</small>}</td>
-            <td>{risk(row)}</td><td>{T.batch_priorities[row.priority] || '未知'}</td></tr>;
+            <td>{risk(row)}<DelayDiagnosisSummary diagnosis={row.delay_diagnosis} /></td><td>{T.batch_priorities[row.priority] || '未知'}</td></tr>;
         })}</tbody></table></div>
       {!data.deliveries.length && <EmptyState kind="empty" title="当前正式计划没有批次交付记录。" />}
     </section>

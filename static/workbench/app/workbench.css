@@ -3281,13 +3281,6 @@ table.wb-table .d-sub,.plana table.wb-table .pp.todo,.plana table.wb-table .pp.l
 .rw-hours-track i {display:block;height:100%;background:var(--ui-info-text);border-radius:var(--wb-radius-control);}
 .rw-catalog {margin-top:24px;}
 .rw-catalog > summary {padding:12px 0;cursor:pointer;font-size:var(--font-size-1);color:var(--ui-info-muted);}
-.rw-catalog-list {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;}
-.rw-catalog-list section {border-top:1px solid var(--ui-border);padding:14px 0;min-width:0;}
-.rw-catalog-list section > div {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
-.rw-catalog h4 {font-size:var(--font-size-2);font-weight:600;margin:0;}
-.rw-catalog dl {display:grid;grid-template-columns:60px minmax(0,1fr);gap:6px 12px;font-size:var(--font-size-1);}
-.rw-catalog dt {color:var(--ui-info-muted);}
-.rw-catalog dd {margin:0;overflow-wrap:anywhere;}
 .rw-workbench button:focus-visible,.rw-workbench input:focus-visible,.rw-workbench select:focus-visible,.rw-workbench summary:focus-visible,.rw-detail:focus-visible {outline:2px solid var(--ui-info-text);outline-offset:2px;}
 @media (max-width:1280px) {
   .rw-charts {grid-template-columns:minmax(0,1fr);gap:16px;}
@@ -3295,11 +3288,10 @@ table.wb-table .d-sub,.plana table.wb-table .pp.todo,.plana table.wb-table .pp.l
 @media (max-width:700px) {
   .rw-filters label {flex:1 1 130px;}
   .rw-filters select {width:100%;max-width:none;}
-  .rw-detail-facts,.rw-catalog-list {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .rw-detail-facts {grid-template-columns:repeat(2,minmax(0,1fr));}
   .rw-header > .rw-actions,.rw-table-heading > .rw-actions {width:100%;}
 }
 @media (max-width:480px) {
-  .rw-catalog-list {grid-template-columns:minmax(0,1fr);}
   .rw-workbench input,.rw-workbench select,.rw-workbench .rw-icon-button {min-height:40px;height:40px;}
 }
 
@@ -5523,6 +5515,27 @@ body.aps-workbench .wb-choice-option > .wb-choice-check { margin-top: 2px; }
 .wb-tier-chip:not([data-color-tier]) { background: var(--ui-card-bg); color: var(--ui-text); border: 1px solid var(--ui-border); }
 .wb-tier-chip.active { outline: 2px solid var(--ui-primary); outline-offset: 1px; font-weight: 600; }
 .wb-tier-chip:disabled { opacity: 0.6; cursor: default; }
+/* WorkbenchDelayDiagnosis.jsx 跨工作区共享超期核对摘要与详情面板。 */
+.wb-delay-diag-cell { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.wb-delay-diag-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1); min-width: 0; font-size: var(--font-size-1); line-height: var(--wb-line-body); }
+.wb-delay-diag-summary-text { overflow-wrap: anywhere; }
+.wb-delay-diag-expand > summary { cursor: pointer; font-size: var(--font-size-1); color: var(--ui-primary); }
+.wb-delay-diag-panel { margin-top: var(--space-2); padding: var(--space-3); border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); background: var(--ui-surface-muted); display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.wb-delay-diag-title { margin: 0; font-size: var(--font-size-2); font-weight: 600; color: var(--ui-text); }
+.wb-delay-diag-block { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.wb-delay-diag-block > h5 { margin: 0; font-size: var(--font-size-1); font-weight: 600; color: var(--ui-info-muted); }
+.wb-delay-diag-summary-body, .wb-delay-diag-detail, .wb-delay-diag-suggestion, .wb-delay-diag-note { margin: 0; font-size: var(--font-size-1); line-height: var(--wb-line-body); overflow-wrap: anywhere; }
+.wb-delay-diag-note { color: var(--ui-info-muted); }
+.wb-delay-diag-list, .wb-delay-diag-gaps { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: var(--space-1); }
+.wb-delay-diag-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2); }
+.wb-delay-diag-duration { font-variant-numeric: tabular-nums; color: var(--ui-info-muted); font-size: var(--font-size-1); }
+.wb-delay-diag-ledger { margin: 0; display: grid; gap: var(--space-1); font-size: var(--font-size-1); }
+.wb-delay-diag-ledger > div { display: flex; justify-content: space-between; gap: var(--space-3); }
+.wb-delay-diag-ledger :is(dt, dd) { margin: 0; font-variant-numeric: tabular-nums; }
+.wb-delay-diag-targets { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-1); }
+.wb-delay-diag-catalog { margin-top: var(--space-3); }
+.wb-delay-diag-catalog-list { display: flex; flex-direction: column; gap: var(--space-3); margin-top: var(--space-2); }
+.wb-delay-diag-catalog-item > h4 { margin: 0 0 var(--space-1); font-size: var(--font-size-2); }
 
 
 /* workbench/app/styles/30-workspaces.css */

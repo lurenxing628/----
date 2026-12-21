@@ -10,6 +10,7 @@ import SegmentLaneModel from './SegmentLaneModel.js';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import { Reasons } from './RunReasons.jsx';
 import GanttRouteList from './GanttRouteList.jsx';
+import { DelayDiagnosisSummary, DelayDiagnosisPanel, DELAY_DIAGNOSIS_SECTION_LABELS } from './WorkbenchDelayDiagnosis.jsx';
 
 function ErrorBox({ error }) { return <WorkbenchError error={error} fallback="候选方案读取失败，请刷新后重试。" />; }
 // 只在候选目录的交付三项（超期数、拖期小时、完工跨度）上使用；这三项按 {value, reason} 校验，没有 not_applicable 状态。
@@ -168,7 +169,7 @@ function Detail({ data, prepared, task, segmentIndex, baselineItem = null, revea
   </aside>;
 }
 // busy：交付风险是主读取进行中保留的上一次展示值，本表翻页照常，「定位末端工序」保留位置但不可点。
-function Delivery({ data, onLast, busy }) {
+function Delivery({ data, onLast, busy, onDiagnosisTarget }) {
   const M = RunCandidateModel, F = WorkbenchFormat, T = WorkbenchTerms;
   const [page, setPage] = React.useState(1), summary = data.summary;
   const pages = Math.max(1, Math.ceil(data.items.length / 20)), current = Math.min(page, pages);
@@ -178,22 +179,29 @@ function Delivery({ data, onLast, busy }) {
       {value === null && summary.known_due_count > 0 && <small>已知小计 {M.number(subtotal)}</small>}</dd></div>)}
       <div><dt>关联批次</dt><dd>{M.number(summary.batch_count)}</dd></div></dl>
     {data.issues.map((issue, index) => <p className="rc-notice" key={index}>{issue.message}</p>)}
-    <div className="rc-table wb-table-frame" data-sticky-head aria-busy={busy || undefined}><table className="wb-table" aria-label="候选交付风险列表"><caption className="wb-visually-hidden">候选交付风险列表</caption><thead><tr>{['批次 / 零件', '批量 / ' + T.arrangement_labels.status, '交期', T.finish_label(hasActual), hasActual ? '交付状态' : '预计交付', '末端工序 / 依据'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+    <div className="rc-table wb-table-frame" data-sticky-head aria-busy={busy || undefined}><table className="wb-table" aria-label="候选交付风险列表"><caption className="wb-visually-hidden">候选交付风险列表</caption><thead><tr>{['批次 / 零件', '批量 / ' + T.arrangement_labels.status, '交期', T.finish_label(hasActual), hasActual ? '交付状态' : '预计交付', '末端工序 / 依据', DELAY_DIAGNOSIS_SECTION_LABELS.title].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
       <tbody>{data.items.slice((current - 1) * 20, current * 20).map(row => {
         const missing = T.missing_arrangements(row.ordinary_unscheduled_operation_count, row.deferred_operation_count);
         const closedOut = row.delivery_source === 'closed_out_actual', actual = T.is_actual_delivery(row);
+        const delay = row.delay_hours > 0 ? F.hoursWithTitle(row.delay_hours) : null;
         return <tr key={row.batch_ref}>
         <td>{row.batch_id}<small>{row.part_no || '图号未记录'} · {row.part_label || '名称未填写'}</small></td>
         <td>{M.number(row.quantity)} 件<small>{closedOut ? row.operation_count + ' 道 · 已结案退出' : row.scheduled_operation_count + ' / ' + row.operation_count + ' 道 · ' + T.delivery_completion_label(row)}</small>{!actual && missing && <small>{missing}</small>}</td>
         <td>{T.due_date(row.due_date, row.due_state, row.due_issue)}</td><td title={row.planned_finish ? M.timeLabel(row.planned_finish) : undefined}>{row.planned_finish ? F.dateTime(row.planned_finish) : ['complete', 'unknown'].includes(row.completion_state) ? '预计完工时间待确认' : '待工序排齐后确定'}
           {actual && row.planned_finish && <small>报工确认完工</small>}
           {!actual && !row.planned_finish && row.partial_planned_finish && <small title={M.timeLabel(row.partial_planned_finish)}>{T.arrangement_labels.partial_finish}：{F.dateTime(row.partial_planned_finish)}</small>}</td>
-        <td>{T.delivery_risk_label(row.risk, row.delivery_source)}{row.delay_hours > 0 && <small>{M.number(row.delay_hours)} 小时</small>}</td>
+        <td>{T.delivery_risk_label(row.risk, row.delivery_source)}{delay && <small title={delay.title}>{delay.text}</small>}</td>
         <td>{closedOut ? <small>排产起日前已整批结案</small> : row.last_operations.map(task => <Button key={task.row_ref} data-wb-print-value icon="search" className="mini" disabled={busy} onClick={() => onLast(task)}
           aria-label={'定位末端工序 ' + row.batch_id + ' ' + task.sequence + (task.piece_id ? ' ' + task.piece_id : '')}>
           {M.number(task.sequence)} {task.process_label}{task.piece_id && ' · ' + task.piece_id}</Button>)}
           {row.issues.map((code, index) => <small key={index}>{T.delivery_issue(code)}</small>)}</td>
-      </tr>; })}{!data.items.length && <tr><td colSpan={6}>{data.items_complete ? '当前读取范围没有批次。' : '交付资料不完整，暂无法评估。'}</td></tr>}</tbody></table></div>
+        <td>{row.delay_diagnosis ? <div className="wb-delay-diag-cell">
+          <DelayDiagnosisSummary diagnosis={row.delay_diagnosis} />
+          <details className="wb-delay-diag-expand"><summary>{DELAY_DIAGNOSIS_SECTION_LABELS.title}</summary>
+            <DelayDiagnosisPanel diagnosis={row.delay_diagnosis} onNavigateTarget={onDiagnosisTarget} disabled={busy || !onDiagnosisTarget} />
+          </details>
+        </div> : '—'}</td>
+      </tr>; })}{!data.items.length && <tr><td colSpan={7}>{data.items_complete ? '当前读取范围没有批次。' : '交付资料不完整，暂无法评估。'}</td></tr>}</tbody></table></div>
     <Pager page={current} pages={pages} onPage={setPage} label="候选交付风险" />
     <details className="rc-reasons"><summary>交期数据范围</summary><div>按排产时的交期和完整工艺安排判断交付；工序排齐情况另列。</div>
       <div>{T.delivery_coverage(summary)}</div></details>

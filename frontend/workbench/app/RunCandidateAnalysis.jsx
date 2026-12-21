@@ -4,6 +4,7 @@ import M from './RunCandidateModel.js';
 import T from './WorkbenchTerms.js';
 import WorkbenchFormat from './WorkbenchFormat.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
+import { DelayDiagnosisSummary, DelayDiagnosisPanel, DELAY_DIAGNOSIS_SECTION_LABELS } from './WorkbenchDelayDiagnosis.jsx';
 
 const labels = { overdue_count: T.overdue_count, total_tardiness_hours: T.total_tardiness_hours + '（小时）', changed_operation_count: '调整工序', machine_change_count: '换设备数' };
 function Value({ metric }) {
@@ -41,17 +42,23 @@ function Finish({ row }) {
     {!actual && !row.planned_finish && row.partial_planned_finish && <small title={M.timeLabel(row.partial_planned_finish)}>{T.arrangement_labels.partial_finish}：{WorkbenchFormat.dateTime(row.partial_planned_finish)}</small>}</>;
 }
 // busy：交付对照是候选或完整依据读取进行中保留的上一次展示值，本表翻页照常，「批次甘特」与「定位末端工序」保留位置但不可点。
-function Batches({ data, onBatch, onLast, busy }) {
+function Batches({ data, onBatch, onLast, busy, onDiagnosisTarget }) {
   const [page, setPage] = React.useState(1), pages = Math.max(1, Math.ceil(data.batches.length / 20)), current = Math.min(page, pages);
   const beforeActual = T.has_actual_delivery(data.before_metrics.overdue_count), afterActual = T.has_actual_delivery(data.metrics.overdue_count);
   return <section aria-label="候选批次交付对照"><div className="rc-heading"><h3>批次交付对照</h3><span className="rc-muted">全方案排产批次</span></div>
-    <div className="rc-table wb-table-frame" data-sticky-head aria-busy={busy || undefined}><table className="wb-table" aria-label="候选批次交付对照"><caption className="wb-visually-hidden">候选批次交付对照</caption><thead><tr>{['批次 / 零件', '交期', '原正式计划' + T.finish_label(beforeActual), '候选' + T.finish_label(afterActual), '超期变化（小时）', '甘特定位'].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
+    <div className="rc-table wb-table-frame" data-sticky-head aria-busy={busy || undefined}><table className="wb-table" aria-label="候选批次交付对照"><caption className="wb-visually-hidden">候选批次交付对照</caption><thead><tr>{['批次 / 零件', '交期', '原正式计划' + T.finish_label(beforeActual), '候选' + T.finish_label(afterActual), '超期变化（小时）', '甘特定位', DELAY_DIAGNOSIS_SECTION_LABELS.title].map(label => <th scope="col" key={label}>{label}</th>)}</tr></thead>
       <tbody>{data.batches.slice((current - 1) * 20, current * 20).map(row => <tr key={row.batch_ref} data-analysis-batch={row.batch_ref}>
         <td>{row.batch_id}<small>{row.part_label || '名称未填写'}</small></td><td>{T.due_date(row.after.due_date, row.after.due_state, row.after.due_issue)}</td>
         <td>{data.baseline.available ? <Finish row={row.before} /> : T.arrangement_states.unavailable}</td><td><Finish row={row.after} /></td><td>{row.after.due_state === 'unspecified' ? '不适用' : T.batch_delta_text(row.delay_delta_hours, { baselineAvailable: data.baseline.available, comparable: row.delivery_comparable, dueMissing: row.after.due_issue === 'due_date_missing' }, '交付待确认', M.signedChange)}</td>
         <td><Button icon="chart-gantt" disabled={busy} aria-label={'查看批次甘特 ' + row.batch_id} onClick={() => onBatch(row)}>批次甘特</Button>
           {row.after.last_operations.map(task => <Button key={task.row_ref} data-wb-print-value icon="search" className="mini" disabled={busy} aria-label={'定位末端工序 ' + row.batch_id + ' ' + task.sequence + (task.piece_id ? ' ' + task.piece_id : '')}
             onClick={() => onLast(task)}>{M.number(task.sequence)} {task.process_label}{task.piece_id && ' · ' + task.piece_id}</Button>)}</td>
+        <td>{row.after.delay_diagnosis ? <div className="wb-delay-diag-cell">
+          <DelayDiagnosisSummary diagnosis={row.after.delay_diagnosis} />
+          <details className="wb-delay-diag-expand"><summary>{DELAY_DIAGNOSIS_SECTION_LABELS.title}</summary>
+            <DelayDiagnosisPanel diagnosis={row.after.delay_diagnosis} onNavigateTarget={onDiagnosisTarget} disabled={busy || !onDiagnosisTarget} />
+          </details>
+        </div> : '—'}</td>
       </tr>)}</tbody></table></div><Pager page={current} pages={pages} onPage={setPage} label="批次交付对照" /></section>;
 }
 // busy：记录是读取进行中保留的上一次展示值，“打开原计划”保留位置但不可点。

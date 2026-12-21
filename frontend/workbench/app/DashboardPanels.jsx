@@ -7,10 +7,11 @@ import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import DashboardEvidence from './DashboardEvidence.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
 import WorkbenchDetailPanel from './WorkbenchDetailPanel.jsx';
+import { DelayDiagnosisPanel } from './WorkbenchDelayDiagnosis.jsx';
 import { object } from './shared/contract/kit.js';
 
 // 跳转标签与侧栏视图标题保持同名（web/routes/workbench/navigation_metadata.py VIEW_TITLES）；外协收发在侧栏「现场」组里。
-const navigationLabels = { gantt: '计划甘特', fieldgantt: '现场实际甘特', batches: '批次管理', analysis: '选择排产方案', field: '现场记录', run: '执行排产', outsourcing: '外协收发' };
+const navigationLabels = { gantt: '计划甘特', fieldgantt: '现场实际甘特', batches: '批次管理', analysis: '选择排产方案', field: '现场记录', run: '执行排产', outsourcing: '外协收发', process: '基础资料' };
 
 function navigationTarget(n) {
   C.check(object(n) && Object.prototype.hasOwnProperty.call(navigationLabels, n.view)
@@ -160,7 +161,7 @@ function Evidence({ source }) { return <DashboardEvidence.Evidence source={sourc
 function Detail({ item, busy, onHandle, onHistory, navigate, onClose }) {
   return <WorkbenchDetailPanel title="风险条目详情" subtitle={item.subject + ' · ' + C.categories[item.category]} detailKey={item.item_ref} onClose={onClose}><section className="dy-detail" aria-label="条目详情" data-detail-ref={item.item_ref} aria-busy={busy}>
     <div className="dy-heading"><h3>{item.subject} · {C.categories[item.category]}</h3><div className="dy-tools"><Risk risk={item.risk} /><Status handling={item.handling} /></div></div>
-    <p>{item.risk.message}</p><Facts handling={item.handling} /><Evidence source={item.source} /><div className="dy-tools">
+    <p>{item.risk.message}</p><Facts handling={item.handling} />{item.category === 'delivery' && item.delay_diagnosis && <DelayDiagnosisPanel diagnosis={item.delay_diagnosis} onNavigateTarget={target => navigate(target, item)} disabled={busy} />}<Evidence source={item.source} /><div className="dy-tools">
       <Button reasonDisplay="inline" icon={item.handling.status === 'closed' ? 'refresh-cw' : 'square-pen'} disabled={busy} onClick={onHandle}>{item.handling.status === 'closed' ? '重新打开处置' : '登记处置'}</Button>
       <Button reasonDisplay="inline" icon="history" disabled={busy} onClick={onHistory}>查看处置历史</Button>{item.navigation.map((n, i) => <Button reasonDisplay="inline" key={i} icon="arrow-right" disabled={busy} onClick={() => navigate(n, item)}>{navigationLabels[n.view]}</Button>)}
     </div></section></WorkbenchDetailPanel>;

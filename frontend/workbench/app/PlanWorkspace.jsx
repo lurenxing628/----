@@ -48,7 +48,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   const [rangeOpen, setRangeOpen] = React.useState(false), [rangeError, setRangeError] = React.useState(null), [paused, setPaused] = React.useState(false);
   const [query, setQuery] = React.useState(initialContext.query === undefined ? '' : initialContext.query), [selected, setSelected] = React.useState(null);
   const [projectionPage, setProjectionPage] = React.useState(initialContext.projection_page || 0);
-  const [relatedRef, setRelatedRef] = React.useState(null);
+  const [relatedTarget, setRelatedTarget] = React.useState(null);
   const [detailsOpen, setDetailsOpen] = React.useState(initialContext.selected_task_ref !== undefined || initialContext.selected_batch_ref !== undefined);
   const [detailRevealOnMount, setDetailRevealOnMount] = React.useState(() => !pageLocate.locateBoard);
   const detailsToggle = React.useRef(null);
@@ -62,7 +62,12 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   // 焦点带段序号时恢复这一段（数据变了、序号超出这道工序的实占段就是整道工序）；只带资源时落到这道工序在该资源上的那一段
   // （SegmentLaneModel.resourceSegment，与负荷行跳转同一取法，仅在需要按资源选段时解析实占段）；都不带、或没有实占段的工序是整道工序。
   function focusSegment(found, focus) {
-    if (focus.segIndex !== undefined) return focus.segIndex < found.task.occupied_segments.length ? focus.segIndex : null;
+    if (Number.isInteger(focus.segIndex) && focus.segIndex >= 0 && focus.segIndex < found.task.occupied_segments.length) {
+      if (focus.resource === undefined) return focus.segIndex;
+      const segments = 'segments' in found ? found.segments : SegmentLaneModel.parse(found.task.occupied_segments);
+      const entry = segments && segments.entries[focus.segIndex];
+      if (entry && SegmentLaneModel.entryShown(entry, null, focus.resource)) return focus.segIndex;
+    }
     if (focus.resource === undefined) return null;
     const segments = 'segments' in found ? found.segments : SegmentLaneModel.parse(found.task.occupied_segments);
     return SegmentLaneModel.resourceSegment(segments, focus.resource.kind, focus.resource.ref, taskFacts.scope);
@@ -124,7 +129,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   });
   const graphSlice = useResultSlice(read, {
     when: () => data.gantt_graph.state === 'available' && data.gantt_graph.nodes_complete === false
-      && (view === 'gantt' || chosen && !chosen.before || relatedRef),
+      && (view === 'gantt' || chosen && !chosen.before || relatedTarget),
     load: signal => APSPlanAPI.ganttGraph(data.plan.plan_ref, snapshotScope(), signal).then(response => GanttGraph.create(response.data.gantt_graph))
   });
   const capacitySlice = useResultSlice(read, {
@@ -157,15 +162,15 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   // 等对照的焦点在按需读到完整对照的那一轮恢复，遮挡它的搜索词按同一规则最小清空。
   React.useEffect(() => {
     if (!data || read.loading || read.error) return;
-    const target = relatedRef ? { ref: relatedRef, side: 'current' } : initialFocus.current;
-    if (!relatedRef && pendingBaselineFocus) return;
+    const target = relatedTarget ? { ...relatedTarget, side: 'current' } : initialFocus.current;
+    if (!relatedTarget && pendingBaselineFocus) return;
     // The saved focus belongs to this session's first successful read only.
     initialFocus.current = null;
     if (!target) return;
     if (target.batch) { selectBatch(target.batch, { updateQuery: false, locate: view === 'gantt' ? entryLocate() : null }); return; }
-    restoreFocus(target, effectiveData.projections.baseline.items, !!relatedRef);
-    if (relatedRef) setRelatedRef(null);
-  }, [relatedRef, result, read.loading, read.error, pendingBaselineFocus]);
+    restoreFocus(target, effectiveData.projections.baseline.items, !!relatedTarget);
+    if (relatedTarget) setRelatedTarget(null);
+  }, [relatedTarget, result, read.loading, read.error, pendingBaselineFocus]);
   // 页面状态里选中以外的部分：读取范围、搜索、分析页签与分页、甘特分组；负荷行跳转在它上面写新的选中。
   const pageState = { ...initialContext, query, projection_tab: projectionTab, projection_page: projectionPage, gantt_mode: ganttMode };
   for (const key of ['range_start', 'range_end', 'selected_task_ref', 'selected_task_side', 'selected_segment_index', 'selected_batch_ref', 'resource_kind', 'resource_ref']) delete pageState[key];
@@ -205,12 +210,12 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
       initialFocus.current = null;
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     }
-    setRangeError(null); setPaused(false); setSelected(null); setRelatedRef(null);
+    setRangeError(null); setPaused(false); setSelected(null); setRelatedTarget(null);
     if (!hasExplicitPlan) catalog.refresh();
     read.reload();
   }
   // 取消读取放弃这次读取，连同它要定位的相关工序。
-  function cancelRead() { setPaused(true); setRelatedRef(null); }
+  function cancelRead() { setPaused(true); setRelatedTarget(null); }
   // 用户在本页主动改侧栏记忆键（读取范围、搜索、分析子签与分页、甘特分组）时解开侧栏锁，读取落定后的快照照常进侧栏记忆。
   // 正在看跨页带来、还没固定的版本（钻取态）时页内改动不解开；固定这一版或跟随最新正式计划由外层 WorkspacePage 解开。
   // 只在用户事件处理函数里调用：首读、刷新、恢复入口焦点和 effect 里都不调用。
@@ -221,6 +226,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
   // 用户改选或清空选中：替换掉还没恢复的入口焦点，也就放弃了入口的跨页定位。
   function selectTask(task, before = false, locate = false, segIndex = null, openDetails = false) {
     initialFocus.current = null;
+    setRelatedTarget(null);
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     setSelected(task ? { task, before, result: displayResult, segIndex, ...(locate ? { locate: true } : {}) } : null);
     if (task && openDetails) { setDetailRevealOnMount(true); setDetailsOpen(true); }
@@ -238,6 +244,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
       if (locate && !updateQuery && query.trim() && !M.matchesQuery(fact, query)) setQuery('');
       if (!(locate && locate.crossPageLocate) && pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       initialFocus.current = null;
+      setRelatedTarget(null);
       setSelected({ task: fact.task, before: false, result: displayResult, segIndex: null, ...locate });
       setRangeError(null);
       return;
@@ -256,6 +263,54 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
     delete next.follow_latest;
     onNavigate('gantt', next, { locateBoard: true });
   }
+  function navigateDiagnosisTarget(target) {
+    const ctx = target.context;
+    const samePlan = !ctx.plan_ref || (data && ctx.plan_ref === data.plan.plan_ref);
+    if (view === 'gantt' && target.view === 'gantt' && samePlan) {
+      if (ctx.selected_task_ref) {
+        const explicitSeg = Number.isInteger(ctx.selected_segment_index) && ctx.selected_segment_index >= 0
+          ? ctx.selected_segment_index
+          : null;
+        const fact = taskFacts.taskIndex.get(ctx.selected_task_ref);
+        const resolved = (() => {
+          if (!fact) return { visible: false, segIndex: null };
+          if (fact.segments && explicitSeg !== null) {
+            const entry = fact.segments.entries[explicitSeg];
+            return entry && SegmentLaneModel.inWindow(entry, taskFacts.range)
+              ? { visible: true, segIndex: explicitSeg }
+              : { visible: false, segIndex: null };
+          }
+          return { visible: SegmentLaneModel.inWindow(fact.span, taskFacts.range), segIndex: null };
+        })();
+        if (resolved.visible) {
+          userEdit();
+          setRangeError(null);
+          if (query.trim() && !M.matchesQuery(fact, query)) setQuery('');
+          setRelatedTarget(null);
+          initialFocus.current = null;
+          if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
+          setSelected({ task: fact.task, before: false, result, segIndex: resolved.segIndex, locate: true, revealPage: true });
+          return;
+        }
+        if (scope.range_start) {
+          changeScope({}, {
+            ref: ctx.selected_task_ref,
+            ...(explicitSeg !== null ? { segIndex: explicitSeg } : {}),
+          });
+          return;
+        }
+        selectRelated(ctx.selected_task_ref);
+        return;
+      }
+      if (ctx.selected_batch_ref) {
+        userEdit();
+        selectBatch(ctx.selected_batch_ref, { updateQuery: true, locate: { locate: true, revealPage: true } });
+        return;
+      }
+    }
+    const next = { ...ctx, return_to: { view, context: drillReturnContext } };
+    onNavigate(target.view, next, target.locate_board ? { locateBoard: true } : undefined);
+  }
   function collapseDetails() { setDetailsOpen(false); const button = detailsToggle.current && detailsToggle.current.querySelector('button'); if (button) button.focus(); }
   function toggleRange() {
     if (!rangeOpen && data) setRange({ start: scope.range_start || data.time_scope.range_start, end: scope.range_end || data.time_scope.range_end });
@@ -269,7 +324,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
     if (changed || related) userEdit();
     initialFocus.current = null;
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
-    setRelatedRef(related);
+    setRelatedTarget(related);
     setScope(next); setRange({ start: next.range_start || '', end: next.range_end || '' });
     if (changed) setProjectionPage(0);
     setRangeOpen(false); setRangeError(null); setPaused(false); setSelected(null); read.reload();
@@ -279,6 +334,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
     setRangeError(null);
     if (fact) {
       initialFocus.current = null;
+      setRelatedTarget(null);
       if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
       if (query.trim() && !M.matchesQuery(fact, query)) { userEdit(); setQuery(''); }
       setSelected({ task: fact.task, before: false, result, segIndex: null, locate: true, revealPage: true });
@@ -286,7 +342,7 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
       const node = effectiveGraph.nodes.get(ref);
       if (!node) return;
       changeScope({ range_start: node.start,
-        range_end: node.start === node.end ? WorkbenchDatePickerModel.nextInstant(node.end) : node.end }, ref);
+        range_end: node.start === node.end ? WorkbenchDatePickerModel.nextInstant(node.end) : node.end }, { ref });
     }
   }
   function applyRange(event) {
@@ -362,17 +418,18 @@ function WorkspaceSession({ view, planRef, hasExplicitPlan, pinned, onFollowLate
             </div>
             {detailsOpen && <TaskDetail data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} selected={chosen} onSelect={selectTask} onRelated={selectRelated}
               onCollapse={collapseDetails} revealOnMount={detailRevealOnMount} isStacked={isDetailStacked}
-              renderTrial={trial} onField={openField} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
+              renderTrial={trial} onField={openField} onDiagnosisTarget={live ? navigateDiagnosisTarget : null} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
               baselineSlice={baselineSlice} graphSlice={graphSlice} />}
           </>} />
       : <div ref={planMain} className="plan-main" data-details-open={!!chosen || undefined}><div>
           <ProjectionTables prepared={effectivePrepared} data={effectiveData} tab={projectionTab} onTab={tab => { userEdit(); onProjectionTab(tab); }}
             page={projectionPage} onPage={page => { userEdit(); setProjectionPage(page); }} onResource={live ? openResource : null}
+            onDiagnosisTarget={live ? navigateDiagnosisTarget : null}
             onBatch={live ? batchRef => { userEdit(); selectBatch(batchRef, { updateQuery: true, locate: { locate: true, revealPage: true } }); } : null} capacitySlice={capacitySlice} />
           {view === 'delay' && <Conflicts prepared={effectivePrepared} data={effectiveData} />}
         </div>{!!chosen && <TaskDetail data={effectiveData} prepared={effectivePrepared} graph={effectiveGraph} selected={chosen} onSelect={selectTask} onRelated={selectRelated}
           revealOnMount={detailRevealOnMount} isStacked={isDetailStacked}
-          renderTrial={trial} onField={openField} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
+          renderTrial={trial} onField={openField} onDiagnosisTarget={live ? navigateDiagnosisTarget : null} scope={scope} query={query} disabled={!ready || read.loading || !!read.error}
           baselineSlice={baselineSlice} graphSlice={graphSlice} />}</div>)}
   </div>;
 }

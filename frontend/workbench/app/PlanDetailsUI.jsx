@@ -9,6 +9,7 @@ import WorkbenchControls from './WorkbenchControls.jsx';
 import { PlanSegmentUI } from './PlanGantt.jsx';
 import { errorText } from './WorkbenchReferences.jsx';
 import ArrangementExecutor from './ArrangementExecutor.js';
+import { DelayDiagnosisSummary, DelayDiagnosisPanel, DELAY_DIAGNOSIS_SECTION_LABELS } from './WorkbenchDelayDiagnosis.jsx';
 
 // 原安排对照的变化：采用链路里移出本版的工序只有整批结案退出一种来源。
 const comparisonChanges = Object.freeze({ added: '新增安排', changed: '安排已变更', unchanged: '安排未变更', removed: '结案退出' });
@@ -64,7 +65,7 @@ function resourceSequenceLabel(entries, kind) {
 }
 // onField 带所选工序去现场：当前正式计划的本版安排去报工，历史版本和原安排只是查看记录；能不能报工仍由现场详情的写票决定。
 // isStacked 是计划布局容器的并排预算读取器（PlanWorkspace 在 .plan-main 上接 useDetailStack）：甘特详情抽屉开窗时，只有详情被堆到主区下方才自动滚入视口。
-function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCollapse, revealOnMount = true, isStacked, renderTrial, onField, scope, query, disabled, baselineSlice, graphSlice }) {
+function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCollapse, revealOnMount = true, isStacked, renderTrial, onField, onDiagnosisTarget, scope, query, disabled, baselineSlice, graphSlice }) {
   const task = selected && selected.task, labels = prepared.labels;
   const baseline = data.projections.baseline;
   const comparison = task && baseline.state === 'available' && prepared.comparisons.get(task.operation_ref);
@@ -166,15 +167,17 @@ function TaskDetail({ data, prepared, graph, selected, onSelect, onRelated, onCo
     </> : <p className="plan-muted">未找到对应对照记录</p>}</DetailSection>}
     <DetailSection title="交付风险" collapsible={compact}>{selected.before ? <p className="plan-muted">暂无原安排的交付风险数据。</p> : risk ? (() => {
       const actual = T.is_actual_delivery(risk);
+      const delay = risk.due_state === 'unspecified' || risk.delay_hours === null ? null : F.hoursWithTitle(risk.delay_hours);
       return <>
         <Facts items={[
           ['判定', <span className={risk.risk === 'overdue' ? 'plan-danger' : ''}>{T.delivery_risk_label(risk.risk, risk.delivery_source)}</span>],
           ['交期', T.due_date(risk.due_date, risk.due_state, risk.due_issue)], [T.arrangement_labels.status, T.delivery_completion_label(risk)], [actual ? '报工确认完工' : T.arrangement_labels.planned_finish, <TimeValue value={risk.planned_finish} />],
-          [T.delay_hours, risk.due_state === 'unspecified' ? '不适用' : risk.delay_hours === null ? '交付待确认' : F.hours(risk.delay_hours, 2)],
+          [T.delay_hours, risk.due_state === 'unspecified' ? '不适用' : delay === null ? '交付待确认' : <span title={delay.title}>{delay.text}</span>],
           [T.arrangement_labels.other_unplanned, M.count(risk.ordinary_unscheduled_operation_count)], [T.arrangement_labels.deferred, M.count(risk.deferred_operation_count)]
         ]} />
         {!actual && risk.partial_planned_finish && <p className="plan-muted">{T.arrangement_labels.partial_finish}：<TimeValue value={risk.partial_planned_finish} /></p>}
         {risk.issues.length > 0 && <p className="plan-muted">{issueText(risk.issues)}</p>}
+        {risk.delay_diagnosis && <DelayDiagnosisPanel diagnosis={risk.delay_diagnosis} onNavigateTarget={onDiagnosisTarget} disabled={disabled || !onDiagnosisTarget} />}
       </>;
     })() : <p className="plan-muted">暂无数据</p>}</DetailSection>
     <DetailSection title="资源总负荷" collapsible={compact}>{PointContract.isPoint(task) ? <p className="plan-muted">零工时工序，不占设备人员。</p> : selected.before ? <p className="plan-muted">暂无原安排的班表和资源占用数据。</p> : !resources ? <p className="plan-muted">暂无资源占用数据</p> : <><p className="plan-muted">以下汇总覆盖所选时间范围内该资源的全部安排。</p>{resources.map(row => <div key={row.resource_ref}>
@@ -225,7 +228,7 @@ function Conflicts({ data, prepared }) {
 }
 // 交付风险表点批次交出它的永久编号 batch_ref（onBatch），由计划页按同一结果定位批次；负荷行点资源交出那一行（onResource）。
 // 两者都只在当前结果读通时由计划页给出，读取中或读取失败时为 null，按钮跟着禁用。
-function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, page, onPage, capacitySlice }) {
+function ProjectionTables({ data, prepared, onBatch, onResource, onDiagnosisTarget, tab, onTab, page, onPage, capacitySlice }) {
   const projections = data.projections, labels = prepared.labels;
   // 交付风险与负荷明细恒为数组；班表因范围或资料量超限算不出时 resources 是 null（plan/calendar.py 的不可用结果），按无明细显示。
   const rows = tab === 'risk' ? projections.delivery_risks.items : tab === 'load' ? projections.occupancy.resources : projections.calendar.resources || [];
@@ -252,15 +255,22 @@ function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, pag
     {tab !== 'risk' && <Issues issues={projection.issues} />}
     <div className="plan-projection-table wb-table-frame" data-wb-scroll-key="plan-projection-table" data-sticky-head><table className="wb-table" aria-label={tab === 'risk' ? '交付风险列表' : tab === 'load' ? '资源负荷列表' : '资源班表列表'}>
       <caption className="wb-visually-hidden">{tab === 'risk' ? '交付风险列表' : tab === 'load' ? '资源负荷列表' : '资源班表列表'}</caption>
-      <thead><tr>{(tab === 'risk' ? ['批次 / 零件', '交期', '工序安排 / ' + T.finish_label(T.has_actual_delivery(projections.delivery_risks.summary)), '交付风险', '未安排', '原因'] : tab === 'load' ? ['资源', '可排总时长（小时）', '班内已占（小时）', '占用比例', '异常', '详情'] : ['资源', '可排总时长（小时）', '可排时段', '详情']).map((label, index) => <th scope="col" className={index === 0 ? 'wb-col-key' : undefined} key={label}>{label}</th>)}</tr></thead>
+      <thead><tr>{(tab === 'risk' ? ['批次 / 零件', '交期', '工序安排 / ' + T.finish_label(T.has_actual_delivery(projections.delivery_risks.summary)), '交付风险', '未安排', '原因', DELAY_DIAGNOSIS_SECTION_LABELS.title] : tab === 'load' ? ['资源', '可排总时长（小时）', '班内已占（小时）', '占用比例', '异常', '详情'] : ['资源', '可排总时长（小时）', '可排时段', '详情']).map((label, index) => <th scope="col" className={index === 0 ? 'wb-col-key' : undefined} key={label}>{label}</th>)}</tr></thead>
       <tbody>{visible.map(row => tab === 'risk' ? (() => {
         const actual = T.is_actual_delivery(row);
+        const delay = row.delay_hours > 0 ? F.hoursWithTitle(row.delay_hours) : null;
         return <tr key={row.batch_ref}>
           <td className="wb-col-key"><Button className="linkbtn" disabled={!onBatch} onClick={() => onBatch(row.batch_ref)}>{row.batch_id}</Button><div className="plan-muted">{row.part_no || '图号未填写'} · {row.part_label || '名称未填写'}</div></td>
           <td>{T.due_date(row.due_date, row.due_state, row.due_issue)}</td><td>{T.delivery_completion_label(row)}{row.planned_finish && <div>{actual && '报工确认完工：'}<TimeValue value={row.planned_finish} /></div>}{!actual && row.partial_planned_finish && <div className="plan-muted">{T.arrangement_labels.partial_finish}：<TimeValue value={row.partial_planned_finish} /></div>}</td>
-          <td className={row.risk === 'overdue' ? 'plan-danger' : ''}>{T.delivery_risk_label(row.risk, row.delivery_source)}{row.delay_hours > 0 && <div>{F.hours(row.delay_hours, 2)}</div>}</td>
+          <td className={row.risk === 'overdue' ? 'plan-danger' : ''}>{T.delivery_risk_label(row.risk, row.delivery_source)}{delay && <div title={delay.title}>{delay.text}</div>}</td>
           <td>{row.unscheduled_operation_count} 道{row.ordinary_unscheduled_operation_count > 0 && <div className="plan-muted">{T.arrangement_labels.other_unplanned} {row.ordinary_unscheduled_operation_count} 道</div>}{row.deferred_operation_count > 0 && <div className="plan-muted">{T.arrangement_labels.deferred} {row.deferred_operation_count} 道</div>}</td>
           <td>{issueText(row.issues.filter(issue => !['operations_unscheduled', 'material_deferred'].includes(issue)))}</td>
+          <td>{row.delay_diagnosis ? <div className="wb-delay-diag-cell">
+            <DelayDiagnosisSummary diagnosis={row.delay_diagnosis} />
+            <details className="plan-row-details wb-delay-diag-expand"><summary>{DELAY_DIAGNOSIS_SECTION_LABELS.title}</summary>
+              <DelayDiagnosisPanel diagnosis={row.delay_diagnosis} onNavigateTarget={onDiagnosisTarget} disabled={!onDiagnosisTarget} />
+            </details>
+          </div> : '—'}</td>
         </tr>;
       })() : <tr key={row.resource_ref}><td className="wb-col-key"><Button className="linkbtn" disabled={!onResource} onClick={() => onResource(row)}>{row.label || labels.get(row.resource_ref) || '名称未填写'}</Button><div className="plan-muted">{M.kindLabels[row.kind]}</div></td>
         {tab === 'load' ? <><td>{M.number(row.available_hours)}</td><td>{M.number(row.available_occupied_hours)}</td>
@@ -272,7 +282,7 @@ function ProjectionTables({ data, prepared, onBatch, onResource, tab, onTab, pag
               ['普通件', row.normal_effective_hours === null ? '暂无数据' : F.hours(row.normal_effective_hours, 2)],
               ['急件', row.urgent_effective_hours === null ? '暂无数据' : F.hours(row.urgent_effective_hours, 2)]
             ]} /></details>{row.issues.length > 0 && <div className="plan-muted">{issueText(row.issues)}</div>}</td></>}
-      </tr>)}{!visible.length && <tr><td colSpan={tab === 'calendar' ? 4 : 6}><WorkbenchControls.EmptyState kind="empty" title={projection.state === 'available' ? '所选时间范围内没有记录。' : '资料未记录或读不到，暂无数据。'} /></td></tr>}</tbody>
+      </tr>)}{!visible.length && <tr><td colSpan={tab === 'calendar' ? 4 : tab === 'risk' ? 7 : 6}><WorkbenchControls.EmptyState kind="empty" title={projection.state === 'available' ? '所选时间范围内没有记录。' : '资料未记录或读不到，暂无数据。'} /></td></tr>}</tbody>
     </table></div>
     <WorkbenchControls.Pager label="分析" page={current + 1} pages={pages} total={rows.length} size={20} sizes={[20]} onPage={next => onPage(next - 1)} />
   </section>;

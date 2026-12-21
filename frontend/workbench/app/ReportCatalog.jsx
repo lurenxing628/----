@@ -5,6 +5,7 @@ import { useAsyncAction } from './shared/session/async-action.js';
 import ReportAPI from './ReportAPI.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
 import { Table } from './ReportTable.jsx';
+import { DelayDiagnosisPanel, DELAY_DIAGNOSIS_SECTION_LABELS } from './WorkbenchDelayDiagnosis.jsx';
 
 const options = [['overdue', '超期批次'], ['utilization', '资源负荷 / 利用率'], ['downtime', '停机影响'], ['official-review', '正式执行复盘 / Excel']];
 const optionLabels = Object.freeze(Object.fromEntries(options));
@@ -22,7 +23,7 @@ const optionLabels = Object.freeze(Object.fromEntries(options));
 // 本表读取出错、父报表已落定时照样能改条件或重试；排序、翻页和导出只认当前结果（request.result），
 // 父报表或本表读取进行中、还没有当前结果时一律锁住（actionLocked），不拿旧票翻页或导出。
 // 父级换范围会收起目录、父报表读取失败会撤下本表，两者都放弃所绑读取；重新挂载时从头开始，不另做范围比对。
-function Catalog({ scope, snapshot, parentBusy }) {
+function Catalog({ scope, snapshot, parentBusy, onNavigate }) {
   const planRef = scope.plan_ref;
   const [kind, setKind] = React.useState('overdue'), [draft, setDraft] = React.useState({}), [filter, setFilter] = React.useState({}),
     [table, setTable] = React.useState(() => ({ anchor: snapshot, page: 1, size: 10 })), [reloadEpoch, triggerReload] = React.useReducer(value => value + 1, 0);
@@ -63,7 +64,20 @@ function Catalog({ scope, snapshot, parentBusy }) {
     <Button transfer="export" busy={exported.busy} disabled={actionLocked || exportStale} reason={exportStale ? '当前报表数据已更新，请先刷新后再导出。' : response && !response.data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={download}>导出 XLSX</Button></div></div>
     <ErrorBox error={request.error || exported.error} />{!review && (request.error || exported.error) && <Button icon="refresh-cw" disabled={queryLocked} onClick={reload}>刷新报表</Button>}{exported.notice && <p role="status">{exported.notice}</p>}{request.loading && <p role="status">正在读取报表…</p>}
     {shown && <><p>{shown.data.data_gaps.join(' ')}{shown.data.scope.window_date_from ? ' 统计范围：' + shown.data.scope.window_date_from + ' 至 ' + shown.data.scope.window_date_to : ''}</p>
-      <Table data={shown.data} title={'当前筛选范围的' + optionLabels[kind]} busy={actionLocked} empty={empty} /></>}
+      <Table data={shown.data} title={'当前筛选范围的' + optionLabels[kind]} busy={actionLocked} empty={empty} />
+      {kind === 'overdue' && (() => {
+        const diagnosed = shown.data.rows.filter(row => row.delay_diagnosis);
+        if (!diagnosed.length) return null;
+        return <details className="wb-delay-diag-catalog">
+          <summary>{DELAY_DIAGNOSIS_SECTION_LABELS.title + '明细（本页 ' + diagnosed.length + ' 批）'}</summary>
+          <div className="wb-delay-diag-catalog-list">
+            {diagnosed.map(row => <div key={row.batch_ref} className="wb-delay-diag-catalog-item">
+              <h4>{row.batch_label}{row.part_name ? ' · ' + row.part_name : ''}</h4>
+              <DelayDiagnosisPanel diagnosis={row.delay_diagnosis} disabled={actionLocked || !onNavigate} onNavigateTarget={onNavigate} />
+            </div>)}
+          </div>
+        </details>;
+      })()}</>}
     <Page page={shown ? shown.data.page : { number: view.page, size: view.size }} onChange={turn} busy={actionLocked} />
   </section>;
 }

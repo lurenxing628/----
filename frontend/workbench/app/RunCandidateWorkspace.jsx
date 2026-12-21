@@ -173,11 +173,12 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     ? baselineSelected.item
     : null;
   // 定位一道工序时放宽遮住它的资源焦点、搜索词和「只看变化」；返回是否清掉了搜索词——它是侧栏记忆键，用户发起的定位据此解锁（locateByUser）。
-  function relaxFiltersForFact(fact, isUnplanned = false, segIndex = null) {
-    if (resourceFocus) {
+  function relaxFiltersForFact(fact, isUnplanned = false, segIndex = null, focusOverride) {
+    const activeFocus = focusOverride !== undefined ? focusOverride : resourceFocus;
+    if (activeFocus) {
       const resourceOk = isUnplanned
-        ? M.resourceMatches(fact.task, resourceFocus)
-        : M.occupies(fact, fact.task, resourceFocus, prepared.range, segIndex);
+        ? M.resourceMatches(fact.task, activeFocus)
+        : M.occupies(fact, fact.task, activeFocus, prepared.range, segIndex);
       if (!resourceOk) setResourceFocus(null);
     }
     const searchCleared = Boolean(query.trim()) && !M.matchesQuery(fact, query);
@@ -190,10 +191,10 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     locateSeqRef.current += 1;
     setLocateRequest({ side, rowRef, segIndex: segIndex ?? null, revealPage, crossPage, seq: locateSeqRef.current });
   }
-  function locateCandidate(rowRef, segIndex = null, { revealPage = true, crossPage = false } = {}) {
+  function locateCandidate(rowRef, segIndex = null, { revealPage = true, crossPage = false, focusOverride } = {}) {
     const fact = prepared.taskIndex.get(rowRef);
     if (!fact) return false;
-    const searchCleared = relaxFiltersForFact(fact, false, segIndex);
+    const searchCleared = relaxFiltersForFact(fact, false, segIndex, focusOverride);
     requestLocate('candidate', rowRef, segIndex, { revealPage, crossPage });
     return searchCleared;
   }
@@ -217,26 +218,41 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     setPendingDetailReveal(false);
     setDetailRevealOnMount(true);
   }, [pendingDetailReveal, pageLocate.scrollRestored]);
-  // 待定位的目标（含入口的跨页定位）一直保留到读回结果后结算：读取失败后的刷新重试与调整读取范围都接着定位它。
+  function targetInWindow(fact, focus, seg) {
+    return Boolean(
+      fact && (focus
+        ? M.occupies(fact, fact.task, focus, prepared.range, seg)
+        : (seg === null || !fact.segments || M.occupies(fact, fact.task, null, prepared.range, seg)))
+    );
+  }
+  // 待定位的目标（含入口的跨页定位与窄窗自动展开定位）一直保留到当前 read.result 就绪后结算：读取失败后的刷新重试与调整读取范围都接着定位它。
   React.useEffect(() => {
     if (!read.result || !shown || !pendingTarget) return;
     const pendingFact = pendingTarget.rowRef && prepared.taskIndex.get(pendingTarget.rowRef);
     const exactFact = pendingFact && (!pendingTarget.operationRef || pendingFact.task.operation_ref === pendingTarget.operationRef) ? pendingFact : null;
     const taskFact = exactFact || (pendingTarget.operationRef ? prepared.items.find(item => item.task.operation_ref === pendingTarget.operationRef) : null);
     const unplannedFact = !taskFact && pendingTarget.operationRef ? prepared.unplanned.find(item => item.task.operation_ref === pendingTarget.operationRef) : null;
-    if (taskFact || unplannedFact) {
-      const targetFact = taskFact || unplannedFact;
-      const targetSegment = exactFact ? pendingTarget.segment : null;
-      setSelected({ task: targetFact.task, result: read.result, segment: targetSegment });
-      setBaselineSelected(null); setPendingTarget(null);
-      if (taskFact) {
+    const pendingFocus = pendingTarget.resourceFocus || undefined;
+    const targetSegment = exactFact && Number.isInteger(pendingTarget.segment) && pendingTarget.segment >= 0 ? pendingTarget.segment : null;
+    const taskVisible = targetInWindow(taskFact, pendingFocus, targetSegment);
+    if (taskVisible || unplannedFact) {
+      const targetFact = taskVisible ? taskFact : unplannedFact;
+      if (pendingFocus) {
+        setResourceFocus(pendingFocus);
+        if (query) setQuery('');
+        if (changedOnly) setChangedOnly(false);
+      }
+      setSelected({ task: targetFact.task, result: read.result, segment: taskVisible ? targetSegment : null });
+      setBaselineSelected(null); setPendingTarget(null); setRangeError(null);
+      if (taskVisible) {
         if (!pendingTarget.revealPage) setDetailsOpen(true);
         locateCandidate(taskFact.task.row_ref, targetSegment, {
           revealPage: pendingTarget.revealPage,
           crossPage: pendingTarget.crossPage,
+          focusOverride: pendingFocus,
         });
       } else {
-        relaxFiltersForFact(unplannedFact, true, null);
+        relaxFiltersForFact(unplannedFact, true, null, pendingFocus);
         setTab('unplanned');
         setDetailsOpen(true);
         if (pendingTarget.crossPage) {
@@ -248,9 +264,13 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         }
       }
     }
+    else if (pendingTarget.expandRangeIfOutside && !rangeSide.readsAll && !isReference) {
+      setPendingTarget({ ...pendingTarget, expandRangeIfOutside: false });
+      resetScope();
+    }
     else if (rangeSide.readsAll) {
       if (pendingTarget.crossPage) pageLocate.consumeLocateBoard();
-      setRangeError(failure('完整保存范围中缺少这道工序，请核对明细中的定位编号。'));
+      setRangeError(failure(taskFact ? '完整保存范围中这道工序未占用指定资源，请核对明细中的定位编号。' : '完整保存范围中缺少这道工序，请核对明细中的定位编号。'));
       setPendingTarget(null);
     }
     else {
@@ -282,12 +302,20 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
   // 鼠标点击或 Enter/Space 激活自动展开详情抽屉（openDetails=true）；方向键步进（openDetails=false）不改变抽屉开关态。
   function select(task, segment = null, openDetails = true) {
     setSelected(task ? { task, result, segment } : null);
-    if (task) setBaselineSelected(null);
+    if (task) {
+      setBaselineSelected(null);
+      setPendingTarget(null);
+      setRangeError(null);
+    }
     if (task && openDetails) { setDetailRevealOnMount(true); setDetailsOpen(true); }
   }
   function selectBaseline(item, openDetails = true, { locate = false } = {}) {
     setBaselineSelected(item ? { item, result, baselineResult: baseline.result } : null);
-    if (item) setSelected(null);
+    if (item) {
+      setSelected(null);
+      setPendingTarget(null);
+      setRangeError(null);
+    }
     if (item && openDetails) { setDetailRevealOnMount(true); setDetailsOpen(true); }
     if (item && locate && item.segment) {
       requestLocate('baseline', item.segment.row_ref, item.segIndex, { revealPage: false });
@@ -298,15 +326,81 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
     setTab(value);
   }
   function collapseDetails() { setDetailsOpen(false); const button = detailsToggle.current && detailsToggle.current.querySelector('button'); if (button) button.focus(); }
-  function lastOperation(task) {
+  function lastOperation(task, nextFocus, segIndex = null) {
+    const targetSeg = Number.isInteger(segIndex) && segIndex >= 0 ? segIndex : null;
     const fact = prepared.taskIndex.get(task.row_ref);
-    if (fact) {
-      select(fact.task, null, false);
-      locateByUser(fact.task.row_ref, null, { revealPage: true });
-    } else {
-      setPendingTarget({ rowRef: task.row_ref, segment: null, operationRef: null, revealPage: true, crossPage: false });
-      resetScope();
+    const inWindow = targetInWindow(fact, nextFocus, targetSeg);
+    const dropBatch = Boolean(nextFocus && scope.batch_ref && !isReference);
+    if (inWindow && !dropBatch) {
+      if (nextFocus) {
+        setResourceFocus(nextFocus);
+        if (query) { setQuery(''); pageLocate.unlockSidebar(); }
+        if (changedOnly) setChangedOnly(false);
+      }
+      select(fact.task, targetSeg, false);
+      locateByUser(fact.task.row_ref, targetSeg, { revealPage: true, focusOverride: nextFocus });
+      return;
     }
+    const probe = Boolean(!isReference && scope.batch_ref && !fact);
+    if (dropBatch) {
+      if (query) setQuery('');
+      if (changedOnly) setChangedOnly(false);
+    }
+    setPendingTarget({
+      rowRef: task.row_ref,
+      segment: targetSeg,
+      operationRef: task.operation_ref || null,
+      resourceFocus: nextFocus || null,
+      revealPage: true,
+      crossPage: false,
+      expandRangeIfOutside: Boolean(probe && scope.range_start),
+    });
+    if ((inWindow && dropBatch) || probe) {
+      const nextScope = { ...scope };
+      delete nextScope.batch_ref;
+      pageLocate.unlockSidebar();
+      setScope(nextScope);
+      setRangeError(null);
+      setSelected(null);
+      setBaselineSelected(null);
+      setLocateRequest(null);
+      return;
+    }
+    setRangeError(null);
+    if (!rangeSide.readsAll && !isReference) resetScope();
+  }
+  function navigateDiagnosisTarget(target) {
+    const ctx = target.context;
+    const sameCandidate = (!ctx.candidate_ref || ctx.candidate_ref === candidateRef) && (!ctx.run_ref || ctx.run_ref === runRef);
+    if (view === 'gantt' && target.view === 'gantt' && sameCandidate && !isReference) {
+      const nextFocus = ref48(ctx.resource_ref)
+        ? { ref: ctx.resource_ref, kind: ctx.resource_kind === 'operator' ? 'operator' : 'machine' }
+        : undefined;
+      const segIndex = Number.isInteger(ctx.selected_segment_index) && ctx.selected_segment_index >= 0
+        ? ctx.selected_segment_index
+        : null;
+      if (ctx.candidate_tab === 'unplanned') {
+        chooseTab('unplanned');
+        if (ctx.operation_ref) {
+          const unplannedFact = prepared && prepared.unplanned.find(item => item.task.operation_ref === ctx.operation_ref);
+          if (unplannedFact) {
+            relaxFiltersForFact(unplannedFact, true, null, nextFocus);
+            select(unplannedFact.task, null, true);
+          } else {
+            setRangeError(null);
+            setPendingTarget({ rowRef: null, segment: null, operationRef: ctx.operation_ref, resourceFocus: null, revealPage: true, crossPage: false });
+            if (!rangeSide.readsAll) resetScope();
+          }
+        }
+        return;
+      }
+      if (ctx.selected_row_ref) {
+        if (tab !== 'tasks') chooseTab('tasks');
+        lastOperation({ row_ref: ctx.selected_row_ref, operation_ref: ctx.operation_ref || null }, nextFocus, segIndex);
+        return;
+      }
+    }
+    onNavigate(target.view, { ...ctx, return_to: back }, target.locate_board ? { locateBoard: true } : undefined);
   }
   function reload() { setCatalogQuery(q => { const value = { ...q }; delete value.snapshot_ref; return value; }); setSelected(null); setBaselineSelected(null); setLocateRequest(null); setAnalysisPaused(false); setHistoryPaused(false); refresh(); }
   function rangeSubmit(e) {
@@ -316,6 +410,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
       const range_start = time(range.start), range_end = time(range.end);
       A.checkRange({ range_start, range_end });
       if (range_start !== scope.range_start || range_end !== scope.range_end) pageLocate.unlockSidebar();
+      if (!isReference) setPendingTarget(null);
       setScope({ ...scope, range_start, range_end }); setRangeError(null); setSelected(null); setBaselineSelected(null); setLocateRequest(null);
     } catch (error) { setRangeError(error); }
   }
@@ -359,7 +454,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         <div>未安排工序：{shown.unplanned_operation_count} 道。这些工序没有时间区间，按批次范围读取，保留在未安排明细。</div>
         <div>时间边界：{rangeLabel.title}。时间筛选保留相交安排的完整起止。零工时工序按发生时刻筛选，结束边界不包含。</div>
         {shown.batch_ref && <WorkbenchReference entries={{ '筛选批次编号': shown.batch_ref }} />}<div>{rangeSide.exportNote}搜索和指定资源只筛选页面显示。</div></details>
-      {view === 'delay' && <C.Delivery data={shown.delivery_risks} busy={!live} onLast={lastOperation} />}
+      {view === 'delay' && <C.Delivery data={shown.delivery_risks} busy={!live} onLast={lastOperation} onDiagnosisTarget={live ? navigateDiagnosisTarget : null} />}
       {(() => {
         const detailVisible = view === 'gantt' ? detailsOpen : !['delivery', 'history'].includes(tab);
         return <GanttPresentationUI.ExpandableFrame frameRef={candidateMain} className="rc-main wb-gantt-detail-layout" data-details-open={detailVisible || undefined}
@@ -388,6 +483,7 @@ function Session({ view, initialContext, onNavigate, renderAdoption, renderTrial
         <div role="tabpanel" id="rc-detail-panel" aria-labelledby={'rc-detail-tab-' + tab}>{tab === 'history' ? <><C.ErrorBox error={historyError} />{historyRead.shown && <Analysis.History data={historyRead.shown.data}
           busy={!live || !historyRead.result} onPlan={plan => onNavigate('analysis', { plan_ref: plan.plan_ref, return_to: back })} />}</> :
           tab === 'delivery' ? analysis && <Analysis.Batches key={analysis.candidate_ref} data={analysis} busy={!analysisReady} onLast={task => { lastOperation(task); chooseTab('tasks'); }}
+            onDiagnosisTarget={analysisReady ? navigateDiagnosisTarget : null}
             onBatch={row => onNavigate('gantt', { run_ref: analysis.run_ref, candidate_ref: analysis.candidate_ref, batch_ref: row.batch_ref, candidate_tab: 'tasks', return_to: back })} /> :
           <RunCandidateGantt.TaskList key={tab + ':' + query + ':' + result.meta.snapshot_ref} tasks={tab === 'tasks' ? tasks : unplanned} selected={chosen} busy={!live}
             onDetails={task => { select(task, null); setDetailsOpen(true); setDetailReveal(n => n + 1); if (tab === 'tasks') locateByUser(task.row_ref, null, { revealPage: false }); }} planned={tab === 'tasks'} subject={rangeSide.subject} />}</div></section>

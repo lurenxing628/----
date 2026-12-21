@@ -169,6 +169,9 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
     if (target === 'fieldgantt') onNav(target, nextContext, { locateBoard: true });
     else onNav(target, nextContext);
   }
+  function navigateDiagnosisTarget(target) {
+    onNav(target.view, { ...target.context, return_to: { view: mode, context: pageContext() } }, target.locate_board ? { locateBoard: true } : undefined);
+  }
   return <section className={review ? 'er-workbench rw-workbench' : 'rw-workbench'} aria-label={title} data-source="production" data-ready={!!data}>
     <header className="rw-header"><div><h2 className="wb-page-title">{title}</h2><p className="wb-page-context">{view ? view.plan.display_name + ' · 当前正式计划与报工记录' : '当前正式计划'}{shown && <span className="rw-asof">{WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(shown.meta.as_of))}</span>}</p></div>
       <div className="rw-actions">{initialContext.return_to && initialContext.return_to.view === 'calib' && <Button icon="arrow-left"
@@ -213,7 +216,7 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
       <div className="rw-support"><details className="rw-limitations"><summary>统计说明与待补资料</summary>{view ? <ul>{view.data_gaps.map(text => <li key={text}>{text}</li>)}</ul>
           : <p className="rw-muted">{request.loading ? '正在读取统计说明与待补资料。' : '报表读取失败，统计说明与待补资料暂无法显示。'}</p>}</details>
         <details className="rw-catalog" open={catalog} onToggle={toggleCatalog}><summary>其他报表</summary>
-          {catalog && (catalogBasis ? <ReportCatalog scope={ReportAPI.requestScope(catalogBasis.data.scope)} snapshot={catalogBasis.meta.snapshot_ref} parentBusy={locked} />
+          {catalog && (catalogBasis ? <ReportCatalog scope={ReportAPI.requestScope(catalogBasis.data.scope)} snapshot={catalogBasis.meta.snapshot_ref} parentBusy={locked} onNavigate={navigateDiagnosisTarget} />
             : request.loading ? <p className="rw-muted" role="status">正在读取当前正式计划…</p> : <p className="rw-muted">当前正式计划读取失败，其他报表暂无法打开；请先刷新报表数据。</p>)}</details></div>
     </div>
   </section>;

@@ -4,6 +4,7 @@ import WorkbenchFormat from './WorkbenchFormat.js';
 import T from './WorkbenchTerms.js';
 import { WorkbenchReference } from './WorkbenchReferences.jsx';
 import { ImpactBadges } from './WorkbenchPlanImpact.jsx';
+import { DelayDiagnosisSummary } from './WorkbenchDelayDiagnosis.jsx';
 
 // 计量值与差值保留两位小数（整数不补零）；不足 0.01 的非零值由 WorkbenchFormat 写“不到 0.01”，不能读成 0。
 const decimals = v => Number.isInteger(v) ? 0 : 2;
@@ -100,7 +101,7 @@ function Batches({ data, selected, disabled, onSelect }) {
     <thead><tr><th scope="col">批次 / 零件</th><th scope="col">交期</th><th scope="col">原安排 / {T.finish_label(beforeActual)}</th><th scope="col">候选安排 / {T.finish_label(afterActual)}</th><th scope="col">原 / 候选交付判断</th><th scope="col">超期变化（小时）</th></tr></thead><tbody>{data.batches.map(row => <tr key={row.batch_ref} data-comparison-batch={row.batch_ref} data-color-tier={row.color_tier} data-selected={selected === row.batch_ref}>
       <td><Button data-wb-print-value reasonDisplay="inline" className="mini" icon="search" aria-pressed={selected === row.batch_ref} disabled={disabled} onClick={() => onSelect(selected === row.batch_ref ? null : row.batch_ref)}>{row.batch_id}</Button><small>{row.part_label || '名称未填写'}</small><ImpactBadges tier={row.color_tier} priority={row.after && row.after.priority} isPinned={row.is_pinned} stillOverdue={row.still_overdue} dueDateChanged={row.due_date_changed} attributionKind={row.attribution_kind} reasonCode={row.reason_code} machineChangeCount={row.machine_change_count} /></td>
       <td>{T.due_date(row.after.due_date, row.after.due_state, row.after.due_issue)}</td><td>{data.baseline.available ? <Finish row={row.before} /> : T.arrangement_states.unavailable}</td>
-      <td><Finish row={row.after} /></td><td>{data.baseline.available ? risk(row.before) : T.arrangement_states.unavailable} / {risk(row.after)}</td><td>{row.after.due_state === 'unspecified' ? '不适用' : T.batch_delta_text(row.delay_delta_hours, { baselineAvailable: data.baseline.available, comparable: row.delivery_comparable, dueMissing: row.after.due_issue === 'due_date_missing' }, '未知', signed)}</td>
+      <td><Finish row={row.after} /></td><td>{data.baseline.available ? risk(row.before) : T.arrangement_states.unavailable} / {risk(row.after)}<DelayDiagnosisSummary diagnosis={row.after && row.after.delay_diagnosis} /></td><td>{row.after.due_state === 'unspecified' ? '不适用' : T.batch_delta_text(row.delay_delta_hours, { baselineAvailable: data.baseline.available, comparable: row.delivery_comparable, dueMissing: row.after.due_issue === 'due_date_missing' }, '未知', signed)}</td>
     </tr>)}</tbody></table></div></section>;
 }
 
