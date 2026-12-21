@@ -292,16 +292,6 @@ def _row_segments(
     )
 
 
-def build_segments_by_row(
-    tasks: Sequence[Mapping[str, Any]],
-    intervals: Mapping[str, Tuple[datetime, datetime]],
-    actual_occupancies: Mapping[str, Tuple[OccupiedSegmentTuple, ...]],
-) -> Dict[str, Tuple[ArrangementSegment, ...]]:
-    """Expand each task row once into ordered ``ArrangementSegment`` tuples keyed by ``row_ref``."""
-    return {row["row_ref"]: _row_segments(row, intervals[row["row_ref"]], actual_occupancies.get(row["row_ref"]))
-            for row in tasks}
-
-
 def analysis_arrangements(value):
     """Restore compact analysis rows with their resource labels and occupied segments, and their intervals."""
     if (type(value) is not dict or set(value) != {"columns", "rows", "resource_values", "actual_occupancies"} or

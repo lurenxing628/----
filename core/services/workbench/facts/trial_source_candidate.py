@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Mapping, Tuple
 
 from core.models.workbench_preflight import HoldWindowSpec, RunDates
@@ -9,7 +10,7 @@ from core.models.workbench_trial import reject
 from core.services.workbench.facts.candidate_facts import GenerationFacts
 from core.services.workbench.facts.candidate_read_source import RunArchive, load_saved_run_archive
 from core.services.workbench.facts.candidate_store import CandidateStore
-from core.services.workbench.facts.preflight_dependencies import material_deferred_ids
+from core.services.workbench.facts.preflight_dependencies import material_deferred_reasons
 
 _TRIAL_FACTS_INVALID = "试调草稿保存的现场资料已损坏，不能继续核对或采用，正式计划没有改变。请从当前正式计划重新发起试调。"
 
@@ -48,6 +49,10 @@ class CandidateTrialSource:
     @property
     def disposition(self) -> Dict[str, Dict[str, Any]]:
         return self.saved_run.disposition
+
+    @cached_property
+    def deferred_reasons(self) -> Dict[int, str]:
+        return material_deferred_reasons(self.disposition.values(), self.settings)
 
     @property
     def closed_out_op_ids(self) -> FrozenSet[int]:
@@ -94,7 +99,6 @@ class CandidateTrialSource:
         """A candidate keeps its run archive's batches, operations, material-deferred operations and closed-out
         members, reading dispositions and closeout directly from ``saved_run``."""
         facts, settings = self.facts, self.settings
-        dispositions = self.disposition
         # Every selected ref is an archived batch's (``AdmissionBaseline``). The delivery comparison and the
         # unplanned list keep the archive's ref order, the order these batches' refs were created.
         selected = {
@@ -110,7 +114,7 @@ class CandidateTrialSource:
         for operation in facts.tables["BatchOperations"].values():
             by_batch[operation["batch_id"]].append(operation)
         refs = facts.operation_refs
-        source_deferred = frozenset(refs[op_id] for op_id in material_deferred_ids(dispositions.values(), settings))
+        source_deferred = frozenset(refs[op_id] for op_id in self.deferred_reasons)
         source_closed_out_refs = frozenset(refs[op_id] for op_id in self.closed_out_op_ids)
         return batches, by_batch, refs, source_deferred, source_closed_out_refs, batches
 

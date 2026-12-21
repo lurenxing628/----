@@ -562,10 +562,13 @@ class SchedulePlanQueryRepository(BaseRepository):
                 b.quantity AS quantity,
                 CAST(b.due_date AS TEXT) AS due_date,
                 CASE
+                  WHEN b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL}) THEN 1
+                  ELSE 0
+                END AS in_active_chassis,
+                CASE
                   WHEN COUNT(bo.id) > 0 AND COUNT(s.id) = COUNT(bo.id)
-                    AND b.batch_id IN ({ACTIVE_CHASSIS_BATCH_IDS_SQL})
                   THEN MAX(s.end_us)
-                END AS max_end_us
+                END AS raw_max_end_us
               FROM Batches b
               LEFT JOIN BatchOperations bo ON bo.batch_id = b.batch_id
               LEFT JOIN WorkbenchPlanSourceRefs r ON r.active = 1 AND r.source_key = CAST(bo.id AS TEXT)
@@ -573,7 +576,8 @@ class SchedulePlanQueryRepository(BaseRepository):
               WHERE b.due_date IS NOT NULL AND TRIM(CAST(b.due_date AS TEXT)) <> ''
               GROUP BY b.batch_id
             )
-            SELECT p.batch_id, p.part_no, p.part_name, p.quantity, p.due_date, p.max_end_us,
+            SELECT p.batch_id, p.part_no, p.part_name, p.quantity, p.due_date, p.in_active_chassis,
+                   CASE WHEN p.in_active_chassis = 1 THEN p.raw_max_end_us END AS max_end_us,
                    CASE WHEN ex.op_cnt = ex.done_cnt
                         THEN ex.last_actual_end END AS actual_end
             FROM planned p
@@ -584,6 +588,7 @@ class SchedulePlanQueryRepository(BaseRepository):
         """
         rows = self.fetchall(sql, (int(version), int(version)))
         for row in rows:
+            row["in_active_chassis"] = bool(row["in_active_chassis"])
             max_end_us, actual_end = row.pop("max_end_us"), row.pop("actual_end")
             if actual_end is not None:
                 row["finish_us"], row["finish_basis"] = datetime_to_us(datetime.fromisoformat(actual_end)), "actual"

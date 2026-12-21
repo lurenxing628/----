@@ -446,3 +446,26 @@ MAINTENANCE_ENTRY_PATHS = {
 EMPTY_RELATION_LABEL = "未选"
 DEFAULT_SHIFT_PROFILE_LABEL = "跟随全局工作日历"
 EMPTY_FIELD_LABEL = "未填写"
+
+# ============================================================
+# 排产超期核对：五端与双栈导出共用四列表头与分区标题
+# ============================================================
+
+#: 五端与双栈导出共用的超期核对四列表头（与前端 WorkbenchTerms / TrialExport 同字锁死）。
+DELAY_DIAGNOSIS_EXPORT_HEADERS = (
+    "超期概况",
+    "已确认情况与可能线索",
+    "资料缺项",
+    "建议先核对",
+)
+#: 超期核对面板分区标题与重叠时段提示（与前端 WorkbenchTerms 同字锁死）。
+DELAY_DIAGNOSIS_SECTION_LABELS = {
+    "title": "超期核对",
+    "summary": "超期概况",
+    "confirmed": "已确认情况",
+    "clues": "可能线索",
+    "ledger": "时间明细",
+    "gaps": "资料缺项",
+    "suggestion": "建议先核对",
+    "overlap_note": "同一时段可能有多种情况，各项时长不能相加。",
+}

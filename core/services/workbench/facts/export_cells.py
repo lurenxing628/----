@@ -10,16 +10,24 @@ from core.models.workbench_terms import (
     ACTUAL_DELIVERY_COMPLETION_LABELS,
     ACTUAL_DELIVERY_RISK_LABELS,
     DECISION_ARRANGEMENT_STATE_LABELS,
+    DELAY_DIAGNOSIS_EXPORT_HEADERS,
     DELIVERY_COMPLETION_STATE_LABELS,
     DELIVERY_RISK_LABELS,
 )
-from core.services.common.excel_templates import sanitize_export_cell
+from core.services.common.excel_templates import configure_export_sheet, mark_xlsx_text_cell, sanitize_export_cell
 
+from .file_writer import export_row_values
 from .table_cells import number_text
 
 #: 数字样式的文本：整数、小数、科学计数，可带正负号。这种文本在 CSV 里不加撇，Excel 会当数读，
 #: ``000001`` 丢前导零、``1234567890123456`` 变成科学计数、``1e5`` 变成 100000。
 NUMERIC_TEXT = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
+
+#: 正式计划与候选方案 XLSX 独立批次超期核对工作表的统一名称与列头。
+BATCH_DIAGNOSIS_SHEET_NAME = "批次超期核对"
+BATCH_DIAGNOSIS_HEADERS = (
+    "批次永久编号", "批次编号", "零件号", "零件名称", "交期", "交付风险", "预计完工", "工序安排", "超期小时",
+) + DELAY_DIAGNOSIS_EXPORT_HEADERS
 
 
 def csv_cell(value):
@@ -83,6 +91,54 @@ def batch_finish_label(side):
     if finish and side["delivery_source"] in ACTUAL_DELIVERY_COMPLETION_LABELS:
         return "报工确认完工：" + finish
     return finish
+
+
+def delay_diagnosis_cells(diagnosis):
+    """一条批次超期核对的四格文本；按期或不适用时返回四个空串（防报表导出写成“未知”）。"""
+    if diagnosis is None:
+        return ("", "", "", "")
+    return (
+        diagnosis["summary"],
+        diagnosis["explanation"],
+        diagnosis["gap_text"],
+        diagnosis["suggestion"],
+    )
+
+
+def batch_diagnosis_rows(delivery_items):
+    """独立工作表「批次超期核对」行流：每批一行，涵盖无任务整批待料批次。"""
+    for item in delivery_items:
+        yield [
+            item["batch_ref"],
+            item["batch_id"],
+            item["part_no"],
+            item["part_label"],
+            item["due_date"],
+            batch_risk_label(item, True),
+            batch_finish_label(item),
+            batch_arrangement(item, True)[0],
+            item["delay_hours"],
+            *delay_diagnosis_cells(item.get("delay_diagnosis")),
+        ]
+
+
+def write_batch_diagnosis_sheet(ws_diag, delivery_items, *, cell_factory, header_font) -> None:
+    """将独立工作表「批次超期核对」写入 ``write_only`` openpyxl 工作表。"""
+    configure_export_sheet(ws_diag, [28] * len(BATCH_DIAGNOSIS_HEADERS))
+    diag_headers = [
+        mark_xlsx_text_cell(cell_factory(ws_diag, value=value), value)
+        for value in BATCH_DIAGNOSIS_HEADERS
+    ]
+    for cell in diag_headers:
+        cell.font = header_font
+    ws_diag.append(diag_headers)
+    for number, row in enumerate(batch_diagnosis_rows(delivery_items), 2):
+        ws_diag.append(
+            [
+                mark_xlsx_text_cell(cell_factory(ws_diag, value=value), value)
+                for value in export_row_values(row, number, "xlsx")
+            ]
+        )
 
 
 def batch_arrangement(row, source_available):

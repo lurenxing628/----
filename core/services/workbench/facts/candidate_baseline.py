@@ -1,6 +1,6 @@
 """Decode admission facts and bind their archived Schedule identities."""
 
-from typing import NoReturn
+from typing import Dict, NoReturn, Tuple
 
 from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.models.workbench_preflight import AdmittedRunInput
@@ -8,6 +8,7 @@ from core.models.workbench_run_candidate import reject
 from core.shared.local_datetime import row_interval
 
 from .arrangement_segments import (
+    ArrangementSegment,
     arrangement_segments,
     frozen_history_segments,
     occupied_resource_refs,
@@ -34,6 +35,7 @@ class AdmissionBaseline:
         self.baseline = facts.baseline
         self.by_operation = self._bindings()
         self.segment_intervals = {}
+        self.segments_by_row: Dict[str, Tuple[ArrangementSegment, ...]] = {}
         self.run_input = self._run_input(capture["input"])
         self.selected = self._selected(disposition)
         self._execution()
@@ -147,6 +149,7 @@ class AdmissionBaseline:
             operator=item["operator"],
             history=frozen_history_segments(frozen),
         )
+        self.segments_by_row[row["task_ref"]] = segments
         occupied_machines, occupied_operators = occupied_resource_refs(segments)
         item["occupied_machine_refs"] = occupied_machines
         item["occupied_operator_refs"] = occupied_operators

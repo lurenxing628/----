@@ -10,6 +10,7 @@ from core.models.workbench_load_limits import MAX_RUN_RECORD_TASKS
 from core.shared.local_datetime import row_interval
 
 from .arrangement_segments import (
+    ArrangementSegment,
     arrangement_segments,
     occupied_resource_refs,
     occupied_segment_dtos,
@@ -136,10 +137,14 @@ def project_validated_tasks(rows, facts, intervals, *, prepared_tasks):
     return result
 
 
-def project_candidate_bundle_tasks(rows, facts, intervals, occupied_details_by_op):
-    result = []
+def project_candidate_bundle_tasks(
+    rows, facts, intervals, occupied_details_by_op
+) -> Tuple[List[Dict[str, Any]], Dict[str, Tuple[ArrangementSegment, ...]]]:
+    result: List[Dict[str, Any]] = []
+    segments_by_row: Dict[str, Tuple[ArrangementSegment, ...]] = {}
     for row in rows:
-        start, end = intervals[row["row_ref"]]
+        row_ref = row["row_ref"]
+        start, end = intervals[row_ref]
         task = _task_dto_base(row, facts, start, end, operation=None)
         op_ref = row["operation_ref"]
         history = (
@@ -155,12 +160,13 @@ def project_candidate_bundle_tasks(rows, facts, intervals, occupied_details_by_o
             operator=task["operator"],
             history=history,
         )
+        segments_by_row[row_ref] = segments
         occupied_machines, occupied_operators = occupied_resource_refs(segments)
         task["occupied_machine_refs"] = occupied_machines
         task["occupied_operator_refs"] = occupied_operators
         task["occupied_segments"] = occupied_segment_dtos(segments)
         result.append(task)
-    return result
+    return result, segments_by_row
 
 
 def unplanned_reason(

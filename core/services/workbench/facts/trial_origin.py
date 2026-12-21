@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, FrozenSet, Mapping, NoReturn, Optional, 
 from core.models.batch import DueDateRecord, parse_stored_due_date
 from core.models.workbench_trial import reject
 from core.services.workbench.facts.archived_calendar import CALENDAR_TABLES
+from core.services.workbench.facts.operation_effort_evidence import saved_operation_efforts
 from core.services.workbench.facts.production_capture import FactsCaptureBase
 from core.services.workbench.facts.trial_source_candidate import CandidateTrialSource
 from core.services.workbench.facts.trial_source_official import OfficialTrialSource
@@ -86,6 +87,20 @@ class TrialOrigin:
         """The due date of the head each source batch shows (``delivery_batches``), by batch permanent ref, parsed
         once for every reader of it (the tasks and both sides' delivery); the head keeps its stored value."""
         return {ref: parse_stored_due_date(head["due_date"]) for ref, head in self.delivery_batches.items()}
+
+    @cached_property
+    def before_efforts(self) -> Dict[str, Dict[str, Any]]:
+        """The source's saved operation effort ledger keyed by permanent operation ref, admitted once per origin."""
+        known_identities = {
+            self.refs_by_op_id[op["id"]]: op["id"]
+            for ops in self.operations.values()
+            for op in ops
+        }
+        return saved_operation_efforts(
+            self.admission["source"]["operation_effort"],
+            known_identities=known_identities,
+            on_corrupt=invalid_trial_snapshot,
+        )
 
     @property
     def admission_op_types(self) -> Dict[str, Dict[str, Any]]:

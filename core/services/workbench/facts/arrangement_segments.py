@@ -150,13 +150,18 @@ def arrangement_resource_refs(arrangement: Mapping[str, Any]) -> Iterator[str]:
                 yield resource["ref"]
 
 
+def has_public_segments(segments: Sequence[ArrangementSegment]) -> bool:
+    """Whether ``segments`` exposes explicit public ``occupied_segments`` entries."""
+    return bool(segments) and (len(segments) != 1 or segments[0].role != "planned")
+
+
 def occupied_segment_dtos(segments: Sequence[ArrangementSegment]) -> List[Dict[str, Any]]:
     """Public ``occupied_segments`` list for task DTOs.
 
     Ordinary single-segment planned reservations omit explicit segments (``[]``); execution
     seeds and segmented WIP/paused rows emit every ordered segment with explicit ``role``.
     """
-    if not segments or (len(segments) == 1 and segments[0].role == "planned"):
+    if not has_public_segments(segments):
         return []
     return [
         {

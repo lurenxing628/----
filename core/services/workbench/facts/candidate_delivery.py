@@ -5,11 +5,11 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, AbstractSet, Any, Dict, FrozenSet, List, Mapping, Tuple
+from typing import TYPE_CHECKING, AbstractSet, FrozenSet, Mapping, Tuple
 
 from core.shared.local_datetime import datetime_to_us
 
-from .delivery_projection import DeliveryBatch, DeliveryRequest, DeliveryTask
+from .delivery_projection import DeliveryBatch, DeliveryTask
 from .plan_closeout import is_valid_completed_execution
 
 if TYPE_CHECKING:
@@ -73,55 +73,12 @@ def captured_delivery_batch(
 
 def last_operations(item, tasks):
     """The tied last operations of one batch's delivery ``item``: those of its arranged ``tasks`` (the side's task
-    views of that batch, in saved order) finishing at the batch's latest end, while its schedule is complete."""
+    views of that batch, in saved order) finishing at the batch's authoritative ``planned_finish``, while its
+    schedule is complete."""
     if not item["schedule_complete"] or item["planned_finish"] is None or not tasks:
         return []
     fields = ("row_ref", "operation_ref", "sequence", "piece_id", "process_label",
               "start", "end", "machine", "operator")
-    finish = max(task["end"] for task in tasks)
+    finish = item["planned_finish"]
     return [{key: task[key] for key in fields} for task in tasks
             if task["end"] == finish]
-
-
-def candidate_full_delivery(
-    candidate,
-    facts: GenerationFacts,
-    tasks,
-    settings,
-    *,
-    intervals,
-    closed_out_ids: AbstractSet[int],
-    deferred_reasons: Mapping[int, str],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """Compute every admitted batch's full delivery row and summary for one candidate workspace base."""
-    refs = facts.operation_refs
-    closed_out = closed_out_delivery(facts, frozenset(refs[op_id] for op_id in closed_out_ids))
-    groups = captured_delivery_groups(tasks, facts, intervals, closed_out=closed_out)
-    deferred = frozenset(refs[op_id] for op_id in deferred_reasons)
-    incomplete = set(candidate["artifact"]["metrics"]["completion"]["incomplete_batch_ids"])
-    actual_refs = captured_actual_operation_refs(facts)
-    keys = sorted(set(groups) | {facts.batch_id(ref) for ref in settings["batch_refs"]})
-    request = DeliveryRequest()
-    indices = [
-        request.batch(
-            captured_delivery_batch(
-                facts,
-                facts.related("Batches", key),
-                facts.entity_ref("batch", key),
-                groups[key],
-                incomplete=key in incomplete,
-                closed_out_refs=closed_out.refs,
-                actual_refs=actual_refs,
-            ),
-            deferred_operation_refs=deferred,
-        )
-        for key in keys
-    ]
-    group = request.summary(indices)
-    projection = request.project()
-    items: List[Dict[str, Any]] = []
-    for key, index in zip(keys, indices):
-        item = projection.row(index)
-        item["last_operations"] = last_operations(item, [task for task, _ in groups[key] if task is not None])
-        items.append(item)
-    return items, projection.summary(group)

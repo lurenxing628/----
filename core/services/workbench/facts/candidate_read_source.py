@@ -130,15 +130,24 @@ class CandidateReadSource:
     task_intervals: dict
     prepared_tasks: dict
     saved_run: SavedRun = field(repr=False, compare=False)
+    saved_batch_details: Dict[str, Dict[str, Any]] = field(default_factory=dict, repr=False, compare=False)
     _task_by_row_ref: dict = field(default_factory=dict, repr=False)
 
     @classmethod
-    def of(cls, run: SavedRun, candidate, tasks: ValidatedCandidateTasks) -> "CandidateReadSource":
+    def of(
+        cls,
+        run: SavedRun,
+        candidate,
+        tasks: ValidatedCandidateTasks,
+        *,
+        saved_batch_details: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> "CandidateReadSource":
         """A candidate of a run already read in this snapshot."""
         return cls(
             run.run, candidate, run.disposition, run.capture, run.facts, run.persisted,
             tasks.raw_tasks, tasks.scheduled_op_ids, tasks.task_intervals, tasks.prepared_tasks,
             run,
+            {} if saved_batch_details is None else saved_batch_details,
         )
 
     @property

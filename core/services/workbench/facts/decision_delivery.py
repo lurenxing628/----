@@ -6,6 +6,7 @@ from collections import defaultdict
 from typing import TYPE_CHECKING, AbstractSet, Any, Dict, List, NamedTuple
 
 from core.models.enums import ScheduleBasisKind
+from core.services.workbench.facts.delay_diagnosis_copy import build_non_kernel_diagnosis
 from core.services.workbench.facts.delivery_projection import DeliveryBatch, DeliveryRequest, DeliveryTask
 from core.shared.local_datetime import datetime_to_us
 
@@ -97,4 +98,9 @@ def project_unbased_decision_delivery(facts: GenerationFacts, batch_refs) -> Unb
     indices = admit_unbased_decision_delivery(request, facts, batch_refs)
     group = request.summary(indices)
     projected = request.project()
-    return UnbasedDelivery(projected.rows(indices), projected.summary(group))
+    rows = []
+    for idx in indices:
+        row = projected.row(idx)
+        row["delay_diagnosis"] = build_non_kernel_diagnosis(row, basis="run_admission")
+        rows.append(row)
+    return UnbasedDelivery(rows, projected.summary(group))

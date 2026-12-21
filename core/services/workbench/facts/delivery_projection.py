@@ -331,29 +331,31 @@ class DeliveryProjection:
                 "target_delay_us": verdict.delay_us if known else None,
                 "slack_us": verdict.slack_us if known else None}
 
-    def overdue_report(self) -> List[Dict[str, Any]]:
-        """The overdue report: overdue finished batches (as of their finish), batches with an invalid due date, then
-        overdue batches not wholly arranged (as of the report's time), each kind in report order; a row with a finish
-        shows it."""
-        items = []
+    def overdue_report_entries(self) -> List[Tuple[Dict[str, Any], int, int]]:
+        """Each overdue report row paired with its exact kernel ``(bucket, delay_us)``."""
+        entries: List[Tuple[Dict[str, Any], int, int]] = []
         for item in self.overdue_items:
             row = self.report_rows[item.batch_idx]
             finish_us = row["finish_us"]
             finish_text = format_local_datetime(us_to_datetime(finish_us)) if finish_us is not None else None
             delayed = item.bucket != DLV_OVERDUE_INVALID_DUE
-            items.append({
-                "bucket_label": _OVERDUE_LABELS[item.bucket],
-                "as_of_time": finish_text if item.bucket in _FINISHED_BUCKETS else self.as_of_text,
-                "batch_id": row["batch_id"],
-                "part_no": row["part_no"],
-                "part_name": row["part_name"],
-                "quantity": row["quantity"],
-                "due_date": row["due_date"],
-                "finish_time": finish_text,
-                "delay_hours": rounded_hours(item.delay_us, ndigits=2) if delayed else None,
-                "delay_days": rounded_days(item.delay_us, ndigits=2) if delayed else None,
-            })
-        return items
+            entries.append((
+                {
+                    "bucket_label": _OVERDUE_LABELS[item.bucket],
+                    "as_of_time": finish_text if item.bucket in _FINISHED_BUCKETS else self.as_of_text,
+                    "batch_id": row["batch_id"],
+                    "part_no": row["part_no"],
+                    "part_name": row["part_name"],
+                    "quantity": row["quantity"],
+                    "due_date": row["due_date"],
+                    "finish_time": finish_text,
+                    "delay_hours": rounded_hours(item.delay_us, ndigits=2) if delayed else None,
+                    "delay_days": rounded_days(item.delay_us, ndigits=2) if delayed else None,
+                },
+                item.bucket,
+                item.delay_us if delayed else 0,
+            ))
+        return entries
 
 
 def _delivery_row(head: _Head, verdict: DlvVerdictRow) -> Dict[str, Any]:
@@ -447,8 +449,10 @@ def known_delivery_batch_refs(items) -> List[str]:
     return sorted(row["batch_ref"] for row in items if row["risk"] in _KNOWN_RISKS)
 
 
-def project_overdue_items(rows: Sequence[Mapping[str, Any]], *, as_of: datetime) -> List[Dict[str, Any]]:
-    """The overdue report over ``list_overdue_base_rows`` at ``as_of`` (``DeliveryProjection.overdue_report``)."""
+def project_overdue_entries(
+    rows: Sequence[Mapping[str, Any]], *, as_of: datetime
+) -> List[Tuple[Dict[str, Any], int, int]]:
+    """The overdue report rows paired with exact kernel ``(bucket, delay_us)``."""
     request = DeliveryRequest()
     request.overdue_report(rows, as_of=as_of)
-    return request.project().overdue_report()
+    return request.project().overdue_report_entries()
