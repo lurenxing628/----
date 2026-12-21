@@ -13,7 +13,7 @@ implements: []
 
 # 智能排产系统（APS）架构总入口
 
-> 状态：现状架构索引（对应 `CURRENT_SCHEMA_VERSION = 54`）
+> 状态：现状架构索引（对应 `CURRENT_SCHEMA_VERSION = 55`）
 
 ## 1. 项目定位与宿主入口
 
@@ -32,7 +32,7 @@ implements: []
   - 核心领域包：`internal/num`（`U128/S128` 零浮点算术与 `Log2Q32`）、`internal/calendar`（整数微秒日历与 `WorkPrefix` 步进）、`internal/model`（资源准入、分解式资质 CSR、不可变 `Frame` / `CardEnv`）、`internal/slot`（封闭约束单放置不动点与 `Probe` 缓存）、`internal/decode`（物理隔离单趟 SGS 解码、64 窗资源需求与 `U128` 指标）、`internal/search`（`CMD_SOLVE`：A/B/C 策略卡或业务代表卡、`fast/standard/deep = 101/420/1168` 逻辑预算确定性多核批搜索、出卡发布复核与 `FrameSolveProgress` 进度帧）、`internal/project`（`CMD_PROJECT` 按位 `OutputMask` 提供停机重叠、甘特关键链、日历区间、行约束、计划/试调占用、报表利用率、换型与交期判定）、`internal/eval`（`CMD_EVALUATE`：`CascadeDrag`、`RebaseReplay`、`ValidateOnly`）、`internal/preflight`（`CMD_PREFLIGHT`：`Evaluate` 与 `DiagnoseSkipped`）。
 - **`core/`（领域模型、基础设施与业务服务）**：
   - 基础层依赖方向：`infrastructure → models → shared → core.errors`（允许跳层向下）。零依赖应用错误合同在 `core/errors.py`，中立中文脱敏文案在 `core/shared/app_error_messages.py`（零 Flask 依赖）。
-  - `core/infrastructure/`：声明式 Schema（`*_schema.py`，永久身份触发器收敛于 `workbench_metadata_schema.py` 与 `workbench_plan_identity_schema.py`）、版本与结构校验关口 `migration_state.py` / `schema_registry.py` / `schema_structure.py`（`CURRENT_SCHEMA_VERSION = 54`，排产时长与外协周期统一整数微秒 `*_us`、日历效率统一万分比整数 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）、零 `DETECT_TYPES` 连接层（日期纯文本准入在 `core/shared/stored_dates.py`）、`safe_files.py` 固定名运行文件原语、纯标准库日志 `logging.py` 与目录解析 `runtime_paths.py`。
+  - `core/infrastructure/`：声明式 Schema（`*_schema.py`，永久身份触发器收敛于 `workbench_metadata_schema.py` 与 `workbench_plan_identity_schema.py`）、版本与结构校验关口 `migration_state.py` / `schema_registry.py` / `schema_structure.py`（`CURRENT_SCHEMA_VERSION = 55`，排产时长与外协周期统一整数微秒 `*_us`、日历效率统一万分比整数 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）、零 `DETECT_TYPES` 连接层（日期纯文本准入在 `core/shared/stored_dates.py`）、`safe_files.py` 固定名运行文件原语、纯标准库日志 `logging.py` 与目录解析 `runtime_paths.py`。
   - 跨进程内核宿主：`core/infrastructure/kernel_session.py`（`KernelSession` 管理常驻 `aps-solver` 的 `project/evaluate/preflight` 调用、线程无活跃 SQLite 事务硬断言、世代隔离超时看门狗、按平台+工具链+源码摘要隔离的仓外编译缓存、按 PID 隔离的 `kernel-interactive-{pid}.stderr.log`）与 `core/infrastructure/solve_host.py`（`SolveHost`，`WorkbenchRunRuntime` 唯一持有，每次 `CMD_SOLVE` 在一切 SQLite 事务之外拉起一次性 `BELOW_NORMAL` 子进程，进度帧原子替换内存快照，日志为 `kernel-solve-{pid}.stderr.log`）。
   - `core/services/workbench/`：工作台各业务簇与只读事实层 `facts/`（详见 [workbench-shell.md](workbench-shell.md) 与 [service-scheduler.md](service-scheduler.md)）。
   - `core/services/scheduler/`：仅保留 `execution/`、`config/` 及 `schedule_lock.py`、`template_lineage*.py`（按深路径直导，旧 Python 排产内核已物理删除，离线包不含 `networkx`）。
@@ -52,7 +52,7 @@ core/services/workbench/<domain>/（修订指纹核验、PreparedBusinessInput�
   ├─→ core/services/workbench/facts/ + 各子域显式 *FactScope（按用途加载完整关系闭包）
   ├─→ core/services/scheduler/（schedule_lock.py、template_lineage*.py、execution/、config/）
   ├─→ core/infrastructure/{kernel_session,solve_host}.py → Go aps-solver 内核（事务外调用）
-  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 54）
+  └─→ data/repositories/ → SQLite DB（CURRENT_SCHEMA_VERSION = 55）
         ↑
       core/infrastructure/（连接、事务、Schema 契约、备份与安全文件边界）
 ```
@@ -74,7 +74,7 @@ core/services/workbench/<domain>/（修订指纹核验、PreparedBusinessInput�
 ### 3.3 Schema 演进与 `schema.sql` 生成协议
 任何涉及数据库表、索引、触发器或 Schema 契约的改动必须同步完成：
 1. 在 `core/infrastructure/` 下的声明式 Schema 模块（`core_schema.py` 及各 `*_schema.py`）维护 DDL，并在 `migration_state.py` / `schema_registry.py` / `schema_structure.py` 同步契约校验与版本演进（低版本或残缺非空库直接抛 `MigrationContractError` 阻断启动，不执行增量升级迁移）。
-2. 运行 `.venv/bin/python -m tools.generate_schema_sql --write` 唯一导出更新内置 `SchemaVersion(1, 54)` 种子的 `schema.sql`，并通过 `--check` 确认一致。
+2. 运行 `.venv/bin/python -m tools.generate_schema_sql --write` 唯一导出更新内置 `SchemaVersion(1, 55)` 种子的 `schema.sql`，并通过 `--check` 确认一致。
 3. 存储枚举的值域元组、中文叫法、业务顺序与 DDL `CHECK` 片段（`enum_check`、`nullable_enum_check`、`time_us_check`、`count_check`）唯一定义于 `core/models/enums.py`，不手写字面量；业务代码引用枚举成员，导入文件中文叫法在解析边界转为规范值。
 
 ### 3.4 重大技术选型 ADR 约束

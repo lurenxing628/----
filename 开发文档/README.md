@@ -43,7 +43,7 @@ py -3.8 -m venv .venv
 
 - 按 `tools/daily_gate_scope.py` 计算本次改动路径（重命名按旧+新两路径处理），每次必跑本地运行产物拦截。
 - **pytest 选组**：纯文档（README、`开发文档/`、`.codestable/` 非脚本内容）仅跑启动与离线静态资源冒烟；有 Python 改动时跑对应职责组（含并入常规 pytest 的 `tests/workbench/test_ui_refinement_node_contracts.py`）；改公共配置/门禁工具或无法判定范围时跑全量 required 组。
-- **扫描器、台账与 Go 门禁**独立于 pytest 选组：有 Python 改动或全量 `ruff` 时全跑 5 个共用棘轮（`scan_sql_boundary --rule all`、`scan_private_imports`、`scan_dead_path_literals`、`scan_over_defense`、`scan_dead_code_islands --mode quick`）及 `scan_import_cycles --all-scopes`；无 Python 改动时按各自 `GateCheckSpec` 范围按需触发；`debt_ledger_sync` 与 `solver_go_gate` 同样按各自声明范围触发。
+- **扫描器、台账与 Go 门禁**独立于 pytest 选组：有 Python 改动或全量 `ruff` 时全跑 5 个共用棘轮（`scan_sql_boundary --rule all`、`scan_private_imports`、`scan_dead_path_literals`、`scan_over_defense`、`scan_dead_code_islands --mode quick`）、`scan_read_cache_boundary`（`CACHE-01/02` 独立处方式边界扫描）及 `scan_import_cycles --all-scopes`；无 Python 改动时按各自 `GateCheckSpec` 范围按需触发；`debt_ledger_sync` 与 `solver_go_gate` 同样按各自声明范围触发。
 - 五个共用棘轮统一由 `tools/boundary_baseline.py` 与 `.codestable/checkup/*_baseline.json` 对账，只减不增（`--refresh` 拒绝新增/计数增长，`--allow-growth` 须人工逐条复核）；循环依赖使用 v4 基线（`--update-baseline`，含测试档加 `--include-tests`）。
 - 日常快门禁**不是最终 clean proof**，不声明 full-test-debt 或干净工作区证明。
 
@@ -61,7 +61,7 @@ py -3.8 -m venv .venv
 ```
 
 完整门禁串联以下检查：
-1. 工具探针（`ruff`、`pyright` 版本、`radon` 导入）、全仓 `ruff check`、生产/含测试两档 `scan_import_cycles`、五个共用棘轮扫描器与 Go 内核门禁 `tools/run_solver_go_gate.py`（`cmd/wiregen` + `cmd/gatecheck` + 全部 Go 单测）。
+1. 工具探针（`ruff`、`pyright` 版本、`radon` 导入）、全仓 `ruff check`、生产/含测试两档 `scan_import_cycles`、五个共用棘轮扫描器、`scan_read_cache_boundary`（`CACHE-01/02` 独立处方式边界扫描）与 Go 内核门禁 `tools/run_solver_go_gate.py`（`cmd/wiregen` + `cmd/gatecheck` + 全部 Go 单测）。
 2. 全仓测试收集（`pytest_collect_all`）与 Python 3.8 语法扫描（`tools/scan_py38plus_syntax.py --fail-on-hit`）。
 3. 主链 `pyright`（`pyrightconfig.gate.json`：Win7/Py3.8 覆盖 `app.py`/`core/`/`data/`/`web/`）、工具脚本 `pyright`（`pyrightconfig.tools.json`，锁步核对 `QUALITY_GATE_TOOL_PATHS` 顺序一致）与治理台账同步检查（`scripts/sync_debt_ledger.py check`）。
 4. 分片全量零失败零 `xfail` 核验（`tools/check_full_test_debt.py --sharded --shard-count 3`，全量零 `xfail` 是硬禁令）并直接核销 `required_regressions`（`tools/test_registry.py` 校验全部生产源码覆盖）。

@@ -5,8 +5,8 @@ scope: 工作台计划、候选、试调及实际甘特的输入、显示模型�
 summary: 四张甘特按准备、分组筛选、布局、可见区绘制分工，统一实占段泳道、点工序与 Canvas 绘制契约
 status: current
 created: 2026-05-22
-last_reviewed: 2026-12-19
-updated: 2026-12-19
+last_reviewed: 2026-12-21
+updated: 2026-12-21
 tags: [scheduler, gantt, frontend, readonly, canvas, point, execution]
 depends_on: [ARCHITECTURE, workbench-shell]
 implements: []
@@ -18,12 +18,12 @@ implements: []
 
 | 界面 | 前端拥有者 | 数据来源 |
 |---|---|---|
-| 计划甘特 | `PlanGantt.jsx`、`PlanGanttModel.js`、`PlanGanttCanvas.jsx`、`PlanDetailsUI.jsx` | `PlanAPI.js` / `PlanContract.js`，`/api/workbench/v1/plans/<plan_ref>/workspace`（只读该版冻结分段 `history_documents(version).frozen_segments`） |
+| 计划甘特 | `PlanGantt.jsx`、`PlanGanttModel.js`、`PlanGanttCanvas.jsx`、`PlanDetailsUI.jsx` | `PlanAPI.js` / `PlanContract.js`，`/api/workbench/v1/plans/<plan_ref>/workspace`（返回任务与甘特摘要，冻结历史分段读自 `ScheduleFrozenSegments`），按需读取 `/api/workbench/v1/plans/<plan_ref>/gantt-graph` |
 | 同次候选甘特 | `RunCandidateGantt.jsx`、`RunCandidateModel.js`、`RunBaselineModel.js` | 已保存候选（A/B/C 策略卡或业务目标代表卡）及所选比较基准 |
 | 试调甘特 | `TrialGantt.jsx` | 试调工作区当前安排与根来源原安排；按 `issueTone` 区分红灯冲突与不重排时段黄灯警示 |
 | 实际甘特 | `ActualGanttWorkspace.jsx`、`ActualGanttModel.js`、`ActualGanttCanvas.jsx` | `ActualGanttAPI.js` / `ActualGanttContract.js`，`POST /api/workbench/v1/actual-gantt`（支持关键链冻结锚点与片段级定位；外协报工不计组内工时） |
 
-后端 `WorkbenchPlanQueryService` 通过 `PlanReadContext` 共享所选计划、任务、资源与版本冻结文档（`history_documents(version)` 按版本惰性解码缓存一次）；工序续页与首屏读同一范围，直接按整数微秒投影。现场、报表与实际甘特各自按范围直读计划任务（`SchedulePlannedBasisRepository.list_rows` 复用统一列清单与现用名称联表），实际甘特由 `ActualGanttService` 结合 `ExecutionLedgerReader` 投影。
+后端 `WorkbenchPlanQueryService` 通过 `PlanReadContext` 共享所选计划、任务、资源、头行文档（`history_documents(version)` 按版本惰性解码缓存一次）及版本归档表（冻结历史分段读自 `ScheduleFrozenSegments`，工艺前驱读自 `ScheduleVersionRelations`）；工作区返回任务与甘特摘要，关系连线与关键链按需经 `/gantt-graph` 读取；工序续页与首屏读同一范围，直接按整数微秒投影。现场、报表与实际甘特各自按范围直读计划任务（`SchedulePlannedBasisRepository.list_rows` 复用统一列清单与现用名称联表），实际甘特由 `ActualGanttService` 结合 `ExecutionLedgerReader` 投影。
 
 ## 2. 准备、分组、筛选与布局
 

@@ -5,8 +5,8 @@ scope: 当前工作台排产计算、事务事实、Go 内核求解交接、试�
 summary: 工作台拥有受理、求解编排与持久化，排产求解只走 Go 内核 CMD_SOLVE；事实、业务准备与已解码结果在各自作用域内共享
 status: current
 created: 2026-06-28
-last_reviewed: 2026-12-20
-updated: 2026-12-20
+last_reviewed: 2026-12-21
+updated: 2026-12-21
 tags: [scheduler, core, service, 排产, architecture]
 depends_on: [ARCHITECTURE]
 implements: []
@@ -14,7 +14,7 @@ implements: []
 
 # 排产调度模块架构现状
 
-> 基线：`CURRENT_SCHEMA_VERSION = 54`（时长与外协周期全量整数微秒 `*_us`、日历效率万分比 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）。
+> 基线：`CURRENT_SCHEMA_VERSION = 55`（时长与外协周期全量整数微秒 `*_us`、日历效率万分比 `efficiency_bp 1..20000`，唯一有理数准入原语 `core/models/duration.py`）。
 
 ## 1. 职责与单向分层
 
@@ -24,7 +24,7 @@ implements: []
 |---|---|
 | `core/services/workbench/facts/` + 各子域 `*FactScope` | 只读事实叶子：`ArchivedFactsCapture`、`CapturedResourceFacts`、`calendar_inputs.py`、`eval_frame.py`（`CMD_EVALUATE` 编码）、`preflight_frame.py`（`CMD_PREFLIGHT` 编码）、`gantt_graph.py`（事务外经 `KernelSession.project(BIT_GANTT_GRAPH)` 求关键链）、`zero_duration.py`、`work_freshness.py`、`plan_impacts.py`、`trial_source_{official,candidate}.py`、`trial_origin.py`、`trial_policy.py`、`trial_scenario_archive.py`；配合显式作用域（`BatchFactScope`、`ProcessFactScope`、`ResourceFactScope`、`field_workspace_scope.py`、`actual_gantt_scope.py`、`trial/piece_scope.py`）。共享值对象 `ValidatedScheduleRow` / `SchedulePointEvidence` 位于 `core/models/schedule_arrangement.py`。 |
 | `core/services/workbench/run/` | 排产检查单帧内核编排（`preflight.py` 等在读事务外经 `KernelSession.preflight` 调用 `CMD_PREFLIGHT`：`Evaluate` 与 `DiagnoseSkipped`）、预检与受理共享 `PreparedBusinessInput`、统一候选/单件安排约束验证（`candidate_adoption_constraints.py`、`schedule_occupancy_constraints.py`、`schedule_row_constraints.py`、`adoption_evaluate.py` 调 Go `CMD_EVALUATE`）、worker 归档求解编排（`compute.py`、`solve_wire.py`、`solve_outcome*.py`、`card_business.py`、`solve_candidates.py`、`solve_selection.py`、`solve_process.py`、`candidate_payload_checks.py`）、候选保存（`result_preparation.py`）、影响账单与决策查询（`decision_queries.py`）与正式采用。 |
-| `core/services/workbench/plan/` | 正式计划查询、版本冻结分段读取（`history_documents.py`）、占用约束（`plan/occupancy_constraints.py`）与无锁准备/落库分离持久化（`official_persistence.py`：`prepare_official_plan` 锁外预生成引用与编码甘特图，`write_official_plan_in_tx` 写锁内分配 `version` 纯写入）。 |
+| `core/services/workbench/plan/` | 正式计划查询、版本冻结分段读取（`history_documents.py` + `ScheduleFrozenSegments`）、占用约束（`plan/occupancy_constraints.py`）与无锁准备/落库分离持久化（`official_persistence.py`：`prepare_official_plan` 锁外准备冻结执行标量、冻结分段、冻结工艺前驱与 Go 关键链并预生成引用和编码插入参数，`write_official_plan_in_tx` 写锁内分配 `version` 纯写入）。 |
 | `core/services/workbench/trial/` | 试调全链路：一稿多案建稿/保存（`service.py`、`scenario_build.py`）、来源前后序与跨未排工序传递下界拓扑（`topology.py`）、派生与按现场刷新（`rebase.py`）、改行估时与自动顺延（`evaluate.py`，一帧 Go `CMD_EVALUATE`）、草稿核对（`draft_check.py` / `draft_precedence.py`，Go `ValidateOnly`）、试调影响账单（`impacts.py`）、采用门禁与落库（`adoption.py`、`adoption_gates.py`、`adoption_validation.py`）。单向依赖 `workbench/run/`。 |
 | `core/services/scheduler/` | 仅保留 `execution/`（`execution_facts_for_plan_rows`、`execution_ledger_adapter.py`、`execution_ledger_guard.py`）、`config/`（`config_field_spec.py`、`config_snapshot.py`）与根支撑 `schedule_lock.py`、`template_lineage*.py`；`__init__.py` 不装配不重导出，外协上下文在 `core/models/external_context.py`，当前正式计划身份在 `core/services/execution/plan_identity.py`。 |
 | `core/infrastructure/solve_host.py` + `solver_go/internal/search` | 排产求解唯一实现：`SolveHost` 每次求解在一切 SQLite 事务外拉起一次性 `BELOW_NORMAL` 的 `aps-solver` 子进程，半双工 `CMD_SOLVE` + `FRAME_SOLVE_PROGRESS` 进度流 + 看门狗硬超时；Go 内核完成 `Frame` 准入、A/B/C 策略卡或业务代表卡、确定性多核批搜索与发布复核。 |
@@ -60,12 +60,12 @@ implements: []
 
 - **负载上限（排产侧，唯一定义 `core/models/workbench_load_limits.py`）**：单次自动排产 `MAX_SOLVE_OPERATIONS = 10000`（`run/preflight.py` 拦截返回 422）；单窗 `MAX_WINDOW_OPERATIONS = 20000`、`MAX_WINDOW_BATCHES = 20000`、`MAX_RUN_RECORD_TASKS = 40000`。
 - **正式范围与前滚结案（`facts/plan_closeout.py`）**：正式范围仅认最新正式版 V 自身的 `Schedule` 行；整批有效工序台账完工且最晚完工不晚于窗口起点 W 即结案退出，再勾选时预检以 `batch_already_closed_out` 阻断。窗口起点之后仍占本厂设备/人员的非种子完工实绩经 `run/reported_execution.py` 编入 `SolveOutside`，在内核与采用复核中统一占位（历史实占彼此重叠不报错）。
-- **捕获闭包（`ProductionFactsCapture` / `LivePreflightFacts`）**：受管读事务内先 `bind_scope(CaptureScope(versions, batch_ids, official_head))`，随历史增长的 14 张表（`SCOPED_TABLE_PREDICATES`）只按闭包主键/索引读取；退出读事务即封存，后续只允许同戳 `read_at_stamp` 补读；`ArchivedPreflightFacts` 纯内存零连接，与在线态共用 `PreflightFactsView`。
+- **捕获闭包（`ProductionFactsCapture` / `LivePreflightFacts`）**：受管读事务内先 `bind_scope(CaptureScope(versions, batch_ids, official_head))`，随历史增长的 16 张表（`SCOPED_TABLE_PREDICATES`）只按闭包主键/索引读取；退出读事务即封存，后续只允许同戳 `read_at_stamp` 补读；`ArchivedPreflightFacts` 纯内存零连接，与在线态共用 `PreflightFactsView`。
 
 ## 4. Go 确定性搜索与存储定型
 
 - **三层搜索模型（`solver_go/internal/search`）**：`model.Frame`（一次冻结闭包准入）→ `model.CardEnv`（按卡派生只读环境：硬死线 `LatestFinish` 与工序级无夹断软死线 `SoftDueFinish` 逆推，支持 `dueUs - 1` 半开转闭、穿透排产窗起点的 `BackwardLatestStartDeficit` 赤字传播、外协工期比例折算及普通轴零产能向加急轴回退，可并发解码）→ `decode.Decision`（单次解码私有状态：64 位位掩码资质匹配、`20000bp` 最早完工界剪枝、换型背景预注入与右邻接计费、`slot.PlaceWithBlockers` + `decode.TraceBlockers` 因果阻塞回放及收窄零硬松弛抢救键 `hardZero`）。四阶段改进搜索（`Profiles → GraphReady → Repair ↔ IteratedGreedy` 含对数域 SA、因果阻塞资源卸载、单/双波次并列秩动态 SGS 窗口重建与急单 B 卡 `narrowCuts` + `protectedOldIntact` 零拖期老单护栏）按 `seq` 计费（`fast / standard / deep = 101 / 420 / 1168`，`greedy = 1`），搜索内核不读挂钟，任意 `GOMAXPROCS` 下确定性结果体（`det_body`）与进度帧字节逐位一致（终帧观测尾段含实测 `ElapsedUs`，见 `solver_go/cmd/aps-solver/main.go`）。
-- **核心存储表与 Schema v54**：正式版本自有归档三表（`ScheduleVersionBatches`、`ScheduleDeferredOperations`、`ScheduleBatchWithdrawals`）保证历史版本回看零反查活表；`Schedule` 以 `basis_kind` 区分计划行与执行种子行；`WorkbenchRunCandidateTasks` 存候选安排正文，`WorkbenchPlanImpacts` 统一存运行候选与试调方案五档影响账单；试调三表（`WorkbenchTrialDrafts` / `Scenarios` / `ScenarioRows`）支撑一稿多案；全新空库单次执行 `schema.sql` 初始化，非空库启动与备份恢复共用 `require_current_database` 严格核验 v54 结构契约。
+- **核心存储表与 Schema v55**：正式版本自有归档表（`ScheduleVersionBatches`、`ScheduleDeferredOperations`、`ScheduleBatchWithdrawals`、`ScheduleFrozenSegments`、`ScheduleVersionRelations`）保证历史版本回看零反查活表，`ScheduleCriticalChain` 独立按版本存储纯展示关键链且不进运行归档；`Schedule` 以 `basis_kind` 区分计划行与执行种子行；`WorkbenchRunCandidateTasks` 存候选安排正文，`WorkbenchPlanImpacts` 统一存运行候选与试调方案五档影响账单；试调三表（`WorkbenchTrialDrafts` / `Scenarios` / `ScenarioRows`）支撑一稿多案；全新空库单次执行 `schema.sql` 初始化，非空库启动与备份恢复共用 `require_current_database` 严格核验 v55 结构契约。
 
 ### 4.1 排产内核后续演进方向与实证禁区（对标 OR-Tools CP-SAT）
 
