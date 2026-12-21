@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 from typing import Any, Iterable, Iterator, List, NamedTuple, Sequence, Tuple
 
-WIRE_SCHEMA_HASH = 0xf1b9eaad4138c12d
+WIRE_SCHEMA_HASH = 0x1bcefa1fa9c7dd89
 REQUEST_HEADER_SIZE = 20
 RESPONSE_HEADER_SIZE = 24
 MAX_WIRE_BODY_BYTES = 67108864
@@ -97,6 +97,13 @@ REJECT_SOLVE_RESOURCE_UNAVAILABLE = 70
 REJECT_INVALID_SOLVE_FILL = 71
 REJECT_INVALID_SOLVE_UNPROVEN = 72
 REJECT_INVALID_SOLVE_AUTHORIZATION = 73
+REJECT_INVALID_DELAY_SOURCE_MEMBER = 74
+REJECT_INVALID_DELAY_TARGET = 75
+REJECT_INVALID_DELAY_NODE = 76
+REJECT_INVALID_DELAY_NODE_SEGMENT = 77
+REJECT_INVALID_DELAY_PREDECESSOR = 78
+REJECT_INVALID_DELAY_GATE = 79
+REJECT_CYCLIC_DELAY_DEPENDENCIES = 80
 
 PROJECT_MODE_MACHINE_WINDOW_SUMMARY = 0
 PROJECT_MODE_TASK_INTERSECTION_SCAN = 1
@@ -194,6 +201,41 @@ DLV_OVERDUE_ACTUAL = 0
 DLV_OVERDUE_PLANNED = 1
 DLV_OVERDUE_INVALID_DUE = 2
 DLV_OVERDUE_UNSCHEDULED = 3
+
+DELAY_ROLE_PLANNED = 0
+DELAY_ROLE_RETAINED = 1
+DELAY_ROLE_PAUSED = 2
+DELAY_ROLE_CONTINUATION = 3
+DELAY_ROLE_ACTUAL = 4
+DELAY_ROLE_EXTERNAL = 5
+DELAY_ROLE_EXTERNAL_FIXED = 6
+DELAY_ROLE_WIP_UNPROVEN = 7
+DELAY_ROLE_EXTERNAL_ACTUAL = 8
+
+DELAY_GATE_READY = 0
+DELAY_GATE_MATERIAL = 1
+DELAY_GATE_PAUSE = 2
+DELAY_GATE_FIXED = 3
+
+DELAY_PHASE_GAP = 0
+DELAY_PHASE_PLANNED_WORKING = 1
+DELAY_PHASE_PLANNED_NON_WORKING = 2
+DELAY_PHASE_PLANNED_CALENDAR_UNKNOWN = 3
+DELAY_PHASE_ACTUAL_OCCUPIED = 4
+DELAY_PHASE_CONTINUATION = 5
+DELAY_PHASE_EXTERNAL_CYCLE = 6
+DELAY_PHASE_UNRESOLVED = 7
+
+DELAY_PROOF_INSUFFICIENT_BEFORE_BARRIER = 0
+DELAY_PROOF_SUFFICIENT_CAPACITY = 1
+
+DELAY_FOCUS_FINISH = 0
+DELAY_FOCUS_PROCESS = 1
+DELAY_FOCUS_MACHINE = 2
+DELAY_FOCUS_OPERATOR = 3
+DELAY_FOCUS_DOWNTIME = 4
+DELAY_FOCUS_GATE = 5
+DELAY_FOCUS_INTEGRITY = 6
 
 EVAL_MODE_CASCADE_DRAG = 1
 EVAL_MODE_REBASE_REPLAY = 2
@@ -419,6 +461,28 @@ BIT_ROW_CONSTRAINTS = 8
 BIT_PLAN_OCCUPANCY = 16
 BIT_CHANGEOVERS = 64
 BIT_DELIVERY_VERDICT = 128
+BIT_DELAY_DIAGNOSIS = 256
+DELAY_EVIDENCE_GATE_READY = 1
+DELAY_EVIDENCE_GATE_MATERIAL = 2
+DELAY_EVIDENCE_GATE_PAUSE = 4
+DELAY_EVIDENCE_GATE_FIXED = 8
+DELAY_EVIDENCE_NON_WORKING = 16
+DELAY_EVIDENCE_MACHINE_BUSY = 32
+DELAY_EVIDENCE_OPERATOR_SATURATED = 64
+DELAY_EVIDENCE_MACHINE_DOWNTIME = 128
+DELAY_EVIDENCE_RESOURCE_INACTIVE = 256
+DELAY_EVIDENCE_CALENDAR_UNKNOWN = 512
+DELAY_EVIDENCE_OCCUPANCY_UNKNOWN = 1024
+DELAY_EVIDENCE_GATE_UNKNOWN = 2048
+DELAY_EVIDENCE_RESOURCE_MISSING = 4096
+DELAY_MISSING_TOPOLOGY = 1
+DELAY_MISSING_CALENDAR = 2
+DELAY_MISSING_DOWNTIME = 4
+DELAY_MISSING_CAPACITY = 8
+DELAY_MISSING_OCCUPANCY = 16
+DELAY_MISSING_RELEASE = 32
+DELAY_MISSING_EFFORT = 64
+DELAY_MISSING_EXECUTION = 128
 DLV_REASON_OPERATIONS_UNSCHEDULED = 1
 DLV_REASON_MATERIAL_DEFERRED = 2
 DLV_REASON_SAVED_PLAN_INCOMPLETE = 4
@@ -563,6 +627,13 @@ _DLV_OPERATION_INPUT_ROW = struct.Struct("<????q")
 _DLV_SUMMARY_GROUP_ROW = struct.Struct("<I")
 _DLV_BATCH_REF_ROW = struct.Struct("<I")
 _DLV_PAIR_ROW = struct.Struct("<II")
+_DELAY_SOURCE_INPUT_ROW = struct.Struct("<qI")
+_DELAY_SOURCE_MEMBER_INPUT_ROW = struct.Struct("<I?")
+_DELAY_TARGET_INPUT_ROW = struct.Struct("<IIIH")
+_DELAY_NODE_INPUT_ROW = struct.Struct("<IIIIB??q?qI")
+_DELAY_NODE_SEGMENT_INPUT_ROW = struct.Struct("<I?")
+_DELAY_PREDECESSOR_INPUT_ROW = struct.Struct("<I")
+_DELAY_GATE_INPUT_ROW = struct.Struct("<Bq")
 _MACHINE_DOWNTIME_IMPACT_ROW = struct.Struct("<IIqqI")
 _TASK_DOWNTIME_OVERLAP_ROW = struct.Struct("<qII")
 _TASK_DOWNTIME_HIT_ROW = struct.Struct("<Iqq")
@@ -595,6 +666,11 @@ _DLV_VERDICT_ROW = struct.Struct("<BBBB?qqqIIII")
 _DLV_SUMMARY_ROW = struct.Struct("<BIIIIIIIIqIIIII")
 _DLV_PAIR_DELTA_ROW = struct.Struct("<?B?q?q")
 _DLV_OVERDUE_ITEM_ROW = struct.Struct("<IBq")
+_DELAY_RESULT_ROW = struct.Struct("<Iqq?IIIIHq?q")
+_DELAY_BUCKET_ROW = struct.Struct("<BHq")
+_DELAY_PROOF_ROW = struct.Struct("<IqqBH")
+_DELAY_FOCUS_ROW = struct.Struct("<IBqqHIBII")
+_DELAY_FOCUS_MEMBER_ROW = struct.Struct("<I")
 
 
 class WireFormatError(ValueError):
@@ -1457,6 +1533,51 @@ class DlvPairRow(NamedTuple):
     after_idx: int
 
 
+class DelaySourceInputRow(NamedTuple):
+    anchor_us: int
+    member_count: int
+
+
+class DelaySourceMemberInputRow(NamedTuple):
+    arrangement_idx: int
+    is_actual: bool
+
+
+class DelayTargetInputRow(NamedTuple):
+    dlv_batch_idx: int
+    source_idx: int
+    node_count: int
+    missing: int
+
+
+class DelayNodeInputRow(NamedTuple):
+    arrangement_idx: int
+    pred_count: int
+    gate_count: int
+    group_plus_one: int
+    role: int
+    urgent: bool
+    has_work: bool
+    work_us: int
+    has_first_start: bool
+    first_start_us: int
+    seg_count: int
+
+
+class DelayNodeSegmentInputRow(NamedTuple):
+    arrangement_idx: int
+    is_actual: bool
+
+
+class DelayPredecessorInputRow(NamedTuple):
+    pred_node_idx: int
+
+
+class DelayGateInputRow(NamedTuple):
+    kind: int
+    release_us: int
+
+
 class MachineDowntimeImpactRow(NamedTuple):
     machine_idx: int
     raw_count: int
@@ -1726,6 +1847,51 @@ class DlvOverdueItemRow(NamedTuple):
     delay_us: int
 
 
+class DelayResultRow(NamedTuple):
+    target_idx: int
+    delay_before_us: int
+    delay_within_us: int
+    pre_anchor_finished: bool
+    tied_path_count: int
+    bucket_count: int
+    proof_count: int
+    focus_count: int
+    missing: int
+    proven_explained_gap_us: int
+    has_calendar_unknown: bool
+    first_calendar_unknown_us: int
+
+
+class DelayBucketRow(NamedTuple):
+    phase: int
+    evidence: int
+    duration_us: int
+
+
+class DelayProofRow(NamedTuple):
+    node_idx: int
+    start_us: int
+    end_us: int
+    kind: int
+    barrier_mask: int
+
+
+class DelayFocusRow(NamedTuple):
+    node_idx: int
+    kind: int
+    start_us: int
+    at_us: int
+    evidence: int
+    active_count: int
+    cap_limit: int
+    member_count: int
+    arrangement_idx: int
+
+
+class DelayFocusMemberRow(NamedTuple):
+    index: int
+
+
 class PreflightRequest(NamedTuple):
     mode: int
     machine_count: int = 0
@@ -1988,6 +2154,13 @@ class ProjectRequest(NamedTuple):
     dlv_summary_members: Sequence[DlvBatchRefRow] = ()
     dlv_pairs: Sequence[DlvPairRow] = ()
     dlv_overdue_members: Sequence[DlvBatchRefRow] = ()
+    delay_sources: Sequence[DelaySourceInputRow] = ()
+    delay_source_members: Sequence[DelaySourceMemberInputRow] = ()
+    delay_targets: Sequence[DelayTargetInputRow] = ()
+    delay_nodes: Sequence[DelayNodeInputRow] = ()
+    delay_node_segments: Sequence[DelayNodeSegmentInputRow] = ()
+    delay_predecessors: Sequence[DelayPredecessorInputRow] = ()
+    delay_gates: Sequence[DelayGateInputRow] = ()
 
 
 class ProjectResponse(NamedTuple):
@@ -2027,6 +2200,11 @@ class ProjectResponse(NamedTuple):
     dlv_summaries: List[DlvSummaryRow]
     dlv_pair_deltas: List[DlvPairDeltaRow]
     dlv_overdue_items: List[DlvOverdueItemRow]
+    delay_results: List[DelayResultRow]
+    delay_buckets: List[DelayBucketRow]
+    delay_proofs: List[DelayProofRow]
+    delay_focuses: List[DelayFocusRow]
+    delay_focus_members: List[DelayFocusMemberRow]
 
 
 class AdmissionRejection(NamedTuple):
@@ -2429,6 +2607,20 @@ def encode_project_request(message: ProjectRequest) -> bytes:
     parts.extend(_DLV_PAIR_ROW.pack(*row) for row in message.dlv_pairs)
     parts.append(_LIST_COUNT.pack(len(message.dlv_overdue_members)))
     parts.extend(_DLV_BATCH_REF_ROW.pack(*row) for row in message.dlv_overdue_members)
+    parts.append(_LIST_COUNT.pack(len(message.delay_sources)))
+    parts.extend(_DELAY_SOURCE_INPUT_ROW.pack(*row) for row in message.delay_sources)
+    parts.append(_LIST_COUNT.pack(len(message.delay_source_members)))
+    parts.extend(_DELAY_SOURCE_MEMBER_INPUT_ROW.pack(*row) for row in message.delay_source_members)
+    parts.append(_LIST_COUNT.pack(len(message.delay_targets)))
+    parts.extend(_DELAY_TARGET_INPUT_ROW.pack(*row) for row in message.delay_targets)
+    parts.append(_LIST_COUNT.pack(len(message.delay_nodes)))
+    parts.extend(_DELAY_NODE_INPUT_ROW.pack(*row) for row in message.delay_nodes)
+    parts.append(_LIST_COUNT.pack(len(message.delay_node_segments)))
+    parts.extend(_DELAY_NODE_SEGMENT_INPUT_ROW.pack(*row) for row in message.delay_node_segments)
+    parts.append(_LIST_COUNT.pack(len(message.delay_predecessors)))
+    parts.extend(_DELAY_PREDECESSOR_INPUT_ROW.pack(*row) for row in message.delay_predecessors)
+    parts.append(_LIST_COUNT.pack(len(message.delay_gates)))
+    parts.extend(_DELAY_GATE_INPUT_ROW.pack(*row) for row in message.delay_gates)
     return b"".join(parts)
 
 
@@ -2483,14 +2675,22 @@ def decode_project_response(buf: bytes) -> ProjectResponse:
     dlv_pair_deltas = [DlvPairDeltaRow._make(values) for values in reader.rows(_DLV_PAIR_DELTA_ROW)]
     dlv_overdue_items = [DlvOverdueItemRow._make(values) for values in reader.rows(_DLV_OVERDUE_ITEM_ROW)]
     _check_enum((row.bucket for row in dlv_overdue_items), DLV_OVERDUE_ACTUAL, DLV_OVERDUE_UNSCHEDULED)
+    delay_results = [DelayResultRow._make(values) for values in reader.rows(_DELAY_RESULT_ROW)]
+    delay_buckets = [DelayBucketRow._make(values) for values in reader.rows(_DELAY_BUCKET_ROW)]
+    _check_enum((row.phase for row in delay_buckets), DELAY_PHASE_GAP, DELAY_PHASE_UNRESOLVED)
+    delay_proofs = [DelayProofRow._make(values) for values in reader.rows(_DELAY_PROOF_ROW)]
+    _check_enum((row.kind for row in delay_proofs), DELAY_PROOF_INSUFFICIENT_BEFORE_BARRIER, DELAY_PROOF_SUFFICIENT_CAPACITY)
+    delay_focuses = [DelayFocusRow._make(values) for values in reader.rows(_DELAY_FOCUS_ROW)]
+    _check_enum((row.kind for row in delay_focuses), DELAY_FOCUS_FINISH, DELAY_FOCUS_INTEGRITY)
+    delay_focus_members = [DelayFocusMemberRow._make(values) for values in reader.rows(_DELAY_FOCUS_MEMBER_ROW)]
     reader.finish()
-    return ProjectResponse(limit_exceeded, overlapped_task_count, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items)
+    return ProjectResponse(limit_exceeded, overlapped_task_count, machine_impacts, task_overlaps, task_hits, gantt_critical_tasks, gantt_critical_edges, cal_day_policies, cal_day_policy_windows, cal_day_owned, cal_day_natural_days, cal_day_pieces, cal_day_downtimes, rc_issue_counts, occ_subject_facts, occ_query_facts, occ_buckets, occ_cells, occ_day_cells, occ_details, occ_spans, occ_span_ops, occ_span_row_ranks, occ_segments, occ_conflict_segments, occ_conflict_segment_ops, chg_scan_results, chg_covered, chg_events, chg_gaps, chg_conflicts, chg_consulted, dlv_verdicts, dlv_summaries, dlv_pair_deltas, dlv_overdue_items, delay_results, delay_buckets, delay_proofs, delay_focuses, delay_focus_members)
 
 
 def decode_admission_rejection(buf: bytes) -> AdmissionRejection:
     reader = _Reader(buf)
     code, subject_idx = reader.fixed(_ADMISSION_REJECTION_HEAD_0)
-    _check_enum((code,), REJECT_MALFORMED_BODY, REJECT_INVALID_SOLVE_AUTHORIZATION)
+    _check_enum((code,), REJECT_MALFORMED_BODY, REJECT_CYCLIC_DELAY_DEPENDENCIES)
     reader.finish()
     return AdmissionRejection(code, subject_idx)
 

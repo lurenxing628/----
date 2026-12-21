@@ -6,7 +6,7 @@ package wire
 import "encoding/binary"
 
 // SchemaHash 是协议表的 FNV-1a 64 位指纹，请求帧头与响应帧头都以它开头。
-const SchemaHash uint64 = 0xf1b9eaad4138c12d
+const SchemaHash uint64 = 0x1bcefa1fa9c7dd89
 
 const (
 	RequestHeaderSize  = 20
@@ -108,6 +108,13 @@ const (
 	RejectInvalidSolveFill             RejectCode = 71
 	RejectInvalidSolveUnproven         RejectCode = 72
 	RejectInvalidSolveAuthorization    RejectCode = 73
+	RejectInvalidDelaySourceMember     RejectCode = 74
+	RejectInvalidDelayTarget           RejectCode = 75
+	RejectInvalidDelayNode             RejectCode = 76
+	RejectInvalidDelayNodeSegment      RejectCode = 77
+	RejectInvalidDelayPredecessor      RejectCode = 78
+	RejectInvalidDelayGate             RejectCode = 79
+	RejectCyclicDelayDependencies      RejectCode = 80
 )
 
 type ProjectMode uint8
@@ -293,6 +300,61 @@ const (
 	DlvOverduePlanned     DlvOverdueBucket = 1
 	DlvOverdueInvalidDue  DlvOverdueBucket = 2
 	DlvOverdueUnscheduled DlvOverdueBucket = 3
+)
+
+type DelayRole uint8
+
+const (
+	DelayRolePlanned        DelayRole = 0
+	DelayRoleRetained       DelayRole = 1
+	DelayRolePaused         DelayRole = 2
+	DelayRoleContinuation   DelayRole = 3
+	DelayRoleActual         DelayRole = 4
+	DelayRoleExternal       DelayRole = 5
+	DelayRoleExternalFixed  DelayRole = 6
+	DelayRoleWipUnproven    DelayRole = 7
+	DelayRoleExternalActual DelayRole = 8
+)
+
+type DelayGateKind uint8
+
+const (
+	DelayGateReady    DelayGateKind = 0
+	DelayGateMaterial DelayGateKind = 1
+	DelayGatePause    DelayGateKind = 2
+	DelayGateFixed    DelayGateKind = 3
+)
+
+type DelayPhase uint8
+
+const (
+	DelayPhaseGap                    DelayPhase = 0
+	DelayPhasePlannedWorking         DelayPhase = 1
+	DelayPhasePlannedNonWorking      DelayPhase = 2
+	DelayPhasePlannedCalendarUnknown DelayPhase = 3
+	DelayPhaseActualOccupied         DelayPhase = 4
+	DelayPhaseContinuation           DelayPhase = 5
+	DelayPhaseExternalCycle          DelayPhase = 6
+	DelayPhaseUnresolved             DelayPhase = 7
+)
+
+type DelayProofKind uint8
+
+const (
+	DelayProofInsufficientBeforeBarrier DelayProofKind = 0
+	DelayProofSufficientCapacity        DelayProofKind = 1
+)
+
+type DelayFocusKind uint8
+
+const (
+	DelayFocusFinish    DelayFocusKind = 0
+	DelayFocusProcess   DelayFocusKind = 1
+	DelayFocusMachine   DelayFocusKind = 2
+	DelayFocusOperator  DelayFocusKind = 3
+	DelayFocusDowntime  DelayFocusKind = 4
+	DelayFocusGate      DelayFocusKind = 5
+	DelayFocusIntegrity DelayFocusKind = 6
 )
 
 type EvalMode uint8
@@ -690,6 +752,50 @@ const BitChangeovers uint16 = 64
 
 const BitDeliveryVerdict uint16 = 128
 
+const BitDelayDiagnosis uint16 = 256
+
+const DelayEvidenceGateReady uint16 = 1
+
+const DelayEvidenceGateMaterial uint16 = 2
+
+const DelayEvidenceGatePause uint16 = 4
+
+const DelayEvidenceGateFixed uint16 = 8
+
+const DelayEvidenceNonWorking uint16 = 16
+
+const DelayEvidenceMachineBusy uint16 = 32
+
+const DelayEvidenceOperatorSaturated uint16 = 64
+
+const DelayEvidenceMachineDowntime uint16 = 128
+
+const DelayEvidenceResourceInactive uint16 = 256
+
+const DelayEvidenceCalendarUnknown uint16 = 512
+
+const DelayEvidenceOccupancyUnknown uint16 = 1024
+
+const DelayEvidenceGateUnknown uint16 = 2048
+
+const DelayEvidenceResourceMissing uint16 = 4096
+
+const DelayMissingTopology uint16 = 1
+
+const DelayMissingCalendar uint16 = 2
+
+const DelayMissingDowntime uint16 = 4
+
+const DelayMissingCapacity uint16 = 8
+
+const DelayMissingOccupancy uint16 = 16
+
+const DelayMissingRelease uint16 = 32
+
+const DelayMissingEffort uint16 = 64
+
+const DelayMissingExecution uint16 = 128
+
 const DlvReasonOperationsUnscheduled uint8 = 1
 
 const DlvReasonMaterialDeferred uint8 = 2
@@ -735,144 +841,156 @@ const ProcPointStrictImprovement uint8 = 4
 const ProcPointFinal uint8 = 8
 
 const (
-	calPeriodSetRowSize          = 4
-	calPeriodRowSize             = 4
-	calGlobalDayRowSize          = 13
-	calPersonalDayRowSize        = 17
-	calShiftProfileRowSize       = 8
-	calShiftDayRowSize           = 4
-	calMachineRowSize            = 1
-	calOperatorRowSize           = 7
-	downtimeInputRowSize         = 28
-	rcMachineTypeInputRowSize    = 8
-	rcAuthorizationInputRowSize  = 8
-	rcOperatorInputRowSize       = 1
-	rcSkillInputRowSize          = 8
-	pfOpRowSize                  = 33
-	pfIndexRowSize               = 4
-	pfChainRowSize               = 54
-	pfLedgerRowSize              = 44
-	pfFrozenSegRowSize           = 24
-	pfCycleRowSize               = 20
-	pfSeedRowSize                = 58
-	pfOutsideRowSize             = 32
-	pfUnprovenMachineRowSize     = 4
-	pfUnprovenOperatorRowSize    = 4
-	pfFixedRowSize               = 27
-	pfRowStateRowSize            = 2
-	pfAdmitIssueRowSize          = 9
-	heldIssueRowSize             = 27
-	pfTailDowntimeRowSize        = 20
-	pfScanConflictRowSize        = 29
-	pfMandatorySkipRowSize       = 9
-	pfOrderViolationRowSize      = 26
-	pfWindowBlockRowSize         = 30
-	pfPausedWarningRowSize       = 24
-	pfHardReasonRowSize          = 5
-	solveAuthorizationRowSize    = 10
-	solveBatchRowSize            = 33
-	solveOpRowSize               = 91
-	solvePredRowSize             = 4
-	solveExtGroupRowSize         = 8
-	solveSeedRowSize             = 35
-	solveSeedSegRowSize          = 24
-	solveFillRowSize             = 30
-	solveUnprovenRowSize         = 5
-	solveOutsideRowSize          = 37
-	solveChangeoverBgRowSize     = 33
-	solveFillIssueRowSize        = 26
-	solveCardRowSize             = 152
-	solveCardFillRowSize         = 4
-	solveCardRushBatchRowSize    = 5
-	solveResultRowSize           = 30
-	solveFailureRowSize          = 23
-	solveFailureConflictRowSize  = 4
-	solveCardPreExclusionRowSize = 28
-	solveCardRejectionRowSize    = 18
-	procDirectionRowSize         = 37
-	procStageRowSize             = 17
-	procScopeRowSize             = 11
-	procScopeOpRowSize           = 4
-	procScopeBatchRowSize        = 4
-	procPointRowSize             = 12
-	procPointScoreRowSize        = 16
-	evalQualQueryRowSize         = 16
-	evalDurQueryRowSize          = 30
-	evalDowntimeQueryRowSize     = 20
-	evalBoundQueryRowSize        = 16
-	evalPredEdgeRowSize          = 18
-	evalCountRowSize             = 4
-	evalSpanRowSize              = 16
-	evalOccIntervalRowSize       = 35
-	evalOccHolderRowSize         = 15
-	evalOccCheckRowSize          = 18
-	evalAdoptSegmentRowSize      = 27
-	evalAdjustmentRowSize        = 22
-	evalCascadeRowSize           = 61
-	evalCascadeOpRowSize         = 27
-	evalIndexRowSize             = 4
-	evalQualViolationRowSize     = 5
-	evalDurVerdictRowSize        = 1
-	evalPredIssueRowSize         = 5
-	evalOccIssueRowSize          = 11
-	evalAdjustResultRowSize      = 17
-	evalCascadeAppliedRowSize    = 20
-	taskInputRowSize             = 21
-	ganttTaskInputRowSize        = 36
-	ganttPredecessorInputRowSize = 4
-	ganttSegmentInputRowSize     = 26
-	windowInputRowSize           = 16
-	arrangementInputRowSize      = 30
-	calDayPolicyQueryRowSize     = 13
-	calDayProjectionQueryRowSize = 9
-	rcRowInputRowSize            = 11
-	rcWorkTypeInputRowSize       = 1
-	rcMachineInputRowSize        = 1
-	occSourceInputRowSize        = 5
-	occRowInputRowSize           = 17
-	occSubjectInputRowSize       = 13
-	occQueryInputRowSize         = 23
-	chgSourceRowSize             = 4
-	chgArrangementRowSize        = 35
-	chgScanRowSize               = 13
-	chgScopeOperationRowSize     = 4
-	dlvBatchInputRowSize         = 27
-	dlvOperationInputRowSize     = 12
-	dlvSummaryGroupRowSize       = 4
-	dlvBatchRefRowSize           = 4
-	dlvPairRowSize               = 8
-	machineDowntimeImpactRowSize = 28
-	taskDowntimeOverlapRowSize   = 16
-	taskDowntimeHitRowSize       = 20
-	ganttCriticalTaskRowSize     = 4
-	ganttCriticalEdgeRowSize     = 19
-	calDayPolicyRowSize          = 15
-	calDaySpanRowSize            = 16
-	calDayOwnedRowSize           = 8
-	calDayNaturalDayRowSize      = 73
-	calDayPieceRowSize           = 25
-	rcIssueCountRowSize          = 5
-	occSubjectRowSize            = 13
-	occQueryRowSize              = 4
-	occBucketRowSize             = 21
-	occCellRowSize               = 137
-	occDayCellRowSize            = 129
-	occDetailRowSize             = 28
-	occSpanRowSize               = 25
-	occOpRowSize                 = 4
-	occRowRankRowSize            = 4
-	occSegmentRowSize            = 20
-	occConflictSegmentRowSize    = 24
-	chgScanResultRowSize         = 32
-	chgCoveredRowSize            = 4
-	chgEventRowSize              = 13
-	chgGapRowSize                = 6
-	chgConflictRowSize           = 8
-	chgConsultedRowSize          = 4
-	dlvVerdictRowSize            = 45
-	dlvSummaryRowSize            = 61
-	dlvPairDeltaRowSize          = 20
-	dlvOverdueItemRowSize        = 13
+	calPeriodSetRowSize           = 4
+	calPeriodRowSize              = 4
+	calGlobalDayRowSize           = 13
+	calPersonalDayRowSize         = 17
+	calShiftProfileRowSize        = 8
+	calShiftDayRowSize            = 4
+	calMachineRowSize             = 1
+	calOperatorRowSize            = 7
+	downtimeInputRowSize          = 28
+	rcMachineTypeInputRowSize     = 8
+	rcAuthorizationInputRowSize   = 8
+	rcOperatorInputRowSize        = 1
+	rcSkillInputRowSize           = 8
+	pfOpRowSize                   = 33
+	pfIndexRowSize                = 4
+	pfChainRowSize                = 54
+	pfLedgerRowSize               = 44
+	pfFrozenSegRowSize            = 24
+	pfCycleRowSize                = 20
+	pfSeedRowSize                 = 58
+	pfOutsideRowSize              = 32
+	pfUnprovenMachineRowSize      = 4
+	pfUnprovenOperatorRowSize     = 4
+	pfFixedRowSize                = 27
+	pfRowStateRowSize             = 2
+	pfAdmitIssueRowSize           = 9
+	heldIssueRowSize              = 27
+	pfTailDowntimeRowSize         = 20
+	pfScanConflictRowSize         = 29
+	pfMandatorySkipRowSize        = 9
+	pfOrderViolationRowSize       = 26
+	pfWindowBlockRowSize          = 30
+	pfPausedWarningRowSize        = 24
+	pfHardReasonRowSize           = 5
+	solveAuthorizationRowSize     = 10
+	solveBatchRowSize             = 33
+	solveOpRowSize                = 91
+	solvePredRowSize              = 4
+	solveExtGroupRowSize          = 8
+	solveSeedRowSize              = 35
+	solveSeedSegRowSize           = 24
+	solveFillRowSize              = 30
+	solveUnprovenRowSize          = 5
+	solveOutsideRowSize           = 37
+	solveChangeoverBgRowSize      = 33
+	solveFillIssueRowSize         = 26
+	solveCardRowSize              = 152
+	solveCardFillRowSize          = 4
+	solveCardRushBatchRowSize     = 5
+	solveResultRowSize            = 30
+	solveFailureRowSize           = 23
+	solveFailureConflictRowSize   = 4
+	solveCardPreExclusionRowSize  = 28
+	solveCardRejectionRowSize     = 18
+	procDirectionRowSize          = 37
+	procStageRowSize              = 17
+	procScopeRowSize              = 11
+	procScopeOpRowSize            = 4
+	procScopeBatchRowSize         = 4
+	procPointRowSize              = 12
+	procPointScoreRowSize         = 16
+	evalQualQueryRowSize          = 16
+	evalDurQueryRowSize           = 30
+	evalDowntimeQueryRowSize      = 20
+	evalBoundQueryRowSize         = 16
+	evalPredEdgeRowSize           = 18
+	evalCountRowSize              = 4
+	evalSpanRowSize               = 16
+	evalOccIntervalRowSize        = 35
+	evalOccHolderRowSize          = 15
+	evalOccCheckRowSize           = 18
+	evalAdoptSegmentRowSize       = 27
+	evalAdjustmentRowSize         = 22
+	evalCascadeRowSize            = 61
+	evalCascadeOpRowSize          = 27
+	evalIndexRowSize              = 4
+	evalQualViolationRowSize      = 5
+	evalDurVerdictRowSize         = 1
+	evalPredIssueRowSize          = 5
+	evalOccIssueRowSize           = 11
+	evalAdjustResultRowSize       = 17
+	evalCascadeAppliedRowSize     = 20
+	taskInputRowSize              = 21
+	ganttTaskInputRowSize         = 36
+	ganttPredecessorInputRowSize  = 4
+	ganttSegmentInputRowSize      = 26
+	windowInputRowSize            = 16
+	arrangementInputRowSize       = 30
+	calDayPolicyQueryRowSize      = 13
+	calDayProjectionQueryRowSize  = 9
+	rcRowInputRowSize             = 11
+	rcWorkTypeInputRowSize        = 1
+	rcMachineInputRowSize         = 1
+	occSourceInputRowSize         = 5
+	occRowInputRowSize            = 17
+	occSubjectInputRowSize        = 13
+	occQueryInputRowSize          = 23
+	chgSourceRowSize              = 4
+	chgArrangementRowSize         = 35
+	chgScanRowSize                = 13
+	chgScopeOperationRowSize      = 4
+	dlvBatchInputRowSize          = 27
+	dlvOperationInputRowSize      = 12
+	dlvSummaryGroupRowSize        = 4
+	dlvBatchRefRowSize            = 4
+	dlvPairRowSize                = 8
+	delaySourceInputRowSize       = 12
+	delaySourceMemberInputRowSize = 5
+	delayTargetInputRowSize       = 14
+	delayNodeInputRowSize         = 40
+	delayNodeSegmentInputRowSize  = 5
+	delayPredecessorInputRowSize  = 4
+	delayGateInputRowSize         = 9
+	machineDowntimeImpactRowSize  = 28
+	taskDowntimeOverlapRowSize    = 16
+	taskDowntimeHitRowSize        = 20
+	ganttCriticalTaskRowSize      = 4
+	ganttCriticalEdgeRowSize      = 19
+	calDayPolicyRowSize           = 15
+	calDaySpanRowSize             = 16
+	calDayOwnedRowSize            = 8
+	calDayNaturalDayRowSize       = 73
+	calDayPieceRowSize            = 25
+	rcIssueCountRowSize           = 5
+	occSubjectRowSize             = 13
+	occQueryRowSize               = 4
+	occBucketRowSize              = 21
+	occCellRowSize                = 137
+	occDayCellRowSize             = 129
+	occDetailRowSize              = 28
+	occSpanRowSize                = 25
+	occOpRowSize                  = 4
+	occRowRankRowSize             = 4
+	occSegmentRowSize             = 20
+	occConflictSegmentRowSize     = 24
+	chgScanResultRowSize          = 32
+	chgCoveredRowSize             = 4
+	chgEventRowSize               = 13
+	chgGapRowSize                 = 6
+	chgConflictRowSize            = 8
+	chgConsultedRowSize           = 4
+	dlvVerdictRowSize             = 45
+	dlvSummaryRowSize             = 61
+	dlvPairDeltaRowSize           = 20
+	dlvOverdueItemRowSize         = 13
+	delayResultRowSize            = 56
+	delayBucketRowSize            = 11
+	delayProofRowSize             = 23
+	delayFocusRowSize             = 36
+	delayFocusMemberRowSize       = 4
 )
 
 type CalPeriodSetRow struct {
@@ -1723,6 +1841,51 @@ type DlvPairRow struct {
 	AfterIdx  uint32
 }
 
+type DelaySourceInputRow struct {
+	AnchorUs    int64
+	MemberCount uint32
+}
+
+type DelaySourceMemberInputRow struct {
+	ArrangementIdx uint32
+	IsActual       bool
+}
+
+type DelayTargetInputRow struct {
+	DlvBatchIdx uint32
+	SourceIdx   uint32
+	NodeCount   uint32
+	Missing     uint16
+}
+
+type DelayNodeInputRow struct {
+	ArrangementIdx uint32
+	PredCount      uint32
+	GateCount      uint32
+	GroupPlusOne   uint32
+	Role           DelayRole
+	Urgent         bool
+	HasWork        bool
+	WorkUs         int64
+	HasFirstStart  bool
+	FirstStartUs   int64
+	SegCount       uint32
+}
+
+type DelayNodeSegmentInputRow struct {
+	ArrangementIdx uint32
+	IsActual       bool
+}
+
+type DelayPredecessorInputRow struct {
+	PredNodeIdx uint32
+}
+
+type DelayGateInputRow struct {
+	Kind      DelayGateKind
+	ReleaseUs int64
+}
+
 type MachineDowntimeImpactRow struct {
 	MachineIdx       uint32
 	RawCount         uint32
@@ -1992,6 +2155,51 @@ type DlvOverdueItemRow struct {
 	DelayUs  int64
 }
 
+type DelayResultRow struct {
+	TargetIdx              uint32
+	DelayBeforeUs          int64
+	DelayWithinUs          int64
+	PreAnchorFinished      bool
+	TiedPathCount          uint32
+	BucketCount            uint32
+	ProofCount             uint32
+	FocusCount             uint32
+	Missing                uint16
+	ProvenExplainedGapUs   int64
+	HasCalendarUnknown     bool
+	FirstCalendarUnknownUs int64
+}
+
+type DelayBucketRow struct {
+	Phase      DelayPhase
+	Evidence   uint16
+	DurationUs int64
+}
+
+type DelayProofRow struct {
+	NodeIdx     uint32
+	StartUs     int64
+	EndUs       int64
+	Kind        DelayProofKind
+	BarrierMask uint16
+}
+
+type DelayFocusRow struct {
+	NodeIdx        uint32
+	Kind           DelayFocusKind
+	StartUs        int64
+	AtUs           int64
+	Evidence       uint16
+	ActiveCount    uint32
+	CapLimit       uint8
+	MemberCount    uint32
+	ArrangementIdx uint32
+}
+
+type DelayFocusMemberRow struct {
+	Index uint32
+}
+
 type PreflightRequest struct {
 	Mode                PreflightMode
 	MachineCount        uint32
@@ -2254,6 +2462,13 @@ type ProjectRequest struct {
 	DlvSummaryMembers       []DlvBatchRefRow
 	DlvPairs                []DlvPairRow
 	DlvOverdueMembers       []DlvBatchRefRow
+	DelaySources            []DelaySourceInputRow
+	DelaySourceMembers      []DelaySourceMemberInputRow
+	DelayTargets            []DelayTargetInputRow
+	DelayNodes              []DelayNodeInputRow
+	DelayNodeSegments       []DelayNodeSegmentInputRow
+	DelayPredecessors       []DelayPredecessorInputRow
+	DelayGates              []DelayGateInputRow
 }
 
 type ProjectResponse struct {
@@ -2293,6 +2508,11 @@ type ProjectResponse struct {
 	DlvSummaries          []DlvSummaryRow
 	DlvPairDeltas         []DlvPairDeltaRow
 	DlvOverdueItems       []DlvOverdueItemRow
+	DelayResults          []DelayResultRow
+	DelayBuckets          []DelayBucketRow
+	DelayProofs           []DelayProofRow
+	DelayFocuses          []DelayFocusRow
+	DelayFocusMembers     []DelayFocusMemberRow
 }
 
 type AdmissionRejection struct {
@@ -5023,11 +5243,133 @@ func DecodeProjectRequest(b []byte) (ProjectRequest, bool) {
 		}
 	}
 	b = b[n*dlvBatchRefRowSize:]
+	n, b, ok = listRows(b, delaySourceInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelaySources = make([]DelaySourceInputRow, n)
+	for i := range m.DelaySources {
+		row := b[i*delaySourceInputRowSize:]
+		m.DelaySources[i] = DelaySourceInputRow{
+			AnchorUs:    int64(binary.LittleEndian.Uint64(row[0:])),
+			MemberCount: binary.LittleEndian.Uint32(row[8:]),
+		}
+	}
+	b = b[n*delaySourceInputRowSize:]
+	n, b, ok = listRows(b, delaySourceMemberInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelaySourceMembers = make([]DelaySourceMemberInputRow, n)
+	for i := range m.DelaySourceMembers {
+		row := b[i*delaySourceMemberInputRowSize:]
+		if row[4] > 1 {
+			return m, false
+		}
+		m.DelaySourceMembers[i] = DelaySourceMemberInputRow{
+			ArrangementIdx: binary.LittleEndian.Uint32(row[0:]),
+			IsActual:       row[4] == 1,
+		}
+	}
+	b = b[n*delaySourceMemberInputRowSize:]
+	n, b, ok = listRows(b, delayTargetInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelayTargets = make([]DelayTargetInputRow, n)
+	for i := range m.DelayTargets {
+		row := b[i*delayTargetInputRowSize:]
+		m.DelayTargets[i] = DelayTargetInputRow{
+			DlvBatchIdx: binary.LittleEndian.Uint32(row[0:]),
+			SourceIdx:   binary.LittleEndian.Uint32(row[4:]),
+			NodeCount:   binary.LittleEndian.Uint32(row[8:]),
+			Missing:     binary.LittleEndian.Uint16(row[12:]),
+		}
+	}
+	b = b[n*delayTargetInputRowSize:]
+	n, b, ok = listRows(b, delayNodeInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelayNodes = make([]DelayNodeInputRow, n)
+	for i := range m.DelayNodes {
+		row := b[i*delayNodeInputRowSize:]
+		if row[17] > 1 {
+			return m, false
+		}
+		if row[18] > 1 {
+			return m, false
+		}
+		if row[27] > 1 {
+			return m, false
+		}
+		if row[16] > byte(DelayRoleExternalActual) {
+			return m, false
+		}
+		m.DelayNodes[i] = DelayNodeInputRow{
+			ArrangementIdx: binary.LittleEndian.Uint32(row[0:]),
+			PredCount:      binary.LittleEndian.Uint32(row[4:]),
+			GateCount:      binary.LittleEndian.Uint32(row[8:]),
+			GroupPlusOne:   binary.LittleEndian.Uint32(row[12:]),
+			Role:           DelayRole(row[16]),
+			Urgent:         row[17] == 1,
+			HasWork:        row[18] == 1,
+			WorkUs:         int64(binary.LittleEndian.Uint64(row[19:])),
+			HasFirstStart:  row[27] == 1,
+			FirstStartUs:   int64(binary.LittleEndian.Uint64(row[28:])),
+			SegCount:       binary.LittleEndian.Uint32(row[36:]),
+		}
+	}
+	b = b[n*delayNodeInputRowSize:]
+	n, b, ok = listRows(b, delayNodeSegmentInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelayNodeSegments = make([]DelayNodeSegmentInputRow, n)
+	for i := range m.DelayNodeSegments {
+		row := b[i*delayNodeSegmentInputRowSize:]
+		if row[4] > 1 {
+			return m, false
+		}
+		m.DelayNodeSegments[i] = DelayNodeSegmentInputRow{
+			ArrangementIdx: binary.LittleEndian.Uint32(row[0:]),
+			IsActual:       row[4] == 1,
+		}
+	}
+	b = b[n*delayNodeSegmentInputRowSize:]
+	n, b, ok = listRows(b, delayPredecessorInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelayPredecessors = make([]DelayPredecessorInputRow, n)
+	for i := range m.DelayPredecessors {
+		row := b[i*delayPredecessorInputRowSize:]
+		m.DelayPredecessors[i] = DelayPredecessorInputRow{
+			PredNodeIdx: binary.LittleEndian.Uint32(row[0:]),
+		}
+	}
+	b = b[n*delayPredecessorInputRowSize:]
+	n, b, ok = listRows(b, delayGateInputRowSize)
+	if !ok {
+		return m, false
+	}
+	m.DelayGates = make([]DelayGateInputRow, n)
+	for i := range m.DelayGates {
+		row := b[i*delayGateInputRowSize:]
+		if row[0] > byte(DelayGateFixed) {
+			return m, false
+		}
+		m.DelayGates[i] = DelayGateInputRow{
+			Kind:      DelayGateKind(row[0]),
+			ReleaseUs: int64(binary.LittleEndian.Uint64(row[1:])),
+		}
+	}
+	b = b[n*delayGateInputRowSize:]
 	return m, len(b) == 0
 }
 
 func EncodeProjectResponse(m ProjectResponse) []byte {
-	b := make([]byte, 0, 5+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize)
+	b := make([]byte, 0, 5+4+len(m.MachineImpacts)*machineDowntimeImpactRowSize+4+len(m.TaskOverlaps)*taskDowntimeOverlapRowSize+4+len(m.TaskHits)*taskDowntimeHitRowSize+4+len(m.GanttCriticalTasks)*ganttCriticalTaskRowSize+4+len(m.GanttCriticalEdges)*ganttCriticalEdgeRowSize+4+len(m.CalDayPolicies)*calDayPolicyRowSize+4+len(m.CalDayPolicyWindows)*calDaySpanRowSize+4+len(m.CalDayOwned)*calDayOwnedRowSize+4+len(m.CalDayNaturalDays)*calDayNaturalDayRowSize+4+len(m.CalDayPieces)*calDayPieceRowSize+4+len(m.CalDayDowntimes)*calDaySpanRowSize+4+len(m.RcIssueCounts)*rcIssueCountRowSize+4+len(m.OccSubjectFacts)*occSubjectRowSize+4+len(m.OccQueryFacts)*occQueryRowSize+4+len(m.OccBuckets)*occBucketRowSize+4+len(m.OccCells)*occCellRowSize+4+len(m.OccDayCells)*occDayCellRowSize+4+len(m.OccDetails)*occDetailRowSize+4+len(m.OccSpans)*occSpanRowSize+4+len(m.OccSpanOps)*occOpRowSize+4+len(m.OccSpanRowRanks)*occRowRankRowSize+4+len(m.OccSegments)*occSegmentRowSize+4+len(m.OccConflictSegments)*occConflictSegmentRowSize+4+len(m.OccConflictSegmentOps)*occOpRowSize+4+len(m.ChgScanResults)*chgScanResultRowSize+4+len(m.ChgCovered)*chgCoveredRowSize+4+len(m.ChgEvents)*chgEventRowSize+4+len(m.ChgGaps)*chgGapRowSize+4+len(m.ChgConflicts)*chgConflictRowSize+4+len(m.ChgConsulted)*chgConsultedRowSize+4+len(m.DlvVerdicts)*dlvVerdictRowSize+4+len(m.DlvSummaries)*dlvSummaryRowSize+4+len(m.DlvPairDeltas)*dlvPairDeltaRowSize+4+len(m.DlvOverdueItems)*dlvOverdueItemRowSize+4+len(m.DelayResults)*delayResultRowSize+4+len(m.DelayBuckets)*delayBucketRowSize+4+len(m.DelayProofs)*delayProofRowSize+4+len(m.DelayFocuses)*delayFocusRowSize+4+len(m.DelayFocusMembers)*delayFocusMemberRowSize)
 	b = appendBool(b, m.LimitExceeded)
 	b = binary.LittleEndian.AppendUint32(b, m.OverlappedTaskCount)
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.MachineImpacts)))
@@ -5307,6 +5649,51 @@ func EncodeProjectResponse(m ProjectResponse) []byte {
 		b = binary.LittleEndian.AppendUint32(b, row.BatchIdx)
 		b = append(b, byte(row.Bucket))
 		b = binary.LittleEndian.AppendUint64(b, uint64(row.DelayUs))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.DelayResults)))
+	for _, row := range m.DelayResults {
+		b = binary.LittleEndian.AppendUint32(b, row.TargetIdx)
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.DelayBeforeUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.DelayWithinUs))
+		b = appendBool(b, row.PreAnchorFinished)
+		b = binary.LittleEndian.AppendUint32(b, row.TiedPathCount)
+		b = binary.LittleEndian.AppendUint32(b, row.BucketCount)
+		b = binary.LittleEndian.AppendUint32(b, row.ProofCount)
+		b = binary.LittleEndian.AppendUint32(b, row.FocusCount)
+		b = binary.LittleEndian.AppendUint16(b, row.Missing)
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.ProvenExplainedGapUs))
+		b = appendBool(b, row.HasCalendarUnknown)
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.FirstCalendarUnknownUs))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.DelayBuckets)))
+	for _, row := range m.DelayBuckets {
+		b = append(b, byte(row.Phase))
+		b = binary.LittleEndian.AppendUint16(b, row.Evidence)
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.DurationUs))
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.DelayProofs)))
+	for _, row := range m.DelayProofs {
+		b = binary.LittleEndian.AppendUint32(b, row.NodeIdx)
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.StartUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.EndUs))
+		b = append(b, byte(row.Kind))
+		b = binary.LittleEndian.AppendUint16(b, row.BarrierMask)
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.DelayFocuses)))
+	for _, row := range m.DelayFocuses {
+		b = binary.LittleEndian.AppendUint32(b, row.NodeIdx)
+		b = append(b, byte(row.Kind))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.StartUs))
+		b = binary.LittleEndian.AppendUint64(b, uint64(row.AtUs))
+		b = binary.LittleEndian.AppendUint16(b, row.Evidence)
+		b = binary.LittleEndian.AppendUint32(b, row.ActiveCount)
+		b = append(b, byte(row.CapLimit))
+		b = binary.LittleEndian.AppendUint32(b, row.MemberCount)
+		b = binary.LittleEndian.AppendUint32(b, row.ArrangementIdx)
+	}
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(m.DelayFocusMembers)))
+	for _, row := range m.DelayFocusMembers {
+		b = binary.LittleEndian.AppendUint32(b, row.Index)
 	}
 	return b
 }

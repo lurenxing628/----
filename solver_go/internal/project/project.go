@@ -21,18 +21,18 @@ import (
 // 组合帧的输出位，以及读共享日历上下文、窗口表、安排表的位。
 const (
 	combinedBits = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy |
-		wire.BitChangeovers | wire.BitDeliveryVerdict
-	calendarBits          = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy
+		wire.BitChangeovers | wire.BitDeliveryVerdict | wire.BitDelayDiagnosis
+	calendarBits          = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy | wire.BitDelayDiagnosis
 	operatorDirectoryBits = calendarBits | wire.BitGanttGraph
-	windowBits            = calendarBits | wire.BitChangeovers
-	arrangementBits = wire.BitRowConstraints | wire.BitPlanOccupancy
+	windowBits            = wire.BitCalendarDays | wire.BitRowConstraints | wire.BitPlanOccupancy | wire.BitChangeovers
+	arrangementBits       = wire.BitRowConstraints | wire.BitPlanOccupancy | wire.BitDelayDiagnosis
 )
 
 // Run 按输出位分派，先做表级准入再计算。准入不过时第三个返回值为 false，拒绝码与出错行下标在第二个返回值里。
 func Run(req wire.ProjectRequest) (wire.ProjectResponse, wire.AdmissionRejection, bool) {
 	m := req.OutputMask
 	single := m == wire.BitDowntimeOverlap || m == wire.BitGanttGraph
-	combined := m != 0 && m&^combinedBits == 0
+	combined := m != 0 && m&^combinedBits == 0 && (m&wire.BitDelayDiagnosis == 0 || m&wire.BitDeliveryVerdict != 0)
 	if !single && !combined {
 		return wire.ProjectResponse{}, wire.AdmissionRejection{Code: wire.RejectInvalidOutputMask}, false
 	}
@@ -54,7 +54,7 @@ func unclaimedInputsEmpty(req *wire.ProjectRequest) bool {
 		(claimed(wire.BitDowntimeOverlap) || (!req.NeedHitDetails && req.MaxIntersections == 0 &&
 			req.WindowStartUs == 0 && req.WindowEndExclUs == 0 && len(req.Tasks) == 0)) &&
 		(claimed(wire.BitDowntimeOverlap|calendarBits) || len(req.Downtimes) == 0) &&
-		(claimed(wire.BitDowntimeOverlap|wire.BitGanttGraph|windowBits) || req.MachineCount == 0) &&
+		(claimed(wire.BitDowntimeOverlap|wire.BitGanttGraph|calendarBits|wire.BitChangeovers) || req.MachineCount == 0) &&
 		(claimed(operatorDirectoryBits) || req.OperatorCount == 0 && len(req.CalOperators) == 0) &&
 		(claimed(wire.BitGanttGraph) ||
 			len(req.GanttTasks) == 0 && len(req.GanttPredecessors) == 0 && len(req.GanttSegments) == 0) &&
@@ -75,7 +75,10 @@ func unclaimedInputsEmpty(req *wire.ProjectRequest) bool {
 			len(req.ChgArrangements) == 0 && len(req.ChgScans) == 0 && len(req.ChgScopeOperations) == 0) &&
 		(claimed(wire.BitDeliveryVerdict) || req.DlvAsOfUs == 0 && len(req.DlvBatches) == 0 &&
 			len(req.DlvOperations) == 0 && len(req.DlvSummaryGroups) == 0 && len(req.DlvSummaryMembers) == 0 &&
-			len(req.DlvPairs) == 0 && len(req.DlvOverdueMembers) == 0)
+			len(req.DlvPairs) == 0 && len(req.DlvOverdueMembers) == 0) &&
+		(claimed(wire.BitDelayDiagnosis) || len(req.DelaySources) == 0 && len(req.DelaySourceMembers) == 0 &&
+			len(req.DelayTargets) == 0 && len(req.DelayNodes) == 0 && len(req.DelayNodeSegments) == 0 &&
+			len(req.DelayPredecessors) == 0 && len(req.DelayGates) == 0)
 }
 
 // runCombined 是组合帧：先核不属任何已置位的字段为空；日历位再准入日历上下文；窗口一律不倒置，日历已读时还须落在日历视界内；行约束与占用共用的
@@ -134,6 +137,14 @@ func runCombined(req *wire.ProjectRequest) (wire.ProjectResponse, wire.Admission
 			return wire.ProjectResponse{}, rejection, false
 		}
 	}
+	var delay delayInput
+	if m&wire.BitDelayDiagnosis != 0 {
+		admitted, rejection, ok := admitDelayDiagnosis(req)
+		if !ok {
+			return wire.ProjectResponse{}, rejection, false
+		}
+		delay = admitted
+	}
 	var resp wire.ProjectResponse
 	projections := newFrameProjections(cal, req.Windows)
 	if m&wire.BitCalendarDays != 0 {
@@ -150,6 +161,9 @@ func runCombined(req *wire.ProjectRequest) (wire.ProjectResponse, wire.Admission
 	}
 	if m&wire.BitDeliveryVerdict != 0 {
 		projectDelivery(req, &resp)
+	}
+	if m&wire.BitDelayDiagnosis != 0 {
+		projectDelayDiagnosis(req, delay, cal, &resp)
 	}
 	return resp, wire.AdmissionRejection{}, true
 }

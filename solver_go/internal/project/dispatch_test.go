@@ -26,7 +26,9 @@ func TestOutputMaskCombinations(t *testing.T) {
 		{"已退役的利用率位配日历日", wire.BitCalendarDays | 32, "invalid_output_mask"},
 		{"旧位与新位混用", wire.BitDowntimeOverlap | wire.BitDeliveryVerdict, "invalid_output_mask"},
 		{"甘特与新位混用", wire.BitGanttGraph | wire.BitChangeovers, "invalid_output_mask"},
-		{"未知高位", wire.BitDeliveryVerdict | 256, "invalid_output_mask"},
+		{"未知高位", wire.BitDeliveryVerdict | 512, "invalid_output_mask"},
+		{"单独超期诊断缺交期位", wire.BitDelayDiagnosis, "invalid_output_mask"},
+		{"超期诊断配换型缺交期位", wire.BitChangeovers | wire.BitDelayDiagnosis, "invalid_output_mask"},
 		{"单独交期", wire.BitDeliveryVerdict, "ok"},
 		{"单独换型", wire.BitChangeovers, "ok"},
 		{"换型与交期", wire.BitChangeovers | wire.BitDeliveryVerdict, "ok"},
@@ -88,6 +90,13 @@ func TestUnclaimedInputsMustBeEmpty(t *testing.T) {
 		{"交期汇总成员", func(r *wire.ProjectRequest) { r.DlvSummaryMembers = make([]wire.DlvBatchRefRow, 1) }},
 		{"交期配对", func(r *wire.ProjectRequest) { r.DlvPairs = make([]wire.DlvPairRow, 1) }},
 		{"超期成员", func(r *wire.ProjectRequest) { r.DlvOverdueMembers = make([]wire.DlvBatchRefRow, 1) }},
+		{"诊断来源", func(r *wire.ProjectRequest) { r.DelaySources = make([]wire.DelaySourceInputRow, 1) }},
+		{"诊断来源成员", func(r *wire.ProjectRequest) { r.DelaySourceMembers = make([]wire.DelaySourceMemberInputRow, 1) }},
+		{"诊断目标", func(r *wire.ProjectRequest) { r.DelayTargets = make([]wire.DelayTargetInputRow, 1) }},
+		{"诊断节点", func(r *wire.ProjectRequest) { r.DelayNodes = make([]wire.DelayNodeInputRow, 1) }},
+		{"诊断节点段", func(r *wire.ProjectRequest) { r.DelayNodeSegments = make([]wire.DelayNodeSegmentInputRow, 1) }},
+		{"诊断前驱", func(r *wire.ProjectRequest) { r.DelayPredecessors = make([]wire.DelayPredecessorInputRow, 1) }},
+		{"诊断门控", func(r *wire.ProjectRequest) { r.DelayGates = make([]wire.DelayGateInputRow, 1) }},
 	}
 	for _, c := range newInputs {
 		req := summaryRequest(1, hm(0, 0), hm(24, 0), nil, nil)
@@ -135,6 +144,16 @@ func TestUnclaimedInputsMustBeEmpty(t *testing.T) {
 		{"甘特帧带日历未读标记", wire.BitGanttGraph, func(r *wire.ProjectRequest) {
 			r.Mode = wire.ProjectModeGanttCriticalChain
 			r.CalUnread = true
+		}, "malformed_body"},
+		{"交期帧带诊断来源", wire.BitDeliveryVerdict, func(r *wire.ProjectRequest) {
+			r.DelaySources = make([]wire.DelaySourceInputRow, 1)
+		}, "malformed_body"},
+		{"交期配诊断帧空窗放行", wire.BitDeliveryVerdict | wire.BitDelayDiagnosis, func(r *wire.ProjectRequest) {
+			r.CalUnread = true
+		}, "ok"},
+		{"交期配诊断帧带窗口被拒", wire.BitDeliveryVerdict | wire.BitDelayDiagnosis, func(r *wire.ProjectRequest) {
+			r.CalUnread = true
+			r.Windows = window
 		}, "malformed_body"},
 	}
 	for _, c := range combined {

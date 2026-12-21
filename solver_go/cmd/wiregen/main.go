@@ -192,6 +192,13 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"RejectInvalidSolveFill", "REJECT_INVALID_SOLVE_FILL", 71},
 		{"RejectInvalidSolveUnproven", "REJECT_INVALID_SOLVE_UNPROVEN", 72},
 		{"RejectInvalidSolveAuthorization", "REJECT_INVALID_SOLVE_AUTHORIZATION", 73},
+		{"RejectInvalidDelaySourceMember", "REJECT_INVALID_DELAY_SOURCE_MEMBER", 74},
+		{"RejectInvalidDelayTarget", "REJECT_INVALID_DELAY_TARGET", 75},
+		{"RejectInvalidDelayNode", "REJECT_INVALID_DELAY_NODE", 76},
+		{"RejectInvalidDelayNodeSegment", "REJECT_INVALID_DELAY_NODE_SEGMENT", 77},
+		{"RejectInvalidDelayPredecessor", "REJECT_INVALID_DELAY_PREDECESSOR", 78},
+		{"RejectInvalidDelayGate", "REJECT_INVALID_DELAY_GATE", 79},
+		{"RejectCyclicDelayDependencies", "REJECT_CYCLIC_DELAY_DEPENDENCIES", 80},
 	}},
 	{goType: "ProjectMode", values: []enumValue{
 		{"ProjectModeMachineWindowSummary", "PROJECT_MODE_MACHINE_WINDOW_SUMMARY", 0},
@@ -311,6 +318,46 @@ var enums = append([]enumDef{commandEnum()}, []enumDef{
 		{"DlvOverduePlanned", "DLV_OVERDUE_PLANNED", 1},
 		{"DlvOverdueInvalidDue", "DLV_OVERDUE_INVALID_DUE", 2},
 		{"DlvOverdueUnscheduled", "DLV_OVERDUE_UNSCHEDULED", 3},
+	}},
+	{goType: "DelayRole", values: []enumValue{
+		{"DelayRolePlanned", "DELAY_ROLE_PLANNED", 0},
+		{"DelayRoleRetained", "DELAY_ROLE_RETAINED", 1},
+		{"DelayRolePaused", "DELAY_ROLE_PAUSED", 2},
+		{"DelayRoleContinuation", "DELAY_ROLE_CONTINUATION", 3},
+		{"DelayRoleActual", "DELAY_ROLE_ACTUAL", 4},
+		{"DelayRoleExternal", "DELAY_ROLE_EXTERNAL", 5},
+		{"DelayRoleExternalFixed", "DELAY_ROLE_EXTERNAL_FIXED", 6},
+		{"DelayRoleWipUnproven", "DELAY_ROLE_WIP_UNPROVEN", 7},
+		{"DelayRoleExternalActual", "DELAY_ROLE_EXTERNAL_ACTUAL", 8},
+	}},
+	{goType: "DelayGateKind", values: []enumValue{
+		{"DelayGateReady", "DELAY_GATE_READY", 0},
+		{"DelayGateMaterial", "DELAY_GATE_MATERIAL", 1},
+		{"DelayGatePause", "DELAY_GATE_PAUSE", 2},
+		{"DelayGateFixed", "DELAY_GATE_FIXED", 3},
+	}},
+	{goType: "DelayPhase", values: []enumValue{
+		{"DelayPhaseGap", "DELAY_PHASE_GAP", 0},
+		{"DelayPhasePlannedWorking", "DELAY_PHASE_PLANNED_WORKING", 1},
+		{"DelayPhasePlannedNonWorking", "DELAY_PHASE_PLANNED_NON_WORKING", 2},
+		{"DelayPhasePlannedCalendarUnknown", "DELAY_PHASE_PLANNED_CALENDAR_UNKNOWN", 3},
+		{"DelayPhaseActualOccupied", "DELAY_PHASE_ACTUAL_OCCUPIED", 4},
+		{"DelayPhaseContinuation", "DELAY_PHASE_CONTINUATION", 5},
+		{"DelayPhaseExternalCycle", "DELAY_PHASE_EXTERNAL_CYCLE", 6},
+		{"DelayPhaseUnresolved", "DELAY_PHASE_UNRESOLVED", 7},
+	}},
+	{goType: "DelayProofKind", values: []enumValue{
+		{"DelayProofInsufficientBeforeBarrier", "DELAY_PROOF_INSUFFICIENT_BEFORE_BARRIER", 0},
+		{"DelayProofSufficientCapacity", "DELAY_PROOF_SUFFICIENT_CAPACITY", 1},
+	}},
+	{goType: "DelayFocusKind", values: []enumValue{
+		{"DelayFocusFinish", "DELAY_FOCUS_FINISH", 0},
+		{"DelayFocusProcess", "DELAY_FOCUS_PROCESS", 1},
+		{"DelayFocusMachine", "DELAY_FOCUS_MACHINE", 2},
+		{"DelayFocusOperator", "DELAY_FOCUS_OPERATOR", 3},
+		{"DelayFocusDowntime", "DELAY_FOCUS_DOWNTIME", 4},
+		{"DelayFocusGate", "DELAY_FOCUS_GATE", 5},
+		{"DelayFocusIntegrity", "DELAY_FOCUS_INTEGRITY", 6},
 	}},
 	{goType: "EvalMode", values: []enumValue{
 		{"EvalModeCascadeDrag", "EVAL_MODE_CASCADE_DRAG", 1},
@@ -585,6 +632,30 @@ var plainConsts = []constDef{
 	{"BitPlanOccupancy", "BIT_PLAN_OCCUPANCY", "uint16", 16},
 	{"BitChangeovers", "BIT_CHANGEOVERS", "uint16", 64},
 	{"BitDeliveryVerdict", "BIT_DELIVERY_VERDICT", "uint16", 128},
+	{"BitDelayDiagnosis", "BIT_DELAY_DIAGNOSIS", "uint16", 256},
+	// 超期诊断并列原因位（DelayBucketRow.Evidence / DelayProofRow.BarrierMask / DelayFocusRow.Evidence）。
+	{"DelayEvidenceGateReady", "DELAY_EVIDENCE_GATE_READY", "uint16", 1},
+	{"DelayEvidenceGateMaterial", "DELAY_EVIDENCE_GATE_MATERIAL", "uint16", 2},
+	{"DelayEvidenceGatePause", "DELAY_EVIDENCE_GATE_PAUSE", "uint16", 4},
+	{"DelayEvidenceGateFixed", "DELAY_EVIDENCE_GATE_FIXED", "uint16", 8},
+	{"DelayEvidenceNonWorking", "DELAY_EVIDENCE_NON_WORKING", "uint16", 16},
+	{"DelayEvidenceMachineBusy", "DELAY_EVIDENCE_MACHINE_BUSY", "uint16", 32},
+	{"DelayEvidenceOperatorSaturated", "DELAY_EVIDENCE_OPERATOR_SATURATED", "uint16", 64},
+	{"DelayEvidenceMachineDowntime", "DELAY_EVIDENCE_MACHINE_DOWNTIME", "uint16", 128},
+	{"DelayEvidenceResourceInactive", "DELAY_EVIDENCE_RESOURCE_INACTIVE", "uint16", 256},
+	{"DelayEvidenceCalendarUnknown", "DELAY_EVIDENCE_CALENDAR_UNKNOWN", "uint16", 512},
+	{"DelayEvidenceOccupancyUnknown", "DELAY_EVIDENCE_OCCUPANCY_UNKNOWN", "uint16", 1024},
+	{"DelayEvidenceGateUnknown", "DELAY_EVIDENCE_GATE_UNKNOWN", "uint16", 2048},
+	{"DelayEvidenceResourceMissing", "DELAY_EVIDENCE_RESOURCE_MISSING", "uint16", 4096},
+	// 超期诊断缺失域位（DelayTargetInputRow.Missing / DelayResultRow.Missing）。
+	{"DelayMissingTopology", "DELAY_MISSING_TOPOLOGY", "uint16", 1},
+	{"DelayMissingCalendar", "DELAY_MISSING_CALENDAR", "uint16", 2},
+	{"DelayMissingDowntime", "DELAY_MISSING_DOWNTIME", "uint16", 4},
+	{"DelayMissingCapacity", "DELAY_MISSING_CAPACITY", "uint16", 8},
+	{"DelayMissingOccupancy", "DELAY_MISSING_OCCUPANCY", "uint16", 16},
+	{"DelayMissingRelease", "DELAY_MISSING_RELEASE", "uint16", 32},
+	{"DelayMissingEffort", "DELAY_MISSING_EFFORT", "uint16", 64},
+	{"DelayMissingExecution", "DELAY_MISSING_EXECUTION", "uint16", 128},
 	// 交期未齐原因位（DlvVerdictRow.Reasons）。
 	{"DlvReasonOperationsUnscheduled", "DLV_REASON_OPERATIONS_UNSCHEDULED", "uint8", 1},
 	{"DlvReasonMaterialDeferred", "DLV_REASON_MATERIAL_DEFERRED", "uint8", 2},
@@ -921,6 +992,53 @@ var dlvPairRow = &message{name: "DlvPairRow", fields: []field{
 	{name: "AfterIdx", kind: kindU32},
 }}
 
+// 超期诊断来源：一个待解释排产来源的观察起点与资源成员数，铺满 DelaySourceMembers。
+var delaySourceInputRow = &message{name: "DelaySourceInputRow", fields: []field{
+	{name: "AnchorUs", kind: kindI64},
+	{name: "MemberCount", kind: kindU32},
+}}
+
+var delaySourceMemberInputRow = &message{name: "DelaySourceMemberInputRow", fields: []field{
+	{name: "ArrangementIdx", kind: kindU32},
+	{name: "IsActual", kind: kindBool},
+}}
+
+// 超期诊断目标批次：引用 DlvBatches 与 DelaySources，NodeCount 道工序铺满 DelayNodes。
+var delayTargetInputRow = &message{name: "DelayTargetInputRow", fields: []field{
+	{name: "DlvBatchIdx", kind: kindU32},
+	{name: "SourceIdx", kind: kindU32},
+	{name: "NodeCount", kind: kindU32},
+	{name: "Missing", kind: kindU16},
+}}
+
+var delayNodeInputRow = &message{name: "DelayNodeInputRow", fields: []field{
+	{name: "ArrangementIdx", kind: kindU32},
+	{name: "PredCount", kind: kindU32},
+	{name: "GateCount", kind: kindU32},
+	{name: "GroupPlusOne", kind: kindU32},
+	{name: "Role", kind: kindU8, named: "DelayRole"},
+	{name: "Urgent", kind: kindBool},
+	{name: "HasWork", kind: kindBool},
+	{name: "WorkUs", kind: kindI64},
+	{name: "HasFirstStart", kind: kindBool},
+	{name: "FirstStartUs", kind: kindI64},
+	{name: "SegCount", kind: kindU32},
+}}
+
+var delayNodeSegmentInputRow = &message{name: "DelayNodeSegmentInputRow", fields: []field{
+	{name: "ArrangementIdx", kind: kindU32},
+	{name: "IsActual", kind: kindBool},
+}}
+
+var delayPredecessorInputRow = &message{name: "DelayPredecessorInputRow", fields: []field{
+	{name: "PredNodeIdx", kind: kindU32},
+}}
+
+var delayGateInputRow = &message{name: "DelayGateInputRow", fields: []field{
+	{name: "Kind", kind: kindU8, named: "DelayGateKind"},
+	{name: "ReleaseUs", kind: kindI64},
+}}
+
 // 日历日输出：配置口径逐日一行（查询顺序 × 日升序），WindowCount 段铺满 CalDayPolicyWindows；Invalid 日其余列为零值。
 var calDayPolicyRow = &message{name: "CalDayPolicyRow", fields: []field{
 	{name: "State", kind: kindU8, named: "CalDayState"},
@@ -1155,6 +1273,52 @@ var dlvOverdueItemRow = &message{name: "DlvOverdueItemRow", fields: []field{
 	{name: "DelayUs", kind: kindI64},
 }}
 
+// 超期诊断结果：与有诊断输出的 DelayTargets 对应，各计数铺满对应输出明细表。
+var delayResultRow = &message{name: "DelayResultRow", fields: []field{
+	{name: "TargetIdx", kind: kindU32},
+	{name: "DelayBeforeUs", kind: kindI64},
+	{name: "DelayWithinUs", kind: kindI64},
+	{name: "PreAnchorFinished", kind: kindBool},
+	{name: "TiedPathCount", kind: kindU32},
+	{name: "BucketCount", kind: kindU32},
+	{name: "ProofCount", kind: kindU32},
+	{name: "FocusCount", kind: kindU32},
+	{name: "Missing", kind: kindU16},
+	{name: "ProvenExplainedGapUs", kind: kindI64},
+	{name: "HasCalendarUnknown", kind: kindBool},
+	{name: "FirstCalendarUnknownUs", kind: kindI64},
+}}
+
+var delayBucketRow = &message{name: "DelayBucketRow", fields: []field{
+	{name: "Phase", kind: kindU8, named: "DelayPhase"},
+	{name: "Evidence", kind: kindU16},
+	{name: "DurationUs", kind: kindI64},
+}}
+
+var delayProofRow = &message{name: "DelayProofRow", fields: []field{
+	{name: "NodeIdx", kind: kindU32},
+	{name: "StartUs", kind: kindI64},
+	{name: "EndUs", kind: kindI64},
+	{name: "Kind", kind: kindU8, named: "DelayProofKind"},
+	{name: "BarrierMask", kind: kindU16},
+}}
+
+var delayFocusRow = &message{name: "DelayFocusRow", fields: []field{
+	{name: "NodeIdx", kind: kindU32},
+	{name: "Kind", kind: kindU8, named: "DelayFocusKind"},
+	{name: "StartUs", kind: kindI64},
+	{name: "AtUs", kind: kindI64},
+	{name: "Evidence", kind: kindU16},
+	{name: "ActiveCount", kind: kindU32},
+	{name: "CapLimit", kind: kindU8},
+	{name: "MemberCount", kind: kindU32},
+	{name: "ArrangementIdx", kind: kindU32},
+}}
+
+var delayFocusMemberRow = &message{name: "DelayFocusMemberRow", fields: []field{
+	{name: "Index", kind: kindU32},
+}}
+
 var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "OutputMask", kind: kindU16},
 	{name: "Mode", kind: kindU8, named: "ProjectMode"},
@@ -1212,6 +1376,13 @@ var projectRequest = &message{name: "ProjectRequest", fields: []field{
 	{name: "DlvSummaryMembers", kind: kindList, row: dlvBatchRefRow},
 	{name: "DlvPairs", kind: kindList, row: dlvPairRow},
 	{name: "DlvOverdueMembers", kind: kindList, row: dlvBatchRefRow},
+	{name: "DelaySources", kind: kindList, row: delaySourceInputRow},
+	{name: "DelaySourceMembers", kind: kindList, row: delaySourceMemberInputRow},
+	{name: "DelayTargets", kind: kindList, row: delayTargetInputRow},
+	{name: "DelayNodes", kind: kindList, row: delayNodeInputRow},
+	{name: "DelayNodeSegments", kind: kindList, row: delayNodeSegmentInputRow},
+	{name: "DelayPredecessors", kind: kindList, row: delayPredecessorInputRow},
+	{name: "DelayGates", kind: kindList, row: delayGateInputRow},
 }}
 
 var projectResponse = &message{name: "ProjectResponse", fields: []field{
@@ -1251,6 +1422,11 @@ var projectResponse = &message{name: "ProjectResponse", fields: []field{
 	{name: "DlvSummaries", kind: kindList, row: dlvSummaryRow},
 	{name: "DlvPairDeltas", kind: kindList, row: dlvPairDeltaRow},
 	{name: "DlvOverdueItems", kind: kindList, row: dlvOverdueItemRow},
+	{name: "DelayResults", kind: kindList, row: delayResultRow},
+	{name: "DelayBuckets", kind: kindList, row: delayBucketRow},
+	{name: "DelayProofs", kind: kindList, row: delayProofRow},
+	{name: "DelayFocuses", kind: kindList, row: delayFocusRow},
+	{name: "DelayFocusMembers", kind: kindList, row: delayFocusMemberRow},
 }}
 
 // ---- CMD_EVALUATE：一帧一种 EvalMode，只带本模式的表，其余表一律为空。机台、人员索引都指向本帧目录
