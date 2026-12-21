@@ -23,8 +23,8 @@ class EvidenceFacts(NamedTuple):
     as_of: datetime
 
 
-def _source_revisions(detail):
-    samples = detail["linked_samples"] + detail["unbound_samples"]
+def _source_revisions(linked_samples, unbound_samples):
+    samples = linked_samples + unbound_samples
     return [
         {key: sample[key] for key in ("sample_ref", "sample_revision", "eligible", "exclusion_reasons")}
         for sample in sorted(samples, key=lambda row: row["sample_ref"])
@@ -43,39 +43,37 @@ def read_evidence_facts(conn, repo, template_ref, clock: Callable[[], datetime])
 
 
 def build_evidence(facts: EvidenceFacts) -> CalibrationAdoptionEvidence:
-    detail = project_single_template(facts.loaded, as_of=facts.as_of)
-    row = detail["row"]
-    suggestion = {
-        key: value
-        for key, value in row.items()
-        if key not in ("generated_at", "blocked_reasons", "sample_gap_message")
-    }
+    cal, report_histories = project_single_template(facts.loaded, as_of=facts.as_of)
+    suggestion = cal.suggestion.to_adoption_dict(
+        template_snapshot=cal.template_snapshot,
+        sample_revisions=cal.sample_revisions,
+    )
     selected = {
         sample["sample_ref"]: sample
-        for sample in detail["linked_samples"]
+        for sample in cal.linked_samples
         if sample["selected"]
     }
     samples = [
-        ensure_sample_reports(selected[ref], report_histories=detail["report_histories"])
-        for ref in suggestion["sample_refs"]
+        ensure_sample_reports(selected[ref], report_histories=report_histories)
+        for ref in cal.suggestion.sample_refs
     ]
     binding = {
         "schema_version": 2,
         "source": "production",
         "template": snapshot(facts.template),
-        "source_revisions": _source_revisions(detail),
-        "source_constraints": detail["source_constraints"],
+        "source_revisions": _source_revisions(cal.linked_samples, cal.unbound_samples),
+        "source_constraints": [item.to_dict() for item in cal.source_constraints],
         "suggestion": suggestion,
         "latest_adoption": facts.latest_adoption,
     }
-    # 采纳资格直接复用 build_suggestion 产出的单一来源 blocked_reasons，不另算第二套阻断规则。
+    # 采纳资格直接复用 build_suggestion_record 产出的单一来源 blocked_reasons，不另算第二套阻断规则。
     evidence = CalibrationAdoptionEvidence(
         facts.template,
         suggestion,
         samples,
         binding,
         facts.as_of.isoformat(timespec="seconds"),
-        list(row["blocked_reasons"]),
+        [reason.to_dict() for reason in cal.suggestion.blocked_reasons],
     )
     encoded = evidence.audit_document()
     if len(encoded.encode("utf-8")) > MAX_EVIDENCE_BYTES:

@@ -3,7 +3,7 @@
 from collections import Counter
 from fractions import Fraction
 from statistics import median
-from typing import Any, Dict, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.models.duration import HOUR_US, us_to_hours
 from core.models.workbench_calibration import (
@@ -11,21 +11,196 @@ from core.models.workbench_calibration import (
     METHOD_VERSION,
     MIN_SAMPLES,
     SUGGESTION_BELOW_PRECISION_CODE,
-    issue,
+    CalibrationTemplate,
 )
 
-from .samples import quantize, quantize_us
+from .samples import EligibleSample, SampleOutcome, quantize, quantize_us
 
 #: 建议行里整数微秒的定额键与它们的公开小时键。
 _SUGGESTION_HOURS = {"old_unit_us": "old_unit_hours", "suggested_unit_us": "suggested_unit_hours"}
 #: 样本里整数微秒的单件工时键与它的公开小时键。
 _SAMPLE_HOURS = {"unit_us": "unit_hours"}
 
+OUTSIDE_RECENT_MESSAGE = f"这条完工记录不在最近 {MAX_SAMPLES} 条整道完工记录里。"
+_BELOW_PRECISION_MESSAGE = (
+    "建议单件工时的原始中位数大于 0，但按 3 位小数显示为 0。为避免把非零工时永久写成 0，本次不能采用；请核对工时和数量精度。"
+)
+
+
+class CalibrationIssue(NamedTuple):
+    """Immutable code/message pair shared across cached calibration suggestions and constraints."""
+
+    code: str
+    message: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return {"code": self.code, "message": self.message}
+
+
+class CalibrationExclusionCount(NamedTuple):
+    """Immutable exclusion-reason count retained on a compact calibration suggestion."""
+
+    code: str
+    message: str
+    count: int
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {"code": self.code, "message": self.message, "count": self.count}
+
+
+class CalibrationSuggestion(NamedTuple):
+    """Compact immutable suggestion row cached in ``CalibrationEvaluatedChassis``; zero per-row dicts or prebuilt cells."""
+
+    template_operation_ref: str
+    template_revision: int
+    part_ref: str
+    part_no: str
+    part_name: str
+    sequence: int
+    operation_label: str
+    source: str
+    old_unit_us: Optional[int]
+    sample_count: int
+    eligible_sample_count: int
+    candidate_count: int
+    excluded_count: int
+    sample_refs: Tuple[str, ...]
+    suggested_unit_us: Optional[int]
+    exclusion_reasons: Tuple[CalibrationExclusionCount, ...]
+    missing_sample_count: Optional[int]
+    sample_gap_message: Optional[str]
+    status: str
+    deviation_percent: Optional[float]
+    absolute_deviation_percent: Optional[float]
+    deviation_basis: str
+    over_20_percent: bool
+    blocked_reasons: Tuple[CalibrationIssue, ...]
+
+    @property
+    def old_unit_hours(self) -> Optional[float]:
+        return None if self.old_unit_us is None else us_to_hours(self.old_unit_us)
+
+    @property
+    def suggested_unit_hours(self) -> Optional[float]:
+        return None if self.suggested_unit_us is None else us_to_hours(self.suggested_unit_us)
+
+    def to_list_item(self, *, generated_at: str) -> Dict[str, Any]:
+        return {
+            "suggestion_ref": self.template_operation_ref,
+            "template_operation_ref": self.template_operation_ref,
+            "template_revision": self.template_revision,
+            "part_ref": self.part_ref,
+            "part_no": self.part_no,
+            "part_name": self.part_name,
+            "sequence": self.sequence,
+            "operation_label": self.operation_label,
+            "source": self.source,
+            "old_unit_hours": self.old_unit_hours,
+            "sample_count": self.sample_count,
+            "eligible_sample_count": self.eligible_sample_count,
+            "candidate_count": self.candidate_count,
+            "excluded_count": self.excluded_count,
+            "suggested_unit_hours": self.suggested_unit_hours,
+            "missing_sample_count": self.missing_sample_count,
+            "sample_gap_message": self.sample_gap_message,
+            "status": self.status,
+            "deviation_percent": self.deviation_percent,
+            "absolute_deviation_percent": self.absolute_deviation_percent,
+            "deviation_basis": self.deviation_basis,
+            "over_20_percent": self.over_20_percent,
+            "method_version": METHOD_VERSION,
+            "generated_at": generated_at,
+            "blocked_reasons": [reason.to_dict() for reason in self.blocked_reasons],
+        }
+
+    def to_export_dict(
+        self,
+        *,
+        template_snapshot: str,
+        sample_revisions: List[Dict[str, Any]],
+        snapshot: Mapping[str, str],
+        generated_at: str,
+    ) -> Dict[str, Any]:
+        return {
+            "suggestion_ref": self.template_operation_ref,
+            "template_operation_ref": self.template_operation_ref,
+            "template_revision": self.template_revision,
+            "part_ref": self.part_ref,
+            "part_no": self.part_no,
+            "part_name": self.part_name,
+            "sequence": self.sequence,
+            "operation_label": self.operation_label,
+            "source": self.source,
+            "old_unit_hours": self.old_unit_hours,
+            "sample_count": self.sample_count,
+            "eligible_sample_count": self.eligible_sample_count,
+            "candidate_count": self.candidate_count,
+            "excluded_count": self.excluded_count,
+            "sample_refs": list(self.sample_refs),
+            "suggested_unit_hours": self.suggested_unit_hours,
+            "exclusion_reasons": [reason.to_dict() for reason in self.exclusion_reasons],
+            "missing_sample_count": self.missing_sample_count,
+            "sample_gap_message": self.sample_gap_message,
+            "status": self.status,
+            "deviation_percent": self.deviation_percent,
+            "absolute_deviation_percent": self.absolute_deviation_percent,
+            "deviation_basis": self.deviation_basis,
+            "over_20_percent": self.over_20_percent,
+            "method_version": METHOD_VERSION,
+            "generated_at": generated_at,
+            "blocked_reasons": [reason.to_dict() for reason in self.blocked_reasons],
+            "template_snapshot": template_snapshot,
+            "sample_revisions": sample_revisions,
+            **snapshot,
+        }
+
+    def to_adoption_dict(
+        self,
+        *,
+        template_snapshot: str,
+        sample_revisions: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """采用依据的整数微秒建议快照（省略展示提示与生成时刻，供写票绑定和持久审计）。"""
+        return {
+            "suggestion_ref": self.template_operation_ref,
+            "template_operation_ref": self.template_operation_ref,
+            "template_revision": self.template_revision,
+            "part_ref": self.part_ref,
+            "part_no": self.part_no,
+            "part_name": self.part_name,
+            "sequence": self.sequence,
+            "operation_label": self.operation_label,
+            "source": self.source,
+            "old_unit_us": self.old_unit_us,
+            "sample_count": self.sample_count,
+            "eligible_sample_count": self.eligible_sample_count,
+            "candidate_count": self.candidate_count,
+            "excluded_count": self.excluded_count,
+            "sample_refs": list(self.sample_refs),
+            "suggested_unit_us": self.suggested_unit_us,
+            "exclusion_reasons": [reason.to_dict() for reason in self.exclusion_reasons],
+            "missing_sample_count": self.missing_sample_count,
+            "status": self.status,
+            "deviation_percent": self.deviation_percent,
+            "absolute_deviation_percent": self.absolute_deviation_percent,
+            "deviation_basis": self.deviation_basis,
+            "over_20_percent": self.over_20_percent,
+            "method_version": METHOD_VERSION,
+            "template_snapshot": template_snapshot,
+            "sample_revisions": sample_revisions,
+        }
+
 
 class SampleSummary(NamedTuple):
-    """一组样本汇总进建议行的字段（建议定额是整数微秒 ``suggested_unit_us``），以及未量化的精确中位数小时。"""
+    """Unified immutable sample summary shared by bulk state and single-template calibration."""
 
-    fields: Dict[str, Any]
+    sample_count: int
+    eligible_sample_count: int
+    candidate_count: int
+    excluded_count: int
+    sample_refs: Tuple[str, ...]
+    suggested_unit_us: Optional[int]
+    exclusion_reasons: Tuple[CalibrationExclusionCount, ...]
     raw_suggested: Optional[Fraction]
 
 
@@ -72,88 +247,124 @@ def sample_shortfall_message(eligible_count: int) -> Optional[str]:
     return f"同模板、同版本暂无可用完工记录，还差 {MIN_SAMPLES} 条达到建议门槛。"
 
 
-def _select_recent(samples):
-    eligible = sorted((row for row in samples if row["eligible"]),
-                      key=lambda row: (row["confirmed_finish"], row["sample_ref"]), reverse=True)
+def _identity(value: Any) -> Any:
+    return value
+
+
+def summarize_samples(
+    outcomes: Sequence[SampleOutcome],
+    *,
+    intern: Callable[[Any], Any] = _identity,
+) -> SampleSummary:
+    """Select latest MAX_SAMPLES eligible outcomes, compute exact Fraction median and deduped exclusion counts."""
+    eligible: List[EligibleSample] = []
+    counts: Counter = Counter()
+    messages: Dict[str, str] = {}
+    for item in outcomes:
+        if isinstance(item, EligibleSample):
+            eligible.append(item)
+            continue
+        seen_codes = set()
+        for reason in item.exclusion_reasons:
+            code = reason["code"]
+            if code not in seen_codes:
+                seen_codes.add(code)
+                counts[code] += 1
+                messages[code] = reason["message"]
+    eligible.sort(key=lambda item: (item.confirmed_finish, item.sample_ref), reverse=True)
     selected = eligible[:MAX_SAMPLES]
-    selected_refs = {row["sample_ref"] for row in selected}
-    for row in samples:
-        row["selected"] = row["sample_ref"] in selected_refs
-        if row["eligible"]:
-            row["exclusion_reasons"] = [] if row["selected"] else [
-                issue("outside_recent_20", f"这条完工记录不在最近 {MAX_SAMPLES} 条整道完工记录里。")
-            ]
-    return selected, len(eligible)
+    raw_suggested = median([item.exact_unit_hours for item in selected]) if len(selected) >= MIN_SAMPLES else None
+    overflow = len(eligible) - len(selected)
+    if overflow > 0:
+        counts["outside_recent_20"] += overflow
+        messages["outside_recent_20"] = OUTSIDE_RECENT_MESSAGE
+    exclusions = intern(
+        tuple(
+            intern(CalibrationExclusionCount(intern(code), intern(messages[code]), intern(count)))
+            for code, count in sorted(counts.items())
+        )
+    )
+    return SampleSummary(
+        sample_count=len(selected),
+        eligible_sample_count=len(eligible),
+        candidate_count=len(outcomes),
+        excluded_count=len(outcomes) - len(selected),
+        sample_refs=tuple(item.sample_ref for item in selected),
+        suggested_unit_us=quantize_us(raw_suggested) if raw_suggested is not None else None,
+        exclusion_reasons=exclusions,
+        raw_suggested=raw_suggested,
+    )
 
 
-def _exclusion_counts(samples):
-    counts = Counter(code for row in samples for code in {reason["code"] for reason in row["exclusion_reasons"]})
-    messages = {reason["code"]: reason["message"] for row in samples for reason in row["exclusion_reasons"]}
-    return [{"code": code, "message": messages[code], "count": count} for code, count in sorted(counts.items())]
-
-
-def summarize_samples(samples, exact_unit_hours: Mapping[str, Fraction]) -> SampleSummary:
-    selected, eligible_count = _select_recent(samples)
-    values = [exact_unit_hours[row["sample_ref"]] for row in selected]
-    raw_suggested = median(values) if len(values) >= MIN_SAMPLES else None
-    fields = {
-        "sample_count": len(selected),
-        "eligible_sample_count": eligible_count,
-        "candidate_count": len(samples),
-        "excluded_count": len(samples) - len(selected),
-        "sample_refs": [row["sample_ref"] for row in selected],
-        "suggested_unit_us": quantize_us(raw_suggested) if raw_suggested is not None else None,
-        "exclusion_reasons": _exclusion_counts(samples),
-    }
-    return SampleSummary(fields=fields, raw_suggested=raw_suggested)
-
-
-def _deviation(old: Optional[Fraction], raw_suggested: Optional[Fraction]):
+def _deviation(old: Optional[Fraction], raw_suggested: Optional[Fraction]) -> Tuple[Optional[float], Optional[float], str, bool]:
     deviation = (raw_suggested - old) / old * 100 if old and raw_suggested is not None else None
-    basis = "old_unknown" if old is None else "old_zero" if not old else "suggestion_unavailable" if raw_suggested is None else "relative"
+    basis = (
+        "old_unknown"
+        if old is None
+        else "old_zero"
+        if not old
+        else "suggestion_unavailable"
+        if raw_suggested is None
+        else "relative"
+    )
     percent = float(quantize(deviation)) if deviation is not None else None
-    return {"deviation_percent": percent, "absolute_deviation_percent": abs(percent) if percent is not None else None,
-            "deviation_basis": basis, "over_20_percent": bool(deviation is not None and abs(deviation) > 20)}
+    return percent, abs(percent) if percent is not None else None, basis, bool(deviation is not None and abs(deviation) > 20)
 
 
-def build_suggestion(template, summary: SampleSummary, *, generated_at):
-    """一道模板的建议行（定额是整数微秒，对外经 ``public_suggestion``）：原定额 ``Fraction(unit_us, HOUR_US)`` 与
-    未量化的中位数精确比较偏差。"""
-    summary_fields = summary.fields
+def build_suggestion_record(
+    template: CalibrationTemplate,
+    summary: SampleSummary,
+    *,
+    intern: Callable[[Any], Any] = _identity,
+) -> CalibrationSuggestion:
+    """一道模板的紧凑不可变建议记录（定额为整数微秒）：原定额 ``Fraction(unit_us, HOUR_US)`` 与未量化中位数精确比较偏差。"""
     old = None if template.old_unit_us is None else Fraction(template.old_unit_us, HOUR_US)
-    suggested_us = summary_fields["suggested_unit_us"]
-    raw_suggested = summary.raw_suggested
-    eligible_count = summary_fields["eligible_sample_count"]
-    reasons = []
+    reasons: List[CalibrationIssue] = []
     if template.source != "internal":
         # 先判模板来源资格：外协或来源未确认模板不参与自制加工工时校准，不生成「还差 N 条」差额提示。
-        missing_sample_count = None
-        shortfall_message = None
+        missing_sample_count: Optional[int] = None
+        shortfall_message: Optional[str] = None
         source_message = (
             "外协工序不参与自制加工工时校准，不能采用。"
             if template.source == "external"
             else "当前模板不是已确认的自制加工工序，不能采用。"
         )
-        reasons.append(issue("processing_basis_unconfirmed", source_message))
+        reasons.append(intern(CalibrationIssue(intern("processing_basis_unconfirmed"), intern(source_message))))
     else:
-        missing_sample_count = max(0, MIN_SAMPLES - eligible_count)
-        shortfall_message = sample_shortfall_message(eligible_count)
-        if suggested_us is None:
-            reasons.append(issue("insufficient_samples", shortfall_message))
-        if raw_suggested is not None and raw_suggested > 0 and suggested_us == 0:
-            reasons.append(issue(
-                SUGGESTION_BELOW_PRECISION_CODE,
-                "建议单件工时的原始中位数大于 0，但按 3 位小数显示为 0。为避免把非零工时永久写成 0，本次不能采用；请核对工时和数量精度。",
-            ))
-    return {"suggestion_ref": template.operation_ref,
-            "template_operation_ref": template.operation_ref, "template_revision": template.revision,
-            "part_ref": template.part_ref,
-            "part_no": template.part_no, "part_name": template.part_name, "sequence": template.sequence,
-            "operation_label": template.operation_label, "source": template.source,
-            "old_unit_us": template.old_unit_us, **summary_fields,
-            "missing_sample_count": missing_sample_count,
-            "sample_gap_message": shortfall_message,
-            "status": "suggested" if suggested_us is not None else "insufficient_data",
-            **_deviation(old, raw_suggested),
-            "method_version": METHOD_VERSION, "generated_at": generated_at,
-            "blocked_reasons": reasons}
+        missing_sample_count = max(0, MIN_SAMPLES - summary.eligible_sample_count)
+        raw_shortfall = sample_shortfall_message(summary.eligible_sample_count)
+        shortfall_message = None if raw_shortfall is None else intern(raw_shortfall)
+        if summary.suggested_unit_us is None:
+            assert shortfall_message is not None
+            reasons.append(intern(CalibrationIssue(intern("insufficient_samples"), shortfall_message)))
+        if summary.raw_suggested is not None and summary.raw_suggested > 0 and summary.suggested_unit_us == 0:
+            reasons.append(
+                intern(CalibrationIssue(intern(SUGGESTION_BELOW_PRECISION_CODE), intern(_BELOW_PRECISION_MESSAGE)))
+            )
+    deviation_percent, abs_deviation_percent, deviation_basis, over_20 = _deviation(old, summary.raw_suggested)
+    return CalibrationSuggestion(
+        template_operation_ref=template.operation_ref,
+        template_revision=intern(template.revision),
+        part_ref=intern(template.part_ref),
+        part_no=intern(template.part_no),
+        part_name=intern(template.part_name),
+        sequence=intern(template.sequence),
+        operation_label=intern(template.operation_label),
+        source=intern(template.source),
+        old_unit_us=None if template.old_unit_us is None else intern(template.old_unit_us),
+        sample_count=intern(summary.sample_count),
+        eligible_sample_count=intern(summary.eligible_sample_count),
+        candidate_count=intern(summary.candidate_count),
+        excluded_count=intern(summary.excluded_count),
+        sample_refs=summary.sample_refs,
+        suggested_unit_us=None if summary.suggested_unit_us is None else intern(summary.suggested_unit_us),
+        exclusion_reasons=intern(summary.exclusion_reasons),
+        missing_sample_count=None if missing_sample_count is None else intern(missing_sample_count),
+        sample_gap_message=shortfall_message,
+        status=intern("suggested" if summary.suggested_unit_us is not None else "insufficient_data"),
+        deviation_percent=deviation_percent,
+        absolute_deviation_percent=abs_deviation_percent,
+        deviation_basis=intern(deviation_basis),
+        over_20_percent=over_20,
+        blocked_reasons=intern(tuple(reasons)),
+    )

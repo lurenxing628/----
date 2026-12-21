@@ -14,7 +14,7 @@ from core.services.workbench.facts.execution_values import execution_deviation
 from core.services.workbench.facts.export_cells import messages_text
 from core.shared.local_datetime import us_to_datetime, us_to_iso
 
-from .compact_facts import ReportGap, ReportPlanRow, ReportProjection, ReportRecord
+from .compact_facts import ReportFactRecord, ReportGap, ReportPlanRow, ReportProjection
 from .review_export_labels import export_labels
 from .review_records import NOT_APPLICABLE_RESOURCE, actual_resource, project_records
 from .review_summary import hour_fields
@@ -34,7 +34,7 @@ class ScopedOperation(NamedTuple):
 
     operation: Dict[str, Any]
     projection: ReportProjection
-    reports: Sequence[ReportRecord]
+    reports: Sequence[ReportFactRecord]
     operation_gaps: Tuple[ReportGap, ...]
     report_gaps: Dict[str, List[ReportGap]]
 
@@ -60,7 +60,7 @@ def _partition_gaps(projection: ReportProjection) -> Tuple[Tuple[ReportGap, ...]
 def scoped_completeness(
     operation_gaps: Sequence[ReportGap],
     report_gaps: Dict[str, List[ReportGap]],
-    reports: Sequence[ReportRecord],
+    reports: Sequence[ReportFactRecord],
 ) -> ScopedCompleteness:
     """按当前生效报工集 R(o, S) 计算完整性：生效缺口 = 工序级缺口 ∪ R(o, S) 内报工级缺口；
     ``records_complete`` 按当前子集非空且各条均无报工级缺口判定；``data_gaps_text`` 在有报工时写缺口或“无”，
@@ -103,7 +103,7 @@ def _build_operation(
     operator,
     as_of,
     *,
-    reports: Sequence[ReportRecord],
+    reports: Sequence[ReportFactRecord],
     completeness: ScopedCompleteness,
 ):
     """``row`` 是对照工序的计划基准行：计划起止、计划资源与完工偏差按它算；``task_ref`` / ``task_plan_ref`` 是
@@ -111,7 +111,8 @@ def _build_operation(
     整道完工状态、累计合格数与剩余量沿用整道投影；报工计数、``records_complete``、``data_quality``、``data_gaps``
     与 ``data_gaps_text`` 一次性按当前生效报工集 ``reports`` 交付。"""
     planned_end_dt = us_to_datetime(row.end_us)
-    confirmed_finish = projection.confirmed_finish
+    actual_start = None if projection.first_actual_start_us is None else us_to_iso(projection.first_actual_start_us)
+    confirmed_finish = None if projection.confirmed_finish_us is None else us_to_iso(projection.confirmed_finish_us)
     status = projection.execution_state
     deviation = execution_deviation(
         planned_end_dt,
@@ -133,7 +134,7 @@ def _build_operation(
         "supplier_label": row.supplier_label,
         "planned_start": us_to_iso(row.start_us),
         "planned_end": us_to_iso(row.end_us),
-        "actual_start": projection.first_actual_start,
+        "actual_start": actual_start,
         "confirmed_finish": confirmed_finish,
         "completion_basis": projection.completion_basis,
         "execution_state": status,
@@ -173,7 +174,7 @@ def _resource_selected(
     source: str,
     planned_machine_ref,
     planned_operator_ref,
-    all_reports: Sequence[ReportRecord],
+    all_reports: Sequence[ReportFactRecord],
 ):
     # 外协本来就不占本厂设备和人员：既不算「未填写」，旧记录里误填的设备人员也不算，与资源工时汇总同一口径。
     if source == "external":
@@ -205,7 +206,7 @@ def _scope_operation(
         return None
     all_reports = projection.reports
     if scope.actual_machine_ref is None and scope.actual_operator_ref is None:
-        matched: Sequence[ReportRecord] = all_reports
+        matched: Sequence[ReportFactRecord] = all_reports
     else:
         if row.source == "external":
             return None
@@ -240,10 +241,10 @@ def _scope_operation(
 
 def display_operation(
     operation,
-    reports: Sequence[ReportRecord],
+    reports: Sequence[ReportFactRecord],
     directory,
     *,
-    all_reports: Sequence[ReportRecord],
+    all_reports: Sequence[ReportFactRecord],
 ):
     """工序行自己展示的工时合计与实际设备、人员。自制工序按这道工序当前生效的有效报工 ``reports`` 算：实际设备、
     人员按报工去重保序。外协工序不计有效工时，工时合计为空、没有待补；它也不占本厂设备和人员，实际设备、人员与
@@ -276,10 +277,8 @@ def project_cohort(facts, as_of: datetime) -> List[ScopedOperation]:
     """筛选命中的工序，各带自己的整道台账投影、分离缺口索引与当前钻取生效的报工子集。工序行的工时合计与实际资源、
     逐次报工展示行都由调用方按专题要用的列另行装配。"""
     needle = facts["scope"].query.strip().casefold()
-    projections = facts["projections"]
     cohort = []
-    for row in facts["rows"]:
-        projection = projections[row.operation_ref]
+    for row, projection in zip(facts["rows"], facts["projections"]):
         entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
         if entry is not None:
             cohort.append(entry)
@@ -305,7 +304,7 @@ class ResourceProjection(NamedTuple):
 
     rows: List[Dict[str, Any]]
     operations: List[Dict[str, Any]]
-    reports: List[ReportRecord]
+    reports: List[ReportFactRecord]
 
 
 def _iter_resource_buckets(cohort: Sequence[ScopedOperation], kind: str, *, focus: str):
@@ -316,7 +315,7 @@ def _iter_resource_buckets(cohort: Sequence[ScopedOperation], kind: str, *, focu
         operation = entry.operation
         if operation["operation_source"] == "external":
             continue
-        by_key: Dict[Optional[str], List[ReportRecord]] = {}
+        by_key: Dict[Optional[str], List[ReportFactRecord]] = {}
         for report in entry.reports:
             key = report.actual_machine_ref if use_machine else report.actual_operator_ref
             by_key.setdefault(key, []).append(report)
@@ -374,7 +373,7 @@ def project_resource_topic(
     确保柱图、资源专题页头/表格与 XLSX 摘要和明细逐项相等。"""
     buckets: Dict[Optional[str], Dict[str, Any]] = {}
     included_operations: Dict[str, Dict[str, Any]] = {}
-    included_reports: List[ReportRecord] = []
+    included_reports: List[ReportFactRecord] = []
     for operation, key, bucket_reports in _iter_resource_buckets(cohort, kind, focus=focus):
         _accumulate_resource_bucket(buckets, directory, kind, key, operation, bucket_reports)
         included_operations.setdefault(operation["operation_ref"], operation)
@@ -398,7 +397,7 @@ def project_detail(facts, as_of: datetime):
     needle = facts["scope"].query.strip().casefold()
     if facts["rows"]:
         (row,) = facts["rows"]
-        projection = facts["projections"][row.operation_ref]
+        (projection,) = facts["projections"]
         entry = _scope_operation(facts["scope"], row, projection, facts, as_of, needle=needle)
         if entry is not None:
             directory = facts["resource_directory"]

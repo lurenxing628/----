@@ -64,6 +64,15 @@ _CLOSED_OUT_OPERATIONS_SQL = (
 # 报工实际用到的设备、人员各在一列，各有一个只含未撤销报工的部分索引（列, operation_ref）。
 ACTUAL_RESOURCE_COLUMNS = {"machine": "actual_machine_ref", "operator": "actual_operator_ref"}
 
+_ACTIVE_REPORT_COLUMNS = (
+    "report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,"
+    " recorded_against_plan_ref, source, recorded_at,"
+    " current_revision_ref, revision_count,"
+    " actual_start, actual_end, completed_quantity, effective_processing_hours,"
+    " actual_machine_ref, actual_operator_ref, remark, temporary_cover,"
+    " current_local_operator, current_declared_operator"
+)
+
 
 class WorkbenchExecutionRepository(BaseRepository):
     def operation_rows(self, refs):
@@ -113,15 +122,10 @@ class WorkbenchExecutionRepository(BaseRepository):
     def active_reports(self, refs, limit):
         """Active (non-voided) inline report rows grouped by operation_ref, ordered by (recorded_at, report_no)."""
         rows = self.fetchall(
-            """SELECT report_ref, report_no, report_no_generated, operation_ref, recorded_against_task_ref,
-                      recorded_against_plan_ref, source, recorded_at,
-                      current_revision_ref, revision_count,
-                      actual_start, actual_end, completed_quantity, effective_processing_hours,
-                      actual_machine_ref, actual_operator_ref, remark, temporary_cover,
-                      current_local_operator, current_declared_operator
-               FROM WorkbenchProductionReports
-               WHERE voided = 0 AND operation_ref IN (SELECT value FROM json_each(?))
-               LIMIT ?""",
+            f"SELECT {_ACTIVE_REPORT_COLUMNS}"
+            " FROM WorkbenchProductionReports"
+            " WHERE voided = 0 AND operation_ref IN (SELECT value FROM json_each(?))"
+            " LIMIT ?",
             (json.dumps(list(refs)), limit + 1),
         )
         count = len(rows)
@@ -133,6 +137,15 @@ class WorkbenchExecutionRepository(BaseRepository):
         for group in result.values():
             group.sort(key=lambda item: (item["recorded_at"], item["report_no"]))
         return result, count
+
+    def active_reports_by_refs(self, report_refs):
+        """Active (non-voided) inline report rows fetched directly by report_ref primary keys."""
+        return self.fetchall(
+            f"SELECT {_ACTIVE_REPORT_COLUMNS}"
+            " FROM WorkbenchProductionReports"
+            " WHERE voided = 0 AND report_ref IN (SELECT value FROM json_each(?))",
+            (json.dumps(list(report_refs)),),
+        )
 
     def reports(self, refs, limit):
         """Every stored revision of the reports of ``refs``, grouped by operation, then report in sequence order.

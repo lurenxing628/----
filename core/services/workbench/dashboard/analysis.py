@@ -1,5 +1,7 @@
 """Standalone dashboard analysis; the first-screen list reuses its own facts."""
 
+from typing import Optional
+
 from core.infrastructure.connection_guards import query_only
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import reference
@@ -9,13 +11,49 @@ from core.services.workbench.facts.source_revisions import dashboard_analysis_so
 from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
 
 from .analysis_projection import project_dashboard_analysis
+from .calendar_capture import ResourceDaysNarrowPlan, capture_resource_days_narrow, prepare_resource_days_narrow
 from .chassis import DashboardPlanChassis
 from .facts import DashboardFacts
 from .service import WorkbenchDashboardService
 
 
-def load_analysis_section_narrow(conn, chassis: DashboardPlanChassis, *, query, as_of):
-    """Read only the requested page's narrow facts for material / downtime / actual under a caller snapshot."""
+def prepare_analysis_section_narrow(
+    chassis: DashboardPlanChassis,
+    *,
+    query,
+) -> Optional[ResourceDaysNarrowPlan]:
+    """Prepare request-local narrow-read plan outside the read slot (single scan over ``chassis.tasks``)."""
+    if query.section != "resource_days" or chassis.plan_state != "loaded":
+        return None
+    low, high = (query.number - 1) * query.size, query.number * query.size
+    resource = chassis.resource_by_ref.get(query.resource_ref)
+    if resource is None or low >= chassis.resource_day_count:
+        return None
+    assert chassis.calendar_window is not None and chassis.item_plan_ref is not None
+    win_start, win_end = chassis.calendar_window
+    return prepare_resource_days_narrow(
+        chassis.tasks,
+        kind=resource["kind"],
+        resource_ref=resource["resource_ref"],
+        label=resource["label"],
+        window_start=win_start,
+        window_end=win_end,
+        first=low,
+        last=high,
+        plan_ref=chassis.item_plan_ref,
+        unread_reason=chassis.calendar_unread_reason,
+    )
+
+
+def load_analysis_section_narrow(
+    conn,
+    chassis: DashboardPlanChassis,
+    *,
+    query,
+    as_of,
+    narrow_plan: Optional[ResourceDaysNarrowPlan],
+):
+    """Read only the requested page's narrow facts for material / downtime / actual / resource_days under a caller snapshot."""
     low, high = (query.number - 1) * query.size, query.number * query.size
     if query.section == "material":
         page_batches = chassis.pending_batches[low:high]
@@ -49,7 +87,11 @@ def load_analysis_section_narrow(conn, chassis: DashboardPlanChassis, *, query, 
         ledger = ExecutionLedgerService(conn, current_plan_provider=None)
         with ledger.read_snapshot() as scope:
             return ledger.load(scope, refs, include_history=False)
-    return None
+    if query.section == "resource_days":
+        if narrow_plan is None:
+            return None
+        return capture_resource_days_narrow(conn, narrow_plan)
+    raise KeyError(query.section)
 
 
 def read_dashboard_analysis(conn, plan_ref=None, *, query, as_of, binding=None):

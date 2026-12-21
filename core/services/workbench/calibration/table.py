@@ -1,11 +1,15 @@
 """Typed full-snapshot calibration filters and facets, never current-page filtering."""
 
+from typing import Any, Dict, Mapping, Sequence
+
 from core.models.enums import SOURCE_TYPE_LABELS
 from core.models.workbench_calibration import TABLE_COLUMNS
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_terms import CALIBRATION_STATUS_FILTER_LABELS
-from core.services.workbench.facts.table_cells import count_cell, key_label, number_cell, text_cell
+from core.services.workbench.facts.table_cells import TableCell, count_cell, key_label, number_cell, text_cell
 from core.services.workbench.facts.table_index import ResourceTableIndex
+
+from .method import CalibrationSuggestion
 
 #: 模板工序归属还没确认（存储为空）时，校准行的来源记作 unknown。
 SOURCE_LABELS = {**SOURCE_TYPE_LABELS, "unknown": "未确认"}
@@ -13,34 +17,39 @@ SOURCE_LABELS = {**SOURCE_TYPE_LABELS, "unknown": "未确认"}
 MISSING_LABELS = {"old_unit_hours": "未填写", "suggested_unit_hours": "暂无建议", "absolute_deviation_percent": "未计算"}
 
 
-def cells(row):
-    return {"part_no": text_cell(row["part_no"] + " · " + row["part_name"]),
-            "operation_label": text_cell(str(row["sequence"]) + " · " + row["operation_label"] + " · " +
-                SOURCE_LABELS[row["source"]]),
-            "old_unit_hours": number_cell(row["old_unit_hours"], missing=MISSING_LABELS["old_unit_hours"]),
-            "suggested_unit_hours": number_cell(row["suggested_unit_hours"], missing=MISSING_LABELS["suggested_unit_hours"]),
-            "sample_count": count_cell(row["sample_count"]),
-            "absolute_deviation_percent": number_cell(row["deviation_percent"], "%",
-                                                      missing=MISSING_LABELS["absolute_deviation_percent"]),
-            "status": text_cell(CALIBRATION_STATUS_FILTER_LABELS[row["status"]])}
+def column_cell(row: CalibrationSuggestion, column: str) -> TableCell:
+    """Build the typed ``TableCell`` for one requested calibration column on demand without touching unrelated columns."""
+    if column == "part_no":
+        return text_cell(row.part_no + " · " + row.part_name)
+    if column == "operation_label":
+        return text_cell(str(row.sequence) + " · " + row.operation_label + " · " + SOURCE_LABELS[row.source])
+    if column == "old_unit_hours":
+        return number_cell(row.old_unit_hours, missing=MISSING_LABELS["old_unit_hours"])
+    if column == "suggested_unit_hours":
+        return number_cell(row.suggested_unit_hours, missing=MISSING_LABELS["suggested_unit_hours"])
+    if column == "sample_count":
+        return count_cell(row.sample_count)
+    if column == "absolute_deviation_percent":
+        return number_cell(row.deviation_percent, "%", missing=MISSING_LABELS["absolute_deviation_percent"])
+    if column == "status":
+        return text_cell(CALIBRATION_STATUS_FILTER_LABELS[row.status])
+    raise KeyError(column)
 
 
-def filter_value_label(column, key):
-    """列筛选里存的一个值（``cells`` 造的身份键）在页面筛选框里显示的字。"""
+def filter_value_label(column: str, key: str) -> str:
+    """列筛选里存的一个值（``column_cell`` 造的身份键）在页面筛选框里显示的字。"""
     return key_label(key, missing=MISSING_LABELS.get(column, "未知"))
 
 
-def filter_rows(rows, rules, *, cell_cache):
+def filter_rows(rows: Sequence[CalibrationSuggestion], rules: Mapping[str, Any]) -> Sequence[CalibrationSuggestion]:
     if not rules:
         return rows
-    filters = [(key, rule["mode"], set(rule["values"])) for key, rule in rules.items()]
-    selected = []
-    for row in rows:
-        ref = row["suggestion_ref"]
-        values = cells(row) if cell_cache is None else cell_cache[ref]
-        if all((values[key].key in keys) == (mode == "include") for key, mode, keys in filters):
-            selected.append(row)
-    return selected
+    filters = [(column, rule["mode"] == "include", frozenset(rule["values"])) for column, rule in rules.items()]
+    return [
+        row
+        for row in rows
+        if all((column_cell(row, column).key in keys) == include for column, include, keys in filters)
+    ]
 
 
 def validate_facet(column, search, number, size):
@@ -50,8 +59,21 @@ def validate_facet(column, search, number, size):
         raise WorkbenchCommandRejected("invalid_input", "页码或每页数量填写不对，列表没有变化。", 400)
 
 
-def facet_data(rows, column, search, number, size, *, selection, cell_cache):
-    """``rows`` already pass every other column's filter; facets count them."""
-    indexed = {row["suggestion_ref"]: row for row in rows}
-    index = ResourceTableIndex(indexed, cell_cache)
+def facet_data(
+    rows: Sequence[CalibrationSuggestion],
+    column: str,
+    search: str,
+    number: int,
+    size: int,
+    *,
+    selection: bool,
+) -> Dict[str, Any]:
+    """``rows`` already pass every other column's filter; facets count only the target column's cells."""
+    indexed = {}
+    column_cells = {}
+    for row in rows:
+        ref = row.template_operation_ref
+        indexed[ref] = row
+        column_cells[ref] = {column: column_cell(row, column)}
+    index = ResourceTableIndex(indexed, column_cells)
     return index.facet_selection(column, search) if selection else index.facets(column, search, number, size)

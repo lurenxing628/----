@@ -53,7 +53,7 @@ def _operation_hours(operations, reports):
 
 
 def summary(operations, reports):
-    """``reports`` 是这些工序的全部有效报工（紧凑 ``ReportRecord`` 序列）：逐次报工数按它数，
+    """``reports`` 是这些工序的全部有效报工（紧凑报工记录序列）：逐次报工数按它数，
     工时合计（未知工时、已知小计）只按其中适用有效工时的工序报工算（外协不计有效工时，``processing_hours_apply``）。
     资源分组行排除外协、可见页只是一段，都不能代替它。"""
     return {"operations": len(operations),

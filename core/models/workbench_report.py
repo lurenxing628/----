@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import InitVar, dataclass, field, fields
 from datetime import date
-from typing import Any, NoReturn, Optional, Tuple, TypeVar
+from typing import Any, Callable, NoReturn, Optional, Tuple, TypeVar
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.pagination import page_count
@@ -135,20 +135,36 @@ class ReportPage:
             reject("页码超出当前范围，请明确选择有效页码。")
         return pages
 
-    def _sort_rows(self, rows):
+    def _sort_rows(self, rows, key_getter: Optional[Callable[[Any, str], Any]] = None):
         # 每一行都带着全部可排序列；缺值（None）排在最后。
-        known = [row for row in rows if row[self.sort] is not None]
-        unknown = [row for row in rows if row[self.sort] is None]
-        return sorted(known, key=lambda row: row[self.sort], reverse=self.direction == "desc") + unknown
+        field = self.sort
+        known = []
+        unknown = []
+        if key_getter is None:
+            for row in rows:
+                value = row[field]
+                if value is None:
+                    unknown.append(row)
+                else:
+                    known.append((value, row))
+        else:
+            for row in rows:
+                value = key_getter(row, field)
+                if value is None:
+                    unknown.append(row)
+                else:
+                    known.append((value, row))
+        known.sort(key=lambda pair: pair[0], reverse=self.direction == "desc")
+        return [row for _, row in known] + unknown
 
     def order(self, rows):
         """校验页码有效并返回全量排序行，供导出直接消费，不切可见页、不组装分页信封。"""
         self._validate_pages(len(rows))
         return self._sort_rows(rows)
 
-    def apply(self, rows):
+    def apply(self, rows, *, key_getter: Optional[Callable[[Any, str], Any]] = None):
         pages = self._validate_pages(len(rows))
-        ordered = self._sort_rows(rows)
+        ordered = self._sort_rows(rows, key_getter=key_getter)
         start = (self.number - 1) * self.size
         return ordered[start:start + self.size], {
             "number": self.number, "size": self.size, "total": len(rows), "pages": pages,

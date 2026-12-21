@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Dict, Optional
+from types import MappingProxyType
+from typing import AbstractSet, Dict, Mapping, Optional
 
 from core.models.content import content_text
 from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_execution import ProductionReport
 from core.models.workbench_load_limits import MAX_WINDOW_OPERATIONS, MAX_WINDOW_REPORTS
 from core.services.execution.ledger_reader import ReportEventLimit, unvoided_report_count
+from core.services.execution.projection import active_report_dto
 from core.services.report.date_range_limits import ensure_report_date_range_within_limit
 from core.services.report.plan_labels import operation_label
 from core.services.report.report_engine import ReportEngine
@@ -19,6 +22,7 @@ from core.services.workbench.plan.projection import project_plan
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
 from core.services.workbench.plan.read_context import PlanReadContext
 from core.shared.local_datetime import plan_finish_bounds_us
+from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
 from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
 
 from .compact_facts import compact_report_chassis
@@ -41,6 +45,7 @@ class WorkbenchReportFacts:
     def __init__(self, conn, logger=None):
         self.conn = conn
         self.repo = WorkbenchReportFactsRepository(conn, logger)
+        self.execution_repo = WorkbenchExecutionRepository(conn)
         self.plans = WorkbenchPlanQueryService(conn, logger)
         self.engine = ReportEngine(conn, logger)
 
@@ -241,7 +246,21 @@ class WorkbenchReportFacts:
             "choice_resources": choice_resources,
             "export_decision": export_decision,
             "fingerprint": fingerprint,
+            "revisions": dict(revisions),
         }
+
+    def load_page_reports(
+        self,
+        report_refs: AbstractSet[str],
+        *,
+        expected_revisions: Mapping[str, int],
+    ) -> Optional[Dict[str, ProductionReport]]:
+        """按当前页命中的 report_ref 主键集合窄读有效报工全文，并核验来源修订未推进以防跨快照撕裂。"""
+        with self.read_snapshot() as snapshot:
+            if snapshot.revisions != expected_revisions:
+                return None
+            rows = self.execution_repo.active_reports_by_refs(report_refs)
+        return {row["report_ref"]: active_report_dto(row) for row in rows}
 
 
 def project_report_facts(read):
@@ -254,7 +273,11 @@ def project_report_facts(read):
     else:
         choices = {}
         directory = build_resource_directory(read["resources"], ledger["resources"])
-    rows, projections = compact_report_chassis(read["rows"], ledger["projections"])
+    rows, projections = compact_report_chassis(
+        read["rows"],
+        ledger["projections"],
+        include_full_records=read["window"].include_history,
+    )
     return {
         "plan": read["plan"],
         "scope": read["scope"],
@@ -265,4 +288,5 @@ def project_report_facts(read):
         "choices": choices,
         "export_decision": read["export_decision"],
         "fingerprint": read["fingerprint"],
+        "revisions": MappingProxyType(read["revisions"]),
     }

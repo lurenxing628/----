@@ -3,7 +3,7 @@
 from datetime import datetime
 from decimal import Decimal
 from fractions import Fraction
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 
 from core.models.content import content_text
 from core.models.duration import HOUR_US
@@ -20,6 +20,42 @@ from core.services.scheduler.template_lineage_query import lineage_problems
 
 #: 单件工时与建议单件定额的量化步长：0.001 小时。
 QUANTUM_US = HOUR_US // 1000
+
+
+class EligibleSample(NamedTuple):
+    """One eligible completed-operation sample with guaranteed finish timestamp and exact unit hours."""
+
+    sample_ref: str
+    confirmed_finish: str
+    exact_unit_hours: Fraction
+
+
+class ExcludedSample(NamedTuple):
+    """One excluded candidate sample with its non-empty exclusion reasons."""
+
+    exclusion_reasons: Tuple[Dict[str, str], ...]
+
+
+SampleOutcome = Union[EligibleSample, ExcludedSample]
+
+
+class ExportSampleEvidence(NamedTuple):
+    """Narrowly read evidence for one selected export sample."""
+
+    completed_quantity: int
+    confirmed_finish: str
+    lineage: CalibrationLineage
+    operation_source: str
+
+
+class SelectedExportEvidence(NamedTuple):
+    """Selected samples' evidence and active report versions read in one export follow-up snapshot."""
+
+    samples_by_ref: Dict[str, ExportSampleEvidence]
+    revision_refs_by_sample: Dict[str, List[str]]
+
+
+EMPTY_SELECTED_EXPORT_EVIDENCE = SelectedExportEvidence({}, {})
 
 
 def _round_thousandths(value: Fraction) -> int:
@@ -56,14 +92,14 @@ def _lineage_reasons(lineage, template, *, has_reports: bool, operation_source: 
     return reasons
 
 
-def _processing_metrics(
+def _processing_reasons(
     *,
     has_reports: bool,
     total_hours: Optional[Decimal],
     known_completed_quantity: int,
     unknown_record_count: int,
     operation_source: str,
-):
+) -> Tuple[List[Dict[str, str]], Optional[Fraction], bool]:
     hours_applicable = processing_hours_apply(operation_source)
     reasons = []
     if not has_reports:
@@ -73,20 +109,12 @@ def _processing_metrics(
         reasons.append(issue("processing_hours_unknown", "部分报工未填写有效加工工时。"))
     if unknown_record_count:
         reasons.append(issue("quantity_unknown", "至少有一次报工的数量暂无数据。"))
-
     exact_ratio = (
         Fraction(total_hours) / known_completed_quantity
         if total_hours is not None and known_completed_quantity
         else None
     )
-    values = {
-        "completed_quantity": known_completed_quantity,
-        "unknown_record_count": unknown_record_count,
-        "effective_processing_hours": public_hours(total_hours),
-        "unit_us": quantize_us(exact_ratio) if exact_ratio is not None else None,
-        "processing_hours_applicable": hours_applicable,
-    }
-    return values, reasons, exact_ratio
+    return reasons, exact_ratio, hours_applicable
 
 
 def _execution_reasons(
@@ -94,7 +122,7 @@ def _execution_reasons(
     execution_state: str,
     known_completed_quantity: int,
     data_quality: str,
-    confirmed_finish: Optional[str],
+    confirmed_finish_dt: Optional[datetime],
     as_of: datetime,
     has_effective_pause: bool,
 ):
@@ -105,38 +133,31 @@ def _execution_reasons(
         reasons.append(issue("quantity_not_positive", "已知完成数量是 0，算不出单件工时。"))
     if data_quality != "complete":
         reasons.append(issue("execution_data_incomplete", "报工记录有缺口或前后冲突，请核对现场记录。"))
-    if confirmed_finish is None:
+    if confirmed_finish_dt is None:
         reasons.append(issue("completion_time_unknown", f"完工时间暂无数据，排不进最近 {MAX_SAMPLES} 条完工记录。"))
-    elif datetime.fromisoformat(confirmed_finish) > as_of:
+    elif confirmed_finish_dt > as_of:
         reasons.append(issue("outside_as_of", "完工时间晚于这次读取的时间。"))
     if has_effective_pause:
         reasons.append(issue("operation_paused", "这道工序发生过暂停让机，不计入单件工时校准。"))
     return reasons
 
 
-def _evaluate_metrics(
+def _collect_eligibility_reasons(
     *,
+    processing_reasons: List[Dict[str, str]],
     has_reports: bool,
-    total_hours: Optional[Decimal],
     known_completed_quantity: int,
-    unknown_record_count: int,
     data_quality: str,
     execution_state: str,
-    confirmed_finish: Optional[str],
+    confirmed_finish_dt: Optional[datetime],
     operation_source: str,
     lineage: Optional[CalibrationLineage],
     problems: list,
     template,
     as_of: datetime,
     has_effective_pause: bool,
-):
-    values, reasons, exact_ratio = _processing_metrics(
-        has_reports=has_reports,
-        total_hours=total_hours,
-        known_completed_quantity=known_completed_quantity,
-        unknown_record_count=unknown_record_count,
-        operation_source=operation_source,
-    )
+) -> List[Dict[str, str]]:
+    reasons = list(processing_reasons)
     reasons.extend(
         _lineage_reasons(
             lineage,
@@ -151,14 +172,13 @@ def _evaluate_metrics(
                 execution_state=execution_state,
                 known_completed_quantity=known_completed_quantity,
                 data_quality=data_quality,
-                confirmed_finish=confirmed_finish,
+                confirmed_finish_dt=confirmed_finish_dt,
                 as_of=as_of,
                 has_effective_pause=has_effective_pause,
             )
         )
     reasons.extend(problems)
-    eligible = not reasons
-    return values, reasons, eligible, (exact_ratio if eligible else None)
+    return reasons
 
 
 def sample_revision_state(
@@ -213,30 +233,32 @@ def _state_data_quality(row, *, target: int, records_complete: bool) -> str:
     return "complete"
 
 
-def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
-    if row["lineage_ref"] is None:
-        return None, []
-    source_eligible = bool(row["source_eligible"])
-    instance_modified = bool(row["instance_modified"])
-    lineage = CalibrationLineage(
+def lineage_from_row(row) -> CalibrationLineage:
+    return CalibrationLineage(
         row["template_operation_ref"],
         row["template_revision"],
         row["lineage_ref"],
-        source_eligible=source_eligible,
-        instance_modified=instance_modified,
+        source_eligible=bool(row["source_eligible"]),
+        instance_modified=bool(row["instance_modified"]),
     )
+
+
+def project_instance_lineage(row) -> Tuple[Optional[CalibrationLineage], list]:
+    if row["lineage_ref"] is None:
+        return None, []
+    lineage = lineage_from_row(row)
     problems = lineage_problems(
-        source_eligible=source_eligible,
+        source_eligible=lineage.source_eligible,
         operation_active=True,
-        instance_modified=instance_modified,
+        instance_modified=lineage.instance_modified,
     )
     return lineage, problems
 
 
 def review_state_sample(
     row, *, by_ref, as_of: datetime, has_effective_pause: bool
-) -> Tuple[Dict[str, Any], Optional[Fraction]]:
-    """Evaluate one candidate instance from OperationExecutionStates without loading report rows."""
+) -> Tuple[SampleOutcome, Optional[str], Optional[datetime]]:
+    """Evaluate one candidate instance from OperationExecutionStates without building a public sample dict."""
     ref = row["operation_ref"]
     source = row["source"]
     active_count = row["active_report_count"]
@@ -247,29 +269,38 @@ def review_state_sample(
         row["external_complete_flag"] if source == "external" else row["internal_complete_flag"]
     )
     execution_state = execution_projection.classify_execution_state(
-        has_reports=active_count > 0, target_quantity=target, known_completed_quantity=known_qty,
-        unknown_record_count=unknown_qty, records_complete=records_complete,
+        has_reports=active_count > 0,
+        target_quantity=target,
+        known_completed_quantity=known_qty,
+        unknown_record_count=unknown_qty,
+        records_complete=records_complete,
         any_actual_end=bool(row["any_actual_end"]),
     )
     complete = execution_state == "complete"
     confirmed_finish = row["max_actual_end"] if complete else None
-    data_quality = _state_data_quality(
-        row, target=target, records_complete=records_complete
-    )
+    confirmed_finish_dt = None if confirmed_finish is None else datetime.fromisoformat(confirmed_finish)
+    data_quality = _state_data_quality(row, target=target, records_complete=records_complete)
     known_text = row["known_effective_hours_text"]
     total_hours = HourTotals(
-        None if known_text is None else stored_exact_hours(known_text), row["unknown_hour_count"]
+        None if known_text is None else stored_exact_hours(known_text),
+        row["unknown_hour_count"],
     ).total
     lineage, problems = project_instance_lineage(row)
     template = by_ref[lineage.template_operation_ref] if lineage is not None else None
-    values, reasons, eligible, exact_ratio = _evaluate_metrics(
+    processing_reasons, exact_ratio, _ = _processing_reasons(
         has_reports=active_count > 0,
         total_hours=total_hours,
         known_completed_quantity=known_qty,
         unknown_record_count=unknown_qty,
+        operation_source=source,
+    )
+    reasons = _collect_eligibility_reasons(
+        processing_reasons=processing_reasons,
+        has_reports=active_count > 0,
+        known_completed_quantity=known_qty,
         data_quality=data_quality,
         execution_state=execution_state,
-        confirmed_finish=confirmed_finish,
+        confirmed_finish_dt=confirmed_finish_dt,
         operation_source=source,
         lineage=lineage,
         problems=problems,
@@ -277,79 +308,80 @@ def review_state_sample(
         as_of=as_of,
         has_effective_pause=has_effective_pause,
     )
-    sample = {
-        "sample_ref": ref,
-        "batch_code": row["batch_id"],
-        "operation_code": row["op_code"],
-        "operation_source": source,
-        "template_operation_ref": lineage.template_operation_ref if lineage else None,
-        "template_revision": lineage.template_revision if lineage else None,
-        "lineage_evidence_ref": lineage.evidence_ref if lineage else None,
-        "lineage": lineage,
-        "confirmed_finish": confirmed_finish,
-        **values,
-        "eligible": eligible,
-        "selected": False,
-        "exclusion_reasons": reasons,
-    }
-    return sample, exact_ratio
+    if reasons:
+        outcome: SampleOutcome = ExcludedSample(tuple(reasons))
+    else:
+        assert confirmed_finish is not None and exact_ratio is not None
+        outcome = EligibleSample(ref, confirmed_finish, exact_ratio)
+    template_ref = lineage.template_operation_ref if lineage is not None else None
+    return outcome, template_ref, confirmed_finish_dt
 
 
-def populate_selected_revisions(rows, samples_by_ref, revision_refs_by_sample, *, snapshot):
-    """Populate template_snapshot and sample_revisions for exported suggestion rows; ``revision_refs_by_sample``
-    holds each selected sample's active report versions in report order."""
-    hydrated = []
+def populate_selected_revisions(
+    rows: Sequence[Any],
+    evidence: SelectedExportEvidence,
+    *,
+    snapshot: Mapping[str, str],
+) -> List[Dict[str, Any]]:
+    """Populate template_snapshot and sample_revisions for exported suggestion rows from narrowly read evidence."""
+    hydrated: List[Dict[str, Any]] = []
     for row in rows:
         revisions = []
-        for sample_ref in row["sample_refs"]:
-            sample = samples_by_ref[sample_ref]
-            revision_refs = revision_refs_by_sample[sample_ref]
+        for sample_ref in row.sample_refs:
+            sample = evidence.samples_by_ref[sample_ref]
+            revision_refs = evidence.revision_refs_by_sample[sample_ref]
             state = sample_revision_state(
                 operation_ref=sample_ref,
                 report_revision_refs=revision_refs,
                 data_gaps=[],
-                quantity=sample["completed_quantity"],
-                finish=sample["confirmed_finish"],
-                lineage=sample["lineage"],
-                operation_source=sample["operation_source"],
+                quantity=sample.completed_quantity,
+                finish=sample.confirmed_finish,
+                lineage=sample.lineage,
+                operation_source=sample.operation_source,
             )
             revisions.append(
                 {
                     "sample_ref": sample_ref,
                     "sample_revision": content_text(state),
-                    "template_revision": sample["template_revision"],
+                    "template_revision": sample.lineage.template_revision,
                     "report_revision_refs": revision_refs,
                 }
             )
         hydrated.append(
-            {
-                **row,
-                "generated_at": snapshot["as_of"],
-                "template_snapshot": template_snapshot_text(
-                    row["template_operation_ref"], row["template_revision"]
-                ),
-                "sample_revisions": revisions,
-                **snapshot,
-            }
+            row.to_export_dict(
+                template_snapshot=template_snapshot_text(row.template_operation_ref, row.template_revision),
+                sample_revisions=revisions,
+                snapshot=snapshot,
+                generated_at=snapshot["as_of"],
+            )
         )
     return hydrated
 
 
 def review_sample(
     candidate, *, template, as_of: datetime, problems, has_effective_pause: bool
-) -> Tuple[Dict[str, Any], Optional[Fraction]]:
+) -> Tuple[Dict[str, Any], SampleOutcome]:
     projection = candidate.execution
     lineage = candidate.lineage
     has_reports = bool(projection.reports)
     total_hours = sum_hours(report.effective_processing_hours for report in projection.reports).total
-    values, reasons, eligible, exact_ratio = _evaluate_metrics(
+    processing_reasons, exact_ratio, hours_applicable = _processing_reasons(
         has_reports=has_reports,
         total_hours=total_hours,
         known_completed_quantity=projection.known_completed_quantity,
         unknown_record_count=projection.unknown_record_count,
+        operation_source=candidate.operation_source,
+    )
+    confirmed_finish_dt = (
+        None if projection.confirmed_finish is None else datetime.fromisoformat(projection.confirmed_finish)
+    )
+    reasons = _collect_eligibility_reasons(
+        processing_reasons=processing_reasons,
+        has_reports=has_reports,
+        known_completed_quantity=projection.known_completed_quantity,
         data_quality=projection.data_quality,
         execution_state=projection.execution_state,
-        confirmed_finish=projection.confirmed_finish,
+        confirmed_finish_dt=confirmed_finish_dt,
         operation_source=candidate.operation_source,
         lineage=lineage,
         problems=problems,
@@ -357,6 +389,12 @@ def review_sample(
         as_of=as_of,
         has_effective_pause=has_effective_pause,
     )
+    eligible = not reasons
+    if eligible:
+        assert projection.confirmed_finish is not None and exact_ratio is not None
+        outcome: SampleOutcome = EligibleSample(projection.operation_ref, projection.confirmed_finish, exact_ratio)
+    else:
+        outcome = ExcludedSample(tuple(reasons))
     revision_refs = [row.revision_ref for row in projection.reports]
     state = sample_revision_state(
         operation_ref=projection.operation_ref,
@@ -380,9 +418,13 @@ def review_sample(
         "confirmed_finish": projection.confirmed_finish,
         "reports": projection.reports,
         "data_gaps": projection.data_gaps,
-        **values,
+        "completed_quantity": projection.known_completed_quantity,
+        "unknown_record_count": projection.unknown_record_count,
+        "effective_processing_hours": public_hours(total_hours),
+        "unit_us": quantize_us(exact_ratio) if exact_ratio is not None else None,
+        "processing_hours_applicable": hours_applicable,
         "eligible": eligible,
         "selected": False,
         "exclusion_reasons": reasons,
     }
-    return sample, exact_ratio
+    return sample, outcome

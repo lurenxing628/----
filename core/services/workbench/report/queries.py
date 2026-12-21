@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+
+from core.models.workbench_execution import ProductionReport
 
 from .columns import REPORT_TOPICS
+from .compact_facts import ReportAnalyticsRecord
 from .exports import ensure_export_size
 from .review_projection import (
+    ScopedOperation,
     cohort_records,
     cohort_reports,
     display_operation,
@@ -15,6 +20,7 @@ from .review_projection import (
     project_resource_rows,
     project_resource_topic,
 )
+from .review_records import project_record_row
 from .review_summary import charts, insights, insights_from_summary, summary
 
 PROVENANCE = "各工序最新一次计划安排与报工记录（逐次报工与更正）"
@@ -60,10 +66,47 @@ def _scope_labels(facts, operations):
     return labels
 
 
-def report_workspace(facts, as_of: datetime, topic: str, page, *, include_analytics: bool = True):
-    """槽外纯内存投影：``facts`` 是 ``project_report_facts`` 产出的时间无关只读事实，按本次 ``as_of``、``topic``
-    与 ``page`` 组装工作区可见页与分页信封，绝不原地修改 ``facts``。正式执行复盘目录只消费工序页、摘要与缺口，
-    传 ``include_analytics=False`` 跳过不消费的整窗选项、趋势图与资源副表。"""
+RecordHydrator = Callable[[AbstractSet[str]], Mapping[str, ProductionReport]]
+
+
+def _record_sort_value(item: Tuple[ScopedOperation, ReportAnalyticsRecord, int], field: str) -> Any:
+    entry, report, _ = item
+    if field == "event_time":
+        return report.event_time_us
+    if field == "batch_label":
+        return entry.operation["batch_label"]
+    if field == "completed_quantity":
+        return report.completed_quantity
+    if field == "effective_processing_hours":
+        return report.effective_processing_hours
+    raise KeyError(field)
+
+
+def _page_compact_records(
+    cohort: Sequence[ScopedOperation], page
+) -> Tuple[List[Tuple[ScopedOperation, Any, int]], Dict[str, Any]]:
+    """在轻量紧凑报工条目上完成页码校验、稳定排序与当前页切片，不页前全量物化公开行。"""
+    items = [
+        (entry, report, projection_index)
+        for entry in cohort
+        for projection_index, report in enumerate(entry.reports)
+    ]
+    return page.apply(items, key_getter=_record_sort_value)
+
+
+def report_workspace(
+    facts,
+    as_of: datetime,
+    topic: str,
+    page,
+    *,
+    include_analytics: bool = True,
+    hydrate_records: Optional[RecordHydrator] = None,
+):
+    """基于 ``project_report_facts`` 产出的时间无关只读事实 ``facts``，按本次 ``as_of``、``topic`` 与 ``page``
+    在内存中完成过滤、稳定排序与当前页切片并组装分页信封，绝不原地修改 ``facts``。报工记录专题在轻量紧凑条目上
+    切片后，若传入 ``hydrate_records`` 回调，由该回调按当前页主键窄查补齐宽展示字段；正式执行复盘目录只消费
+    工序页、摘要与缺口，传 ``include_analytics=False`` 跳过不消费的整窗选项、趋势图与资源副表。"""
     spec = REPORT_TOPICS[topic]
     cohort = project_cohort(facts, as_of)
     operations = _operations(facts, cohort, topic)
@@ -79,8 +122,23 @@ def report_workspace(facts, as_of: datetime, topic: str, page, *, include_analyt
             else:
                 resources[source] = project_resource_rows(cohort, directory, kind, focus=focus)
         if spec.row_source == "records":
-            records = cohort_records(cohort, directory)
-            visible, pagination = page.apply(records)
+            page_entries, pagination = _page_compact_records(cohort, page)
+            if page_entries:
+                assert hydrate_records is not None
+                page_report_refs = {report.report_ref for _, report, _ in page_entries}
+                hydrated = hydrate_records(page_report_refs)
+                visible = [
+                    project_record_row(
+                        entry.operation,
+                        directory,
+                        hydrated[report.report_ref],
+                        entry.report_gaps,
+                        projection_index,
+                    )
+                    for entry, report, projection_index in page_entries
+                ]
+            else:
+                visible = []
             summary_data = summary(operations, cohort_reports(cohort))
             chart_insights = insights_from_summary(summary_data)
         elif active_resource_projection is not None:

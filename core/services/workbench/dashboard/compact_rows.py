@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import Any, Callable, Dict, FrozenSet, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 
 from core.infrastructure.wire_codec import ProjectResponse, TaskDowntimeOverlapRow
 from core.models.workbench_dashboard import empty_handling
@@ -33,7 +33,7 @@ class DashboardTask(NamedTuple):
     operation_ref: str
     batch_id: str
     seq: int
-    op_code: str
+    op_code: Optional[str]
     process_label: str
     source: str
     piece_id: Optional[str]
@@ -59,9 +59,9 @@ class DashboardTask(NamedTuple):
 
 
 class CompactDowntimeHits(NamedTuple):
-    """Downtime overlap scan result referencing chassis tasks by integer index."""
+    """Downtime overlap scan result directly referencing compact immutable chassis tasks."""
 
-    task_indices: Tuple[int, ...]
+    tasks: Tuple[DashboardTask, ...]
     response: ProjectResponse
 
 
@@ -78,25 +78,6 @@ class DashboardListEntry(NamedTuple):
     payload_key: Any
 
 
-class CompactExecutionOp(NamedTuple):
-    """Minimal live-operation fields required to project an actual-execution dashboard page item."""
-
-    id: int
-    op_code: str
-    seq: int
-    piece_id: Optional[str]
-    source: str
-    identity_active: bool
-    batch_quantity: Optional[int]
-
-
-class CompactBoardExecution(NamedTuple):
-    """Compact execution facts retained on a cached ``DashboardBoard`` for page-level materialization."""
-
-    operations: Dict[str, CompactExecutionOp]
-    active_reports: Dict[str, Tuple[Dict[str, Any], ...]]
-
-
 def make_string_interner() -> Callable[[Optional[str]], Optional[str]]:
     """Build-time local string interning pool released once chassis or board construction ends."""
     pool: Dict[str, str] = {}
@@ -109,7 +90,25 @@ def make_string_interner() -> Callable[[Optional[str]], Optional[str]]:
     return intern
 
 
+def make_int_interner() -> Callable[[Optional[int]], Optional[int]]:
+    """Build-time local integer interning pool released once chassis construction ends."""
+    pool: Dict[int, int] = {}
+
+    def intern(value: Optional[int]) -> Optional[int]:
+        if value is None:
+            return None
+        return pool.setdefault(value, value)
+
+    return intern
+
+
 def _intern_req(intern: Callable[[Optional[str]], Optional[str]], value: str) -> str:
+    result = intern(value)
+    assert result is not None
+    return result
+
+
+def _intern_int_req(intern: Callable[[Optional[int]], Optional[int]], value: int) -> int:
     result = intern(value)
     assert result is not None
     return result
@@ -143,19 +142,21 @@ def compact_task(
     task: Mapping[str, Any],
     raw: Mapping[str, Any],
     intern: Callable[[Optional[str]], Optional[str]],
+    intern_int: Callable[[Optional[int]], Optional[int]],
 ) -> DashboardTask:
+    source = _intern_req(intern, raw["source"])
     return DashboardTask(
         task_ref=_intern_req(intern, task["task_ref"]),
         operation_ref=_intern_req(intern, task["operation_ref"]),
         batch_id=_intern_req(intern, task["batch_id"]),
-        seq=task["sequence"],
-        op_code=_intern_req(intern, raw["op_code"]),
+        seq=_intern_int_req(intern_int, task["sequence"]),
+        op_code=intern(raw["op_code"]) if source == "external" else None,
         process_label=_intern_req(intern, task["process_label"]),
-        source=_intern_req(intern, raw["source"]),
+        source=source,
         piece_id=intern(task["piece_id"]),
-        quantity=task["quantity"],
-        remaining_quantity=task["remaining_quantity"],
-        batch_quantity=task["batch_quantity"],
+        quantity=intern_int(task["quantity"]),
+        remaining_quantity=intern_int(task["remaining_quantity"]),
+        batch_quantity=intern_int(task["batch_quantity"]),
         quantity_basis=intern(task["quantity_basis"]),
         quantity_reason=intern(task["quantity_reason"]),
         retention_reason=intern(task["retention_reason"]),
@@ -166,11 +167,11 @@ def compact_task(
         operator_label=intern(raw["operator_label"]),
         supplier_ref=intern(task["supplier_ref"]),
         supplier_label=intern(task["supplier_label"]),
-        start_us=raw["start_us"],
-        end_us=raw["end_us"],
+        start_us=_intern_int_req(intern_int, raw["start_us"]),
+        end_us=_intern_int_req(intern_int, raw["end_us"]),
         is_point_event=bool(raw["is_point_event"]),
-        basis_unit_us=raw["basis_unit_us"],
-        basis_quantity=raw["basis_quantity"],
+        basis_unit_us=intern_int(raw["basis_unit_us"]),
+        basis_quantity=intern_int(raw["basis_quantity"]),
         occupied_segments=_compact_segments(task["occupied_segments"], intern),
     )
 
@@ -181,9 +182,10 @@ def compact_tasks_and_planned(
     planned_tasks: Sequence[Mapping[str, Any]],
     planned_task_rows: Sequence[Mapping[str, Any]],
     intern: Callable[[Optional[str]], Optional[str]],
+    intern_int: Callable[[Optional[int]], Optional[int]],
 ) -> Tuple[Tuple[DashboardTask, ...], Tuple[DashboardTask, ...]]:
     """Compact physical and planned-basis tasks, sharing identical instances whenever possible."""
-    physical = tuple(compact_task(task, raw, intern) for task, raw in zip(tasks, task_rows))
+    physical = tuple(compact_task(task, raw, intern, intern_int) for task, raw in zip(tasks, task_rows))
     if planned_tasks is tasks and planned_task_rows is task_rows:
         return physical, physical
     by_raw_id = {id(raw): item for raw, item in zip(task_rows, physical)}
@@ -195,7 +197,7 @@ def compact_tasks_and_planned(
                 existing._replace(occupied_segments=()) if existing.occupied_segments else existing
             )
         else:
-            planned.append(compact_task(p_task, p_raw, intern))
+            planned.append(compact_task(p_task, p_raw, intern, intern_int))
     return physical, tuple(planned)
 
 
@@ -333,63 +335,4 @@ def entry_identity(entry: DashboardListEntry) -> Dict[str, Any]:
         "batch_ref": anchor if cat in ("delivery", "material") else None,
         "task_ref": anchor if cat in ("actual", "downtime") else None,
         "outsourcing_ref": anchor if cat == "external" else None,
-    }
-
-
-def compact_execution_facts(
-    execution_facts: Optional[Mapping[str, Any]],
-    op_refs: FrozenSet[str],
-) -> Optional[CompactBoardExecution]:
-    """Retain only minimal per-operation fields and active reports needed to materialize listed actual items."""
-    if execution_facts is None or not op_refs:
-        return None
-    intern = make_string_interner()
-    raw_ops = execution_facts["operations"]
-    raw_reports = execution_facts["active_reports"]
-    operations: Dict[str, CompactExecutionOp] = {}
-    active_reports: Dict[str, Tuple[Dict[str, Any], ...]] = {}
-    for ref in op_refs:
-        op = raw_ops[ref]
-        operations[ref] = CompactExecutionOp(
-            id=op["id"],
-            op_code=_intern_req(intern, op["op_code"]),
-            seq=op["seq"],
-            piece_id=intern(op["piece_id"]),
-            source=_intern_req(intern, op["source"]),
-            identity_active=bool(op["identity_active"]),
-            batch_quantity=op["batch_quantity"],
-        )
-        rows = raw_reports.get(ref)
-        if rows:
-            active_reports[ref] = tuple(rows)
-    return CompactBoardExecution(operations=operations, active_reports=active_reports)
-
-
-def single_op_execution_facts(board_exec: CompactBoardExecution, op_ref: str) -> Dict[str, Any]:
-    """Build a single-operation execution facts dict for ``project_actual_operation`` on one page item."""
-    op = board_exec.operations[op_ref]
-    reports = board_exec.active_reports.get(op_ref)
-    return {
-        "plan": None,
-        "operations": {
-            op_ref: {
-                "id": op.id,
-                "op_code": op.op_code,
-                "seq": op.seq,
-                "piece_id": op.piece_id,
-                "source": op.source,
-                "operation_ref": op_ref,
-                "identity_active": op.identity_active,
-                "batch_quantity": op.batch_quantity,
-            }
-        },
-        "active_loaded": frozenset((op_ref,)),
-        "active_reports": {op_ref: reports} if reports else {},
-        "reports": {},
-        "voids": {},
-        "current_tasks": {},
-        "comparison_tasks": {},
-        "latest_pauses": {},
-        "finish_estimates": {},
-        "effective_paused": frozenset(),
     }

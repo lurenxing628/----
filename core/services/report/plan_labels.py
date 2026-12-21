@@ -11,6 +11,7 @@ from typing import Any, Dict, Mapping, Optional, Protocol
 
 from core.models.resource_identity import resource_display_label
 from core.services.workbench.facts.export_cells import local_time_text
+from core.shared.local_datetime import us_to_iso
 
 
 class PlannedReviewRow(Protocol):
@@ -25,9 +26,9 @@ class PlannedReviewRow(Protocol):
     @property
     def supplier_label(self) -> Optional[str]: ...
     @property
-    def start_time(self) -> str: ...
+    def start_us(self) -> int: ...
     @property
-    def end_time(self) -> str: ...
+    def end_us(self) -> int: ...
     @property
     def machine_id(self) -> Optional[str]: ...
     @property
@@ -72,8 +73,8 @@ def planned_review_labels(row: PlannedReviewRow) -> Dict[str, Any]:
     return {
         "batch_id_label": row.batch_id,
         "operation_label": operation_label(row),
-        # Schedule.start_time/end_time 是 NOT NULL 的工厂本地 ISO 文本，复盘导出写成空格分隔的展示写法。
-        "planned_start_time_label": local_time_text(row.start_time),
-        "planned_end_time_label": local_time_text(row.end_time),
+        # Schedule.start_us/end_us 是 NOT NULL 的工厂本地微秒时刻，复盘导出统一按 us_to_iso 写成空格分隔的展示写法。
+        "planned_start_time_label": local_time_text(us_to_iso(row.start_us)),
+        "planned_end_time_label": local_time_text(us_to_iso(row.end_us)),
         "planned_resource_label": _planned_resource_label(row),
     }

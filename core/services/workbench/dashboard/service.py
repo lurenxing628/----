@@ -11,14 +11,12 @@ from core.models.content import read_stored_json
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import (
     CATEGORIES,
-    MAX_FACT_ROWS,
     DashboardQuery,
     empty_handling,
     page,
     reference,
 )
 from core.models.workbench_dashboard_input import transition_rules
-from core.services.material.stage_availability import MaterialReadiness
 from core.shared.strict_json import clone_json
 from data.repositories.workbench_dashboard_repo import WorkbenchDashboardRepository
 
@@ -27,21 +25,20 @@ from .compact_rows import (
     EMPTY_HANDLING_VIEW,
     DashboardListEntry,
     entry_identity,
-    single_op_execution_facts,
     task_actual_dicts,
     task_delivery_row,
     task_downtime_dicts,
 )
 from .downtime import build_downtime_observation
-from .execution import project_actual_operation
+from .execution import project_actual_assessment
 from .external import load_external, load_external_item
 from .external_handling import DashboardExternalHandling, handling_counts, project_external_item
-from .facts import DashboardFacts, source_issue
+from .facts import DashboardFacts, capture_dashboard_material, material_category_summary
 from .policy import (
     mapped_anchors,
     read_stored,
 )
-from .projection import build_delivery_observation, category, delivery, material_batch_observation, safe_material
+from .projection import build_delivery_observation, category, delivery, project_material_batch_fact
 
 # 每类风险的目的页与一组定位键（目的页键名, 来源键名）：正式计划甘特用自己的焦点字段 selected_*，
 # 现场执行（实际甘特与现场记录）和批次页保留各自的协议；当前未评估的来源不带定位，直接打开目的页概览。
@@ -290,43 +287,6 @@ class WorkbenchDashboardService:
             raise self._not_found()
         return item
 
-    def _load_material(self, facts: DashboardFacts, handled_batch_refs):
-        with query_only(self.conn):
-            if (
-                facts.repo.count_rows("BatchMaterials") > MAX_FACT_ROWS
-                or facts.repo.count_rows("BatchMaterialArrivals") > MAX_FACT_ROWS
-            ):
-                return [], category(
-                    "unavailable",
-                    issues=[
-                        source_issue(
-                            "material_fact_limit",
-                            "全库物料需求或到料记录超过值班台单次评估上限，未截断或改报零风险；请切到「影响分析」按页查看待排批次，或到「批次管理」筛选核对。",
-                        )
-                    ],
-                )
-            req_rows = facts.repo.table("BatchMaterials")
-            arr_rows = facts.repo.table("BatchMaterialArrivals")
-            availability = MaterialReadiness(requirements=req_rows, arrivals=arr_rows)
-            day = facts.now.date().isoformat()
-            batches = facts.raw["Batches"]
-            unknown = 0
-            selected_batches = []
-            for batch in batches:
-                diagnosis = availability.readiness_diagnostics(batch, day)
-                status = diagnosis["status"]
-                if status is None:
-                    unknown += 1
-                if status != "yes" or batch["ref"] in handled_batch_refs:
-                    selected_batches.append((batch, diagnosis))
-            referenced_ids = [
-                req["material_id"]
-                for batch, _diagnosis in selected_batches
-                for req in availability.requirements[batch["batch_id"]]
-            ]
-            mat_rows = facts.repo.rows_in("Materials", "material_id", referenced_ids)
-        return safe_material(batches, selected_batches, availability, mat_rows, unknown=unknown)
-
     def load(self, as_of):
         """Read every source under the caller's snapshot; project() then needs no SQLite access."""
         self._require_snapshot()
@@ -337,8 +297,11 @@ class WorkbenchDashboardService:
             for identity in identities.values()
             if identity["category"] == "material"
         }
-        # 齐套要按批次查来源编号，留在读快照里判断；交期、报工、停机在 project() 里只用已读出的事实。
-        material = self._load_material(facts, handled_material_refs)
+        # 齐套要按批次查来源编号，留在读快照里提取不可变事实；交期、报工、停机在 project() 里只用已读出的事实。
+        with query_only(self.conn):
+            material = capture_dashboard_material(
+                facts.repo, facts.raw["Batches"], handled_material_refs, facts.now.date().isoformat()
+            )
         external_summary, receipts = load_external(self.conn, as_of, facts)
         external_items, handling = self.external_handling.read(receipts, stored, stored_by_anchor_map(identities))
         return DashboardSources(
@@ -346,17 +309,17 @@ class WorkbenchDashboardService:
             material,
             ({**external_summary, **handling}, external_items),
             stored,
-            self._anchor_mappings(facts, material[0]),
+            self._anchor_mappings(facts, material.facts),
             identities,
         )
 
-    def _anchor_mappings(self, facts, material):
+    def _anchor_mappings(self, facts, material_facts):
         """各类风险可能评估到的来源映射一次读出；是否条条有映射，投影时按实际评估到的来源核对。"""
         tasks = [task["task_ref"] for task in facts.tasks]
         anchors = {
             "delivery": facts.delivery_batch_refs,
             "downtime": tasks,
-            "material": [row["anchor_ref"] for row in material],
+            "material": [fact.batch_ref for fact in material_facts],
             "actual": tasks,
         }
         return {name: self.repo.mappings(name, refs) for name, refs in anchors.items()}
@@ -369,8 +332,10 @@ class WorkbenchDashboardService:
         for name in ("actual", "downtime"):
             found, categories[name] = facts.observations(name)
             observations_by_category[name] = found
-        found, categories["material"] = sources.material
-        observations_by_category["material"] = found
+        observations_by_category["material"] = [
+            project_material_batch_fact(fact) for fact in sources.material.facts
+        ]
+        categories["material"] = material_category_summary(sources.material)
         external_summary, external_items = sources.external
         categories["candidate"] = category(facts.candidates["state"], issues=facts.candidates["issues"])
         categories["candidate"].update(
@@ -490,14 +455,14 @@ class WorkbenchDashboardService:
         if entry.category == "delivery":
             row = chassis.delivery_items[entry.payload_key]
             batch_id = row["batch_id"]
-            batch_rows = [task_delivery_row(chassis.tasks[i]) for i in chassis.schedule_rows_by_batch.get(batch_id, ())]
+            batch_rows = [task_delivery_row(task) for task in chassis.tasks_by_batch.get(batch_id, ())]
             obs = build_delivery_observation(
                 chassis.item_plan_ref, chassis.version_batches[batch_id], batch_rows, clone_json(row)
             )
         elif entry.category == "downtime":
             hits = chassis.downtime_hits
             assert hits is not None and chassis.item_plan_ref is not None
-            task = chassis.tasks[hits.task_indices[entry.payload_key]]
+            task = hits.tasks[entry.payload_key]
             obs, _ = build_downtime_observation(
                 *task_downtime_dicts(task, chassis.item_plan_ref),
                 chassis.machine_by_id,
@@ -508,13 +473,11 @@ class WorkbenchDashboardService:
                 chassis.recorded_downtime_time,
             )
         elif entry.category == "actual":
-            assert board.execution_facts is not None
-            task = chassis.planned_tasks[entry.payload_key]
-            op_facts = single_op_execution_facts(board.execution_facts, task.operation_ref)
-            obs, _ = project_actual_operation(op_facts, board.as_of, *task_actual_dicts(task, chassis.item_plan_ref))
+            task_idx, assessment = entry.payload_key
+            task = chassis.planned_tasks[task_idx]
+            obs, _ = project_actual_assessment(assessment, *task_actual_dicts(task, chassis.item_plan_ref))
         elif entry.category == "material":
-            batch, diagnosis = board.material_selected[entry.payload_key]
-            obs = material_batch_observation(batch, board.material_availability, diagnosis, board.material_by_id)
+            obs = project_material_batch_fact(entry.payload_key)
         else:
             obs = project_external_item(
                 entry.item_ref, entry.payload_key, board.external_receipts[entry.payload_key], entry.saved

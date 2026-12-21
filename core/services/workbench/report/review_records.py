@@ -29,8 +29,8 @@ def actual_resource(directory, kind, ref):
     return directory[kind][ref]
 
 
-def project_records(operation, directory, reports, report_gaps):
-    common = {
+def _operation_record_common(operation):
+    return {
         key: operation[key]
         for key in (
             "operation_ref",
@@ -43,21 +43,48 @@ def project_records(operation, directory, reports, report_gaps):
             "supplier_label",
         )
     }
+
+
+def _build_record_row(common, *, external: bool, directory, report, report_gaps, projection_index: int):
+    row = {
+        **report.to_dict(),
+        **common,
+        "projection_index": projection_index,
+        "record_kind": "production_report",
+        "record_kind_label": "逐次报工",
+        "event_time": report.actual_end or report.actual_start,
+        "recorded_at_time_basis": "factory_local",
+        "data_quality": "incomplete" if report.report_ref in report_gaps else "complete",
+    }
+    for kind, actual_ref in (("machine", report.actual_machine_ref), ("operator", report.actual_operator_ref)):
+        resource = NOT_APPLICABLE_RESOURCE if external else actual_resource(directory, kind, actual_ref)
+        row.update({kind + "_ref": resource["ref"], kind + "_label": resource["label"]})
+    return row
+
+
+def project_record_row(operation, directory, report, report_gaps, projection_index: int):
+    """物化单条命中的逐次报工展示行，供报工专题按页补全消费。"""
+    return _build_record_row(
+        _operation_record_common(operation),
+        external=operation["operation_source"] == "external",
+        directory=directory,
+        report=report,
+        report_gaps=report_gaps,
+        projection_index=projection_index,
+    )
+
+
+def project_records(operation, directory, reports, report_gaps):
+    common = _operation_record_common(operation)
     external = operation["operation_source"] == "external"
-    records = []
-    for report in reports:
-        row = {
-            **report.to_dict(),
-            **common,
-            "projection_index": len(records),
-            "record_kind": "production_report",
-            "record_kind_label": "逐次报工",
-            "event_time": report.actual_end or report.actual_start,
-            "recorded_at_time_basis": "factory_local",
-            "data_quality": "incomplete" if report.report_ref in report_gaps else "complete",
-        }
-        for kind, actual_ref in (("machine", report.actual_machine_ref), ("operator", report.actual_operator_ref)):
-            resource = NOT_APPLICABLE_RESOURCE if external else actual_resource(directory, kind, actual_ref)
-            row.update({kind + "_ref": resource["ref"], kind + "_label": resource["label"]})
-        records.append(row)
-    return records
+    return [
+        _build_record_row(
+            common,
+            external=external,
+            directory=directory,
+            report=report,
+            report_gaps=report_gaps,
+            projection_index=index,
+        )
+        for index, report in enumerate(reports)
+    ]

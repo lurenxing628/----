@@ -74,7 +74,7 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
         if not template_refs:
             return []
         return self.fetchall(
-            """SELECT bo.op_code, bo.batch_id, bo.piece_id, bo.source,
+            """SELECT bo.piece_id, bo.source,
                       b.part_no, b.quantity AS batch_quantity,
                       r.ref AS operation_ref,
                       lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
@@ -134,4 +134,22 @@ class WorkbenchCalibrationQueryRepository(BaseRepository):
                ORDER BY operation_ref, recorded_at, report_no
                LIMIT ?""",
             (json.dumps(list(operation_refs)), limit + 1),
+        )
+
+    def selected_sample_evidence_rows(self, operation_refs):
+        """Narrow read of the stored sample evidence needed to compute export sample_revision for selected samples."""
+        return self.fetchall(
+            """SELECT r.ref AS operation_ref,
+                      bo.source,
+                      lo.lineage_ref, lo.template_operation_ref, lo.template_revision,
+                      lo.source_eligible, lo.instance_modified,
+                      oes.known_completed_quantity,
+                      oes.max_actual_end
+               FROM WorkbenchPlanSourceRefs r
+               CROSS JOIN BatchOperations bo ON bo.id = CAST(r.source_key AS INTEGER)
+               CROSS JOIN WorkbenchTemplateLineageOrigins lo ON lo.operation_ref = r.ref
+               CROSS JOIN OperationExecutionStates oes ON oes.operation_ref = r.ref
+               WHERE r.active = 1
+                 AND r.ref IN (SELECT value FROM json_each(?))""",
+            (json.dumps(list(operation_refs)),),
         )

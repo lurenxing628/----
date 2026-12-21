@@ -36,7 +36,8 @@ from core.services.workbench.facts.source_revisions import (
     OVERDUE_CATALOG_SOURCE_KEYS,
     UTILIZATION_CATALOG_SOURCE_KEYS,
 )
-from core.services.workbench.plan.delivery import admit_plan_delivery
+from core.services.workbench.plan.delivery import OfficialDeliveryCache, admit_plan_delivery
+from core.shared.strict_json import clone_json
 
 from .columns import export_title
 from .exports import ensure_export_size, metadata
@@ -81,7 +82,16 @@ RESOURCE_COLLECTIONS = {"utilization": (("machine", "machines"), ("operator", "o
                         "downtime": (("machine", "machines"),)}
 
 
-def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapshot, revisions):
+def catalog_facts(
+    reader,
+    plan_context,
+    scope,
+    *,
+    bind_snapshot,
+    precheck_snapshot,
+    revisions,
+    delivery_cache: Optional[OfficialDeliveryCache] = None,
+):
     """读事务内：定范围、续绑快照，再只读有界的原始事实和这些批次、资源的身份。
 
     超期分组、利用率的日历投影和停机的区间统计都是纯内存计算，留给读事务外的 ``catalog_workspace``。"""
@@ -110,16 +120,16 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
     if typed_days is not None:
         ensure_report_date_range_within_limit(*typed_days)
     engine = reader.engine
-    plan_delivery = None
     if scope.kind == "overdue":
         raw = engine.plan_query_repo.list_overdue_base_rows(version=resolution.version)
         keys = {"batch": {row["batch_id"] for row in raw}}
-        # 保留原底稿 SQL 不做多表 JOIN 膨胀，同读快照按版本准入匹配正式版依据。
+        # 保留原底稿 SQL 不做多表 JOIN 膨胀，同读快照按版本准入匹配正式版依据（优先命中版本级共享交付字节）。
         plan_delivery = admit_plan_delivery(
             plan_context,
             resolution,
             PlanReadScope(plan["plan_ref"]),
-            scoped_rows=plan_context.schedule_rows(resolution.version),
+            scoped_rows=None,
+            delivery_cache=delivery_cache,
         )
     elif scope.kind == "utilization":
         if scope.window_days is None:
@@ -137,16 +147,22 @@ def catalog_facts(reader, plan_context, scope, *, bind_snapshot, precheck_snapsh
         if set(mapping) != values:
             raise WorkbenchCommandRejected("identity_missing", "这张报表里有批次或资源的编号读不到，报表没有生成。请到资料总览核对后再打开。")
         identities[kind] = {key: value.ref for key, value in mapping.items()}
-    result = {
+    if scope.kind == "overdue":
+        return {
+            "scope": scope,
+            "plan": plan,
+            "raw": raw,
+            "identities": identities,
+            "fingerprint": fingerprint,
+            "plan_delivery": plan_delivery,
+        }
+    return {
         "scope": scope,
         "plan": plan,
         "raw": raw,
         "identities": identities,
         "fingerprint": fingerprint,
     }
-    if plan_delivery is not None:
-        result["plan_delivery"] = plan_delivery
-    return result
 
 
 def _identity(facts, kind, key):
@@ -200,12 +216,9 @@ def _overdue_row_diagnosis(
         return attach_check_targets(stored, carrier="report_overdue", nav_context=nav_ctx)
     if bucket == DLV_OVERDUE_PLANNED:
         if in_official_plan and official_item is not None:
-            official_diag = official_item.get("delay_diagnosis")
-            official_finish = (
-                official_item["planned_finish"].replace("T", " ")
-                if official_item.get("planned_finish")
-                else None
-            )
+            official_diag = official_item["delay_diagnosis"]
+            planned_finish = official_item["planned_finish"]
+            official_finish = planned_finish.replace("T", " ") if planned_finish is not None else None
             if (
                 official_diag is not None
                 and official_diag["kind"] == "planned_overdue"
@@ -221,7 +234,7 @@ def _overdue_row_diagnosis(
         )
         return attach_check_targets(stored, carrier="report_overdue", nav_context=nav_ctx)
     # DLV_OVERDUE_UNSCHEDULED：严禁复用 planned_overdue / actual_overdue 明细，仅在正式版明确持未排/待料明细时复用。
-    official_diag = official_item.get("delay_diagnosis") if in_official_plan and official_item is not None else None
+    official_diag = official_item["delay_diagnosis"] if in_official_plan and official_item is not None else None
     has_official_breakdown = (
         official_diag is not None
         and official_diag["kind"] in ("incomplete", "unscheduled_overdue")
@@ -242,11 +255,11 @@ def _overdue_row_diagnosis(
             "explanation": official_diag["explanation"],
             "gap_text": stored["gap_text"],
             "suggestion": official_diag["suggestion"],
-            "confirmed_items": list(official_diag["confirmed_items"]),
+            "confirmed_items": official_diag["confirmed_items"],
             "possible_clues": [],
             "ledger_items": [],
             "data_gaps": [],
-            "check_targets": list(official_diag["check_targets"]),
+            "check_targets": official_diag["check_targets"],
         }
     return attach_check_targets(stored, carrier="report_overdue", nav_context=nav_ctx)
 
@@ -254,7 +267,7 @@ def _overdue_row_diagnosis(
 def _overdue_rows(facts, *, as_of: datetime, include_sources: bool):
     rows, source_by_key = [], {}
     plan_ref = facts["plan"]["plan_ref"]
-    official_by_batch_ref = facts.get("official_by_batch_ref") or {}
+    official_by_batch_ref = facts["official_by_batch_ref"]
     in_active_by_batch_id = {raw_row["batch_id"]: raw_row["in_active_chassis"] for raw_row in facts["raw"]}
     for row, bucket, delay_us in project_overdue_entries(facts["raw"], as_of=as_of):
         batch_ref = _identity(facts, "batch", row["batch_id"])
@@ -328,12 +341,10 @@ def project_catalog_facts(facts):
     供跨查询/翻页/导出缓存共享。超期清单的 ``as_of`` 分组留到槽外按本次请求时刻投影。"""
     scope = facts["scope"]
     if scope.kind == "overdue":
-        plan_delivery = facts.get("plan_delivery")
-        official_by_batch_ref = (
-            {item["batch_ref"]: item for item in plan_delivery.project(carrier="report_overdue").items}
-            if plan_delivery is not None
-            else {}
-        )
+        official_by_batch_ref = {
+            item["batch_ref"]: item
+            for item in facts["plan_delivery"].project(carrier="report_overdue").items
+        }
         return {
             "scope": scope,
             "plan": facts["plan"],
@@ -381,7 +392,7 @@ def catalog_workspace(facts, page, *, as_of: datetime):
         "plan": dict(facts["plan"]),
         "scope": {**scope.scope(), **metric_scope},
         "topic": scope.kind,
-        "rows": visible if scope.kind == "overdue" else [dict(row) for row in visible],
+        "rows": clone_json(visible),
         "columns": [{"key": key, "label": label} for key, label in CATALOG_COLUMNS[scope.kind]],
         "summary": {"rows": len(rows)},
         "page": pagination,

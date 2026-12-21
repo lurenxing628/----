@@ -9,13 +9,11 @@ the calendar sources (over a read limit) every resource is read against one ``Un
 measures one cell per resource and lists no natural day it is not asked for.
 """
 
-import threading
 from dataclasses import dataclass
 from datetime import datetime
 from typing import (
     AbstractSet,
     Any,
-    Callable,
     Dict,
     FrozenSet,
     Iterable,
@@ -27,6 +25,7 @@ from typing import (
     Tuple,
 )
 
+from core.infrastructure.connection_guards import query_only
 from core.models.workbench_capacity_issues import issue
 from core.models.workbench_load_limits import MAX_CALENDAR_DATES, MAX_OCCUPANCY_FRAME_CELLS
 from core.services.workbench.facts.calendar_days import CalendarDayQueries
@@ -35,7 +34,6 @@ from core.services.workbench.facts.current_resource_calendar import calendar_fro
 from core.services.workbench.facts.project_frame import ProjectFrame
 from core.services.workbench.facts.resource_calendar import ResourceCalendar, natural_day_page
 from core.services.workbench.facts.resource_frames import (
-    CompactOccupancyRow,
     FrameCalendar,
     UnreadCalendar,
     natural_day_count,
@@ -52,10 +50,12 @@ from core.services.workbench.plan.occupancy import (
     planned_in_window,
 )
 from core.services.workbench.plan.occupancy_constraints import RowConstraints, recorded_op_type_refs
-from core.shared.local_datetime import datetime_to_us, row_interval
+from core.shared.local_datetime import LocalWindow, datetime_to_us, row_interval, us_to_datetime
 from data.repositories.calendar_facts_repo import CalendarFactsRepository
+from data.repositories.workbench_dashboard_source_repo import DashboardSourceRepository
+from data.repositories.workbench_identity_repo import WorkbenchIdentityRepository
 
-_RESOURCE_DAYS_LOCK = threading.Lock()
+from .compact_rows import DashboardTask
 
 
 def _state(states):
@@ -114,41 +114,272 @@ def _project_resource_calendars(
 
 
 @dataclass(frozen=True)
-class DashboardResourceDays:
-    """Compact immutable resident state for on-demand ``section="resource_days"`` page measurement.
+class ResourceDaysNarrowPlan:
+    """Single-pass request-local narrow-read plan for ``section="resource_days"`` (never cached)."""
 
-    Retains only window bounds, frozen calendar context, cohort resource descriptors, and per-resource
-    compact 7-tuple occupancy rows; each ``resource_days`` request builds a request-local
-    ``ResourceTaskIndex`` so no mutable cell cache or heavy task dicts stay resident in LRU."""
+    kind: str
+    resource_ref: str
+    label: str
+    page_low: datetime
+    page_high: datetime
+    effective_low: datetime
+    effective_high: datetime
+    plan_ref: str
+    unread_reason: Optional[str]
+    has_actual_segment: bool
+    occ_tasks: List[Dict[str, Any]]
+    intervals: Dict[OccupancyKey, Tuple[datetime, datetime]]
+    actual_refs: FrozenSet[OccupancyKey]
 
-    start: datetime
-    end: datetime
-    calendar: FrameCalendar
-    resources_by_key: Dict[Tuple[str, str], Dict[str, Any]]
-    rows_by_resource: Dict[Tuple[str, str], Tuple[CompactOccupancyRow, ...]]
 
-    @property
-    def day_count(self) -> int:
-        return natural_day_count(datetime_to_us(self.start), datetime_to_us(self.end))
+@dataclass(frozen=True)
+class ResourceDaysNarrowCapture:
+    """Single-resource, single-page calendar capture for on-demand ``section="resource_days"``."""
 
-    def resource_days(self, kind: str, ref: str, first: int, last: int) -> List[Dict[str, Any]]:
-        low, high = natural_day_page(self.start, self.end, first, last)
-        key = (kind, ref)
-        resource_base = self.resources_by_key[key]
-        rows = self.rows_by_resource.get(key, ())
-        with _RESOURCE_DAYS_LOCK:
-            ((resource, day_calendar),) = _project_resource_calendars(self.calendar, [resource_base], low, high)
-            index = ResourceTaskIndex.from_compact_rows(
-                {key: rows},
-                self.start,
-                self.end,
-                calendar=self.calendar,
+    plan: ResourceDaysNarrowPlan
+    schema_version: List[Dict[str, Any]]
+    binding_key: Optional[str]
+    sources: Optional[Dict[str, Any]]
+    unread_machine: Optional[Dict[str, Any]]
+    unread_operator: Optional[Dict[str, Any]]
+
+
+def prepare_resource_days_narrow(
+    tasks: Sequence[DashboardTask],
+    *,
+    kind: str,
+    resource_ref: str,
+    label: str,
+    window_start: datetime,
+    window_end: datetime,
+    first: int,
+    last: int,
+    plan_ref: str,
+    unread_reason: Optional[str],
+) -> ResourceDaysNarrowPlan:
+    """Single pass over ``tasks`` outside the read slot: build occupancy rows and evidence window ``E``."""
+    page_low, page_high = natural_day_page(window_start, window_end, first, last)
+    page_low_us = datetime_to_us(page_low)
+    page_high_us = datetime_to_us(page_high)
+    is_machine = kind == "machine"
+
+    occ_tasks: List[Dict[str, Any]] = []
+    intervals: Dict[OccupancyKey, Tuple[datetime, datetime]] = {}
+    actual_refs = set()
+    has_actual_segment = False
+    overlapping_planned: List[Tuple[datetime, datetime]] = []
+
+    def append_row(
+        task: DashboardTask,
+        segment_index: Optional[int],
+        start_dt: datetime,
+        end_dt: datetime,
+        machine_ref: Optional[str],
+        machine_label: Optional[str],
+        operator_ref: Optional[str],
+        operator_label: Optional[str],
+        *,
+        actual: bool,
+    ) -> None:
+        occ_key: OccupancyKey = (task.task_ref, segment_index)
+        occ_tasks.append({
+            "row_ref": task.task_ref,
+            "segment_index": segment_index,
+            "operation_ref": task.operation_ref,
+            "source": "internal",
+            "machine": None if machine_ref is None else {"ref": machine_ref, "label": machine_label},
+            "operator": None if operator_ref is None else {"ref": operator_ref, "label": operator_label},
+        })
+        intervals[occ_key] = (start_dt, end_dt)
+        if actual:
+            actual_refs.add(occ_key)
+
+    for task in tasks:
+        if task.source != "internal":
+            continue
+        if task.occupied_segments:
+            actual_index = 0
+            for seg in task.occupied_segments:
+                if seg.role != "actual":
+                    continue
+                seg_idx = actual_index
+                actual_index += 1
+                if (seg.machine_ref if is_machine else seg.operator_ref) != resource_ref:
+                    continue
+                has_actual_segment = True
+                start_dt, end_dt = datetime.fromisoformat(seg.start), datetime.fromisoformat(seg.end)
+                if start_dt < end_dt and start_dt < page_high and end_dt > page_low:
+                    append_row(
+                        task,
+                        seg_idx,
+                        start_dt,
+                        end_dt,
+                        seg.machine_ref,
+                        seg.machine_label,
+                        seg.operator_ref,
+                        seg.operator_label,
+                        actual=True,
+                    )
+        # 表级 CHECK 约束保证 execution_seed 恰好对应 report_protected：其余自制正时长计划行统一按任务归属入行。
+        if (
+            task.retention_reason != "report_protected"
+            and task.start_us < task.end_us
+            and (task.machine_ref if is_machine else task.operator_ref) == resource_ref
+            and task.start_us < page_high_us
+            and task.end_us > page_low_us
+        ):
+            start_dt, end_dt = us_to_datetime(task.start_us), us_to_datetime(task.end_us)
+            append_row(
+                task,
+                None,
+                start_dt,
+                end_dt,
+                task.machine_ref,
+                task.machine_label,
+                task.operator_ref,
+                task.operator_label,
+                actual=False,
             )
-            (days,) = measure_streamed(
-                [(index, resource, index.day_cells_needs(resource, day_calendar, start=low, end=high), day_calendar)],
-                lambda idx, res, cal: idx.day_cells(res, cal, start=low, end=high),
+            overlapping_planned.append((start_dt, end_dt))
+
+    if overlapping_planned:
+        effective_low = max(window_start, min(page_low, *(r_start for r_start, _ in overlapping_planned)))
+        effective_high = min(window_end, max(page_high, *(r_end for _, r_end in overlapping_planned)))
+    else:
+        effective_low, effective_high = page_low, page_high
+
+    return ResourceDaysNarrowPlan(
+        kind=kind,
+        resource_ref=resource_ref,
+        label=label,
+        page_low=page_low,
+        page_high=page_high,
+        effective_low=effective_low,
+        effective_high=effective_high,
+        plan_ref=plan_ref,
+        unread_reason=unread_reason,
+        has_actual_segment=has_actual_segment,
+        occ_tasks=occ_tasks,
+        intervals=intervals,
+        actual_refs=frozenset(actual_refs),
+    )
+
+
+def capture_resource_days_narrow(
+    conn,
+    plan: ResourceDaysNarrowPlan,
+) -> ResourceDaysNarrowCapture:
+    """Read only the selected resource's calendar facts over its evidence window ``E`` inside a caller snapshot."""
+    with query_only(conn):
+        identity = WorkbenchIdentityRepository(conn).get(plan.resource_ref)
+        if identity is not None and identity.active and identity.kind == plan.kind:
+            entity_key: Optional[str] = identity.entity_key
+            binding_key: Optional[str] = entity_key
+        else:
+            entity_key = None
+            binding_key = plan.resource_ref if plan.has_actual_segment else None
+
+        if plan.unread_reason is not None:
+            cal_repo = CalendarFactsRepository(conn)
+            unread_machine: Optional[Dict[str, Any]] = None
+            unread_operator: Optional[Dict[str, Any]] = None
+            if entity_key is not None:
+                if plan.kind == "machine":
+                    rows = cal_repo.machines([entity_key], limit=1)
+                    unread_machine = rows[0] if rows else None
+                else:
+                    rows = cal_repo.operators([entity_key], limit=1)
+                    unread_operator = rows[0] if rows else None
+            return ResourceDaysNarrowCapture(
+                plan=plan,
+                schema_version=[],
+                binding_key=binding_key,
+                sources=None,
+                unread_machine=unread_machine,
+                unread_operator=unread_operator,
             )
-        return [dict(day, label=resource["label"]) for day in days]
+
+        schema_version = DashboardSourceRepository(conn).table("SchemaVersion")
+        evidence_window = LocalWindow(
+            plan.effective_low,
+            plan.effective_high,
+            end_inclusive=plan.effective_low == plan.effective_high,
+        )
+        span = calendar_read_span(evidence_window)
+        machine_ids = [entity_key] if plan.kind == "machine" and entity_key is not None else []
+        operator_ids = [entity_key] if plan.kind == "operator" and entity_key is not None else []
+        reader = CalendarFacts(conn)
+        reader.calendar(span.first_policy_date.isoformat(), span.last_policy_date.isoformat(), operator_ids)
+        reader.resource_states(machine_ids, operator_ids, plan.effective_low, plan.effective_high)
+    return ResourceDaysNarrowCapture(
+        plan=plan,
+        schema_version=schema_version,
+        binding_key=binding_key,
+        sources=reader.rows,
+        unread_machine=None,
+        unread_operator=None,
+    )
+
+
+def project_resource_days_narrow(capture: ResourceDaysNarrowCapture) -> List[Dict[str, Any]]:
+    """Project one resource's natural-day cells over its requested page outside SQLite."""
+    plan = capture.plan
+    if capture.sources is not None:
+        identities: Dict[str, List[Tuple[str, str]]] = {"machine": [], "operator": []}
+        if capture.binding_key is not None:
+            identities[plan.kind].append((capture.binding_key, plan.resource_ref))
+        frame_calendar: FrameCalendar = calendar_from_sources(
+            capture.sources,
+            schema_version=capture.schema_version,
+            identities=identities,
+            plan_ref=plan.plan_ref,
+            start=plan.effective_low,
+            end=plan.effective_high,
+        )
+    else:
+        assert plan.unread_reason is not None
+        unread_machines = (
+            {plan.resource_ref: capture.unread_machine}
+            if plan.kind == "machine" and capture.unread_machine is not None
+            else {}
+        )
+        unread_operators = (
+            {plan.resource_ref: capture.unread_operator}
+            if plan.kind == "operator" and capture.unread_operator is not None
+            else {}
+        )
+        frame_calendar = UnreadCalendar(
+            [issue(plan.unread_reason)],
+            machines=unread_machines,
+            operators=unread_operators,
+        )
+    resource_base = {"kind": plan.kind, "ref": plan.resource_ref, "label": plan.label}
+    ((resource, day_calendar),) = _project_resource_calendars(
+        frame_calendar, [resource_base], plan.page_low, plan.page_high
+    )
+    index = ResourceTaskIndex(
+        plan.occ_tasks,
+        plan.effective_low,
+        plan.effective_high,
+        calendar=frame_calendar,
+        cross_window=False,
+        work_available=True,
+        source="current_transaction_snapshot",
+        task_intervals=plan.intervals,
+        actual_occupancy_refs=plan.actual_refs,
+    )
+    (days,) = measure_streamed(
+        [
+            (
+                index,
+                resource,
+                index.day_cells_needs(resource, day_calendar, start=plan.page_low, end=plan.page_high),
+                day_calendar,
+            )
+        ],
+        lambda idx, res, cal: idx.day_cells(res, cal, start=plan.page_low, end=plan.page_high),
+    )
+    return [dict(day, label=resource["label"]) for day in days]
 
 
 class ResourcePressureMetrics:
@@ -187,8 +418,8 @@ class ResourcePressureMetrics:
                             row_ref=row_ref,
                             segment_index=index,
                             source=raw["source"],
-                            start=seg.start_iso,
-                            end=seg.end_iso,
+                            start=seg.start.isoformat(),
+                            end=seg.end.isoformat(),
                             machine={"ref": seg.machine_ref, "label": seg.machine_label},
                             operator={"ref": seg.operator_ref, "label": seg.operator_label},
                         )
@@ -285,49 +516,6 @@ class ResourcePressureMetrics:
     def day_count(self) -> int:
         """The window's natural days, each resource's day rows."""
         return natural_day_count(datetime_to_us(self.start), datetime_to_us(self.end))
-
-    def to_resource_days(
-        self,
-        intern: Callable[[Optional[str]], Optional[str]],
-    ) -> DashboardResourceDays:
-        """Distill the compact resident ``DashboardResourceDays`` index and release build-time task dicts."""
-        index = self.index
-        compact_by_key: Dict[OccupancyKey, CompactOccupancyRow] = {}
-        rows_by_resource: Dict[Tuple[str, str], Tuple[CompactOccupancyRow, ...]] = {}
-        for resource_key, entries in index.rows.items():
-            grouped: List[CompactOccupancyRow] = []
-            for task, span, actual in entries:
-                occ_key = (task["row_ref"], task["segment_index"])
-                compact = compact_by_key.get(occ_key)
-                if compact is None:
-                    machine = task["machine"]
-                    operator = task["operator"]
-                    interned_row = intern(task["row_ref"])
-                    assert interned_row is not None
-                    interned_op = intern(task["operation_ref"])
-                    assert interned_op is not None
-                    m_ref: Optional[str] = None if machine is None else intern(machine["ref"])
-                    o_ref: Optional[str] = None if operator is None else intern(operator["ref"])
-                    compact = CompactOccupancyRow(
-                        row_ref=interned_row,
-                        segment_index=task["segment_index"],
-                        operation_ref=interned_op,
-                        machine_ref=m_ref,
-                        operator_ref=o_ref,
-                        span=span,
-                        actual=actual,
-                    )
-                    compact_by_key[occ_key] = compact
-                grouped.append(compact)
-            rows_by_resource[resource_key] = tuple(grouped)
-        resources_by_key = {key: dict(resource) for key, resource in self._cohort_members()[1].items()}
-        return DashboardResourceDays(
-            start=self.start,
-            end=self.end,
-            calendar=self.calendar,
-            resources_by_key=resources_by_key,
-            rows_by_resource=rows_by_resource,
-        )
 
     def resource_days(self, kind, ref, first: int, last: int) -> List[Dict[str, Any]]:
         """Cohort resource ``(kind, ref)``'s natural-day cells ``first``..``last`` (0-based, ``last`` exclusive) of the

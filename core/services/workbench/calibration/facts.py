@@ -6,7 +6,7 @@ samples are evaluated from them after it is released.
 """
 
 from datetime import datetime
-from typing import ContextManager, NamedTuple, Optional
+from typing import Any, ContextManager, Dict, List, NamedTuple, Optional, Tuple
 
 from core.models.workbench_calibration import (
     EXPORT_TOO_LARGE_MESSAGE,
@@ -21,7 +21,10 @@ from core.services.workbench.execution.ledger import ExecutionLedgerService
 from core.services.workbench.facts.source_revisions import CALIBRATION_SOURCE_KEYS, read_source_revisions
 from data.repositories.workbench_calibration_query_repo import WorkbenchCalibrationQueryRepository
 
+from .samples import ExportSampleEvidence, SelectedExportEvidence, lineage_from_row
 from .template_lineage_calibration import (
+    CalibrationEvaluation,
+    SingleTemplateCalibration,
     project_single_template_calibration,
     project_state_calibration,
 )
@@ -107,8 +110,8 @@ class CalibrationRows(NamedTuple):
     instances: list
 
 
-def evaluate_calibration(rows: CalibrationRows, *, as_of: datetime):
-    """Every template's samples and suggestion row, evaluated from rows already read; needs no connection."""
+def evaluate_calibration(rows: CalibrationRows, *, as_of: datetime) -> CalibrationEvaluation:
+    """Every template's compact suggestion record, evaluated from rows already read; needs no connection."""
     return project_state_calibration(rows.templates, rows.instances, as_of=as_of)
 
 
@@ -159,18 +162,28 @@ class CalibrationFacts:
         )
         return CalibrationRows(templates, instances)
 
-    def read_selected_reports(self, sample_refs, *, bind_snapshot):
+    def read_selected_export_evidence(self, sample_refs, *, bind_snapshot) -> SelectedExportEvidence:
         """An export's narrow follow-up read of non-empty ``sample_refs`` inside the caller's read snapshot: the same
-        snapshot must still bind, then only the filtered samples' effective report versions are looked up, refused in
-        the read transaction once there are more than a complete export can hold."""
+        snapshot must still bind, then only the filtered samples' effective report versions and sample revision
+        evidence are looked up, refused in the read transaction once there are more reports than a complete export can
+        hold."""
         self._bind(bind_snapshot)
-        rows = self.repo.selected_report_refs(sample_refs, limit=MAX_EXPORT_REPORTS)
-        if len(rows) > MAX_EXPORT_REPORTS:
+        report_rows = self.repo.selected_report_refs(sample_refs, limit=MAX_EXPORT_REPORTS)
+        if len(report_rows) > MAX_EXPORT_REPORTS:
             raise WorkbenchCommandRejected("export_too_large", EXPORT_TOO_LARGE_MESSAGE, 413)
-        result = {}
-        for row in rows:
-            result.setdefault(row["operation_ref"], []).append(row["current_revision_ref"])
-        return result
+        revision_refs_by_sample: Dict[str, List[str]] = {}
+        for row in report_rows:
+            revision_refs_by_sample.setdefault(row["operation_ref"], []).append(row["current_revision_ref"])
+        evidence_rows = self.repo.selected_sample_evidence_rows(sample_refs)
+        samples_by_ref: Dict[str, ExportSampleEvidence] = {}
+        for row in evidence_rows:
+            samples_by_ref[row["operation_ref"]] = ExportSampleEvidence(
+                completed_quantity=row["known_completed_quantity"],
+                confirmed_finish=row["max_actual_end"],
+                lineage=lineage_from_row(row),
+                operation_source=row["source"],
+            )
+        return SelectedExportEvidence(samples_by_ref, revision_refs_by_sample)
 
     def load_single_template(self, ledger_scope: ExecutionLedgerReadScope, template: CalibrationTemplate):
         """One template's candidate instances and their stored ledger facts, read inside ``ledger_scope``."""
@@ -180,8 +193,10 @@ class CalibrationFacts:
         return LoadedTemplate(template, instances, ledger)
 
 
-def project_single_template(loaded: LoadedTemplate, *, as_of: datetime):
-    """The template's samples and suggestion row, projected from facts already read; needs no connection."""
+def project_single_template(
+    loaded: LoadedTemplate, *, as_of: datetime
+) -> Tuple[SingleTemplateCalibration, Dict[str, Any]]:
+    """The template's suggestion record, samples and report histories, projected from facts already read; needs no connection."""
     projections = project_loaded_fact_map(loaded.ledger).by_ref
     result = project_single_template_calibration(loaded.template, loaded.instances, projections, as_of=as_of)
-    return {**result, "report_histories": loaded.ledger["reports"]}
+    return result, loaded.ledger["reports"]

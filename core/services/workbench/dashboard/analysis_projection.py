@@ -11,6 +11,7 @@ from core.services.workbench.facts.resource_summary import resource_summary
 from core.shared.local_datetime import row_interval
 from core.shared.strict_json import clone_json
 
+from .calendar_capture import project_resource_days_narrow
 from .compact_rows import (
     task_actual_dicts,
     task_downtime_dicts,
@@ -296,7 +297,7 @@ def project_dashboard_analysis_from_chassis(
         resources = chassis.resources
         downtime_count = chassis.downtime_total
         overlap_count = chassis.downtime_overlap_count
-        deliveries = chassis.delivery["items"] if chassis.delivery is not None else []
+        deliveries = chassis.delivery_items
         execution_count = chassis.planned_basis_count
         result = {
             "plan": clone_json(chassis.plan),
@@ -390,7 +391,7 @@ def project_dashboard_analysis_from_chassis(
             plan_ref = chassis.item_plan_ref
             assert plan_ref is not None
             hits = chassis.downtime_hits
-            selected_tasks = [chassis.tasks[hits.task_indices[idx]] for idx in selected_indices]
+            selected_tasks = [hits.tasks[idx] for idx in selected_indices]
             selected_overlaps = [
                 build_downtime_observation(
                     *task_downtime_dicts(task, plan_ref),
@@ -410,23 +411,23 @@ def project_dashboard_analysis_from_chassis(
             result["overlaps"] = _downtime_overlaps(selected_overlaps, result["tasks"])
             batches = {task["batch_ref"] for task in result["tasks"]}
             result["deliveries"] = [clone_json(row) for row in deliveries if row["batch_ref"] in batches]
+        assert narrow is not None
         result["downtimes"] = _downtime_page_records(
-            narrow or (), chassis.analysis_machines, chassis.recorded_downtime_time
+            narrow, chassis.analysis_machines, chassis.recorded_downtime_time
         )
     elif section == "material":
+        assert narrow is not None
         result["pending"] = {
             **pending,
-            "items": _project_pending_material_slice(pending_batches[low:high], narrow, as_of)
-            if narrow is not None
-            else [],
+            "items": _project_pending_material_slice(pending_batches[low:high], narrow, as_of),
         }
     elif section == "pressure":
         result["resources"] = [clone_json(row) for row in resources[low:high]]
     elif section == "resource_days":
-        assert resource is not None
+        assert resource is not None and narrow is not None
         result["resources"] = [{
             **clone_json(resource),
-            "days": chassis.resource_days(resource["kind"], resource["resource_ref"], low, high),
+            "days": project_resource_days_narrow(narrow),
         }]
     result["pagination"] = {key: pagination[key] for key in ("number", "size", "total", "pages")}
     result["pagination"].update(section=section, totals=totals)

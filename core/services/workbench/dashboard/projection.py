@@ -1,6 +1,7 @@
 """Evidence-only material and delivery risks. Unknown fields are not alarms."""
 
 from collections import defaultdict
+from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 from core.models.enums import DueState
 from core.services.material.stage_availability import MaterialReadiness
@@ -102,10 +103,10 @@ def build_delivery_observation(item_plan_ref, head, batch_schedule_rows, row):
     return obs
 
 
-def delivery_category_summary(plan_state, plan_issues, delivery_items, delivery_view):
+def delivery_category_summary(plan_state, plan_issues, delivery_items, delivery_summary):
     if plan_state != "loaded":
         return category(plan_state, issues=list(plan_issues))
-    summary = delivery_view["summary"]
+    summary = delivery_summary
     state = (
         "not_applicable"
         if delivery_items and summary["state"] == "not_applicable"
@@ -147,7 +148,7 @@ def delivery(facts):
         facts.plan_state,
         facts.plan_issues,
         facts.delivery_items,
-        facts.delivery,
+        facts.delivery["summary"] if facts.delivery is not None else None,
     )
 
 
@@ -185,71 +186,162 @@ def project_pending_material_items(facts, pending_batches):
     return items
 
 
-def _material_batch(stored_batch, status, requirements, availability, diagnosis, by_material):
+class MaterialRequirementFact(NamedTuple):
+    """Immutable single-requirement readiness fact + exact guard source-revision fields."""
+
+    req_id: int
+    material_id: str
+    raw_required_qty: Any
+    raw_available_qty: Any
+    raw_ready_status: Any
+    reviewed_batch_quantity: Any
+    quantity_review_required: Any
+    arrival_revision: str
+    material_revision: Any
+    material_ref: str
+    material_name: Any
+    material_unit: Any
+    required_quantity: float
+    available_quantity: Optional[float]
+    ready_status: Optional[str]
+
+
+class MaterialBatchFact(NamedTuple):
+    """Immutable single-batch material readiness fact decoupled from ``MaterialReadiness``."""
+
+    batch_ref: str
+    batch_id: str
+    batch_revision: Any
+    part_no: Any
+    part_name: Any
+    quantity: Any
+    due_date: Any
+    ready_date: Any
+    raw_ready_status: Any
+    priority: Any
+    effective_status: Optional[str]
+    requirements: Tuple[MaterialRequirementFact, ...]
+    readiness_issues: Tuple[Tuple[str, str], ...]
+
+    @property
+    def subject(self) -> str:
+        label = self.part_name if type(self.part_name) is str else "未填写名称"
+        return self.batch_id + " · " + label
+
+    @property
+    def risk_active(self) -> Optional[bool]:
+        return None if self.effective_status is None else bool(self.readiness_issues)
+
+
+def extract_material_batch_fact(stored_batch, availability, diagnosis, by_material) -> MaterialBatchFact:
+    """Freeze one selected batch's complete material readiness and guard facts before releasing ``MaterialReadiness``."""
     batch_id = stored_batch["batch_id"]
-    ref = stored_batch["ref"]
-    source = project_material_source(stored_batch, status, requirements, availability, diagnosis)
-    unknown = status is None
-    active = None if unknown else bool(source["readiness_issues"])
+    reasons = availability.reasons_from_diagnostics(stored_batch, diagnosis)
+    requirements = tuple(
+        MaterialRequirementFact(
+            req_id=req["id"],
+            material_id=req["material_id"],
+            raw_required_qty=req["required_qty"],
+            raw_available_qty=req["available_qty"],
+            raw_ready_status=req["ready_status"],
+            reviewed_batch_quantity=req["reviewed_batch_quantity"],
+            quantity_review_required=req["quantity_review_required"],
+            arrival_revision=availability.arrival_revision(req["id"]),
+            material_revision=mat["revision"],
+            material_ref=mat["ref"],
+            material_name=mat["name"],
+            material_unit=mat["unit"],
+            required_quantity=float(item["required"]),
+            available_quantity=None if item["available"] is None else float(item["available"]),
+            ready_status=item["status"],
+        )
+        for req in availability.requirements[batch_id]
+        for item in (diagnosis["requirements"][req["id"]],)
+        for mat in (by_material[req["material_id"]],)
+    )
+    return MaterialBatchFact(
+        batch_ref=stored_batch["ref"],
+        batch_id=batch_id,
+        batch_revision=stored_batch["revision"],
+        part_no=stored_batch["part_no"],
+        part_name=stored_batch["part_name"],
+        quantity=stored_batch["quantity"],
+        due_date=stored_batch["due_date"],
+        ready_date=stored_batch["ready_date"],
+        raw_ready_status=stored_batch["ready_status"],
+        priority=stored_batch["priority"],
+        effective_status=diagnosis["status"],
+        requirements=requirements,
+        readiness_issues=tuple((reason["code"], reason["message"]) for reason in reasons),
+    )
+
+
+def project_material_batch_fact(fact: MaterialBatchFact) -> Dict[str, Any]:
+    """Project an immutable ``MaterialBatchFact`` into the public observation DTO and exact write guard."""
+    reasons = [{"code": code, "message": message} for code, message in fact.readiness_issues]
+    requirements = [
+        {
+            "material_ref": req.material_ref,
+            "business_code": req.material_id,
+            "label": req.material_name,
+            "unit": req.material_unit,
+            "required_quantity": req.required_quantity,
+            "available_quantity": req.available_quantity,
+            "ready_status": req.ready_status,
+        }
+        for req in fact.requirements
+    ]
+    source = {
+        "kind": "batch_readiness",
+        "batch_ref": fact.batch_ref,
+        "batch_id": fact.batch_id,
+        "ready_status": fact.effective_status,
+        "ready_date": stored_date(fact.ready_date),
+        "due_date": stored_date(fact.due_date),
+        "quantity": fact.quantity,
+        "requirements": requirements,
+        "readiness_issues": reasons,
+        "basis": "batch_material_requirements_not_stock",
+    }
+    active = fact.risk_active
     code, message = {
         None: ("readiness_unknown", "齐套数据读不完整，算不出缺多少，也不能当作齐套。"),
         True: ("not_ready", "批次或已登记物料需求尚未确认齐套。"),
         False: ("ready", "当前齐套检查无缺口。"),
     }[active]
-    label = stored_batch["part_name"] if type(stored_batch["part_name"]) is str else "未填写名称"
     source_revision = {
-        "batch_revision": stored_batch["revision"],
+        "batch_revision": fact.batch_revision,
         "batch": [
-            stored_batch["part_no"],
-            stored_batch["part_name"],
-            stored_batch["quantity"],
-            stored_batch["due_date"],
-            stored_batch["ready_date"],
-            stored_batch["ready_status"],
-            stored_batch["priority"],
+            fact.part_no,
+            fact.part_name,
+            fact.quantity,
+            fact.due_date,
+            fact.ready_date,
+            fact.raw_ready_status,
+            fact.priority,
         ],
         "requirements": [
             [
-                req["id"],
-                req["material_id"],
-                req["required_qty"],
-                req["available_qty"],
-                req["ready_status"],
-                req["reviewed_batch_quantity"],
-                req["quantity_review_required"],
-                availability.arrival_revision(req["id"]),
-                by_material[req["material_id"]]["revision"],
+                req.req_id,
+                req.material_id,
+                req.raw_required_qty,
+                req.raw_available_qty,
+                req.raw_ready_status,
+                req.reviewed_batch_quantity,
+                req.quantity_review_required,
+                req.arrival_revision,
+                req.material_revision,
             ]
-            for req in availability.requirements[batch_id]
+            for req in fact.requirements
         ],
     }
     return observation(
         "material",
-        ref,
-        batch_id + " · " + label,
+        fact.batch_ref,
+        fact.subject,
         source,
         active,
         code,
         message,
         source_revision,
     )
-
-
-def material_batch_observation(stored_batch, availability, diagnosis, by_material):
-    status, batch_reqs = project_batch_material_view(stored_batch, availability, by_material, diagnosis)
-    return _material_batch(stored_batch, status, batch_reqs, availability, diagnosis, by_material)
-
-
-def project_material_batch_observation(stored_batch, availability, mat_rows, day):
-    by_material = {row["material_id"]: row for row in mat_rows}
-    diagnosis = availability.readiness_diagnostics(stored_batch, day)
-    return material_batch_observation(stored_batch, availability, diagnosis, by_material)
-
-
-def safe_material(batches, selected_batches, availability, mat_rows, *, unknown):
-    by_material = {row["material_id"]: row for row in mat_rows}
-    items = [
-        material_batch_observation(stored_batch, availability, diagnosis, by_material)
-        for stored_batch, diagnosis in selected_batches
-    ]
-    return items, category("loaded" if batches else "no_data", assessed=len(batches) - unknown, unknown=unknown)
