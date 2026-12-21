@@ -36,6 +36,7 @@
     "tools/boundary_baseline.py",
     "tools/scan_sql_boundary.py",
     "tools/scan_private_imports.py",
+    "tools/scan_read_cache_boundary.py",
     "tools/scan_dead_path_literals.py",
     "tools/scan_over_defense.py",
     "tools/over_defense_comments.py",

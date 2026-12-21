@@ -854,6 +854,7 @@ def test_daily_gate_runs_all_scanners_after_ruff_whenever_ruff_runs():
     scanners = (*shared.BOUNDARY_RATCHET_CHECK_IDS, *shared.IMPORT_CYCLE_CHECK_IDS)
     assert scanners == (
         "sql_boundary", "private_imports", "dead_path_literals", "over_defense", "dead_code_islands",
+        "read_cache_boundary",
         "import_cycles_production", "import_cycles_with_tests",
     )
     for changed_paths, scope_known in ((["core/models/batch.py"], True), ([], False)):
@@ -1322,7 +1323,7 @@ def _native_hook_fixture(tmp_path):
         "tools/test_registry_data.py", "tools/daily_gate_scope.py", "scripts/__init__.py",
         # 门禁规格从扫描器自己的扫描根与路径角色推导输入范围。
         "tools/boundary_baseline.py", "tools/path_roles.py", "tools/scan_sql_boundary.py",
-        "tools/scan_private_imports.py", "tools/scan_dead_path_literals.py", "tools/scan_over_defense.py",
+        "tools/scan_private_imports.py", "tools/scan_read_cache_boundary.py", "tools/scan_dead_path_literals.py", "tools/scan_over_defense.py",
         "tools/over_defense_comments.py", "tools/over_defense_findings.py", "tools/over_defense_tests.py",
         "tools/scan_import_cycles.py", "tools/import_cycle_analysis.py", "tools/import_cycle_baseline.py",
         "tools/import_cycle_graph.py",

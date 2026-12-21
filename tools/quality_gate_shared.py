@@ -14,6 +14,7 @@ from tools import (
     scan_import_cycles,
     scan_over_defense,
     scan_private_imports,
+    scan_read_cache_boundary,
     scan_sql_boundary,
 )
 from tools.long_gate_paths import LEDGER_REL
@@ -103,6 +104,7 @@ ENTRY_PRIVATE_IMPORTS = "private_imports"
 ENTRY_DEAD_PATH_LITERALS = "dead_path_literals"
 ENTRY_OVER_DEFENSE = "over_defense"
 ENTRY_DEAD_CODE_ISLANDS = "dead_code_islands"
+ENTRY_READ_CACHE_BOUNDARY = "read_cache_boundary"
 ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 # 全仓棘轮扫描器：只要判了 Python 源码就一起跑；它们与循环依赖扫描器的 config_file_scopes 恰好是各自的基线文件。
 BOUNDARY_RATCHET_CHECK_IDS = (
@@ -111,6 +113,7 @@ BOUNDARY_RATCHET_CHECK_IDS = (
     ENTRY_DEAD_PATH_LITERALS,
     ENTRY_OVER_DEFENSE,
     ENTRY_DEAD_CODE_ISLANDS,
+    ENTRY_READ_CACHE_BOUNDARY,
 )
 IMPORT_CYCLE_CHECK_IDS = (ENTRY_IMPORT_CYCLES_PRODUCTION, ENTRY_IMPORT_CYCLES_WITH_TESTS)
 ENTRY_VERSION_OR_ENV_PROBE = "version_or_env_probe"
@@ -186,6 +189,7 @@ QUALITY_GATE_TOOL_PATHS = [
     "tools/boundary_baseline.py",
     "tools/scan_sql_boundary.py",
     "tools/scan_private_imports.py",
+    "tools/scan_read_cache_boundary.py",
     "tools/scan_dead_path_literals.py",
     "tools/scan_over_defense.py",
     "tools/over_defense_comments.py",
@@ -1050,6 +1054,25 @@ def _boundary_ratchet_specs() -> List[GateCheckSpec]:
             # 与 pytest 类步骤同一口径：绑定依赖声明，已安装 pytest 的版本另由 pytest_version 记录。
             dependencies=_COMMON_DEPENDENCY_SCOPES,
             env_keys=(*_SCANNER_ENV_KEYS, "pytest_version"),
+        ),
+        GateCheckSpec(
+            check_id=ENTRY_READ_CACHE_BOUNDARY,
+            entry_type=ENTRY_READ_CACHE_BOUNDARY,
+            display="python -m tools.scan_read_cache_boundary --quiet-when-clean",
+            args=("python", "-m", "tools.scan_read_cache_boundary", "--quiet-when-clean"),
+            capture_output=True,
+            output_policy="normalized",
+            input_file_scopes=_dedupe_tuple(python_file_scopes(scan_read_cache_boundary.SCAN_ROOTS)),
+            config_file_scopes=(),
+            tool_file_scopes=(
+                "tools/long_gate_paths.py",
+                "tools/path_roles.py",
+                "tools/scan_read_cache_boundary.py",
+            ),
+            dependency_file_scopes=(),
+            existence_file_scopes=(),
+            env_keys=_SCANNER_ENV_KEYS,
+            reuse_policy="success",
         ),
     ]
 

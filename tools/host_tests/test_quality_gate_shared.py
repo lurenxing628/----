@@ -516,6 +516,7 @@ def test_only_dead_code_scan_reruns_when_dependency_declarations_change():
         shared.ENTRY_DEAD_PATH_LITERALS: (),
         shared.ENTRY_OVER_DEFENSE: (),
         shared.ENTRY_DEAD_CODE_ISLANDS: shared._COMMON_DEPENDENCY_SCOPES,
+        shared.ENTRY_READ_CACHE_BOUNDARY: (),
     }
     impact = explain_long_gate_impact(specs, ["requirements.txt"], repo_root=REPO_ROOT)
     affected = {entry["entry_id"]: entry["matched_categories"] for entry in impact["entries"] if entry["affected"]}

@@ -76,7 +76,7 @@ _RUFF_CONFIG_PATTERNS: Tuple[str, ...] = (
 
 
 def scanner_specs(repo_root: str) -> Tuple[GateCheckSpec, ...]:
-    """日常门禁跑的七个扫描器：五个共用棘轮与两档循环依赖，取完整门禁的同一份规格。"""
+    """复用完整门禁的边界棘轮与循环依赖扫描器规格。"""
     specs_by_id = {spec.check_id: spec for spec in build_quality_gate_check_specs(repo_root)}
     return tuple(specs_by_id[check_id] for check_id in (*BOUNDARY_RATCHET_CHECK_IDS, *IMPORT_CYCLE_CHECK_IDS))
 
