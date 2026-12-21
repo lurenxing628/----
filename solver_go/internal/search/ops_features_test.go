@@ -450,6 +450,9 @@ func TestDueFeatureBranches(t *testing.T) {
 // TestSaturatedSpansOperatorCapacity：人员容量 K=2 时，单段固定/范围外占用不构成人员阻塞，两段叠加的饱和区间才构成阻塞并合并相邻满载段。
 func TestSaturatedSpansOperatorCapacity(t *testing.T) {
 	xs := []span{{10, 40}, {15, 25}, {25, 35}, {50, 60}}
+	if got := saturatedSpans(xs, 1); !slices.Equal(got, []span{{10, 40}, {50, 60}}) {
+		t.Fatalf("K=1 饱和段应合并为 [10,40) [50,60)，实际 %+v", got)
+	}
 	if got := saturatedSpans(xs, 2); !slices.Equal(got, []span{{15, 35}}) {
 		t.Fatalf("K=2 饱和段应合并为 [15,35)，实际 %+v", got)
 	}

@@ -19,6 +19,18 @@ type depthEvent struct {
 	delta int32
 }
 
+// sortedDepthEvents 将单资源占用组展开为按时刻升序、同刻结束 (-1) 先于开始 (+1) 的深度事件，复用 dst 底层数组。
+func sortedDepthEvents(dst []depthEvent, group []capPlaced) []depthEvent {
+	events := dst[:0]
+	for _, p := range group {
+		events = append(events, depthEvent{at: p.startUs, delta: 1}, depthEvent{at: p.endUs, delta: -1})
+	}
+	slices.SortFunc(events, func(a, b depthEvent) int {
+		return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.delta, b.delta))
+	})
+	return events
+}
+
 // depthPoint 是单资源并发深度剖面的分段点：depth 在 [pts[i].at, pts[i+1].at) 上恒定，末点 depth 为 0。
 type depthPoint struct {
 	at    int64
@@ -46,13 +58,7 @@ func buildCapProfiles(resources int, placed []capPlaced) []capProfile {
 		for hi < len(placed) && placed[hi].resource == r {
 			hi++
 		}
-		events = events[:0]
-		for _, p := range placed[lo:hi] {
-			events = append(events, depthEvent{at: p.startUs, delta: 1}, depthEvent{at: p.endUs, delta: -1})
-		}
-		slices.SortFunc(events, func(a, b depthEvent) int {
-			return cmp.Compare(a.at, b.at)
-		})
+		events = sortedDepthEvents(events, placed[lo:hi])
 		pts := make([]depthPoint, 0, len(events))
 		var cur int32
 		for i := 0; i < len(events); {
@@ -145,14 +151,7 @@ func buildSaturatedSpans(resources int, placed []capPlaced, capOf func(ResourceI
 			lo = hi
 			continue
 		}
-		events = events[:0]
-		for _, p := range placed[lo:hi] {
-			events = append(events, depthEvent{at: p.startUs, delta: 1}, depthEvent{at: p.endUs, delta: -1})
-		}
-		// 结束 (-1) 排在同刻开始 (+1) 之前，保持首尾相接满载段各自独立。
-		slices.SortFunc(events, func(a, b depthEvent) int {
-			return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.delta, b.delta))
-		})
+		events = sortedDepthEvents(events, placed[lo:hi])
 		var cur int32
 		open := false
 		var satStart int64

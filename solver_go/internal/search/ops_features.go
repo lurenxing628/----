@@ -331,7 +331,7 @@ type opWinKey struct {
 	urgent   bool
 }
 
-// newCapacityView 建本卡的剩余产能量取：各资源的固定阻塞按 (lo, hi) 排序后归并成互不相交的段。
+// newCapacityView 建本卡的剩余产能量取：按各资源容量将固定占用归并成互不相交且不首尾相接的饱和阻塞段。
 func (o *ops) newCapacityView() capacityView {
 	c := &o.card
 	raw := make([][]span, c.ResourceCount())
@@ -359,14 +359,10 @@ func (o *ops) newCapacityView() capacityView {
 	return capacityView{blocks: raw, pairs: map[[2]model.ResourceID][]span{}, windows: map[opWinKey]uint64{}}
 }
 
-// saturatedSpans 求区间集 xs 上并发深度 >= cap 的正长饱和段（升序、互不相交也不首尾相接）；cap == 0 返回空，cap == 1 等价于并集。
+// saturatedSpans 求区间集 xs 上并发深度 >= cap 的正长饱和段（升序、互不相交也不首尾相接）；cap == 0 返回空。
 func saturatedSpans(xs []span, cap int) []span {
 	if len(xs) == 0 || cap == 0 {
 		return nil
-	}
-	if cap == 1 {
-		slices.SortFunc(xs, func(a, b span) int { return cmp.Or(cmp.Compare(a.lo, b.lo), cmp.Compare(a.hi, b.hi)) })
-		return unionSpans(xs, nil)
 	}
 	type ev struct {
 		at    int64

@@ -468,7 +468,7 @@ func TestChassisCardsGolden(t *testing.T) {
 // checkChassisInvariants 核有底盘响应的结构不变量（[TestChassisCardsGolden] 对每个样例调用）：恰 A、B、C 三张卡；推荐是 B、C、A
 // 中第一张有效卡，A 卡有效时 B 卡也有效；切点结论只在 B 卡上且 B 卡总有；复用卡与来源卡的安排与首次发现序号相同；拒绝行只在被拒
 // 卡上，被拒卡有解码就有拒绝行；被拒卡零底盘（见 rejectedBare）；实耗不超过预算。
-func checkChassisInvariants(t *testing.T, name string, resp *wire.SolveResponse) {
+func checkChassisInvariants(t testing.TB, name string, resp *wire.SolveResponse) {
 	t.Helper()
 	cards := resp.SolveCards
 	if len(cards) != 3 || cards[0].Role != wire.SolveCardInsertOnly || cards[1].Role != wire.SolveCardRushMinimalShift ||

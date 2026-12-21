@@ -103,13 +103,7 @@ func effectiveBusyUs(c *CardEnv, placed []capPlaced) int64 {
 		}
 		cap := int32(c.Capacity(r))
 		if cap > 0 {
-			events = events[:0]
-			for _, p := range placed[lo:hi] {
-				events = append(events, depthEvent{at: p.startUs, delta: 1}, depthEvent{at: p.endUs, delta: -1})
-			}
-			slices.SortFunc(events, func(a, b depthEvent) int {
-				return cmp.Compare(a.at, b.at)
-			})
+			events = sortedDepthEvents(events, placed[lo:hi])
 			var cur int32
 			for i := 0; i < len(events); {
 				t := events[i].at

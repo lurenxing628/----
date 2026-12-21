@@ -34,6 +34,67 @@ var searchFuzzBases = []func(rng *rand.Rand) wire.SolveRequest{
 		return cases[rng.IntN(len(cases))].req
 	},
 	func(rng *rand.Rand) wire.SolveRequest { return squeezedRequest(rng.IntN(2) == 0) },
+	// 一人多机有底盘饱和底座：3 批各 1 道工序均预设人员 0（K=2），前两批在用底盘同刻占机台 0/1 并行保留，第 3 批做工种 1（机台 2 空闲）仅受人员 K=2 饱和约束。
+	func(*rand.Rand) wire.SolveRequest {
+		req := scenarioRequest(3, 1)
+		req.CalOperators[0].MaxMachines = 2
+		for i := range req.SolveOps {
+			req.SolveOps[i].WorkUs = 2 * hourUs
+			req.SolveOps[i].HasOperator, req.SolveOps[i].OperatorIdx = true, 0
+		}
+		req.SolveOps[2].WorkTypeIdx = 1
+		req.SolveBatches[0].InChassis, req.SolveBatches[1].InChassis = true, true
+		req.SolveFills = []wire.SolveFillRow{
+			chassisFill(0, 0, 0, 8, 10),
+			chassisFill(1, 1, 0, 8, 10),
+		}
+		return req
+	},
+	// 一人多机新排并行 + 实绩/续占多分段 + 范围外实占底座：人员 0（K=2）；
+	// 工序 0 为 2 段 Completed 实绩（[6,7) m0/o1 + [7,8) m0/o0）；
+	// 工序 1 为 2 段 Continuation（[7,8) 历史 m1/o0 + [8,10) 续占末段 m0/o0）；
+	// 工序 2（待排，工种 1，预设人员 0）与工序 3（待排，工种 0，预设人员 0）各需 2h，不写死排入先后：
+	// [8,10) 恰有一道在空闲机台与续占末段（m0/o0）同人异机并行，另一道在 [10,12) 与未绑定卡内工序的 SolveOutside（OpID=9001，[10,12) m1/o0）同人异机并行。
+	func(*rand.Rand) wire.SolveRequest {
+		req := scenarioRequest(4, 1)
+		req.CalOperators[0].MaxMachines = 2
+		// 工序 0：Completed 多分段
+		op0 := &req.SolveOps[0]
+		op0.Role = wire.SolveOpHardSeed
+		op0.HasFirstStart, op0.FirstStartUs = true, dayBase+6*hourUs
+		// 工序 1：Continuation 历史分段 + 续占末段
+		op1 := &req.SolveOps[1]
+		op1.Role = wire.SolveOpHardSeed
+		op1.HasFirstStart, op1.FirstStartUs = true, dayBase+7*hourUs
+		// 工序 2 & 3：待排自制，预设人员 0
+		req.SolveOps[2].WorkTypeIdx, req.SolveOps[2].WorkUs = 1, 2*hourUs
+		req.SolveOps[2].HasOperator, req.SolveOps[2].OperatorIdx = true, 0
+		req.SolveOps[3].WorkTypeIdx, req.SolveOps[3].WorkUs = 0, 2*hourUs
+		req.SolveOps[3].HasOperator, req.SolveOps[3].OperatorIdx = true, 0
+		req.SolveSeeds = []wire.SolveSeedRow{
+			{
+				OpIdx: 0, Kind: wire.SolveSeedCompleted, StartUs: dayBase + 6*hourUs, EndUs: dayBase + 8*hourUs,
+				HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0, SegCount: 2,
+			},
+			{
+				OpIdx: 1, Kind: wire.SolveSeedContinuation, StartUs: dayBase + 8*hourUs, EndUs: dayBase + 10*hourUs,
+				HasMachine: true, MachineIdx: 0, HasOperator: true, OperatorIdx: 0, SegCount: 2,
+			},
+		}
+		req.SolveSeedSegs = []wire.SolveSeedSegRow{
+			{StartUs: dayBase + 6*hourUs, EndUs: dayBase + 7*hourUs, MachineIdx: 0, OperatorIdx: 1},
+			{StartUs: dayBase + 7*hourUs, EndUs: dayBase + 8*hourUs, MachineIdx: 0, OperatorIdx: 0},
+			{StartUs: dayBase + 7*hourUs, EndUs: dayBase + 8*hourUs, MachineIdx: 1, OperatorIdx: 0},
+			{StartUs: dayBase + 8*hourUs, EndUs: dayBase + 10*hourUs, MachineIdx: 0, OperatorIdx: 0},
+		}
+		req.SolveOutside = []wire.SolveOutsideRow{
+			{
+				OpID: 9001, MachineIdx: 1, OperatorIdx: 0, HasWorkType: true, WorkTypeIdx: 0,
+				StartUs: dayBase + 10*hourUs, EndUs: dayBase + 12*hourUs,
+			},
+		}
+		return req
+	},
 }
 
 // fuzzChassisRequest 是 chassisRequest 底座上随机铺开的有底盘请求：1..4 个批次各 1..3 道串行自制（工种 0/1、1..4 小时），批次 0
@@ -171,6 +232,7 @@ func hostShaped(req *wire.SolveRequest) {
 // 有效卡数，arrangedOps 是有效卡上有安排的活动工序数。
 type searchFuzzCoverage struct {
 	chassis, representative, piece, linear, greedy, improve, validCards, completeCards, arrangedOps, busyIntervals int
+	multiCapParallel, ownMultiCapParallel, ownContParallel, seedSegs, outsideSpans                                 int
 }
 
 func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
@@ -184,13 +246,18 @@ func (c *searchFuzzCoverage) add(o searchFuzzCoverage) {
 	c.completeCards += o.completeCards
 	c.arrangedOps += o.arrangedOps
 	c.busyIntervals += o.busyIntervals
+	c.multiCapParallel += o.multiCapParallel
+	c.ownMultiCapParallel += o.ownMultiCapParallel
+	c.ownContParallel += o.ownContParallel
+	c.seedSegs += o.seedSegs
+	c.outsideSpans += o.outsideSpans
 }
 
 // checkSearchSeed 对种子生成的请求跑完整求解并核：① 准入放行；② GOMAXPROCS = 1 与 4 的结果体与进度帧逐字节相同；③ 实耗不超过预算，
 // 三个方向的已用之和等于实耗、配额之和等于预算；④ 至少出一张卡；有底盘时出卡满足 checkChassisInvariants，无底盘时全是业务代表卡，
 // 有有效卡时必有推荐且推荐卡有效；被拒卡零底盘（rejectedBare）；⑤ 结果行与保留底盘按各卡的计数逐卡取完、没有剩余；每张有效卡的最终
 // 安排满足 checkCardArrangement，且有安排的活动工序数加卡上失败工序数等于活动工序总数。
-func checkSearchSeed(t *testing.T, seed uint64) searchFuzzCoverage {
+func checkSearchSeed(t testing.TB, seed uint64) searchFuzzCoverage {
 	t.Helper()
 	req := searchFuzzRequest(seed)
 	frame, rejection, ok := model.AdmitFrame(&req)
@@ -278,16 +345,21 @@ func checkSearchSeed(t *testing.T, seed uint64) searchFuzzCoverage {
 			}
 			continue
 		}
-		ops, busy := checkCardArrangement(t, &req, kept, own)
-		if ops+int(c.FailedOps) != activeOps {
-			t.Fatalf("种子 %d：有效卡 %d 安排了 %d 道活动工序、失败 %d 道，活动工序共 %d 道", seed, k, ops, c.FailedOps, activeOps)
+		arr := checkCardArrangement(t, &req, kept, own)
+		if arr.arrangedOps+int(c.FailedOps) != activeOps {
+			t.Fatalf("种子 %d：有效卡 %d 安排了 %d 道活动工序、失败 %d 道，活动工序共 %d 道", seed, k, arr.arrangedOps, c.FailedOps, activeOps)
 		}
 		cov.validCards++
 		if c.FailedOps == 0 {
 			cov.completeCards++
 		}
-		cov.arrangedOps += ops
-		cov.busyIntervals += busy
+		cov.arrangedOps += arr.arrangedOps
+		cov.busyIntervals += arr.busyIntervals
+		cov.multiCapParallel += arr.multiCapParallel
+		cov.ownMultiCapParallel += arr.ownMultiCapParallel
+		cov.ownContParallel += arr.ownContParallel
+		cov.seedSegs += arr.seedSegs
+		cov.outsideSpans += arr.outsideSpans
 	}
 	if len(results) != 0 || len(fills) != 0 {
 		t.Fatalf("种子 %d：按各卡计数取完后还剩结果行 %d 条、保留底盘 %d 条", seed, len(results), len(fills))
@@ -295,70 +367,208 @@ func checkSearchSeed(t *testing.T, seed uint64) searchFuzzCoverage {
 	return cov
 }
 
-// cardSpan 是资源时间线上的一段 [startUs, endUs)；fixed 是范围外实占或设备停机，不是卡上的安排。
-type cardSpan struct {
+// opWindow 是工序的排程起止窗口（供前后道与合并外协组同起同止核对）。
+type opWindow struct {
 	startUs, endUs int64
-	fixed          bool
 }
 
-// checkCardArrangement 核一张有效卡的最终安排：硬底种子、本卡保留的底盘候选 kept 与本卡结果 own 合起来每道工序至多一份安排；同一
-// 设备或人员上，卡上安排的正长区间与别的安排、范围外实占、设备停机两两不交；有安排的工序的每个活动前道都有安排且完工不晚于它开工；
-// 同一合并外协组的成员同起同止。返回有安排的活动工序数与参与资源核对的正长安排区间数。
-func checkCardArrangement(t *testing.T, req *wire.SolveRequest, kept []wire.SolveCardFillRow, own []wire.SolveResultRow) (int, int) {
+// resSpan 是资源时间线上的一段 [startUs, endUs)；key 为工序 OpID（机台停机取负序号）用于按身份去重，planned 为假表示纯历史实占、范围外实占或设备停机，fromOwn 标记来自本卡新排结果 own，fromCont 标记来自 Continuation 续占计划尾段。
+type resSpan struct {
+	startUs, endUs int64
+	key            int64
+	planned        bool
+	fromOwn        bool
+	fromCont       bool
+}
+
+type cardArrangementStats struct {
+	arrangedOps         int
+	busyIntervals       int
+	multiCapParallel    int
+	ownMultiCapParallel int
+	ownContParallel     int
+	seedSegs            int
+	outsideSpans        int
+}
+
+// checkCardArrangement 核一张有效卡的最终安排：硬底种子、本卡保留的底盘候选 kept 与本卡结果 own 合起来每道工序至多一份安排；
+// 非 GroupDerived 的自制安排两侧资源均存在、外协安排两侧资源均不存在（零长点事件照验）；同一设备（容量 1）或人员（容量 MaxMachines）上，
+// 涉计划段的正长时间片按工序身份去重的总并发不超过资源容量（纯历史重叠豁免）；有安排的工序的每个活动前道都有安排且完工不晚于它开工；
+// 同一合并外协组的成员同起同止。
+func checkCardArrangement(t testing.TB, req *wire.SolveRequest, kept []wire.SolveCardFillRow, own []wire.SolveResultRow) cardArrangementStats {
 	t.Helper()
-	spans := map[uint32]cardSpan{}
-	machines := make([][]cardSpan, req.MachineCount)
-	operators := make([][]cardSpan, req.OperatorCount)
-	planned := 0
-	place := func(op uint32, startUs, endUs int64, hasMachine bool, machine uint32, hasOperator bool, operator uint32) {
+	spans := map[uint32]opWindow{}
+	machines := make([][]resSpan, req.MachineCount)
+	operators := make([][]resSpan, req.OperatorCount)
+	var stats cardArrangementStats
+	recordOp := func(op uint32, startUs, endUs int64) {
 		if _, dup := spans[op]; dup {
 			t.Fatalf("工序 %d 在同一张卡上有两份安排", op)
 		}
-		s := cardSpan{startUs: startUs, endUs: endUs}
-		spans[op] = s
+		spans[op] = opWindow{startUs: startUs, endUs: endUs}
+	}
+	checkResources := func(opIdx uint32, hasMachine, hasOperator bool, source string) {
+		if req.SolveOps[opIdx].External {
+			if hasMachine || hasOperator {
+				t.Fatalf("%s：外协工序 %d 不应携带资源（hasMachine=%t hasOperator=%t）", source, opIdx, hasMachine, hasOperator)
+			}
+			return
+		}
+		if !hasMachine || !hasOperator {
+			t.Fatalf("%s：自制工序 %d 缺失资源（hasMachine=%t hasOperator=%t）", source, opIdx, hasMachine, hasOperator)
+		}
+	}
+	addOcc := func(key, startUs, endUs int64, hasMachine bool, machine uint32, hasOperator bool, operator uint32, planned, fromOwn, fromCont bool) {
 		if endUs <= startUs {
 			return
 		}
+		rs := resSpan{startUs: startUs, endUs: endUs, key: key, planned: planned, fromOwn: fromOwn, fromCont: fromCont}
 		if hasMachine {
-			machines[machine] = append(machines[machine], s)
-			planned++
+			machines[machine] = append(machines[machine], rs)
+			stats.busyIntervals++
 		}
 		if hasOperator {
-			operators[operator] = append(operators[operator], s)
-			planned++
+			operators[operator] = append(operators[operator], rs)
+			stats.busyIntervals++
 		}
 	}
+	segPos := 0
 	for _, s := range req.SolveSeeds {
-		place(s.OpIdx, s.StartUs, s.EndUs, s.HasMachine, s.MachineIdx, s.HasOperator, s.OperatorIdx)
+		recordOp(s.OpIdx, s.StartUs, s.EndUs)
+		segs := req.SolveSeedSegs[segPos : segPos+int(s.SegCount)]
+		segPos += int(s.SegCount)
+		key := req.SolveOps[s.OpIdx].OpID
+		switch s.Kind {
+		case wire.SolveSeedCompleted, wire.SolveSeedContinuation:
+			checkResources(s.OpIdx, s.HasMachine, s.HasOperator, "实绩/续占种子")
+			hist := len(segs)
+			if s.Kind == wire.SolveSeedContinuation {
+				hist--
+			}
+			for i, g := range segs {
+				stats.seedSegs++
+				isContTail := s.Kind == wire.SolveSeedContinuation && i >= hist
+				addOcc(key, g.StartUs, g.EndUs, true, g.MachineIdx, true, g.OperatorIdx, i >= hist, false, isContTail)
+			}
+		case wire.SolveSeedPinned, wire.SolveSeedHoldWindow:
+			checkResources(s.OpIdx, s.HasMachine, s.HasOperator, "硬底种子")
+			if !req.SolveOps[s.OpIdx].External {
+				addOcc(key, s.StartUs, s.EndUs, s.HasMachine, s.MachineIdx, s.HasOperator, s.OperatorIdx, true, false, false)
+			}
+		case wire.SolveSeedGroupDerived:
+		}
 	}
 	for _, k := range kept {
 		fl := &req.SolveFills[k.FillIdx]
-		place(fl.OpIdx, fl.StartUs, fl.EndUs, fl.HasMachine, fl.MachineIdx, fl.HasOperator, fl.OperatorIdx)
+		recordOp(fl.OpIdx, fl.StartUs, fl.EndUs)
+		checkResources(fl.OpIdx, fl.HasMachine, fl.HasOperator, "保留底盘")
+		if !req.SolveOps[fl.OpIdx].External {
+			addOcc(req.SolveOps[fl.OpIdx].OpID, fl.StartUs, fl.EndUs, fl.HasMachine, fl.MachineIdx, fl.HasOperator, fl.OperatorIdx, true, false, false)
+		}
 	}
 	for _, r := range own {
-		place(r.OpIdx, r.StartUs, r.EndUs, r.HasMachine, r.MachineIdx, r.HasOperator, r.OperatorIdx)
+		recordOp(r.OpIdx, r.StartUs, r.EndUs)
+		checkResources(r.OpIdx, r.HasMachine, r.HasOperator, "新排结果")
+		addOcc(req.SolveOps[r.OpIdx].OpID, r.StartUs, r.EndUs, r.HasMachine, r.MachineIdx, r.HasOperator, r.OperatorIdx, true, true, false)
 	}
 	for _, o := range req.SolveOutside {
-		machines[o.MachineIdx] = append(machines[o.MachineIdx], cardSpan{o.StartUs, o.EndUs, true})
-		operators[o.OperatorIdx] = append(operators[o.OperatorIdx], cardSpan{o.StartUs, o.EndUs, true})
+		stats.outsideSpans++
+		rs := resSpan{startUs: o.StartUs, endUs: o.EndUs, key: o.OpID, planned: false}
+		machines[o.MachineIdx] = append(machines[o.MachineIdx], rs)
+		operators[o.OperatorIdx] = append(operators[o.OperatorIdx], rs)
 	}
-	for _, d := range req.Downtimes {
-		machines[d.MachineIdx] = append(machines[d.MachineIdx], cardSpan{d.StartUs, d.EndUs, true})
+	for idx, d := range req.Downtimes {
+		machines[d.MachineIdx] = append(machines[d.MachineIdx], resSpan{startUs: d.StartUs, endUs: d.EndUs, key: -(int64(idx) + 1), planned: false})
 	}
-	for kind, timelines := range [][][]cardSpan{machines, operators} {
+	type ev struct {
+		at       int64
+		key      int64
+		delta    int8
+		planned  bool
+		fromOwn  bool
+		fromCont bool
+	}
+	for kind, timelines := range [][][]resSpan{machines, operators} {
 		for r, line := range timelines {
-			for i, a := range line {
-				for _, b := range line[i+1:] {
-					if !(a.fixed && b.fixed) && a.startUs < b.endUs && b.startUs < a.endUs {
-						t.Fatalf("资源（0 设备 1 人员）%d/%d 上 %+v 与 %+v 重叠", kind, r, a, b)
+			cap := 1
+			if kind == 1 {
+				cap = int(req.CalOperators[r].MaxMachines)
+			}
+			if len(line) == 0 || (cap > 0 && len(line) == 1) {
+				continue
+			}
+			events := make([]ev, 0, 2*len(line))
+			for _, sp := range line {
+				events = append(events,
+					ev{at: sp.startUs, key: sp.key, delta: 1, planned: sp.planned, fromOwn: sp.fromOwn, fromCont: sp.fromCont},
+					ev{at: sp.endUs, key: sp.key, delta: -1, planned: sp.planned, fromOwn: sp.fromOwn, fromCont: sp.fromCont},
+				)
+			}
+			slices.SortFunc(events, func(a, b ev) int {
+				return cmp.Or(cmp.Compare(a.at, b.at), cmp.Compare(a.delta, b.delta))
+			})
+			active := map[int64]int{}
+			planned := map[int64]int{}
+			ownActive := map[int64]int{}
+			contActive := map[int64]int{}
+			for i := 0; i < len(events); {
+				t0 := events[i].at
+				for i < len(events) && events[i].at == t0 {
+					e := events[i]
+					if e.delta > 0 {
+						active[e.key]++
+						if e.planned {
+							planned[e.key]++
+						}
+						if e.fromOwn {
+							ownActive[e.key]++
+						}
+						if e.fromCont {
+							contActive[e.key]++
+						}
+					} else {
+						if active[e.key]--; active[e.key] == 0 {
+							delete(active, e.key)
+						}
+						if e.planned {
+							if planned[e.key]--; planned[e.key] == 0 {
+								delete(planned, e.key)
+							}
+						}
+						if e.fromOwn {
+							if ownActive[e.key]--; ownActive[e.key] == 0 {
+								delete(ownActive, e.key)
+							}
+						}
+						if e.fromCont {
+							if contActive[e.key]--; contActive[e.key] == 0 {
+								delete(contActive, e.key)
+							}
+						}
+					}
+					i++
+				}
+				if i < len(events) && len(planned) > 0 {
+					if len(active) > cap {
+						t.Fatalf("资源（0 设备 1 人员）%d/%d 在 [%d,%d) 并发 %d 超过容量 %d", kind, r, t0, events[i].at, len(active), cap)
+					}
+					if kind == 1 && cap > 1 && len(active) >= 2 {
+						if len(planned) >= 2 {
+							stats.multiCapParallel++
+						}
+						if len(ownActive) > 0 {
+							stats.ownMultiCapParallel++
+							if len(contActive) > 0 {
+								stats.ownContParallel++
+							}
+						}
 					}
 				}
 			}
 		}
 	}
 	at := uint32(0)
-	arranged := 0
-	groups := map[uint32]cardSpan{}
+	groups := map[uint32]opWindow{}
 	for i, op := range req.SolveOps {
 		preds := req.SolvePreds[at : at+op.PredCount]
 		at += op.PredCount
@@ -367,7 +577,7 @@ func checkCardArrangement(t *testing.T, req *wire.SolveRequest, kept []wire.Solv
 			continue
 		}
 		if op.Role != wire.SolveOpInactive {
-			arranged++
+			stats.arrangedOps++
 		}
 		for _, p := range preds {
 			pred := &req.SolveOps[p.PredOpIdx]
@@ -388,10 +598,10 @@ func checkCardArrangement(t *testing.T, req *wire.SolveRequest, kept []wire.Solv
 			groups[op.ExtGroupIdx] = s
 		}
 	}
-	return arranged, planned
+	return stats
 }
 
-// searchFuzzSeeds 让 seed mod 底座数取遍全部底座、奇偶取遍贪心与 improve（种子 0..17）。
+// searchFuzzSeeds 让 seed mod 底座数取遍全部底座、奇偶取遍贪心与 improve（种子 0..2*底座数-1）。
 var searchFuzzSeeds = func() []uint64 {
 	seeds := make([]uint64, 2*len(searchFuzzBases))
 	for i := range seeds {
@@ -400,8 +610,8 @@ var searchFuzzSeeds = func() []uint64 {
 	return seeds
 }()
 
-// TestSearchFuzzSeedsCoverEveryShape：模糊测试的种子语料覆盖有底盘与无底盘、分件与线性、贪心与 improve，且确有有效卡、没有失败与
-// 部分失败的有效卡、有安排的工序与参与资源核对的正长区间。
+// TestSearchFuzzSeedsCoverEveryShape：模糊测试的种子语料覆盖有底盘与无底盘、分件与线性、贪心与 improve、一人多机并行（含新排结果真实参与及与续占尾段同人异机并行）、
+// 种子分段与范围外实占，且确有有效卡、没有失败与部分失败的有效卡、有安排的工序与参与资源核对的正长区间。
 func TestSearchFuzzSeedsCoverEveryShape(t *testing.T) {
 	var cov searchFuzzCoverage
 	for _, seed := range searchFuzzSeeds {
@@ -410,14 +620,17 @@ func TestSearchFuzzSeedsCoverEveryShape(t *testing.T) {
 	t.Logf("覆盖 %+v", cov)
 	if cov.chassis == 0 || cov.representative == 0 || cov.piece == 0 || cov.linear == 0 || cov.greedy == 0 || cov.improve == 0 ||
 		cov.validCards == 0 || cov.completeCards == 0 || cov.completeCards == cov.validCards || cov.arrangedOps == 0 ||
-		cov.busyIntervals == 0 {
+		cov.busyIntervals == 0 || cov.multiCapParallel == 0 || cov.ownMultiCapParallel == 0 || cov.ownContParallel == 0 ||
+		cov.seedSegs == 0 || cov.outsideSpans == 0 {
 		t.Fatalf("种子语料覆盖不全：%+v", cov)
 	}
 }
 
-// FuzzSearchDeterminismAndValidity 是求解全链路的合法域模糊入口（核对见 checkSearchSeed）。
+// FuzzSearchDeterminismAndValidity 是求解全链路的合法域模糊入口（全量形态覆盖由 TestSearchFuzzSeedsCoverEveryShape 核验，
+// 入口仅挂载代表性全形与多机并行种子以避免重复全量求解）。
 func FuzzSearchDeterminismAndValidity(f *testing.F) {
-	for _, seed := range searchFuzzSeeds {
+	n := uint64(len(searchFuzzBases))
+	for _, seed := range []uint64{2, 6, n - 2, n - 1, n + 2, 2*n - 1} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, seed uint64) {

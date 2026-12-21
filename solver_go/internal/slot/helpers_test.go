@@ -38,7 +38,7 @@ var downtimeRows = []wire.DowntimeInputRow{
 // slotEnv 是放置测试用的卡（只用到日历与停机，没有工序；经 model.AdmitFrame 准入、派生不保留底盘的卡）：默认时段集 0 是 08:00–16:00；时段集 1 是 08:00–12:00、
 // 13:00–17:00；时段集 2 是夜班 20:00–次日 04:00。人员 0 不绑班次；人员 1 周二按时段集 1、效率 50%，周三只许急件；人员 2 周一到
 // 周五上夜班，周六按时段集 0 加班。
-func slotEnv(t *testing.T) model.CardEnv {
+func slotEnv(t testing.TB) model.CardEnv {
 	t.Helper()
 	personal := []wire.CalPersonalDayRow{
 		{OperatorIdx: 1, Day: monday + 1, AllowNormal: true, AllowUrgent: true, EffBp: 5000, PeriodSet: 1},

@@ -71,10 +71,11 @@ func enumerateCandidates(req *wire.SolveRequest, op int, excluded []ResourceID) 
 // TestCandidatesPropertiesRandom 用随机授权、设备工种、停用、未证、技能、预设与个人休息日（人员随机从周二起休到日历末日，证明据此
 // 给出排除人员）生成大量准入通过的帧，逐工序核：
 //   - Candidates 恰是从原始资源表独立枚举、再扣掉本卡证明排除人员的候选（enumerateCandidates，含授权秩）；
-//   - 对应需求掩码位置位当且仅当工序的每条候选配对都用到这台设备或这名人员（逐 (设备, 人员) 对拍）。
+//   - 对应需求掩码位置位当且仅当工序的每条候选配对都在静态独占语义下被这台设备或这名容量为 1 的人员挡住（逐 (设备, 人员) 对拍）。
 func TestCandidatesPropertiesRandom(t *testing.T) {
 	r := lcg(7)
-	admitted, checked, blocking, tightened, presetOperator := 0, 0, 0, 0, 0
+	admitted, checked, blocking, tightened, presetOperator, multiCapDiff := 0, 0, 0, 0, 0, 0
+	allCap1 := []wire.CalOperatorRow{{MaxMachines: 1}, {MaxMachines: 1}, {MaxMachines: 1}}
 	for range 3000 {
 		req := solveFrame()
 		req.QualMachineTypes, req.SolveAuthorizations, req.SolveUnproven = nil, nil, nil
@@ -100,6 +101,7 @@ func TestCandidatesPropertiesRandom(t *testing.T) {
 		}
 		req.QualOperators[2].SkillsDeclared = r.below(2) == 0
 		for o := range uint32(3) {
+			req.CalOperators[o].MaxMachines = uint8(1 + r.below(3))
 			if r.below(3) == 0 {
 				req.CalPersonalDays = append(req.CalPersonalDays, proveHoliday(o, monday+1, req.CalLastDay)...)
 			}
@@ -122,8 +124,9 @@ func TestCandidatesPropertiesRandom(t *testing.T) {
 		}
 		admitted++
 		c := f.Card(CardSpec{})
-		masks := demandMaskTable(&c, candidateOps[:]...)
-		for _, op := range candidateOps {
+		ops := pendingInternalOps(&c, &req)
+		masks := demandMaskTable(&c, ops...)
+		for _, op := range ops {
 			cands := c.Candidates(int(op))
 			if want := enumerateCandidates(&req, int(op), c.proof.exhausted[op]); !slices.EqualFunc(cands, want, equalCandidate) {
 				t.Fatalf("工序 %d：候选 %+v，按原始资源表应为 %+v", op, cands, want)
@@ -136,20 +139,22 @@ func TestCandidatesPropertiesRandom(t *testing.T) {
 			}
 			for m := range ResourceID(3) {
 				for o := operatorRes(0); o <= operatorRes(2); o++ {
-					want := allPairsHit(cands, m, o)
+					want := allPairsHit(cands, m, o, req.MachineCount, req.CalOperators)
 					if got := masks[m][o]&(1<<op) != 0; got != want {
 						t.Fatalf("工序 %d 候选 %+v：需求掩码(%d,%d)=%v，枚举为 %v", op, cands, m, o, got, want)
 					}
 					checked++
 					if want {
 						blocking++
+					} else if allPairsHit(cands, m, o, req.MachineCount, allCap1) {
+						multiCapDiff++
 					}
 				}
 			}
 		}
 	}
-	if admitted < 300 || tightened < 100 || presetOperator < 150 || blocking == 0 || blocking == checked {
-		t.Fatalf("对拍覆盖不足：准入 %d 帧（排除人员 %d 次，预设人员 %d 次），判定 %d 次，其中挡住 %d 次",
-			admitted, tightened, presetOperator, checked, blocking)
+	if admitted < 300 || tightened < 100 || presetOperator < 150 || blocking == 0 || blocking == checked || multiCapDiff == 0 {
+		t.Fatalf("对拍覆盖不足：准入 %d 帧（排除人员 %d 次，预设人员 %d 次），判定 %d 次，其中挡住 %d 次，多机独占差异 %d 次",
+			admitted, tightened, presetOperator, checked, blocking, multiCapDiff)
 	}
 }

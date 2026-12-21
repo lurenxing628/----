@@ -288,48 +288,62 @@ func demandMaskTable(c *CardEnv, ops ...uint32) [3][7]uint64 {
 	return table
 }
 
-// 两台设备、三名人员的全部 63 个非空候选集同时写入第 1..63 位，逐对枚举整张掩码表。
+// 两台设备、三名人员的全部 63 个非空候选集同时写入第 1..63 位，在全 K=1 与混合 K>1 两种容量配置下逐对枚举整张掩码表。
 func TestPairCoverMatchesBruteForce(t *testing.T) {
-	var want [3][7]uint64
-	var ops []uint32
-	c := CardEnv{Frame: mustAdmitFrame(t, solveFrame()), covers: make([]pairCover, 64)}
-	for op := uint32(1); op < 64; op++ {
-		var cands []MachineCandidate
-		for m := range ResourceID(2) {
-			mc := MachineCandidate{Machine: m}
-			for o := ResourceID(3); o < 6; o++ {
-				if op&(1<<(3*m+o-3)) != 0 {
-					mc.Operators = append(mc.Operators, RankedOperator{Operator: o})
+	multiCapDiff := 0
+	for _, opCaps := range [][3]uint8{{1, 1, 1}, {1, 2, 3}} {
+		req := solveFrame()
+		for i, k := range opCaps {
+			req.CalOperators[i].MaxMachines = k
+		}
+		var want [3][7]uint64
+		var ops []uint32
+		c := CardEnv{Frame: mustAdmitFrame(t, req), covers: make([]pairCover, 64)}
+		for op := uint32(1); op < 64; op++ {
+			var cands []MachineCandidate
+			for m := range ResourceID(2) {
+				mc := MachineCandidate{Machine: m}
+				for o := ResourceID(3); o < 6; o++ {
+					if op&(1<<(3*m+o-3)) != 0 {
+						mc.Operators = append(mc.Operators, RankedOperator{Operator: o})
+					}
+				}
+				if len(mc.Operators) > 0 {
+					cands = append(cands, mc)
 				}
 			}
-			if len(mc.Operators) > 0 {
-				cands = append(cands, mc)
+			c.covers[op] = newPairCover(cands)
+			ops = append(ops, op)
+			for m := range ResourceID(3) {
+				for o := ResourceID(3); o < 7; o++ {
+					hit := allPairsHit(cands, m, o, req.MachineCount, req.CalOperators)
+					if hit {
+						want[m][o] |= 1 << op
+					}
+					if !hit && allPairsHit(cands, m, o, req.MachineCount, []wire.CalOperatorRow{{MaxMachines: 1}, {MaxMachines: 1}, {MaxMachines: 1}}) {
+						multiCapDiff++
+					}
+				}
 			}
 		}
-		c.covers[op] = newPairCover(cands)
-		ops = append(ops, op)
-		for m := range ResourceID(3) {
-			for o := ResourceID(3); o < 7; o++ {
-				if allPairsHit(cands, m, o) {
-					want[m][o] |= 1 << op
+		got := demandMaskTable(&c, ops...)
+		for m := range want {
+			for o := 3; o < 7; o++ {
+				if got[m][o] != want[m][o] {
+					t.Fatalf("caps=%v 配对 (%d,%d) 覆盖 %064b，枚举为 %064b", opCaps, m, o, got[m][o], want[m][o])
 				}
 			}
 		}
 	}
-	got := demandMaskTable(&c, ops...)
-	for m := range want {
-		for o := 3; o < 7; o++ {
-			if got[m][o] != want[m][o] {
-				t.Fatalf("配对 (%d,%d) 覆盖 %064b，枚举为 %064b", m, o, got[m][o], want[m][o])
-			}
-		}
+	if multiCapDiff == 0 {
+		t.Fatal("混合容量未命中 K=1 与 K>1 静态独占掩码差异")
 	}
 }
 
-func allPairsHit(cands []MachineCandidate, m, o ResourceID) bool {
+func allPairsHit(cands []MachineCandidate, m, o ResourceID, machineCount uint32, calOperators []wire.CalOperatorRow) bool {
 	for _, mc := range cands {
 		for _, ro := range mc.Operators {
-			if mc.Machine != m && ro.Operator != o {
+			if mc.Machine != m && !(ro.Operator == o && calOperators[uint32(ro.Operator)-machineCount].MaxMachines == 1) {
 				return false
 			}
 		}

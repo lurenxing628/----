@@ -29,7 +29,7 @@ type PairMemo struct {
 // Place 是同一 Probe 在早停界 bound 下的放置（口径见 PairMemo）。没有界时与从放行下界直接 Place 逐字段相同；有界时开工晚于界的放
 // 下一律剪掉（pruned 为真，Slot 无意义），未剪掉的放下与直接放置相同，越截止与日历耗尽可能被剪掉，也可能照常交出。
 func (m *PairMemo) Place(env *model.CardEnv, p Probe, bound Bound, machine, operator *Timeline) (s Slot, pruned bool) {
-	machineSegs, operatorSegs := len(machine.segs), len(operator.segs)
+	machineSegs, operatorSegs := machine.Len(), operator.Len()
 	from := p.ReleaseUs
 	switch m.state {
 	case memoEmpty:
@@ -41,9 +41,9 @@ func (m *PairMemo) Place(env *model.CardEnv, p Probe, bound Bound, machine, oper
 		case Placed:
 			hit := false
 			if p.WorkUs > 0 {
-				_, hit = machine.shiftEnd(m.slot.StartUs, m.slot.EndUs)
+				_, hit = shiftEnd(machine.steps, m.slot.StartUs, m.slot.EndUs)
 				if !hit {
-					_, hit = operator.shiftEnd(m.slot.StartUs, m.slot.EndUs)
+					_, hit = shiftEnd(operator.steps, m.slot.StartUs, m.slot.EndUs)
 				}
 			}
 			if !hit {

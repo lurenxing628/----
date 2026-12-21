@@ -448,29 +448,102 @@ func TestOccupancyLimit(t *testing.T) {
 	}
 }
 
-// oracleOccupancy 是按占用核对规则逐条直写的参照实现：资源桶按首次触及的先后排、每次到达前按结束时刻整表筛掉过期段、去重用 map。
+type oracleOccEntry struct {
+	start, end int64
+	op         uint32
+	task       int64
+	role       wire.OccRole
+}
+
+func isOracleActual(r wire.OccRole) bool {
+	return r == ta || r == oa || r == ac
+}
+
+func isOracleTrial(r wire.OccRole) bool {
+	return r == tp || r == ta
+}
+
+// oracleMultiCapBucket 是 K > 1 人员桶的独立网格参照：沿全部去重端点切成基本时间片，逐片按工序身份去重计算 P/H/R，
+// 再按桶内原始行序对命中的试调段发单端人员重叠与执行资源重叠问题。
+func oracleMultiCapBucket(raw []oracleOccEntry, cap int, add func(wire.ViolationCode, int64, int64)) {
+	coords := make([]int64, 0, 2*len(raw))
+	for _, e := range raw {
+		coords = append(coords, e.start, e.end)
+	}
+	slices.Sort(coords)
+	coords = slices.Compact(coords)
+	overlapHit := make([]bool, len(coords)-1)
+	execHit := make([]bool, len(coords)-1)
+	for i := range len(coords) - 1 {
+		tUs := coords[i]
+		hasP := map[uint32]bool{}
+		hasA := map[uint32]bool{}
+		hasR := map[uint32]bool{}
+		for _, e := range raw {
+			if e.start <= tUs && tUs < e.end {
+				if isOracleActual(e.role) {
+					hasA[e.op] = true
+				} else {
+					hasP[e.op] = true
+				}
+				if e.role != ac {
+					hasR[e.op] = true
+				}
+			}
+		}
+		pCnt := len(hasP)
+		hCnt := 0
+		for opID := range hasA {
+			if !hasP[opID] {
+				hCnt++
+			}
+		}
+		if pCnt > 0 && pCnt+hCnt > cap {
+			if len(hasR) >= 2 {
+				overlapHit[i] = true
+			}
+			if hCnt > 0 {
+				execHit[i] = true
+			}
+		}
+	}
+	for _, e := range raw {
+		if e.task < 0 {
+			continue
+		}
+		ov, ex := false, false
+		for i := range len(coords) - 1 {
+			if coords[i] >= e.start && coords[i+1] <= e.end {
+				ov = ov || overlapHit[i]
+				ex = ex || execHit[i]
+			}
+		}
+		if ov {
+			add(operatorOverlap, e.task, -1)
+		}
+		if e.role == tp && ex {
+			add(execOverlap, e.task, -1)
+		}
+	}
+}
+
+// oracleOccupancy 是按占用核对规则逐条直写的参照实现：资源桶按首次触及的先后排、cap == 1 用角色池逐对比较、
+// cap > 1 交由独立多机网格桶参照 oracleMultiCapBucket 判定、去重用 map。
 func oracleOccupancy(req wire.EvalRequest) ([]wire.EvalOccIssueRow, bool) {
 	type key struct {
 		machine bool
 		idx     uint32
 	}
-	type entry struct {
-		start, end int64
-		op         uint32
-		task       int64
-		role       wire.OccRole
-	}
-	isActual := map[wire.OccRole]bool{ta: true, oa: true, ac: true}
 	var keys []key
-	occupied := map[key][]entry{}
-	put := func(k key, e entry) {
+	occupied := map[key][]oracleOccEntry{}
+	put := func(k key, e oracleOccEntry) {
 		if _, ok := occupied[k]; !ok {
 			keys = append(keys, k)
 		}
 		occupied[k] = append(occupied[k], e)
 	}
 	for _, iv := range req.OccIntervals {
-		e := entry{iv.StartUs, iv.EndUs, iv.OperationIdx, -1, iv.Role}
+		e := oracleOccEntry{iv.StartUs, iv.EndUs, iv.OperationIdx, -1, iv.Role}
 		if iv.Role == tp || iv.Role == ta {
 			e.task = int64(iv.TaskIdx)
 		}
@@ -535,17 +608,25 @@ func oracleOccupancy(req wire.EvalRequest) ([]wire.EvalOccIssueRow, bool) {
 		}
 	}
 	for _, k := range keys {
+		cap := 1
+		if !k.machine {
+			cap = int(req.CalOperators[k.idx].MaxMachines)
+		}
 		raw := occupied[k]
 		hasTrial, hasPlanned := false, false
 		for _, e := range raw {
 			hasTrial = hasTrial || e.task >= 0
-			hasPlanned = hasPlanned || !isActual[e.role]
+			hasPlanned = hasPlanned || !isOracleActual(e.role)
 		}
 		if len(raw) <= 1 || !hasTrial || !hasPlanned {
 			continue
 		}
+		if cap > 1 {
+			oracleMultiCapBucket(raw, cap, add)
+			continue
+		}
 		intervals := slices.Clone(raw)
-		slices.SortStableFunc(intervals, func(a, b entry) int {
+		slices.SortStableFunc(intervals, func(a, b oracleOccEntry) int {
 			if a.start != b.start {
 				return compareInt(a.start, b.start)
 			}
@@ -564,7 +645,7 @@ func oracleOccupancy(req wire.EvalRequest) ([]wire.EvalOccIssueRow, bool) {
 		for idx, e := range intervals {
 			active, planned = drop(active, e.start), drop(planned, e.start)
 			trial, trialPlanned = drop(trial, e.start), drop(trialPlanned, e.start)
-			actual := isActual[e.role]
+			actual := isOracleActual(e.role)
 			if e.task >= 0 {
 				pool := active
 				if actual {
@@ -655,6 +736,9 @@ func compareInt(a, b int64) int {
 // 占用段与生产一致：正时长、至少占一侧资源。
 func randomOccFrame(rng *rand.Rand) wire.EvalRequest {
 	req := occFrame(2, 2)
+	for o := range req.CalOperators {
+		req.CalOperators[o].MaxMachines = []uint8{1, 1, 2, 3}[rng.IntN(4)]
+	}
 	sides := func() (machine, operator int) {
 		machine, operator = rng.IntN(2), rng.IntN(2)
 		switch rng.IntN(4) {
@@ -854,73 +938,23 @@ func TestOccupancyMultiCapSingleEndedAndOracle(t *testing.T) {
 		}
 		req := opFrame(cap, ivs...)
 		resp := run(t, req)
-		// 朴素离散时间格 Oracle：每个分钟点计算去重后的 P, H, R。
-		overlapHit := make([]bool, horizon)
-		execHit := make([]bool, horizon)
-		for tick := range horizon {
-			tUs := hm(8, int64(tick))
-			hasP := [6]bool{}
-			hasA := [6]bool{}
-			hasR := [6]bool{}
-			for _, iv := range ivs {
-				if iv.StartUs <= tUs && tUs < iv.EndUs {
-					if actualRole(iv.Role) {
-						hasA[iv.OperationIdx] = true
-					} else {
-						hasP[iv.OperationIdx] = true
-					}
-					if iv.Role != wire.OccRoleActual {
-						hasR[iv.OperationIdx] = true
-					}
-				}
+		raw := make([]oracleOccEntry, len(ivs))
+		for j, iv := range ivs {
+			task := int64(-1)
+			if isOracleTrial(iv.Role) {
+				task = int64(iv.TaskIdx)
 			}
-			pCnt, hCnt, rCnt := 0, 0, 0
-			for o := range 6 {
-				if hasP[o] {
-					pCnt++
-				} else if hasA[o] {
-					hCnt++
-				}
-				if hasR[o] {
-					rCnt++
-				}
-			}
-			if pCnt > 0 && pCnt+hCnt > int(cap) {
-				if rCnt >= 2 {
-					overlapHit[tick] = true
-				}
-				if hCnt > 0 {
-					execHit[tick] = true
-				}
-			}
+			raw[j] = oracleOccEntry{start: iv.StartUs, end: iv.EndUs, op: iv.OperationIdx, task: task, role: iv.Role}
 		}
 		var want []wire.EvalOccIssueRow
 		seen := map[[2]uint32]bool{}
-		emit := func(code wire.ViolationCode, task uint32) {
-			key := [2]uint32{uint32(code), task}
+		oracleMultiCapBucket(raw, int(cap), func(code wire.ViolationCode, task, _ int64) {
+			key := [2]uint32{uint32(code), uint32(task)}
 			if !seen[key] {
 				seen[key] = true
-				want = append(want, taskIssue(code, task))
+				want = append(want, taskIssue(code, uint32(task)))
 			}
-		}
-		for _, iv := range ivs {
-			if !trialRole(iv.Role) {
-				continue
-			}
-			sTick := int((iv.StartUs - hm(8, 0)) / (60 * 1_000_000))
-			eTick := int((iv.EndUs - hm(8, 0)) / (60 * 1_000_000))
-			ov, ex := false, false
-			for tick := sTick; tick < eTick; tick++ {
-				ov = ov || overlapHit[tick]
-				ex = ex || execHit[tick]
-			}
-			if ov {
-				emit(operatorOverlap, iv.TaskIdx)
-			}
-			if iv.Role == wire.OccRoleTrialPlanned && ex {
-				emit(execOverlap, iv.TaskIdx)
-			}
-		}
+		})
 		if resp.OccLimitExceeded || !slices.Equal(resp.OccIssues, want) {
 			t.Fatalf("样本 %d (K=%d) 与网格 Oracle 不符：\n得到 %+v\n期望 %+v", i, cap, resp.OccIssues, want)
 		}

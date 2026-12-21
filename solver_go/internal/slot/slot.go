@@ -55,18 +55,20 @@ type BlockerSet struct {
 	N   uint8
 }
 
-// Timeline 按起点存正长占用，并按容量 cap（须先 Init，cap >= 1）维护严格递增的饱和推进记录 steps。固定占用的 owner 为 -1。
+// Timeline 按起点存正长占用，并按容量 cap（须先 Init，cap == 0 表示无容量不产出推进记录）维护严格递增的饱和推进记录 steps。固定占用的 owner 为 -1。
 type Timeline struct {
-	cap    uint8
-	segs   []calendar.Span
-	owners []int32
-	steps  []calendar.Span
+	cap     uint8
+	segs    []calendar.Span
+	owners  []int32
+	steps   []calendar.Span
+	tailTop []int64
 }
 
-// Init 设定时间线容量（cap >= 1）并清空占用，保留底层数组复用。
+// Init 设定时间线容量并清空占用，保留底层数组复用。
 func (t *Timeline) Init(cap uint8) {
 	t.cap = cap
 	t.Reset()
+	t.tailTop = slices.Grow(t.tailTop, int(cap))
 }
 
 // Occupy 写入正长占用并更新饱和推进记录。
@@ -75,64 +77,87 @@ func (t *Timeline) Occupy(startUs, endUs int64, owner int32) {
 	tail := k == len(t.segs)
 	t.segs = slices.Insert(t.segs, k, calendar.Span{StartUs: startUs, EndUs: endUs})
 	t.owners = slices.Insert(t.owners, k, owner)
-	if t.cap == 1 && tail {
-		if n := len(t.steps); n == 0 || endUs > t.steps[n-1].EndUs {
-			if n > 0 && t.steps[n-1].StartUs == startUs {
-				t.steps[n-1].EndUs = endUs
-			} else {
-				t.steps = append(t.steps, calendar.Span{StartUs: startUs, EndUs: endUs})
-			}
+	if t.cap == 0 {
+		return
+	}
+	cap := int(t.cap)
+	t.tailTop = insertTop(t.tailTop, cap, endUs)
+	if tail {
+		if len(t.tailTop) == cap && t.tailTop[0] > startUs {
+			t.steps = appendStep(t.steps, startUs, t.tailTop[0])
 		}
 		return
 	}
-	t.rebuildSteps()
+	t.repairSteps(startUs, endUs)
 }
 
-// rebuildSteps 按起点合批扫描原始占用段，维护截至当前起点已开始段中第 cap 大的终点，仅保留严格递升的新高推进记录。
-func (t *Timeline) rebuildSteps() {
-	t.steps = t.steps[:0]
-	cap := int(t.cap)
-	var top [calendar.MaxOperatorMachines]int64
-	count := 0
-	for i := 0; i < len(t.segs); {
-		at := t.segs[i].StartUs
-		for ; i < len(t.segs) && t.segs[i].StartUs == at; i++ {
-			end := t.segs[i].EndUs
-			if count < cap {
-				top[count] = end
-				count++
-				if count == cap {
-					slices.Sort(top[:cap])
-				}
-			} else {
-				top[0] = max(top[0], end)
-				slices.Sort(top[:cap])
-			}
+func insertTop(top []int64, cap int, endUs int64) []int64 {
+	pos, _ := slices.BinarySearch(top, endUs)
+	if len(top) < cap {
+		return slices.Insert(top, pos, endUs)
+	}
+	if pos > 0 {
+		copy(top, top[1:pos])
+		top[pos-1] = endUs
+	}
+	return top
+}
+
+func appendStep(steps []calendar.Span, startUs, endUs int64) []calendar.Span {
+	if n := len(steps); n > 0 {
+		last := &steps[n-1]
+		if endUs <= last.EndUs {
+			return steps
 		}
-		if count == cap {
-			e := top[0]
-			if e > at && (len(t.steps) == 0 || e > t.steps[len(t.steps)-1].EndUs) {
-				t.steps = append(t.steps, calendar.Span{StartUs: at, EndUs: e})
-			}
+		if last.StartUs == startUs {
+			last.EndUs = endUs
+			return steps
 		}
 	}
+	return append(steps, calendar.Span{StartUs: startUs, EndUs: endUs})
+}
+
+// 不变量：新增段只改变起点落在 [startUs, endUs) 的推进记录。[TestTimelineSaturationStepsAndMultiBlockers]
+func (t *Timeline) repairSteps(startUs, endUs int64) {
+	lo := sort.Search(len(t.steps), func(i int) bool { return t.steps[i].StartUs >= startUs })
+	hi := sort.Search(len(t.steps), func(i int) bool { return t.steps[i].StartUs >= endUs })
+	prevEnd := startUs
+	if lo > 0 {
+		prevEnd = t.steps[lo-1].EndUs
+	}
+	cap := int(t.cap)
+	var buf [calendar.MaxOperatorMachines]int64
+	top := buf[:0]
+	var patch []calendar.Span
+	for _, seg := range t.segs {
+		at := seg.StartUs
+		if at >= endUs {
+			break
+		}
+		top = insertTop(top, cap, seg.EndUs)
+		if at >= startUs && len(top) == cap && top[0] > max(at, prevEnd) {
+			patch = appendStep(patch, at, top[0])
+		}
+	}
+	t.steps = slices.Replace(t.steps, lo, hi, patch...)
 }
 
 // Len 是时间线当前已写入的占用段数，供槽位记忆判断该资源是否新增过占用。
 func (t *Timeline) Len() int { return len(t.segs) }
 
-// shiftEnd 是正长尝试 [startUs, endUs) 须避让到的时刻：取最后一个起点早于 endUs 的饱和推进记录，其终点晚于 startUs 时命中。
-func (t *Timeline) shiftEnd(startUs, endUs int64) (to int64, hit bool) {
-	n := len(t.steps)
-	if n == 0 || t.steps[n-1].EndUs <= startUs || t.steps[0].StartUs >= endUs {
+// shiftEnd 是正长尝试 [startUs, endUs) 在起点、终点严格递增的推进表（时间线饱和推进记录或停机并集）上须避让到的时刻：
+// 取最后一个起点早于 endUs 的记录，其终点晚于 startUs 时命中。
+func shiftEnd(spans []calendar.Span, startUs, endUs int64) (int64, bool) {
+	n := len(spans)
+	if n == 0 || spans[n-1].EndUs <= startUs || spans[0].StartUs >= endUs {
 		return 0, false
 	}
-	if t.steps[n-1].StartUs < endUs {
-		return t.steps[n-1].EndUs, true
+	if spans[n-1].StartUs < endUs {
+		return spans[n-1].EndUs, true
 	}
-	k := sort.Search(n, func(k int) bool { return t.steps[k].StartUs >= endUs })
-	if t.steps[k-1].EndUs > startUs {
-		return t.steps[k-1].EndUs, true
+	k := sort.Search(n, func(k int) bool { return spans[k].StartUs >= endUs })
+	if spans[k-1].EndUs > startUs {
+		return spans[k-1].EndUs, true
 	}
 	return 0, false
 }
@@ -167,22 +192,6 @@ func (t *Timeline) collectBlockers(endUs, to int64) BlockerSet {
 		}
 	}
 	return set
-}
-
-// downtimeShiftEnd 是正长尝试 [startUs, endUs) 在停机并集（升序、互不相交也不相接）上须避让到的时刻。
-func downtimeShiftEnd(spans []calendar.Span, startUs, endUs int64) (int64, bool) {
-	n := len(spans)
-	if n == 0 || spans[n-1].EndUs <= startUs || spans[0].StartUs >= endUs {
-		return 0, false
-	}
-	if spans[n-1].StartUs < endUs {
-		return spans[n-1].EndUs, true
-	}
-	k := sort.Search(n, func(k int) bool { return spans[k].StartUs >= endUs })
-	if spans[k-1].EndUs > startUs {
-		return spans[k-1].EndUs, true
-	}
-	return 0, false
 }
 
 // Place 求 Probe 在两条时间线上的最早可行槽位，从起点 startCur 出发。
@@ -225,9 +234,9 @@ func (b *blockers) place(env *model.CardEnv, p Probe, bound Bound, cur int64, ma
 			}
 		}
 		if p.WorkUs > 0 {
-			mTo, mHit := machine.shiftEnd(start, end)
-			oTo, oHit := operator.shiftEnd(start, end)
-			dtTo, dtHit := downtimeShiftEnd(env.Downtimes(p.Machine), start, end)
+			mTo, mHit := shiftEnd(machine.steps, start, end)
+			oTo, oHit := shiftEnd(operator.steps, start, end)
+			dtTo, dtHit := shiftEnd(env.Downtimes(p.Machine), start, end)
 			if mHit || oHit || dtHit {
 				if outcome == DeadlineExceeded {
 					return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: outcome}, false, 0
@@ -266,4 +275,5 @@ func (t *Timeline) Reset() {
 	t.segs = t.segs[:0]
 	t.owners = t.owners[:0]
 	t.steps = t.steps[:0]
+	t.tailTop = t.tailTop[:0]
 }

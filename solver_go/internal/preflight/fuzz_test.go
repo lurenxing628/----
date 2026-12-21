@@ -43,13 +43,15 @@ const (
 	hitExtShort
 	hitRecommended
 	hitSufficient
+	hitMultiCapAllowed
+	hitMultiCapConflict
 	hitKinds
 )
 
 var preflightHitNames = [hitKinds]string{
 	"保留标记留下", "保留标记去掉", "本帧准入阻断", "本帧传播跳过", "种子问题", "种子随工序排除", "重叠冲突", "计划段恰接历史段", "尾段停机",
 	"必出前道被跳过", "已开工倒置", "后道首开挡住待排行", "暂停提示", "不算产能概览", "产能有需求", "产能无需求", "缺产能",
-	"串行超窗", "外协超窗", "推荐止日", "产能够用",
+	"串行超窗", "外协超窗", "推荐止日", "产能够用", "多机人员并行允许", "多机人员超容归责",
 }
 
 type preflightFuzzHits [hitKinds]int
@@ -101,13 +103,14 @@ type preflightGen struct {
 	preds     [][]int
 	floor     int64
 	pointOnly bool
+	focusOp   int // >=0 时将时间与人员集中到该多机人员上以高频覆盖 K>1 并行与超容
 	groups    uint32
 	src       wire.PfSeedSource
 	hasReady  bool
 	readyDay  int32
 }
 
-// randomPreflight 拼一帧合法 Evaluate 预检：两台机台、三名人员，4–9 道工序（缺自制种子时另补一道）。行有单道外协（可带外协原安排，偶有资料缺口而阻断）、
+// randomPreflight 拼一帧合法 Evaluate 预检：三台机台、三名人员，4–9 道工序（缺自制种子时另补一道）。行有单道外协（可带外协原安排，偶有资料缺口而阻断）、
 // 合并外协组（待排的整组同一原安排，或已回厂：一名成员已完工、其余是带组实际周期的派生成员）、已报工的自制工序（已完工、续占、暂停
 // 余段、在制已过预计完工、台账已确认完工），以及待排自制行（自动派工、预设或只预设一侧，可本序物料越窗跳过、因资料阻断或带保留种子，
 // 种子可能日历重算对不上或物料被拦）；约六分之一的帧自制工时全为 0（零工时点事件）。全批的齐套日约一半没有、约四分之一在排产起日、
@@ -116,8 +119,12 @@ type preflightGen struct {
 // 计划段时另带范围外实占）；约一半的帧算产能概览。帧里至少有一条自制保留种子。
 func randomPreflight(rng *rand.Rand) *world {
 	g := &preflightGen{
-		rng: rng, w: newWorld(wire.PreflightModeEvaluate, 2, 3), floor: at(monday, 8), pointOnly: rng.IntN(6) == 0,
-		src: wire.PfSeedFreezeWindow,
+		rng: rng, w: newWorld(wire.PreflightModeEvaluate, 3, 3), floor: at(monday, 8), pointOnly: rng.IntN(6) == 0,
+		focusOp: -1, src: wire.PfSeedFreezeWindow,
+	}
+	if rng.IntN(3) == 0 {
+		g.focusOp = 0
+		g.pointOnly = false
 	}
 	if rng.IntN(2) == 0 {
 		g.floor = at(monday-1, 20)
@@ -132,6 +139,12 @@ func randomPreflight(rng *rand.Rand) *world {
 		g.hasReady, g.readyDay = true, afterWindow
 	}
 	w := g.w
+	for o := range w.req.CalOperators {
+		w.req.CalOperators[o].MaxMachines = []uint8{1, 1, 2, 3}[rng.IntN(4)]
+	}
+	if g.focusOp >= 0 {
+		w.req.CalOperators[g.focusOp].MaxMachines = []uint8{2, 3}[rng.IntN(2)]
+	}
 	for n := 4 + rng.IntN(6); len(w.req.PfOps) < n; {
 		if left := n - len(w.req.PfOps); left >= 2 && rng.IntN(4) == 0 {
 			g.mergedExternal(2 + rng.IntN(min(2, left-1)))
@@ -176,13 +189,27 @@ func randomPreflight(rng *rand.Rand) *world {
 		}
 		w.req.PfFrozenSegs = nil
 	}
-	if rng.IntN(3) != 0 {
+	if rng.IntN(3) != 0 || g.focusOp >= 0 {
 		w.req.ResourceAdmission = true
-		w.unproven(g.subset(2), g.subset(3))
-		for i := range rng.IntN(3) {
+		mc, oc := w.req.MachineCount, w.req.OperatorCount
+		if g.focusOp >= 0 {
+			w.unproven(nil, nil)
+		} else {
+			w.unproven(g.subset(mc), g.subset(oc))
+		}
+		outCount := rng.IntN(4)
+		if g.focusOp >= 0 {
+			outCount = 1 + rng.IntN(3)
+		}
+		for i := range outCount {
 			if history {
 				start := g.clock(0)
-				w.outside(int64(900+i), start, start+int64(1+rng.IntN(2))*hourUs, uint32(rng.IntN(2)), uint32(rng.IntN(3)))
+				oo := g.pickOperator()
+				mm := uint32(rng.IntN(int(mc)))
+				if g.focusOp >= 0 {
+					mm = uint32(i % int(mc))
+				}
+				w.outside(int64(900+i), start, start+int64(1+rng.IntN(3))*hourUs, mm, uint32(oo))
 			}
 		}
 	}
@@ -214,7 +241,7 @@ func (g *preflightGen) downtimes() {
 		return
 	}
 	for i := range g.rng.IntN(4) {
-		at := spot{uint32(g.rng.IntN(2)), g.clock(0)}
+		at := spot{uint32(g.rng.IntN(int(g.w.req.MachineCount))), g.clock(0)}
 		if g.rng.IntN(2) == 0 {
 			at = spots[g.rng.IntN(len(spots))]
 			at.startUs += int64(g.rng.IntN(3)-1) * hourUs
@@ -250,9 +277,21 @@ func (g *preflightGen) work() int64 {
 	return int64(1+g.rng.IntN(6)) * hourUs
 }
 
-// clock 是周一或周二班内的整点，从它起再干 workUs 仍在 16:00 下班前。
+// pickOperator 选一名人员；焦点多机帧高概率落在焦点多机人员上。
+func (g *preflightGen) pickOperator() int {
+	if g.focusOp >= 0 && g.rng.IntN(4) != 0 {
+		return g.focusOp
+	}
+	return g.rng.IntN(int(g.w.req.OperatorCount))
+}
+
+// clock 是周一或周二班内的整点，从它起再干 workUs 仍在 16:00 下班前；焦点多机帧集中在周一上午以便多段真实重叠。
 func (g *preflightGen) clock(workUs int64) int64 {
-	return at(monday+int32(g.rng.IntN(2)), 8+int64(g.rng.IntN(8-int(workUs/hourUs))))
+	span := 8 - int(workUs/hourUs)
+	if g.focusOp >= 0 {
+		return at(monday, 8+int64(g.rng.IntN(min(3, span))))
+	}
+	return at(monday+int32(g.rng.IntN(2)), 8+int64(g.rng.IntN(span)))
 }
 
 // started 是一道已开工工序的首开：不早于已确认完工的最晚止点。
@@ -333,7 +372,7 @@ func (g *preflightGen) mergedExternal(size int) {
 // 的余段（暂停前可有一段历史段，余段放行在暂停时刻）、在制已过预计完工（受保护不必出），或台账已确认完工而处置未证（同刻完工）。
 func (g *preflightGen) reported(row int) {
 	w, rng := g.w, g.rng
-	mm, oo, wk := rng.IntN(2), rng.IntN(3), g.work()
+	mm, oo, wk := rng.IntN(int(w.req.MachineCount)), g.pickOperator(), g.work()
 	w.internal(row, wk, mm, oo)
 	first := g.started()
 	seg := func(from, to int64) []wire.PfFrozenSegRow {
@@ -370,10 +409,10 @@ func (g *preflightGen) pending(row int) {
 	wk := g.work()
 	machine, operator := -1, -1
 	if rng.IntN(2) == 0 {
-		machine = rng.IntN(2)
+		machine = rng.IntN(int(w.req.MachineCount))
 	}
 	if rng.IntN(2) == 0 {
-		operator = rng.IntN(3)
+		operator = rng.IntN(int(w.req.OperatorCount))
 	}
 	w.internal(row, wk, machine, operator)
 	late := false
@@ -406,7 +445,7 @@ func (g *preflightGen) internalSeed(row int, workUs int64) int {
 	if workUs > 0 && g.rng.IntN(5) == 0 {
 		end += hourUs
 	}
-	return g.w.seed(row, g.src, start, end, workUs, g.rng.IntN(2), g.rng.IntN(3))
+	return g.w.seed(row, g.src, start, end, workUs, g.rng.IntN(int(g.w.req.MachineCount)), g.pickOperator())
 }
 
 // propagate 按宿主第一轮排除向后道传播：直接前道既不待排、也不是受保护必出行时，后道带前道排除位，非阻断的改为跳过（受保护行不动）。
@@ -576,6 +615,12 @@ func checkPreflightTables(
 	for _, o := range req.PfOutside {
 		history = append(history, scanSpan{o.StartUs, o.EndUs, o.MachineIdx, mc + o.OperatorIdx})
 	}
+	allSpans := append([]scanSpan(nil), history...)
+	for row := range n {
+		if p, ok := plannedSpan(row); ok {
+			allSpans = append(allSpans, p)
+		}
+	}
 	blamed := make([]bool, n)
 	for _, c := range resp.ScanConflicts {
 		isOther := func(s scanSpan) bool {
@@ -593,8 +638,97 @@ func checkPreflightTables(
 			own.startUs >= c.OtherEndUs || c.OtherStartUs >= own.endUs {
 			fail("重叠冲突不合口径：%+v", c)
 		}
+		cap := 1
+		if c.ResourceIdx >= mc {
+			cap = int(req.CalOperators[c.ResourceIdx-mc].MaxMachines)
+		}
+		winLo, winHi := max(own.startUs, c.OtherStartUs), min(own.endUs, c.OtherEndUs)
+		pts := []int64{winLo, winHi}
+		for _, sp := range allSpans {
+			if !sp.on(c.ResourceIdx) || sp.endUs <= winLo || sp.startUs >= winHi {
+				continue
+			}
+			pts = append(pts, max(sp.startUs, winLo), min(sp.endUs, winHi))
+		}
+		slices.Sort(pts)
+		pts = slices.Compact(pts)
+		overCap := false
+		for i := range len(pts) - 1 {
+			t0 := pts[i]
+			depth := 0
+			for _, sp := range allSpans {
+				if sp.on(c.ResourceIdx) && sp.startUs <= t0 && t0 < sp.endUs {
+					depth++
+				}
+			}
+			if depth > cap {
+				overCap = true
+				break
+			}
+		}
+		if !overCap {
+			fail("重叠冲突交集 [%d,%d) 内未出现正长时间片活跃深度 > %d：%+v", winLo, winHi, cap, c)
+		}
 		blamed[c.BlamedIdx] = true
 		hits[hitScanConflict]++
+		if c.ResourceIdx >= mc && cap > 1 {
+			hits[hitMultiCapConflict]++
+		}
+	}
+	// 反查防漏报：移除全部已归责计划段后，每个资源上包含未归责计划段的正长时间片活跃总深度必须 <= cap。
+	for res := range mc + req.OperatorCount {
+		cap := 1
+		if res >= mc {
+			cap = int(req.CalOperators[res-mc].MaxMachines)
+		}
+		var remPlan, remHist []scanSpan
+		for row := range n {
+			if blamed[row] {
+				continue
+			}
+			if p, ok := plannedSpan(row); ok && p.on(res) {
+				remPlan = append(remPlan, p)
+			}
+		}
+		if len(remPlan) == 0 {
+			continue
+		}
+		var pts []int64
+		for _, sp := range remPlan {
+			pts = append(pts, sp.startUs, sp.endUs)
+		}
+		for _, h := range history {
+			if h.on(res) {
+				remHist = append(remHist, h)
+				pts = append(pts, h.startUs, h.endUs)
+			}
+		}
+		slices.Sort(pts)
+		pts = slices.Compact(pts)
+		for i := range len(pts) - 1 {
+			t0 := pts[i]
+			planDepth, histDepth := 0, 0
+			for _, sp := range remPlan {
+				if sp.startUs <= t0 && t0 < sp.endUs {
+					planDepth++
+				}
+			}
+			if planDepth == 0 {
+				continue
+			}
+			for _, h := range remHist {
+				if h.startUs <= t0 && t0 < h.endUs {
+					histDepth++
+				}
+			}
+			if planDepth+histDepth > cap {
+				fail("资源 %d 在 [%d,%d) 移除已归责计划段后仍存在未归责计划段超容：plan=%d hist=%d cap=%d",
+					res, t0, pts[i+1], planDepth, histDepth, cap)
+			}
+			if res >= mc && cap > 1 && planDepth+histDepth >= 2 {
+				hits[hitMultiCapAllowed]++
+			}
+		}
 	}
 	for row := range n {
 		p, ok := plannedSpan(row)

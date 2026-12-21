@@ -13,7 +13,7 @@ import (
 // evalFuzzSeeds 是 FuzzEvalOccupancyAndCascade 的种子语料，每组种子出一帧占用核对与 cascadeFramesPerIteration 帧顺延；
 // 种子集合合起来覆盖占用出问题与超上限、顺延放行（含被推挤套用、非主组整组对齐、暂停余段的可重排时刻决定套用开工、原地不动跳过
 // 后道倒挂）与被阻断。
-var evalFuzzSeeds = [][2]uint64{{1, 2}, {7, 11}, {2026, 9}, {0x5eed, 0xa11}, {42, 4242}, {99, 1}, {3, 5}, {17, 19}}
+var evalFuzzSeeds = [][2]uint64{{1, 2}, {7, 11}, {2026, 9}, {0x5eed, 0xa11}, {42, 4242}, {99, 1}, {3, 5}, {17, 19}, {6047, 2}}
 
 const (
 	cascadeFramesPerIteration = 24
@@ -22,14 +22,16 @@ const (
 
 // evalFuzzHits 数一次迭代命中的分支，种子集合上合计后证明各分支都被命中。
 type evalFuzzHits struct {
-	occIssues, occOver                                 int
-	unblocked, pushed, aligned, pausedRelease, inPlace int
-	rowRejected, unarrangedStarted                     int
+	occIssues, occOver, multiCapAllowed, multiCapSingleEnded int
+	unblocked, pushed, aligned, pausedRelease, inPlace       int
+	rowRejected, unarrangedStarted                           int
 }
 
 func (h *evalFuzzHits) add(o evalFuzzHits) {
 	h.occIssues += o.occIssues
 	h.occOver += o.occOver
+	h.multiCapAllowed += o.multiCapAllowed
+	h.multiCapSingleEnded += o.multiCapSingleEnded
 	h.unblocked += o.unblocked
 	h.pushed += o.pushed
 	h.aligned += o.aligned
@@ -50,7 +52,8 @@ func FuzzEvalOccupancyAndCascade(f *testing.F) {
 		f.Add(s[0], s[1])
 	}
 	for name, n := range map[string]int{
-		"占用出问题": total.occIssues, "占用超上限": total.occOver, "顺延放行": total.unblocked, "被推挤套用": total.pushed,
+		"占用出问题": total.occIssues, "占用超上限": total.occOver, "多机未超容放行": total.multiCapAllowed, "多机单端超容": total.multiCapSingleEnded,
+		"顺延放行": total.unblocked, "被推挤套用": total.pushed,
 		"非主组整组对齐": total.aligned, "暂停放行决定套用开工": total.pausedRelease, "原地不动跳过后道倒挂": total.inPlace,
 		"按行被拒阻断": total.rowRejected, "无槽工序已开工阻断": total.unarrangedStarted,
 	} {
@@ -68,7 +71,7 @@ func checkEvalFuzz(t testing.TB, s1, s2 uint64) evalFuzzHits {
 	t.Helper()
 	rng := rand.New(rand.NewPCG(s1, s2))
 	var hits evalFuzzHits
-	req, task := dualOccFrame(rng)
+	req, task, witnessOver := dualOccFrame(rng)
 	want, wantOver := oracleOccupancy(req)
 	resp, rejection, ok := Run(req)
 	if !ok {
@@ -85,6 +88,22 @@ func checkEvalFuzz(t testing.TB, s1, s2 uint64) evalFuzzHits {
 			(r.Code == wire.ViolationExecutionReleaseUnknown || r.Code == wire.ViolationExecutionIntervalUnknown)
 	}):
 		hits.occIssues++
+		if witnessOver {
+			hasSingleEnded := slices.ContainsFunc(want, func(r wire.EvalOccIssueRow) bool {
+				return r.Code == operatorOverlap && r.HasTask && !r.HasRelated && (r.TaskIdx == 25 || r.TaskIdx == 26 || r.TaskIdx == 27)
+			})
+			if !hasSingleEnded {
+				t.Fatalf("K=2 3 道超容见证未报出单端人员重叠: %+v", want)
+			}
+			hits.multiCapSingleEnded++
+		} else {
+			if slices.ContainsFunc(want, func(r wire.EvalOccIssueRow) bool {
+				return r.Code == operatorOverlap && r.HasTask && (r.TaskIdx == 25 || r.TaskIdx == 26)
+			}) {
+				t.Fatalf("K=2 2 道允许见证误报人员重叠: %+v", want)
+			}
+			hits.multiCapAllowed++
+		}
 	default:
 		t.Fatalf("双资源试调行 %d 的释放核对没报出问题: %+v", task, want)
 	}
@@ -96,14 +115,24 @@ func checkEvalFuzz(t testing.TB, s1, s2 uint64) evalFuzzHits {
 
 // dualOccFrame 在 randomOccFrame 的占用段与持有者上追加一条自制试调行：它的预约同时占机台 m 与人员 o；再添一名别的工序在其中一样
 // 上的持有者，于是按宿主口径重编（hostOccChecks）后这条试调行的释放核对核两样资源、至少报出一条问题（条数先超上限时整表不交出）。
-// 新试调行的工序号 7、任务号 1 与持有者工序号 8 在重编前都是 randomOccFrame 用不到的（它的工序号小于 7、任务号是 3 的倍数），交出
-// 新试调行的任务号。
-func dualOccFrame(rng *rand.Rand) (wire.EvalRequest, uint32) {
+// 同时追加 K=2 独立人员 2，交替注入 2 道允许与 3 道单端超容见证（工序 9/10/11、任务 25/26/27，均与 randomOccFrame 不冲突）。
+func dualOccFrame(rng *rand.Rand) (wire.EvalRequest, uint32, bool) {
 	const operation, task, holderOp = 7, 1, 8
 	req := randomOccFrame(rng)
+	req.OperatorCount = 3
+	req.CalOperators = append(req.CalOperators, wire.CalOperatorRow{State: wire.CalResourceActive, Shift: wire.CalShiftNone, MaxMachines: 2})
+	req.QualOperators = append(req.QualOperators, wire.RcOperatorInputRow{})
 	m, o := rng.IntN(2), rng.IntN(2)
 	start := hm(8+int64(rng.IntN(5)), 0)
 	req.OccIntervals = append(req.OccIntervals, seg(tp, operation, task, start, start+int64(1+rng.IntN(3))*hourUs, m, o))
+	witnessOver := rng.IntN(2) == 0
+	req.OccIntervals = append(req.OccIntervals,
+		seg(tp, 9, 25, hm(8, 0), hm(10, 0), none, 2),
+		seg(tp, 10, 26, hm(9, 0), hm(11, 0), none, 2),
+	)
+	if witnessOver {
+		req.OccIntervals = append(req.OccIntervals, seg(tp, 11, 27, hm(9, 0), hm(10, 0), none, 2))
+	}
 	h := wire.EvalOccHolderRow{Kind: wire.OccHold(rng.IntN(2)), OperationIdx: holderOp}
 	if rng.IntN(2) == 0 {
 		h.HasMachine, h.MachineIdx = true, uint32(m)
@@ -112,7 +141,7 @@ func dualOccFrame(rng *rand.Rand) (wire.EvalRequest, uint32) {
 	}
 	req.OccHolders = append(req.OccHolders, h)
 	hostOccChecks(&req)
-	return req, task
+	return req, task, witnessOver
 }
 
 // hostOccChecks 按宿主口径重编 req 的释放核对、持有者与工序号：每条试调行按当前预约（试调预约段）实际占用的设备人员核释放，只留

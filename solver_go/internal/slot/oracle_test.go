@@ -8,8 +8,8 @@ import (
 	"aps/solver_go/internal/model"
 )
 
-// gridUs 是随机用例的时间格：放行、截止、早停界、占用、停机与班段边界都落在 10 分钟格上，工时是格的整数倍（效率 50% 时耗时
-// 仍是格的整数倍），于是最早可行开工也落在格上，神谕逐格扫描不会漏掉它。
+// gridUs 是随机用例的时间格：放行、截止、占用、停机与班段边界都落在 10 分钟格上（工时为格的整数倍；跨 50% 效率日时完工可能落在
+// 半格，早停界亦无需落在格上），但最早可行开工只由放行、班段边界、占用终点与停机终点决定，恒落在格上，神谕逐格扫描不会漏掉它。
 const gridUs = 10 * minuteUs
 
 // splitMix 是测试用的确定性随机源。
@@ -49,24 +49,59 @@ func mergedDowntimes(machine model.ResourceID) []calendar.Span {
 	return out
 }
 
-// oraclePlace 是 Place 的暴力神谕：冲突用逐段线性扫描判（时间线用原始段，停机用朴素合并的并集），冲突后的下一起点不取段终点，
-// 而是从当前起点逐格后移，直到推出的尝试避开了本轮全部冲突段。结局判定照 Place 文档的规则。
-func oraclePlace(env *model.CardEnv, p Probe, bound Bound, machineSegs, operatorSegs []calendar.Span) (Slot, bool) {
+// bruteShiftEnd 独立按候选终点枚举求正长尝试 [startUs, endUs) 在容量 cap 下的饱和推进终点：
+// 候选终点 e 满足 e > startUs 且至少有 cap 段同时满足 StartUs < min(endUs, e) 与 EndUs >= e，取最大者。
+func bruteShiftEnd(segs []calendar.Span, cap int, startUs, endUs int64) (int64, bool) {
+	if cap == 0 {
+		return 0, false
+	}
+	var best int64
+	hit := false
+	for _, g := range segs {
+		e := g.EndUs
+		if e <= startUs || hit && e <= best {
+			continue
+		}
+		cutoff := min(endUs, e)
+		count := 0
+		for _, other := range segs {
+			if other.StartUs < cutoff && other.EndUs >= e {
+				count++
+			}
+		}
+		if count >= cap {
+			best, hit = e, true
+		}
+	}
+	return best, hit
+}
+
+// oraclePlace 是 Place 的暴力神谕：冲突用独立候选终点枚举 bruteShiftEnd 判（机台容量 1、人员容量 opCap、停机用朴素合并并集），
+// 冲突后的下一起点不直接跳终点，而是从当前起点逐格后移直到推出的尝试开工不早于本轮饱和推进终点。结局判定照 Place 文档的规则。
+func oraclePlace(env *model.CardEnv, p Probe, bound Bound, machineSegs, operatorSegs []calendar.Span, opCap int) (Slot, bool) {
 	downtimes := mergedDowntimes(p.Machine)
 	forward := func(cur int64) (int64, int64, calendar.ForwardStatus, bool) {
 		s, e, status := env.ForwardBounded(p.Operator, p.Urgent, cur, p.WorkUs, calendar.SearchEndDay(cur), p.HasFinishBy, p.FinishByUs)
 		return s, e, status, status != calendar.ForwardCalendarExhausted && (p.WorkUs == 0 || e > s)
 	}
-	conflicts := func(s, e int64) []calendar.Span {
-		var out []calendar.Span
-		for _, list := range [][]calendar.Span{machineSegs, operatorSegs, downtimes} {
-			for _, g := range list {
-				if g.StartUs < g.EndUs && g.StartUs < e && s < g.EndUs {
-					out = append(out, g)
-				}
+	conflictTarget := func(s, e int64) (int64, bool) {
+		mTo, mHit := bruteShiftEnd(machineSegs, 1, s, e)
+		oTo, oHit := bruteShiftEnd(operatorSegs, opCap, s, e)
+		dtTo, dtHit := bruteShiftEnd(downtimes, 1, s, e)
+		if !mHit && !oHit && !dtHit {
+			return 0, false
+		}
+		var target int64
+		set := false
+		for _, c := range [...]struct {
+			to  int64
+			hit bool
+		}{{mTo, mHit}, {oTo, oHit}, {dtTo, dtHit}} {
+			if c.hit && (!set || c.to > target) {
+				target, set = c.to, true
 			}
 		}
-		return out
+		return target, true
 	}
 	placed := func(s, e int64, outcome Outcome) Slot {
 		return Slot{StartUs: s, EndUs: e, Outcome: outcome, EndProven: true}
@@ -74,15 +109,16 @@ func oraclePlace(env *model.CardEnv, p Probe, bound Bound, machineSegs, operator
 	cur := p.ReleaseUs
 	for {
 		s, e, status, real := forward(cur)
-		var blockers []calendar.Span
+		var target int64
+		hit := false
 		if real && p.WorkUs > 0 {
-			blockers = conflicts(s, e)
+			target, hit = conflictTarget(s, e)
 		}
 		switch status {
 		case calendar.ForwardCalendarExhausted:
 			return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: CalendarExhausted}, false
 		case calendar.ForwardDeadlineExceeded:
-			if real && len(blockers) == 0 {
+			if real && !hit {
 				return placed(s, e, DeadlineExceeded), false
 			}
 			return Slot{StartUs: p.ReleaseUs, EndUs: p.ReleaseUs, Outcome: DeadlineExceeded}, false
@@ -90,17 +126,13 @@ func oraclePlace(env *model.CardEnv, p Probe, bound Bound, machineSegs, operator
 		if bound.Active && s > bound.EndUs {
 			return Slot{}, true
 		}
-		if len(blockers) == 0 {
+		if !hit {
 			return placed(s, e, Placed), false
 		}
 		next := cur + gridUs
 		for {
-			s2, e2, _, real2 := forward(next)
-			clear := true
-			for _, g := range blockers {
-				clear = clear && !(g.StartUs < e2 && s2 < g.EndUs)
-			}
-			if !real2 || clear {
+			s2, _, _, real2 := forward(next)
+			if !real2 || s2 >= target {
 				break
 			}
 			next += gridUs
@@ -119,14 +151,16 @@ func randomSegs(r *splitMix, n int) []calendar.Span {
 	return out
 }
 
-func timelineOf(segs []calendar.Span) Timeline {
+func timelineOfCap(segs []calendar.Span, cap uint8) Timeline {
 	var t Timeline
-	t.Init(1)
+	t.Init(cap)
 	for _, g := range segs {
 		t.Occupy(g.StartUs, g.EndUs, -1)
 	}
 	return t
 }
+
+func timelineOf(segs []calendar.Span) Timeline { return timelineOfCap(segs, 1) }
 
 func randomProbe(r *splitMix) (Probe, Bound) {
 	p := Probe{
@@ -156,19 +190,28 @@ func TestPlaceAgainstOracle(t *testing.T) {
 	aborted, proven, shifted, zeroWork := 0, 0, 0, 0
 	for range 1500 {
 		p, bound := randomProbe(&r)
-		machineSegs, operatorSegs := randomSegs(&r, int(r.below(7))), randomSegs(&r, int(r.below(7)))
-		machine, operator := timelineOf(machineSegs), timelineOf(operatorSegs)
+		opCap := uint8(1)
+		switch r.below(4) {
+		case 1:
+			opCap = 2
+		case 2:
+			opCap = 3
+		case 3:
+			opCap = uint8(4 + r.below(calendar.MaxOperatorMachines-3))
+		}
+		machineSegs, operatorSegs := randomSegs(&r, int(r.below(7))), randomSegs(&r, int(r.below(10)))
+		machine, operator := timelineOf(machineSegs), timelineOfCap(operatorSegs, opCap)
 		got, gotAborted, lb := Place(&env, p, bound, p.ReleaseUs, &machine, &operator)
-		want, wantAborted := oraclePlace(&env, p, bound, machineSegs, operatorSegs)
+		want, wantAborted := oraclePlace(&env, p, bound, machineSegs, operatorSegs, int(opCap))
 		if got != want || gotAborted != wantAborted {
-			t.Fatalf("放置 %+v 早停界 %+v（设备占用 %v，人员占用 %v）得 %+v/%v，神谕 %+v/%v", p, bound, machineSegs, operatorSegs, got,
+			t.Fatalf("放置 %+v 早停界 %+v cap=%d（设备占用 %v，人员占用 %v）得 %+v/%v，神谕 %+v/%v", p, bound, opCap, machineSegs, operatorSegs, got,
 				gotAborted, want, wantAborted)
 		}
 		if gotAborted {
 			if !bound.prunes(lb) {
 				t.Fatalf("放置 %+v 早停界 %+v 放弃却交出未越界下界 %d", p, bound, lb)
 			}
-			full, _ := oraclePlace(&env, p, Bound{}, machineSegs, operatorSegs)
+			full, _ := oraclePlace(&env, p, Bound{}, machineSegs, operatorSegs, int(opCap))
 			if full.Outcome == Placed && full.StartUs < lb {
 				t.Fatalf("放置 %+v 放弃下界 %d 大于无界实际开工 %d", p, lb, full.StartUs)
 			}
@@ -198,7 +241,7 @@ func TestPlaceAgainstOracle(t *testing.T) {
 
 // TestPairMemoMatchesDirectPlacement：多趟（每趟新时间线、每探针独立 PairMemo）里交错写占用与放置，记忆结果逐字段等于直接放置。
 // 查询成串落在同一配对上，串内每次查询前可能写入单侧一段、两侧同区间一段（像一道自制工序排在该配对上次放下的槽位附近）或任意两段；
-// 按测试侧记下的两次查询之间的新增，四类输入都要充分出现：没有新增、原结局放下且新增都不碰原槽位、原结局放下且有新增与原槽位相交、
+// 按测试侧记下的两次查询之间的新增，四类输入都要充分出现：没有新增、原结局放下且新增不使原槽位饱和冲突、原结局放下且新增使原槽位饱和冲突、
 // 原结局不是放下；前两类之外的多段新增也要充分出现。
 func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 	env := slotEnv(t)
@@ -219,12 +262,18 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 		machinePos, operatorPos int
 		slot                    Slot
 	}
-	var classes [4]int // 没有新增、放下且新增不碰原槽位、放下且新增碰到原槽位、原结局不是放下
+	var classes [4]int // 没有新增、放下且不使原槽位饱和冲突、放下且使原槽位饱和冲突、原结局不是放下
 	multi := 0         // 放下的原结局之后新增了不止一段
-	for range 150 {
+	for trial := range 150 {
 		var timelines [5]Timeline
+		var caps [5]uint8
 		for i := range timelines {
-			timelines[i].Init(1)
+			cap := uint8(1)
+			if i >= int(o0) {
+				cap = uint8(1 + (trial+i)%3)
+			}
+			caps[i] = cap
+			timelines[i].Init(cap)
 		}
 		var logs [5][]calendar.Span // 每条时间线按写入顺序的段
 		write := func(res int, g calendar.Span) {
@@ -260,10 +309,9 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 					write(int(r.below(5)), randomSpan())
 				}
 				if queried {
-					newMachine, newOperator := logs[mi][prev.machinePos:], logs[oi][prev.operatorPos:]
-					class := cacheInputClass(p, prev.slot, newMachine, newOperator)
+					class := cacheInputClass(p, prev.slot, prev.machinePos, prev.operatorPos, logs[mi], logs[oi], int(caps[oi]))
 					classes[class]++
-					if (class == 1 || class == 2) && len(newMachine)+len(newOperator) > 1 {
+					if (class == 1 || class == 2) && (len(logs[mi])-prev.machinePos)+(len(logs[oi])-prev.operatorPos) > 1 {
 						multi++
 					}
 				}
@@ -276,7 +324,7 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("没有新增 %d、放下且不碰原槽位 %d、放下且碰到原槽位 %d、原结局不是放下 %d；其中多段新增 %d",
+	t.Logf("没有新增 %d、放下且不使原槽位饱和冲突 %d、放下且使原槽位饱和冲突 %d、原结局不是放下 %d；其中多段新增 %d",
 		classes[0], classes[1], classes[2], classes[3], multi)
 	for c, n := range classes {
 		if n < 200 {
@@ -288,23 +336,22 @@ func TestPairMemoMatchesDirectPlacement(t *testing.T) {
 	}
 }
 
-// cacheInputClass 按两次查询之间两侧新增的段归类：0 没有新增；1 上次放下且零工时点事件或新增段都不与上次槽位正长相交；2 上次
-// 放下且正工时有新增段与它相交；3 上次不是放下。
-func cacheInputClass(p Probe, prev Slot, newMachine, newOperator []calendar.Span) int {
+// cacheInputClass 按两次查询之间是否新增段及完整占用日志在容量 opCap 下是否使原槽位失效归类：
+// 0 没有新增；1 上次放下且零工时点事件或原槽位在完整日志下仍不命中饱和避让；2 上次放下且正工时在完整日志下命中避让；3 上次不是放下。
+func cacheInputClass(p Probe, prev Slot, prevMachinePos, prevOperatorPos int, machineLogs, operatorLogs []calendar.Span, opCap int) int {
 	switch {
-	case len(newMachine) == 0 && len(newOperator) == 0:
+	case len(machineLogs) == prevMachinePos && len(operatorLogs) == prevOperatorPos:
 		return 0
 	case prev.Outcome != Placed:
 		return 3
 	case p.WorkUs == 0:
 		return 1
 	}
-	for _, segs := range [...][]calendar.Span{newMachine, newOperator} {
-		for _, g := range segs {
-			if g.StartUs < prev.EndUs && prev.StartUs < g.EndUs {
-				return 2
-			}
-		}
+	if _, hit := bruteShiftEnd(machineLogs, 1, prev.StartUs, prev.EndUs); hit {
+		return 2
+	}
+	if _, hit := bruteShiftEnd(operatorLogs, opCap, prev.StartUs, prev.EndUs); hit {
+		return 2
 	}
 	return 1
 }
@@ -539,15 +586,15 @@ func TestPairMemoTransitions(t *testing.T) {
 }
 
 // TestTimelineShiftEnd：乱序写入可重叠的段后，正长尝试避让到起点早于其完工的段里最大的终点；覆盖空时间线、首尾 O(1) 快路径与二分路径，
-// 并核对 downtimeShiftEnd 的相同边界。
+// 并核对停机并集在统一 shiftEnd 下的相同边界。
 func TestTimelineShiftEnd(t *testing.T) {
 	var empty Timeline
 	empty.Init(1)
-	if to, hit := empty.shiftEnd(0, 10); to != 0 || hit {
+	if to, hit := shiftEnd(empty.steps, 0, 10); to != 0 || hit {
 		t.Fatalf("空时间线 shiftEnd=(%d,%v)，应为 (0,false)", to, hit)
 	}
-	if to, hit := downtimeShiftEnd(nil, 0, 10); to != 0 || hit {
-		t.Fatalf("空停机 downtimeShiftEnd=(%d,%v)，应为 (0,false)", to, hit)
+	if to, hit := shiftEnd(nil, 0, 10); to != 0 || hit {
+		t.Fatalf("空停机 shiftEnd=(%d,%v)，应为 (0,false)", to, hit)
 	}
 	var tl Timeline
 	tl.Init(1)
@@ -568,16 +615,16 @@ func TestTimelineShiftEnd(t *testing.T) {
 		{26, 29, 50, true}, // 落在 [10,50) 里
 		{3, 4, 5, true},
 	} {
-		if to, hit := tl.shiftEnd(c.s, c.e); to != c.to || hit != c.hit {
+		if to, hit := shiftEnd(tl.steps, c.s, c.e); to != c.to || hit != c.hit {
 			t.Fatalf("shiftEnd(%d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
 		}
 	}
 	tl.Occupy(62, 71, -1)
 	tl.Occupy(63, 71, -1)
-	if to, hit := tl.shiftEnd(61, 62); to != 0 || hit {
+	if to, hit := shiftEnd(tl.steps, 61, 62); to != 0 || hit {
 		t.Fatalf("shiftEnd(61,62)=(%d,%v)，应为 (0,false)", to, hit)
 	}
-	if to, hit := tl.shiftEnd(61, 63); to != 71 || !hit {
+	if to, hit := shiftEnd(tl.steps, 61, 63); to != 71 || !hit {
 		t.Fatalf("shiftEnd(61,63)=(%d,%v)，应为 (71,true)", to, hit)
 	}
 	for i := 1; i < len(tl.steps); i++ {
@@ -598,8 +645,8 @@ func TestTimelineShiftEnd(t *testing.T) {
 		{55, 65, 70, true},
 		{65, 90, 70, true},
 	} {
-		if to, hit := downtimeShiftEnd(spans, c.s, c.e); to != c.to || hit != c.hit {
-			t.Fatalf("downtimeShiftEnd(%d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
+		if to, hit := shiftEnd(spans, c.s, c.e); to != c.to || hit != c.hit {
+			t.Fatalf("shiftEnd(停机 %d,%d)=(%d,%v)，应为 (%d,%v)", c.s, c.e, to, hit, c.to, c.hit)
 		}
 	}
 }
@@ -614,9 +661,6 @@ func TestTimelineSaturationStepsAndMultiBlockers(t *testing.T) {
 		for trial := range 40 {
 			var tl Timeline
 			tl.Init(cap)
-			type rawSeg struct {
-				s, e int64
-			}
 			mid := int64(15 + r.below(15))
 			dense := int(cap)
 			extra := int(r.below(8))
@@ -625,50 +669,30 @@ func TestTimelineSaturationStepsAndMultiBlockers(t *testing.T) {
 				dense = int(cap) - 1
 				extra = 0
 			}
-			segs := make([]rawSeg, 0, dense+extra)
+			segs := make([]calendar.Span, 0, dense+extra)
 			for range dense {
 				s := mid - int64(r.below(10))
 				e := mid + 1 + int64(r.below(10))
 				tl.Occupy(s, e, -1)
-				segs = append(segs, rawSeg{s, e})
+				segs = append(segs, calendar.Span{StartUs: s, EndUs: e})
 			}
 			for range extra {
 				s := int64(r.below(40))
 				e := s + 1 + int64(r.below(20))
 				tl.Occupy(s, e, -1)
-				segs = append(segs, rawSeg{s, e})
+				segs = append(segs, calendar.Span{StartUs: s, EndUs: e})
 			}
 			for i := 1; i < len(tl.steps); i++ {
 				if tl.steps[i].StartUs <= tl.steps[i-1].StartUs || tl.steps[i].EndUs <= tl.steps[i-1].EndUs {
 					t.Fatalf("cap=%d steps 非严格递增：%+v", cap, tl.steps)
 				}
 			}
-			// 暴力计算每个时刻起点 t 处已开始段的第 cap 大终点，验证与 shiftEnd 完全等价。
+			// 独立按候选终点枚举 bruteShiftEnd 核对 shiftEnd 逐点等价。
 			for range 25 {
 				qs := int64(r.below(50))
 				qe := qs + 1 + int64(r.below(15))
-				gotTo, gotHit := tl.shiftEnd(qs, qe)
-				var wantTo int64
-				wantHit := false
-				for _, seg := range segs {
-					if seg.s >= qe {
-						continue
-					}
-					var ends []int64
-					for _, other := range segs {
-						if other.s <= seg.s {
-							ends = append(ends, other.e)
-						}
-					}
-					if len(ends) < int(cap) {
-						continue
-					}
-					slices.Sort(ends)
-					kth := ends[len(ends)-int(cap)]
-					if kth > seg.s && kth > qs && (!wantHit || kth > wantTo) {
-						wantTo, wantHit = kth, true
-					}
-				}
+				gotTo, gotHit := shiftEnd(tl.steps, qs, qe)
+				wantTo, wantHit := bruteShiftEnd(segs, int(cap), qs, qe)
 				if gotHit != wantHit || gotTo != wantTo {
 					t.Fatalf("cap=%d query=[%d,%d)：got=(%d,%v) want=(%d,%v)", cap, qs, qe, gotTo, gotHit, wantTo, wantHit)
 				}
@@ -730,5 +754,127 @@ func TestTimelineSaturationStepsAndMultiBlockers(t *testing.T) {
 	s, bm, bp = PlaceWithBlockers(&env, pLong, &emptyM, &opTL)
 	if s.Outcome != Placed || s.StartUs != at(monday, 9) || bm != -1 || bp.N != 2 || bp.Ops[0] != 0 || bp.Ops[1] != 1 {
 		t.Fatalf("同起点插入序与 cutoff 边界不符：s=%+v bm=%d bp=%+v", s, bm, bp)
+	}
+}
+
+// TestTimelineDeterministicSequences：在 K ∈ {0, 1, 2, 4, 16} 上对单一 Timeline 实例交叉执行 1970 前负微秒、跨零点、
+// 尾插、中插、重复高度、Reset、换容量 Init 及同起点多 owner 写入，每步与独立参照 bruteShiftEnd 全网格对账。
+func TestTimelineDeterministicSequences(t *testing.T) {
+	type op struct {
+		start, end int64
+		owner      int32
+	}
+	checkAll := func(t *testing.T, label string, tl *Timeline, log []calendar.Span, wantOwners []int32, cap uint8) {
+		t.Helper()
+		if tl.Len() != len(log) {
+			t.Fatalf("%s：Len()=%d，应为 %d", label, tl.Len(), len(log))
+		}
+		if !slices.Equal(tl.owners, wantOwners) {
+			t.Fatalf("%s：owners=%v，应为 %v", label, tl.owners, wantOwners)
+		}
+		if cap == 0 {
+			if len(tl.steps) != 0 || len(tl.tailTop) != 0 {
+				t.Fatalf("%s：K=0 不应产出 steps/tailTop：steps=%+v tailTop=%+v", label, tl.steps, tl.tailTop)
+			}
+		}
+		for i := 1; i < len(tl.steps); i++ {
+			if tl.steps[i].StartUs <= tl.steps[i-1].StartUs || tl.steps[i].EndUs <= tl.steps[i-1].EndUs {
+				t.Fatalf("%s：steps 非严格递增：%+v", label, tl.steps)
+			}
+		}
+		var pts []int64
+		for _, g := range log {
+			pts = append(pts, g.StartUs-1, g.StartUs, g.StartUs+1, g.EndUs-1, g.EndUs, g.EndUs+1)
+		}
+		pts = append(pts, -2000, -500, 0, 500, 2000)
+		slices.Sort(pts)
+		pts = slices.Compact(pts)
+		for i, qs := range pts {
+			for _, qe := range pts[i+1:] {
+				gotTo, gotHit := shiftEnd(tl.steps, qs, qe)
+				wantTo, wantHit := bruteShiftEnd(log, int(cap), qs, qe)
+				if gotHit != wantHit || gotTo != wantTo {
+					t.Fatalf("%s query=[%d,%d)：got=(%d,%v) want=(%d,%v) steps=%+v", label, qs, qe, gotTo, gotHit, wantTo, wantHit, tl.steps)
+				}
+			}
+		}
+	}
+
+	insertLog := func(log []calendar.Span, owners []int32, o op) ([]calendar.Span, []int32) {
+		k := 0
+		for k < len(log) && log[k].StartUs <= o.start {
+			k++
+		}
+		log = slices.Insert(log, k, calendar.Span{StartUs: o.start, EndUs: o.end})
+		owners = slices.Insert(owners, k, o.owner)
+		return log, owners
+	}
+
+	var tl Timeline
+	// 1. 依次按 K ∈ {0, 1, 2, 4, 16, 2, 0} 复用同一 Timeline 实例，验证跨容量 Init、Reset、负微秒、跨零点与重复高度。
+	caps := []uint8{0, 1, 2, 4, 16, 2, 0}
+	baseSeq := []op{
+		{-1000, -400, 10}, // 1970 前负微秒
+		{-600, -200, 11},  // 尾插，负微秒
+		{-800, -200, 12},  // 中插，重复高度 -200
+		{-800, -100, 13},  // 同起点 -800，插入在 12 之后
+		{-300, 300, 14},   // 跨零点
+		{-900, -500, 15},  // 负区间中插
+		{0, 400, 16},      // 零点起点
+		{0, 400, 17},      // 零点同起点同高度
+		{-500, 400, 18},   // 跨零点中插，重复高度 400
+		{100, 600, 19},    // 尾插
+		{-100, 500, 20},   // 跨零点中插
+		{50, 250, 21},     // 短段中插
+	}
+	for _, cap := range caps {
+		tl.Init(cap)
+		var log []calendar.Span
+		var wantOwners []int32
+		for step, o := range baseSeq {
+			tl.Occupy(o.start, o.end, o.owner)
+			log, wantOwners = insertLog(log, wantOwners, o)
+			checkAll(t, "base", &tl, log, wantOwners, cap)
+			if cap == 16 && step == len(baseSeq)-1 {
+				// 写入 16 条共同覆盖 [0, 100) 的段（含中插与同起点），确认 K=16 真正触发饱和推进。
+				for k := range 16 {
+					extra := op{start: int64(-200 + (k%8)*25), end: int64(100 + (k%4)*50), owner: int32(100 + k)}
+					tl.Occupy(extra.start, extra.end, extra.owner)
+					log, wantOwners = insertLog(log, wantOwners, extra)
+					checkAll(t, "k16-sat", &tl, log, wantOwners, cap)
+				}
+				if len(tl.steps) == 0 {
+					t.Fatalf("K=16 共同覆盖 [0,100) 后 steps 为空，未达到饱和推进")
+				}
+				if to, hit := shiftEnd(tl.steps, 0, 100); !hit || to < 100 {
+					t.Fatalf("K=16 在 [0,100) 未触发饱和推进：to=%d hit=%v steps=%+v", to, hit, tl.steps)
+				}
+			}
+		}
+		// Reset 清空后保留容量并重新写入另一组跨零点序列。
+		tl.Reset()
+		log, wantOwners = nil, nil
+		checkAll(t, "after-reset", &tl, log, wantOwners, cap)
+		for _, o := range []op{{-200, 100, 30}, {-200, 200, 31}, {-300, 150, 32}, {-100, 200, 33}} {
+			tl.Occupy(o.start, o.end, o.owner)
+			log, wantOwners = insertLog(log, wantOwners, o)
+			checkAll(t, "post-reset", &tl, log, wantOwners, cap)
+		}
+	}
+
+	// 2. 核对同起点写入在尾插与中插两种路径下都严格保持 owner 插入序。
+	tl.Init(2)
+	tl.Occupy(-500, -100, 1)
+	tl.Occupy(-500, -200, 2)
+	tl.Occupy(0, 200, 3)
+	tl.Occupy(-500, -50, 4) // 中插到相同起点 -500 组尾部
+	tl.Occupy(0, 300, 5)    // 尾插到相同起点 0 组尾部
+	wantOwners := []int32{1, 2, 4, 3, 5}
+	if !slices.Equal(tl.owners, wantOwners) {
+		t.Fatalf("同起点 owner 顺序不符：got=%v want=%v", tl.owners, wantOwners)
+	}
+	bs := tl.collectBlockers(-50, -100)
+	if bs.N != 2 || bs.Ops[0] != 1 || bs.Ops[1] != 4 {
+		t.Fatalf("负微秒同起点阻塞集合不符：%+v", bs)
 	}
 }

@@ -75,7 +75,7 @@ func scenarioRequest(batches, ops int) wire.SolveRequest {
 }
 
 // solveRun 跑一次 Run，返回响应与进度帧；准入拒绝即失败。
-func solveRun(t *testing.T, req wire.SolveRequest) (wire.SolveResponse, []wire.SolveProgress) {
+func solveRun(t testing.TB, req wire.SolveRequest) (wire.SolveResponse, []wire.SolveProgress) {
 	t.Helper()
 	var frames []wire.SolveProgress
 	resp, rejection, ok := Run(req, func(p wire.SolveProgress) { frames = append(frames, p) })
