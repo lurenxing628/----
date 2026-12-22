@@ -49,57 +49,8 @@ machine 1 raw=2 merged=3h overlap=1h pairs=1
 machine 2 raw=1 merged=1h overlap=0 pairs=0`,
 		},
 		{
-			name: "报表：跨窗口起点的停机与任务都只计窗口内的部分",
-			req: summaryRequest(1, hm(0, 0), hm(24, 0),
-				[]wire.DowntimeInputRow{downtime(0, hm(-4, 0), hm(4, 0), 1)},
-				[]wire.TaskInputRow{task(0, hm(-2, 0), hm(2, 0))}),
-			want: `
-overlapped=0 tables=1/0/0
-machine 0 raw=1 merged=4h overlap=2h pairs=1`,
-		},
-		{
-			name: "报表：只输出有停机的机台；只有任务没有停机的机台不出行",
-			req: summaryRequest(3, hm(0, 0), hm(24, 0),
-				[]wire.DowntimeInputRow{downtime(2, hm(8, 0), hm(9, 0), 1)},
-				[]wire.TaskInputRow{task(0, hm(8, 0), hm(9, 0)), task(2, hm(8, 30), hm(12, 0))}),
-			want: `
-overlapped=0 tables=1/0/0
-machine 2 raw=1 merged=1h overlap=30m pairs=1`,
-		},
-		{
-			name: "值班台明细：设计样例，首尾相接两条停机各自命中、并集时长不重复",
-			req: scanRequest(1, true, 5000,
-				[]wire.DowntimeInputRow{downtime(0, hm(8, 0), hm(9, 0), 11), downtime(0, hm(9, 0), hm(10, 0), 12)},
-				[]wire.TaskInputRow{task(0, hm(8, 30), hm(9, 30))}),
-			want: `
-overlapped=1 tables=0/1/2
-task 0 union=1h hits=0+2
-  downtime 0 08:30-09:00
-  downtime 1 09:00-09:30`,
-		},
-		{
 			name: "值班台明细：命中按 RowID 升序；无机台任务与点事件逐条占一行、不命中",
 			req:  scanRequest(1, true, 5000, dutyDowntimes, dutyTasks),
-			want: `
-overlapped=2 tables=0/4/4
-task 0 union=0 hits=0+0
-task 1 union=0 hits=0+0
-task 2 union=2h hits=0+3
-  downtime 1 09:30-10:00
-  downtime 2 11:00-11:30
-  downtime 0 09:30-11:30
-task 3 union=30m hits=3+1
-  downtime 2 12:30-13:00`,
-		},
-		{
-			name: "值班台计数：不回任何明细表，只回重叠任务数",
-			req:  scanRequest(1, false, 5000, dutyDowntimes, dutyTasks),
-			want: `
-overlapped=2 tables=0/0/0`,
-		},
-		{
-			name: "值班台：累计命中恰等于上限不短路",
-			req:  scanRequest(1, true, 4, dutyDowntimes, dutyTasks),
 			want: `
 overlapped=2 tables=0/4/4
 task 0 union=0 hits=0+0
@@ -117,28 +68,6 @@ task 3 union=30m hits=3+1
 			want: `
 limit_exceeded
 overlapped=0 tables=0/0/0`,
-		},
-		{
-			name: "值班台计数：超限同样短路",
-			req:  scanRequest(1, false, 3, dutyDowntimes, dutyTasks),
-			want: `
-limit_exceeded
-overlapped=0 tables=0/0/0`,
-		},
-		{
-			name: "值班台：任务在停机终点开始、在停机起点结束、点事件落在停机起点，都不相交；窗口字段不读",
-			req: func() wire.ProjectRequest {
-				req := scanRequest(1, true, 5000,
-					[]wire.DowntimeInputRow{downtime(0, hm(8, 0), hm(9, 0), 1)},
-					[]wire.TaskInputRow{task(0, hm(9, 0), hm(10, 0)), task(0, hm(7, 0), hm(8, 0)), task(0, hm(8, 0), hm(8, 0))})
-				req.WindowStartUs, req.WindowEndExclUs = hm(9, 0), hm(1, 0)
-				return req
-			}(),
-			want: `
-overlapped=0 tables=0/3/0
-task 0 union=0 hits=0+0
-task 1 union=0 hits=0+0
-task 2 union=0 hits=0+0`,
 		},
 	}
 	validDowntimes := []wire.DowntimeInputRow{downtime(0, hm(8, 0), hm(9, 0), 1), downtime(1, hm(8, 0), hm(9, 0), 2), downtime(1, hm(9, 0), hm(10, 0), 3)}

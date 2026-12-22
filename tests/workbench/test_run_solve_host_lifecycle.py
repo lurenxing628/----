@@ -8,7 +8,7 @@ from datetime import datetime
 from core.services.scheduler.schedule_lock import RUN_SCHEDULE_LOCK
 from core.services.workbench.run.worker_claim import claim_run
 from core.services.workbench.run.worker_recovery import recover_unfinished_runs
-from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
+from tests.workbench.wb_run_support import job_case as _job_case  # noqa: F401
 
 
 def _terminal(conn, run_ref):

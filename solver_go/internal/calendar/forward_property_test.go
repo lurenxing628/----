@@ -286,7 +286,11 @@ func countForward(m refModel, s Subject, daySegs [][]refSeg, urgent bool, start,
 func TestForwardAgainstReference(t *testing.T) {
 	var h fwdHits
 	r := &source{state: 20261215}
-	for i := 0; i < 300; i++ {
+	n := 300
+	if testing.Short() {
+		n = 60
+	}
+	for i := 0; i < n; i++ {
 		checkForwardScenario(t, fmt.Sprintf("随机用例 %d", i), genScenario(r), &h)
 	}
 	h.check(t)

@@ -352,10 +352,16 @@ func occBucketsDisjoint(resp wire.ProjectResponse) bool {
 // TestOccupancyOracle 随机帧与逐分钟暴力重算逐表一致，且每类情形都被命中。
 func TestOccupancyOracle(t *testing.T) {
 	hits := newCoverage(occOracleCases...)
-	for seed := int64(1); seed <= 600; seed++ {
+	n := int64(600)
+	if testing.Short() {
+		n = 120
+	}
+	for seed := int64(1); seed <= n; seed++ {
 		occCheckOracle(t, seed, hits)
 	}
-	hits.requireAll(t)
+	if !testing.Short() {
+		hits.requireAll(t)
+	}
 }
 
 // FuzzOccupancyOracle 是暴力对照的模糊入口。

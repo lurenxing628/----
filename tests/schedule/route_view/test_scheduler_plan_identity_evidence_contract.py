@@ -9,8 +9,12 @@ from core.services.common.plan_query import SchedulePlanQueryService
 from core.services.workbench.batch.facts import BLOCKER_MESSAGES
 from data.repositories.schedule_plan_query_repo import SchedulePlanQueryRepository
 from tests._support.paths import REPO_ROOT
-from tests.workbench.batch_support import BASE, assert_error, batch_route_client, list_data, ref_for
-from tests.workbench.plan_catalog_support import ensure_history_head, insert_schedule_row
+from tests.workbench.wb_catalog_support import ensure_history_head, insert_schedule_row
+from tests.workbench.wb_web_api_support import BATCH_BASE as BASE
+from tests.workbench.wb_web_api_support import batch_assert_error as assert_error
+from tests.workbench.wb_web_api_support import batch_list_data as list_data
+from tests.workbench.wb_web_api_support import batch_ref_for as ref_for
+from tests.workbench.wb_web_api_support import batch_route_client
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
 VERSION = 7

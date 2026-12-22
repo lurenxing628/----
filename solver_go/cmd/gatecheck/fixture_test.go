@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -212,4 +213,122 @@ func sortedSet(set map[string]bool) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// lineOf 是 src 里首个含 anchor 的行的行号（从 1 起）再加 offset。
+func lineOf(t *testing.T, src, anchor string, offset int) int {
+	t.Helper()
+	for i, line := range strings.Split(src, "\n") {
+		if strings.Contains(line, anchor) {
+			return i + 1 + offset
+		}
+	}
+	t.Fatalf("夹具里找不到「%s」", anchor)
+	return 0
+}
+
+// factsAt 是 ds 里规则为 rule、位于 file:line 的全部报错事实（保留重复，已排序）。
+func factsAt(ds []diag, rule, file string, line int) []string {
+	var out []string
+	for _, d := range ds {
+		if d.rule == rule && d.file == file && d.line == line {
+			out = append(out, d.fact)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// hookHolderPatch：Hook[func() int64] 只经普通类型 Plan 的字段（alias 时经普通别名 Alias）进入可达代码，可达代码里从不写出
+// Hook[...]；Fn 只被赋值、与 nil 比较，报 T3。
+func hookHolderPatch(alias bool) map[string]string {
+	holder := "type Plan struct {\n\tH Hook[func() int64]\n}\n"
+	body := "\tvar p Plan\n\tp.H.Fn = func() int64 { return x }\n\tif p.H.Fn != nil {\n"
+	if alias {
+		holder = "type Alias = Hook[func() int64]\n"
+		body = "\tvar a Alias\n\ta.Fn = func() int64 { return x }\n\tif a.Fn != nil {\n"
+	}
+	return map[string]string{
+		"internal/eval/eval.go": `package eval
+
+type Hook[T any] struct {
+	Fn T // want T3
+}
+
+` + holder + `
+// Run 汇总。
+func Run(x int64) int64 {
+` + body + `		return x
+	}
+	return 0
+}
+`,
+		"cmd/aps-solver/main.go": mainCalling("eval.Run(total)"),
+	}
+}
+
+// assertPatch：metric 装进 x 后只经逗号 ok 类型断言的 interface{ M() int } 调用 M，gauge 装进 z 后只经类型 switch 的
+// interface{ G() int } 分支调用 G，probe 装进 box 的字段后经接口方法 source.Get 的结果断言调用 P：metric.M、gauge.G、box.Get、
+// probe.P 可达，它们读的字段都被读取；other 装进 y，y 从不被断言，other.M 不可达。
+var assertPatch = map[string]string{
+	"cmd/aps-solver/main.go": `package main
+
+import (
+	"io"
+	"os"
+
+	"aps/solver_go/internal/project"
+	"aps/solver_go/internal/wire"
+)
+
+type metric struct{ n int }
+
+func (m metric) M() int { return m.n }
+
+type gauge struct{ n int }
+
+func (g gauge) G() int { return g.n }
+
+type other struct{}
+
+func (other) M() int { return 2 } // want T3
+
+type source interface{ Get() any }
+
+type box struct{ v any }
+
+func (b box) Get() any { return b.v }
+
+type probe struct{ n int }
+
+func (p probe) P() int { return p.n }
+
+func main() {
+	b, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		os.Exit(71)
+	}
+	total, ok := project.Total(wire.Decode(b))
+	var x any = metric{n: int(total)}
+	var z any = gauge{n: int(total)}
+	var y any = other{}
+	n := 0
+	if m, is := x.(interface{ M() int }); is {
+		n += m.M()
+	}
+	switch v := z.(type) {
+	case nil:
+		n--
+	case interface{ G() int }:
+		n += v.G()
+	}
+	var src source = box{v: probe{n: n}}
+	if p, is := src.Get().(interface{ P() int }); is {
+		n += p.P()
+	}
+	if !ok || y == nil || n < 0 {
+		os.Exit(1)
+	}
+}
+`,
 }

@@ -141,8 +141,12 @@ func TestLog2Q32PowersOfTwo(t *testing.T) {
 // {⌊T⌋−1, ⌊T⌋}，且绝大多数恰为 ⌊T⌋。
 func TestLog2Q32AgainstOracle(t *testing.T) {
 	r := &splitMix{state: 20261216}
+	nRand, nATC, minTotal := 20000, 2000, 25000
+	if testing.Short() {
+		nRand, nATC, minTotal = 4000, 400, 5000
+	}
 	exact, total := 0, 0
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < nRand; i++ {
 		num, den := r.bitsBelow(1+int(r.next()%64)), r.bitsBelow(1+int(r.next()%63))
 		hit, decided := checkLog2(t, num, den)
 		if !decided {
@@ -154,7 +158,7 @@ func TestLog2Q32AgainstOracle(t *testing.T) {
 		}
 	}
 	for w := uint64(1); w <= 3; w++ {
-		for i := 0; i < 2000; i++ {
+		for i := 0; i < nATC; i++ {
 			p := 1 + r.next()%900_000_000_000_000
 			if hit, decided := checkLog2(t, w, p); decided {
 				total++
@@ -164,7 +168,7 @@ func TestLog2Q32AgainstOracle(t *testing.T) {
 			}
 		}
 	}
-	if total < 25000 || exact*100 < total*99 {
+	if total < minTotal || exact*100 < total*99 {
 		t.Fatalf("判定 %d 例，恰为下取整 %d 例：应几乎全部判定且绝大多数精确", total, exact)
 	}
 	t.Logf("判定 %d 例，恰为 ⌊T⌋ %d 例", total, exact)
@@ -173,8 +177,12 @@ func TestLog2Q32AgainstOracle(t *testing.T) {
 // TestLog2Q32ScaleInvariance：Log2Q32(c·num, c·den) 与约分后的 Log2Q32(num/g, den/g) 逐位相等。
 func TestLog2Q32ScaleInvariance(t *testing.T) {
 	r := &splitMix{state: 7}
+	n, minChecked := 20000, 10000
+	if testing.Short() {
+		n, minChecked = 4000, 2000
+	}
 	checked := 0
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < n; i++ {
 		num, den := r.bitsBelow(1+int(r.next()%40)), r.bitsBelow(1+int(r.next()%40))
 		c := r.bitsBelow(1 + int(r.next()%24))
 		hi1, cn := bits.Mul64(c, num)
@@ -192,7 +200,7 @@ func TestLog2Q32ScaleInvariance(t *testing.T) {
 		}
 		checked++
 	}
-	if checked < 10000 {
+	if checked < minChecked {
 		t.Fatalf("缩放用例只有 %d 个", checked)
 	}
 }
@@ -200,13 +208,17 @@ func TestLog2Q32ScaleInvariance(t *testing.T) {
 // TestLog2Q32Monotone：分子增大或分母减小时结果不降，2 的幂两侧的相邻值与随机值都核。
 func TestLog2Q32Monotone(t *testing.T) {
 	r := &splitMix{state: 99}
+	n := 20000
+	if testing.Short() {
+		n = 4000
+	}
 	var pairs [][2]uint64
 	for k := 1; k < 63; k++ {
 		for _, n := range []uint64{1<<k - 1, 1 << k, 1<<k + 1} {
 			pairs = append(pairs, [2]uint64{n, 3}, [2]uint64{7, n}, [2]uint64{n, 1<<k + 1})
 		}
 	}
-	for i := 0; i < 20000; i++ {
+	for i := 0; i < n; i++ {
 		pairs = append(pairs, [2]uint64{r.bitsBelow(1 + int(r.next()%63)), r.bitsBelow(1 + int(r.next()%62))})
 	}
 	strict := 0

@@ -1,151 +1,116 @@
-"""
-回归测试：system 健康检查路由契约。
-
-验证点：
-1) `app.py` 暴露 `GET /system/health`。
-2) 返回 JSON 包含 app/status/contract_version/timestamp。
-3) 请求健康检查时不打开 `g.db`。
-4) `POST /system/runtime/shutdown` 仅允许本机 + 正确 token，且不打开数据库连接。
-5) `request_runtime_server_shutdown()` 返回 False 时应返回 503 + `shutdown_unavailable`。
-"""
+"""只读健康检查、停机与运行日志路由契约。"""
 
 from __future__ import annotations
 
-import importlib
 import json
-import sys
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
-import pytest
-
+import app as app_mod
+from core.models.operation_log_public_projection import public_operation_log_detail_text
 from tests._support.excel_templates import point_env_at_shared
+from web.bootstrap import factory as factory_mod
+
+_LOGS_API = "/api/workbench/v1/system/logs"
 
 
-@pytest.fixture
-def prod_env(tmp_path, monkeypatch):
-    monkeypatch.setenv("APS_ENV", "production")
-    monkeypatch.setenv("APS_DB_PATH", str(tmp_path / "aps.db"))
-    monkeypatch.setenv("APS_LOG_DIR", str(tmp_path / "logs"))
-    monkeypatch.setenv("APS_BACKUP_DIR", str(tmp_path / "backups"))
+def _seed_log(client, name: str, text: str) -> Path:
+    path = Path(client.application.config["LOG_DIR"]) / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _read_logs(client, **query) -> dict:
+    resp = client.get(_LOGS_API, query_string=dict(file="aps_error.log", **query) if "file" not in query else query)
+    assert resp.status_code == 200, resp.get_data(as_text=True)
+    payload = resp.get_json()
+    assert payload["ok"] and "scope" not in payload["data"]
+    return payload["data"]
+
+
+def _source(data: dict, name: str) -> dict:
+    return next(row for row in data["sources"] if row["source"] == name)
+
+
+def test_system_health_and_shutdown_routes(tmp_path, monkeypatch) -> None:
+    for k, v in (("APS_ENV", "production"), ("APS_DB_PATH", str(tmp_path / "aps.db")),
+                 ("APS_LOG_DIR", str(tmp_path / "logs")), ("APS_BACKUP_DIR", str(tmp_path / "backups")),
+                 ("SECRET_KEY", "aps-health-contract-test-key")):
+        monkeypatch.setenv(k, v)
     point_env_at_shared(monkeypatch)
-    monkeypatch.setenv("SECRET_KEY", "aps-health-contract-test-key")
-
-
-def _load_module(name: str, monkeypatch):
-    monkeypatch.delitem(sys.modules, name, raising=False)
-    return importlib.import_module(name)
-
-
-def _assert_health(app, factory_mod, monkeypatch) -> None:
-    get_connection_calls = []
-
-    def _fail_get_connection(*args, **kwargs):
-        get_connection_calls.append((args, kwargs))
-        raise RuntimeError("健康检查不应触发数据库连接")
-
-    monkeypatch.setattr(factory_mod, "get_connection", _fail_get_connection)
-    with app.test_client() as client:
-        resp = client.get("/system/health")
-        if resp.status_code != 200:
-            raise RuntimeError(f"GET /system/health 返回非 200：{resp.status_code}")
-
-        content_type = str(resp.headers.get("Content-Type") or "")
-        if "application/json" not in content_type:
-            raise RuntimeError(f"Content-Type 非 JSON：{content_type!r}")
-
-        payload = json.loads(resp.get_data(as_text=True))
-        if payload.get("app") != "aps":
-            raise RuntimeError(f"app 标识不正确：{payload!r}")
-        if payload.get("status") != "ok":
-            raise RuntimeError(f"status 不正确：{payload!r}")
-        if int(payload.get("contract_version") or 0) != 1:
-            raise RuntimeError(f"contract_version 不正确：{payload!r}")
-        if not str(payload.get("timestamp") or "").strip():
-            raise RuntimeError(f"timestamp 为空：{payload!r}")
-
-        if get_connection_calls:
-            raise RuntimeError("健康检查不应打开数据库连接")
-
-
-def _assert_runtime_shutdown(app_mod, factory_mod, monkeypatch) -> None:
-    get_connection_calls = []
-    shutdown_calls = []
-    unavailable_calls = []
-    shutdown_available = True
-
-    def _fail_get_connection(*args, **kwargs):
-        get_connection_calls.append((args, kwargs))
-        raise RuntimeError("停机路由不应触发数据库连接")
-
-    def _fake_request_runtime_server_shutdown(logger=None):
-        if shutdown_available:
-            shutdown_calls.append(bool(logger))
-            return True
-        unavailable_calls.append(bool(logger))
-        return False
-
-    monkeypatch.setattr(factory_mod, "request_runtime_server_shutdown", _fake_request_runtime_server_shutdown)
-    app = app_mod.create_app()
-    monkeypatch.setattr(factory_mod, "get_connection", _fail_get_connection)
-    app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = "aps-shutdown-route-token"
-    with app.test_client() as client:
-        forbidden_remote = client.post(
-            "/system/runtime/shutdown",
-            headers={"X-APS-Shutdown-Token": "aps-shutdown-route-token"},
-            environ_overrides={"REMOTE_ADDR": "10.0.0.8"},
-        )
-        if forbidden_remote.status_code != 403:
-            raise RuntimeError(f"非本机地址不应触发停机：{forbidden_remote.status_code}")
-
-        forbidden_token = client.post(
-            "/system/runtime/shutdown",
-            headers={"X-APS-Shutdown-Token": "wrong-token"},
-            environ_overrides={"REMOTE_ADDR": "127.0.0.1"},
-        )
-        if forbidden_token.status_code != 403:
-            raise RuntimeError(f"错误 token 不应触发停机：{forbidden_token.status_code}")
-
-        ok_resp = client.post(
-            "/system/runtime/shutdown",
-            headers={"X-APS-Shutdown-Token": "aps-shutdown-route-token"},
-            environ_overrides={"REMOTE_ADDR": "127.0.0.1"},
-        )
-        if ok_resp.status_code != 202:
-            raise RuntimeError(f"合法停机请求应返回 202：{ok_resp.status_code}")
-        payload = json.loads(ok_resp.get_data(as_text=True))
-        if payload.get("status") != "shutting_down":
-            raise RuntimeError(f"停机路由返回值不正确：{payload!r}")
-
-        if not shutdown_calls:
-            raise RuntimeError("合法停机请求未触发 request_runtime_server_shutdown")
-        if get_connection_calls:
-            raise RuntimeError("停机路由不应打开数据库连接")
-
-        shutdown_available = False
-        unavailable_resp = client.post(
-            "/system/runtime/shutdown",
-            headers={"X-APS-Shutdown-Token": "aps-shutdown-route-token"},
-            environ_overrides={"REMOTE_ADDR": "127.0.0.1"},
-        )
-        if unavailable_resp.status_code != 503:
-            raise RuntimeError(f"停机不可用时应返回 503：{unavailable_resp.status_code}")
-        payload = json.loads(unavailable_resp.get_data(as_text=True))
-        if payload.get("status") != "shutdown_unavailable":
-            raise RuntimeError(f"停机不可用分支返回值不正确：{payload!r}")
-
-        if not unavailable_calls:
-            raise RuntimeError("503 分支未触发 request_runtime_server_shutdown")
-        if get_connection_calls:
-            raise RuntimeError("停机不可用分支不应打开数据库连接")
-
-
-def test_system_health_route(prod_env, monkeypatch):
-    app_mod = _load_module("app", monkeypatch)
     assert not hasattr(app_mod, "app")
-    factory_mod = importlib.import_module("web.bootstrap.factory")
-    _assert_health(app_mod.create_app(), factory_mod, monkeypatch)
+    shutdown_state, calls = [True], []
+    monkeypatch.setattr(factory_mod, "request_runtime_server_shutdown",
+                        lambda logger=None: (calls.append(shutdown_state[0]) or shutdown_state[0]))
+    app = app_mod.create_app()
+    app.config["APS_RUNTIME_SHUTDOWN_TOKEN"] = "aps-shutdown-route-token"
+    monkeypatch.setattr(factory_mod, "get_connection", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应触库")))
+
+    with app.test_client() as client:
+        health = client.get("/system/health")
+        assert health.status_code == 200 and "application/json" in str(health.headers.get("Content-Type") or "")
+        payload = json.loads(health.get_data(as_text=True))
+        assert (payload["app"], payload["status"], int(payload["contract_version"])) == ("aps", "ok", 1)
+        assert str(payload["timestamp"]).strip()
+
+        def _post(token: str, addr: str):
+            return client.post("/system/runtime/shutdown", headers={"X-APS-Shutdown-Token": token},
+                               environ_overrides={"REMOTE_ADDR": addr})
+
+        assert _post("aps-shutdown-route-token", "10.0.0.8").status_code == 403
+        assert _post("wrong-token", "127.0.0.1").status_code == 403
+        ok = _post("aps-shutdown-route-token", "127.0.0.1")
+        assert ok.status_code == 202 and ok.get_json()["status"] == "shutting_down"
+        shutdown_state[0] = False
+        unavail = _post("aps-shutdown-route-token", "127.0.0.1")
+        assert unavail.status_code == 503 and unavail.get_json()["status"] == "shutdown_unavailable"
+        assert calls == [True, False]
 
 
-def test_system_runtime_shutdown_route(prod_env, monkeypatch):
-    app_mod = _load_module("app", monkeypatch)
-    factory_mod = importlib.import_module("web.bootstrap.factory")
-    _assert_runtime_shutdown(app_mod, factory_mod, monkeypatch)
+def test_runtime_logs_routes_are_readonly_whitelisted_and_filter_entries(app_client, repo_root) -> None:
+    rules = [r for r in app_client.application.url_map.iter_rules()
+             if str(r).startswith("/system/runtime-logs") or str(r).startswith(_LOGS_API)]
+    assert rules and all("POST" not in (r.methods or set()) for r in rules)
+    assert app_client.get("/system/runtime-logs").status_code == 404
+    assert app_client.post("/system/runtime-logs").status_code == 404
+    assert app_client.post(_LOGS_API).status_code == 405
+    assert not (Path(repo_root) / "templates" / "system" / "runtime_logs.html").exists()
+
+    bad = app_client.get(_LOGS_API, query_string={"file": "../etc/passwd"})
+    assert bad.status_code == 400 and bad.get_json()["error"]["code"] == "invalid_input" and bad.get_json()["committed"] is False
+
+    err_log = _seed_log(
+        app_client, "aps_error.log",
+        "2026-06-11 10:00:00 [ERROR] web [r.py:1]:\n  旧报错\n2026-06-11 11:00:00 [ERROR] web [r.py:2]:\n  新报错\n",
+    )
+    before = err_log.read_bytes()
+    err_data = _read_logs(app_client)
+    joined = "\n".join(row["summary"] + "\n" + row["body"] for row in err_data["rows"])
+    assert len(err_data["rows"]) == 2 and joined.index("新报错") < joined.index("旧报错")
+    assert all("write_context" not in row for row in err_data["rows"]) and err_log.read_bytes() == before
+
+    _seed_log(
+        app_client, "aps.log",
+        "2026-06-11 10:00:00 [INFO] web [r.py:1]: 备份完成\n"
+        "2026-06-11 10:00:01 [WARNING] web [r.py:2]: 排产偏慢\n"
+        "2026-06-11 10:00:02 [ERROR] web [r.py:3]: 备份失败\n",
+    )
+    filtered = _read_logs(app_client, file="aps.log", level="ERROR", query="备份")
+    assert len(filtered["rows"]) == 1 and "备份失败" in filtered["rows"][0]["summary"]
+    launcher = Path(app_client.application.config["LOG_DIR"]) / "launcher.log"
+    if launcher.exists():
+        launcher.unlink()
+    assert _source(_read_logs(app_client, file="launcher.log"), "launcher.log")["state"] == "missing"
+
+    assert public_operation_log_detail_text('{" a": 1, "a": 2}') == '{" a":1,"a":2}'
+    assert public_operation_log_detail_text('{"a": NaN}') == '{"a": NaN}'
+    with closing(sqlite3.connect(app_client.application.config["DATABASE_PATH"])) as conn, conn:
+        conn.execute(
+            "INSERT INTO OperationLogs(log_level,module,action,detail) VALUES ('INFO','system','logs_cleanup',?)",
+            ('{"deleted_count": 1, "deleted_count": 2}',),
+        )
+    op_data = _read_logs(app_client, file="OperationLogs")
+    assert _source(op_data, "OperationLogs")["state"] == "available"
+    assert '{"deleted_count": 1, "deleted_count": 2}' in "\n".join(row["body"] for row in op_data["rows"])

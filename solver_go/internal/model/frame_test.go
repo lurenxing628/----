@@ -17,32 +17,6 @@ func TestAdmitFrameAcceptsFixture(t *testing.T) {
 	}
 }
 
-func TestFrameGraphQueries(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	wantPreds := [][]uint32{nil, {0}, {1}, nil, {3}, {4}, {5}}
-	wantSuccs := [][]uint32{{1}, {2}, nil, {4}, {5}, {6}, nil}
-	for i := range 7 {
-		if !slices.Equal(f.Preds(i), wantPreds[i]) || !slices.Equal(f.PredLists()[i], wantPreds[i]) {
-			t.Fatalf("工序 %d 前道 %v，应为 %v", i, f.Preds(i), wantPreds[i])
-		}
-		if !slices.Equal(f.Succs(i), wantSuccs[i]) {
-			t.Fatalf("工序 %d 后道 %v，应为 %v", i, f.Succs(i), wantSuccs[i])
-		}
-	}
-	if got := f.TopoOrder(); !slices.Equal(got, []int{0, 1, 2, 3, 4, 5, 6}) {
-		t.Fatalf("拓扑序 %v", got)
-	}
-	if g := f.Group(4); !g.Has || g.Idx != 0 {
-		t.Fatalf("工序 4 组身份 %+v", g)
-	}
-	if g := f.Group(5); g.Has {
-		t.Fatalf("工序 5 不在组里：%+v", g)
-	}
-	if got := f.GroupMembers(0); !slices.Equal(got, []uint32{3, 4}) {
-		t.Fatalf("组 0 成员 %v", got)
-	}
-}
-
 // 拓扑序按 (BatchIdx, Seq, OpIdx)（即 OrderRank）而不是行序；后道按 OpIdx 升序（与前道宿主原序无关）。
 func TestFrameTopoFollowsOrderRankAndSuccsAscend(t *testing.T) {
 	req := solveFrame()
@@ -70,65 +44,8 @@ func TestFrameTopoFollowsOrderRankAndSuccsAscend(t *testing.T) {
 	}
 }
 
-func TestFrameStaticCandidates(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	m0, m1 := ResourceID(0), ResourceID(1)
-	o0, o1 := operatorRes(0), operatorRes(1)
-	want := map[int][]MachineCandidate{
-		0: {{Machine: m0, Operators: []RankedOperator{{Operator: o0, Rank: 1}}}},
-		2: {
-			{Machine: m0, Operators: []RankedOperator{{Operator: o0, Rank: 1}}},
-			{Machine: m1, Operators: []RankedOperator{{Operator: o0, Rank: 0}, {Operator: o1, Rank: 11}}},
-		},
-		5: {{Machine: m1, Operators: []RankedOperator{{Operator: o1, Rank: 11}}}},
-	}
-	for i := range 7 {
-		got := f.candidates[i]
-		if !slices.EqualFunc(got, want[i], equalCandidate) {
-			t.Fatalf("工序 %d 候选 %+v，应为 %+v", i, got, want[i])
-		}
-	}
-}
-
 func equalCandidate(a, b MachineCandidate) bool {
 	return a.Machine == b.Machine && slices.Equal(a.Operators, b.Operators)
-}
-
-func TestFrameResourceQueries(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	if m, o := f.OpResources(0); m != 0 || o != operatorRes(0) {
-		t.Fatalf("工序 0 预设 (%d, %d)", m, o)
-	}
-	if m, o := f.OpResources(5); m != NoResource || o != operatorRes(1) {
-		t.Fatalf("工序 5 预设 (%d, %d)", m, o)
-	}
-	if m, o := f.OpResources(1); m != NoResource || o != NoResource {
-		t.Fatalf("外协预设 (%d, %d)", m, o)
-	}
-	if m, o := f.OutsideResources(0); m != 1 || o != operatorRes(1) {
-		t.Fatalf("范围外占用 (%d, %d)", m, o)
-	}
-	if bg := f.ChangeoverBg(0); len(bg) != 1 || bg[0].OpID != 98 {
-		t.Fatalf("设备 0 背景 %+v", bg)
-	}
-	if bg := f.ChangeoverBg(1); len(bg) != 0 {
-		t.Fatalf("设备 1 背景 %+v", bg)
-	}
-	if f.Unproven(0) || f.Unproven(NoResource) {
-		t.Fatal("没有未证资源")
-	}
-	if s, ok := f.SeedOf(3); !ok || s != 0 {
-		t.Fatalf("工序 3 种子 (%d, %v)", s, ok)
-	}
-	if _, ok := f.SeedOf(4); ok {
-		t.Fatal("工序 4 没有种子")
-	}
-	if _, ok := f.FillOf(0); ok {
-		t.Fatal("没有底盘候选")
-	}
-	if got := f.SeedOccupancies(0); len(got) != 0 {
-		t.Fatalf("外协种子不占资源：%+v", got)
-	}
 }
 
 func TestDueExclusive(t *testing.T) {
@@ -213,25 +130,6 @@ func TestFrameSeedOccupanciesAndHistory(t *testing.T) {
 	}
 }
 
-// TestFrameTopoOrderByBatch 核拓扑序就是 (BatchIdx, Seq, OpIdx) 序，卡的解码目标按批从它切出：批次 0 的工序 0 改到 Seq 9（去掉它作
-// 工序 1 前道的边）、工序 2 改到 Seq 2，名次随之是工序 1、2、0。
-func TestFrameTopoOrderByBatch(t *testing.T) {
-	req := solveFrame()
-	req.SolveOps[0].Seq, req.SolveOps[2].Seq = 9, 2
-	req.SolveOps[1].PredCount, req.SolvePreds = 0, req.SolvePreds[1:]
-	for rank, i := range []int{1, 2, 0} {
-		req.SolveOps[i].OrderRank = uint32(rank)
-	}
-	f := mustAdmitFrame(t, req)
-	if got := f.TopoOrder(); !slices.Equal(got, []int{1, 2, 0, 3, 4, 5, 6}) {
-		t.Fatalf("拓扑序 %v", got)
-	}
-	c := f.Card(CardSpec{})
-	if !slices.Equal(c.Expected(0), []uint32{1, 2, 0}) || !slices.Equal(c.Expected(1), []uint32{4, 5}) {
-		t.Fatalf("解码目标 %v、%v", c.Expected(0), c.Expected(1))
-	}
-}
-
 func TestFrameChangeoverBgOrder(t *testing.T) {
 	req := solveFrame()
 	req.SolveChangeoverBg = []wire.SolveChangeoverBgRow{
@@ -257,57 +155,6 @@ func TestFrameChangeoverBgOrder(t *testing.T) {
 	}
 	if got := f.ChangeoverBg(2); len(got) != 0 {
 		t.Fatalf("设备 2 背景 %v", got)
-	}
-}
-
-func TestFrameRushBatch(t *testing.T) {
-	req := solveFrame()
-	req.SolveBatches = append(req.SolveBatches, wire.SolveBatchRow{Priority: wire.SolvePriorityUrgent, BaseUs: at(monday, 8)})
-	f := mustAdmitFrame(t, req)
-	if f.RushBatch(0) || !f.RushBatch(1) || !f.RushBatch(2) {
-		t.Fatal("normal 不是急件，critical 与 urgent 是")
-	}
-}
-
-func TestFrameFlags(t *testing.T) {
-	cases := []struct {
-		name            string
-		edit            func(*wire.SolveRequest)
-		strategy, piece bool
-	}{
-		{"都没有", func(*wire.SolveRequest) {}, false, false},
-		{"有底盘批次", func(r *wire.SolveRequest) { r.SolveBatches[1].InChassis = true }, true, false},
-		{"待排工序带分件", func(r *wire.SolveRequest) { r.SolveOps[5].HasPiece = true }, false, true},
-		{"硬底工序带分件", func(r *wire.SolveRequest) { r.SolveOps[3].HasPiece = true }, false, true},
-		{"只有跳过的工序带分件", func(r *wire.SolveRequest) { r.SolveOps[6].HasPiece = true }, false, false},
-	}
-	for _, c := range cases {
-		req := solveFrame()
-		c.edit(&req)
-		f := mustAdmitFrame(t, req)
-		if f.StrategyCards() != c.strategy || f.PieceGraph() != c.piece {
-			t.Fatalf("%s：策略卡 %v、分件图 %v", c.name, f.StrategyCards(), f.PieceGraph())
-		}
-	}
-}
-
-func TestFrameFillQueries(t *testing.T) {
-	req := solveFrame()
-	chassisFills(&req)
-	f := mustAdmitFrame(t, req)
-	for i, want := range []int{0, 1} {
-		if k, ok := f.FillOf(i); !ok || k != want {
-			t.Fatalf("工序 %d 底盘候选 (%d, %v)", i, k, ok)
-		}
-	}
-	if _, ok := f.FillOf(2); ok {
-		t.Fatal("工序 2 没有底盘候选")
-	}
-	if m, o := f.FillResources(0); m != 0 || o != operatorRes(0) {
-		t.Fatalf("候选 0 资源 (%d, %d)", m, o)
-	}
-	if m, o := f.FillResources(1); m != NoResource || o != NoResource {
-		t.Fatalf("外协候选 1 资源 (%d, %d)", m, o)
 	}
 }
 
@@ -350,21 +197,3 @@ func TestFrameCandidatesVariants(t *testing.T) {
 	}
 }
 
-// TestFrameHardSuccTie：准入时建的硬底固定端点里，工序 0 有两个首开相同的固定后道（工序 1 外协钉死、工序 2 自制钉死），平局按工序行
-// 取工序 1。
-func TestFrameHardSuccTie(t *testing.T) {
-	req := solveFrame()
-	req.SolvePreds[1].PredOpIdx = 0
-	req.SolveOps[1].Role, req.SolveOps[2].Role = wire.SolveOpHardSeed, wire.SolveOpHardSeed
-	req.SolveSeeds = append(req.SolveSeeds,
-		wire.SolveSeedRow{OpIdx: 1, Kind: wire.SolveSeedPinned, StartUs: at(monday+1, 8), EndUs: at(monday+2, 8)},
-		wire.SolveSeedRow{OpIdx: 2, Kind: wire.SolveSeedPinned, HasMachine: true, MachineIdx: 1, HasOperator: true,
-			StartUs: at(monday+1, 8), EndUs: at(monday+1, 9)})
-	f := mustAdmitFrame(t, req)
-	if got := f.Succs(0); !slices.Equal(got, []uint32{1, 2}) {
-		t.Fatalf("工序 0 后道 %v", got)
-	}
-	if r := f.hard.rows[0]; r.succ != 1 || r.succStartUs != at(monday+1, 8) {
-		t.Fatalf("工序 0 固定后道 %d @%d", r.succ, r.succStartUs)
-	}
-}

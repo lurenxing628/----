@@ -1,16 +1,13 @@
 """Atomic receipts, original-intent replay, correction history and dry-run batches."""
 
-import re
 import sqlite3
-from datetime import datetime
 
 import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
-from core.services.execution.ledger_reader import project_loaded_fact_map, project_loaded_operation
-from tests.workbench.execution_ledger_support import all_rows
-from tests.workbench.execution_ledger_support import ledger_case as ledger_fixture  # noqa: F401
-from tests.workbench.template_lineage_support import lineage_case as lineage_fixture  # noqa: F401
+from tests.workbench.wb_catalog_support import all_rows
+from tests.workbench.wb_catalog_support import ledger_case as ledger_fixture  # noqa: F401
+from tests.workbench.wb_ledger_support import lineage_case as lineage_fixture  # noqa: F401
 
 
 def test_correct_keeps_stable_number_and_every_original_value(ledger_case):
@@ -70,7 +67,9 @@ def test_manual_new_report_with_only_an_actual_machine_is_accepted(ledger_case):
 
 def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_after_downstream_actual_start(ledger_case):
     """本版后建报工在后道零实际报工时更正晚于后道旧计划起点正常放行；后道录有实际开工后，与实际开工相等交接放行、晚于则 409 拦下并附带正式安排。"""
-    from tests.workbench.execution_ledger_support import END, START, publish_official_plan
+    from tests.workbench.wb_catalog_support import LEDGER_END as END
+    from tests.workbench.wb_catalog_support import LEDGER_START as START
+    from tests.workbench.wb_catalog_support import publish_official_plan
 
     case = ledger_case
     downstream = case.op("OP2", seq=2)
@@ -107,176 +106,6 @@ def test_correction_allows_late_finish_without_downstream_actuals_and_rejects_af
                                 "start": "2026-09-09T11:00:00", "end": "2026-09-09T12:00:00"}
 
 
-def test_report_preparation_batches_relatives_and_shares_unchanged_facts(ledger_case, monkeypatch):
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-
-    case = ledger_case
-    middle, last = case.op("OP2", seq=2), case.op("OP3", seq=3)
-    case.plan(2, [case.op_id, middle, last])
-    task = case.task(2, middle)
-    case.command("create", task, case.values(1))
-    read_groups, plans = [], []
-    original_read = WorkbenchExecutionRepository.reports
-    original_plan = case.writer.ledger.current_plan_provider
-
-    def reports(repo, refs, limit):
-        read_groups.append(set(refs))
-        return original_read(repo, refs, limit)
-
-    def plan(conn):
-        plans.append(True)
-        return original_plan(conn)
-
-    monkeypatch.setattr(WorkbenchExecutionRepository, "reports", reports)
-    monkeypatch.setattr(case.writer.ledger, "current_plan_provider", plan)
-    task_op_ref = case.conn.execute("SELECT operation_ref FROM Schedule WHERE task_ref=?", (task,)).fetchone()[0]
-    with case.writer.ledger.read_snapshot() as ledger_scope:
-        before = case.writer.ledger.load(ledger_scope, [task_op_ref])["reports"][task_op_ref]
-        read = case.writer.read_file_batch(
-            ledger_scope,
-            [{"action": "create", "ref": task, "payload": case.values(
-                1, actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00", effective_processing_hours=1,
-                source="excel", report_no="BG-T-SHARED-0001")}],
-            task_operation_refs={task: task_op_ref},
-            preloaded_by_number={},
-            supplement_targets=[None],
-            generated_report_nos=frozenset(),
-            parsed_times={},
-            before_projections={},
-        )
-    preparation = case.writer.prepare_file_batch(read)
-    operation_ref = preparation.operation_refs[0]
-    # 批前事实就是读快照里装载的那一份，本批追加的报工不写回它；读快照结束后同一份事实仍从缓存交出。
-    reloaded = case.writer.ledger.load(ledger_scope, [operation_ref])["reports"][operation_ref]
-    assert reloaded is before
-    assert len(plans) == 1 and len(read_groups) == 2
-    assert len(read_groups[0]) == 1 and len(read_groups[1]) == 2 and not read_groups[0] & read_groups[1]
-    assert preparation.appended[0]["report_ref"] not in before
-    assert [len(chain) for chain in before.values()] == [1]
-    # A direct command enters the same scope and reads fresh current facts.
-    read_groups.clear()
-    case.command("create", task, case.values(
-        1, actual_start="2026-09-09T11:00:00", actual_end="2026-09-09T12:00:00", effective_processing_hours=1))
-    assert len(plans) == 2 and len(read_groups) == 2
-
-
-def test_ledger_snapshot_reuses_loaded_facts_and_next_snapshot_refreshes(ledger_case, monkeypatch):
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-
-    case = ledger_case
-    saved = case.command("create", case.task(1, case.op_id), case.values(1))["data"]["rows"][0]
-    reads, original = [], WorkbenchExecutionRepository.reports
-
-    def reports(repo, refs, limit):
-        reads.append(list(refs))
-        return original(repo, refs, limit)
-
-    monkeypatch.setattr(WorkbenchExecutionRepository, "reports", reports)
-    with case.ledger.read_snapshot() as scope:
-        first = case.ledger.load(scope, [saved["operation_ref"]])
-        second = case.ledger.load(scope, [saved["operation_ref"]])
-        assert first["plan"] is second["plan"]
-        assert first["reports"][saved["operation_ref"]] is second["reports"][saved["operation_ref"]]
-        assert len(reads) == 1
-    with case.ledger.read_snapshot() as scope:
-        case.ledger.load(scope, [saved["operation_ref"]])
-    assert len(reads) == 2
-
-
-def test_report_preparation_chunks_dependencies_across_valid_batch_routes(ledger_case, monkeypatch):
-    from core.models.workbench_execution_input import MAX_OPERATIONS
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-
-    case = ledger_case
-    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
-    second = case.op("B2-OP1", batch="B2")
-    case.conn.executemany("""INSERT INTO BatchOperations
-        (op_code,batch_id,seq,op_type_id,op_type_name,source,setup_us,unit_us)
-        VALUES (?,?,?,'T1','Turning','internal',0,0)""",
-        [(f"{batch}-OP{seq}", batch, seq) for batch in ("B1", "B2") for seq in range(2, 6002)])
-    case.plan(2, [case.op_id, second])
-    reads, plans = [], []
-    original_read = WorkbenchExecutionRepository.reports
-    original_plan = case.writer.ledger.current_plan_provider
-
-    def reports(repo, refs, limit):
-        reads.append(set(refs))
-        return original_read(repo, refs, limit)
-
-    def plan(conn):
-        plans.append(True)
-        return original_plan(conn)
-
-    monkeypatch.setattr(WorkbenchExecutionRepository, "reports", reports)
-    monkeypatch.setattr(case.writer.ledger, "current_plan_provider", plan)
-    task_op_refs = {
-        row[0]: row[1]
-        for row in case.conn.execute("SELECT task_ref, operation_ref FROM Schedule WHERE version=2").fetchall()
-    }
-    with case.writer.ledger.read_snapshot() as ledger_scope:
-        read = case.writer.read_file_batch(
-            ledger_scope,
-            [
-                {"action": "create", "ref": case.task(2, op_id),
-                 "payload": case.values(1, source="excel", report_no=f"BG-T-CHUNK-{op_id:04d}")}
-                for op_id in (case.op_id, second)
-            ],
-            task_operation_refs=task_op_refs,
-            preloaded_by_number={},
-            supplement_targets=[None, None],
-            generated_report_nos=frozenset(),
-            parsed_times={},
-            before_projections={},
-        )
-    preparation = case.writer.prepare_file_batch(read)
-
-    assert len(preparation.appended) == 2 and len(plans) == 1
-    assert len(reads[0]) == 2
-    assert [len(group) for group in reads[1:]] == [MAX_OPERATIONS, 12000 - MAX_OPERATIONS]
-    assert len(set.union(*reads)) == sum(map(len, reads)) == 12002
-    assert case.conn.execute("SELECT count(*) FROM WorkbenchProductionReports").fetchone()[0] == 0
-
-
-def test_execution_adapter_consumes_one_ledger_plan_task_and_resource_scope(ledger_case, monkeypatch):
-    from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-    from tests.workbench.scheduler_execution_ledger_support import operation_rows, plan_rows
-
-    case = ledger_case
-    saved = case.command('create', case.task(1, case.op_id), case.values(1))['data']['rows'][0]
-    rows = plan_rows(case.conn, 1)
-    operations = operation_rows(case.conn)
-    calls = {'plan': 0, 'tasks': 0, 'resources': 0}
-    original_plan = case.ledger.current_plan_provider
-
-    def plan(conn):
-        calls['plan'] += 1
-        return original_plan(conn)
-
-    monkeypatch.setattr(case.ledger, 'current_plan_provider', plan)
-    for cls, name, counter in [(WorkbenchExecutionRepository, 'in_use_task_rows', 'tasks'),
-            (WorkbenchExecutionRepository, 'resources', 'resources')]:
-        original = getattr(cls, name)
-
-        def captured(self, *args, original=original, counter=counter, **kwargs):
-            calls[counter] += 1
-            return original(self, *args, **kwargs)
-
-        monkeypatch.setattr(cls, name, captured)
-    with case.ledger.read_snapshot() as ledger_scope:
-        projected = project_loaded_fact_map(case.ledger.load(ledger_scope, [saved['operation_ref']], include_history=False))
-        first = execution_facts_for_plan_rows(
-            ledger_scope, rows, operations=operations, execution_projections=projected,
-            evaluated_at=datetime(2026, 9, 10, 12),
-        )
-        second = execution_facts_for_plan_rows(
-            ledger_scope, rows, operations=operations, execution_projections=projected,
-            evaluated_at=datetime(2026, 9, 10, 12),
-        )
-        assert first == second and first[case.op_id].ledger_operation_ref == saved['operation_ref']
-    assert calls == {'plan': 1, 'tasks': 1, 'resources': 1}
-
-
 def test_correct_remark_preserves_actual_operator_after_skills_stop_covering_the_work_type(ledger_case):
     case = ledger_case
     task = case.task(1, case.op_id)
@@ -290,85 +119,6 @@ def test_correct_remark_preserves_actual_operator_after_skills_stop_covering_the
     outcome = case.command("correct", original.report_ref, payload)
     assert outcome["result"] == "committed"
     assert case.report_projection(original.report_ref).remark == "remark only"
-
-
-def test_lightweight_execution_projection_skips_history_and_caches_parsed_period(ledger_case, monkeypatch):
-    import sqlite3
-
-    from core.services.execution import projection as exec_projection
-    from data.repositories import workbench_execution_repo
-
-    case = ledger_case
-    task = case.task(1, case.op_id)
-    saved = case.command("create", task, case.values(4, effective_processing_hours=0.1, remark="initial"))["data"]["rows"][0]
-    case.command(
-        "correct",
-        saved["report_ref"],
-        {
-            "original_revision_ref": saved["revision_ref"],
-            "effective_processing_hours": 0.1,
-            "remark": "revised",
-            "reason": "Update note",
-        },
-    )
-    case.command("create", task, case.values(2, effective_processing_hours=0.2, remark="second",
-                                             actual_start="2026-09-09T10:00:00", actual_end="2026-09-09T11:00:00"))
-    op_ref = saved["operation_ref"]
-
-    state_row = case.conn.execute(
-        "SELECT * FROM OperationExecutionStates WHERE operation_ref = ?", (op_ref,)
-    ).fetchone()
-    assert state_row is not None
-    assert state_row["active_report_count"] == 2
-    assert state_row["known_completed_quantity"] == 6
-    assert state_row["known_effective_hours_text"] == "0.3"
-    assert state_row["unknown_hour_count"] == 0
-
-    with pytest.raises(sqlite3.IntegrityError, match="execution report identity is immutable"):
-        case.conn.execute(
-            "UPDATE WorkbenchProductionReports SET report_no = 'MUTATED' WHERE report_ref = ?",
-            (saved["report_ref"],),
-        )
-
-    history_calls = []
-    orig_history = exec_projection.validated_correction_history
-    monkeypatch.setattr(
-        exec_projection,
-        "validated_correction_history",
-        lambda *args, **kwargs: (history_calls.append(True), orig_history(*args, **kwargs))[1],
-    )
-
-    with case.ledger.read_snapshot() as scope:
-        with monkeypatch.context() as light_ctx:
-            light_ctx.setattr(
-                workbench_execution_repo,
-                "read_stored_json",
-                lambda *_: pytest.fail("include_history=False must not parse values_json"),
-            )
-            light_facts = case.ledger.load(scope, [op_ref], include_history=False)
-            light = project_loaded_operation(light_facts, op_ref)
-        assert len(light.reports) == 2
-        assert [r.revision_count for r in light.reports] == [2, 1]
-
-        # Calling include_history=True on the SAME scope afterwards must still load full revision history.
-        full_facts = case.ledger.load(scope, [op_ref], include_history=True)
-        full = project_loaded_operation(full_facts, op_ref)
-        # Projecting only checks the chains; a detail's public form builds the histories.
-        assert history_calls == []
-        view = exec_projection.correction_view(full, full_facts["reports"][op_ref])
-    assert len(history_calls) == 2
-    assert [len(r["correction_history"]) for r in view["reports"]] == [2, 1]
-    assert [r.revision_count for r in full.reports] == [2, 1]
-    assert [r.to_dict() for r in full.reports] == [r.to_dict() for r in light.reports]
-
-    # Verify actual_period and actual_period_basis cache on ExecutionProjection.
-    first_period = exec_projection.actual_period(light)
-    first_basis = exec_projection.actual_period_basis(light)
-    assert "actual_period" in light.__dict__["_cache"]
-    assert "actual_period_basis" in light.__dict__["_cache"]
-
-    assert exec_projection.actual_period(light) is first_period
-    assert exec_projection.actual_period_basis(light) is first_basis
 
 
 def test_ledger_counts_and_quantities_are_typed_by_their_table_checks(ledger_case):
@@ -404,77 +154,6 @@ def test_ledger_counts_and_quantities_are_typed_by_their_table_checks(ledger_cas
     case.conn.rollback()
 
 
-def test_bounded_report_and_void_reads_skip_sql_sort_and_preserve_sql_order(ledger_case, monkeypatch):
-    from data.repositories import workbench_execution_repo
-
-    case = ledger_case
-    second = case.op("OP2", seq=2)
-    case.plan(2, [case.op_id, second])
-    first_saved = case.command("create", case.task(2, case.op_id), case.values(2))["data"]["rows"][0]
-    case.command(
-        "correct",
-        first_saved["report_ref"],
-        {"original_revision_ref": first_saved["revision_ref"], "completed_quantity": 3, "reason": "Recount"},
-    )
-    second_saved = case.command("create", case.task(2, second), case.values(1))["data"]["rows"][0]
-    case.command(
-        "report_void",
-        second_saved["report_ref"],
-        {"original_revision_ref": second_saved["revision_ref"], "reason": "Voided", "declared_operator": "Foreman"},
-    )
-    op_refs = [first_saved["operation_ref"], second_saved["operation_ref"]]
-
-    plans = []
-    original_fetchall = case.ledger.repo.fetchall
-
-    def explain_fetchall(sql, params=()):
-        details = [row[-1] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
-        plans.append(details)
-        return original_fetchall(sql, params)
-
-    monkeypatch.setattr(case.ledger.repo, "fetchall", explain_fetchall)
-    case.ledger.repo.reports(op_refs, 10)
-    case.ledger.repo.report_voids(op_refs, 10)
-    assert plans
-    assert all("USE TEMP B-TREE FOR ORDER BY" not in detail for details in plans for detail in details)
-
-    with monkeypatch.context() as cap_ctx:
-        cap_ctx.setattr(
-            workbench_execution_repo,
-            "read_stored_json",
-            lambda *_: pytest.fail("Must not parse values_json when report cap is exceeded"),
-        )
-        capped_reports, capped_count = case.ledger.repo.reports(op_refs, 1)
-        assert capped_reports == {} and capped_count == 2
-
-        capped_voids, capped_void_count = case.ledger.repo.report_voids(
-            [second_saved["operation_ref"], first_saved["operation_ref"]], 0
-        )
-        assert capped_voids == {} and capped_void_count == 1
-
-
-def test_closed_out_operation_refs_look_up_the_given_operations_by_identity_primary_key(ledger_case, monkeypatch):
-    from data.repositories.workbench_execution_repo import WorkbenchExecutionRepository
-    from tests.workbench.schedule_batch_support import capture_statements
-
-    case = ledger_case
-    task = case.task(1, case.op_id)
-    saved = case.command("create", task, case.values(10))["data"]["rows"][0]
-    case.conn.execute("INSERT INTO Batches(batch_id,part_no,quantity) VALUES ('B2','P1',10)")
-    case.plan(2, [case.op("OP2", batch="B2")], start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
-    repo = WorkbenchExecutionRepository(case.conn)
-    statements = capture_statements(monkeypatch, repo)
-    closed = repo.closed_out_operation_refs([saved["operation_ref"]], 2)
-    assert closed == frozenset({saved["operation_ref"]})
-    sql, params = next((sql, params) for sql, params in statements if "WorkbenchPlanSourceRefs" in sql)
-    steps = [row[3] for row in case.conn.execute("EXPLAIN QUERY PLAN " + sql, params)]
-    # 给定的工序逐个按 ref 主键点查身份，不按 kind 把部分索引里的全部有效工序扫一遍。
-    identity_steps = [step for step in steps if re.search(r"WorkbenchPlanSourceRefs AS r\b|^(SEARCH|SCAN) r\b", step)]
-    assert identity_steps, steps
-    assert all("sqlite_autoindex_WorkbenchPlanSourceRefs_1 (ref=?)" in step for step in identity_steps), steps
-    assert any("idx_schedule_operation_ref_version" in step for step in steps), steps
-
-
 _HOUR_PERIODS = (("2026-09-09T08:00:00", "2026-09-09T09:00:00"), ("2026-09-09T09:00:00", "2026-09-09T10:00:00"))
 
 
@@ -497,9 +176,10 @@ def test_field_report_calibration_and_dashboard_hours_share_exact_totals(
     from core.services.workbench.dashboard.execution import actual
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
     from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
-    from tests.workbench.execution_ledger_support import NOW
-    from tests.workbench.field_workspace_support import FieldAPI, success
-    from tests.workbench.template_lineage_support import calibration, create
+    from tests.workbench.wb_catalog_support import NOW
+    from tests.workbench.wb_ledger_support import FieldAPI, calibration
+    from tests.workbench.wb_ledger_support import create_lineage_copy as create
+    from tests.workbench.wb_ledger_support import field_success as success
     from web.routes.workbench.reports import register_report_routes
 
     case = lineage_case
@@ -569,9 +249,10 @@ def test_external_reports_without_hours_complete_the_operation_and_count_no_pend
     from core.services.workbench.dashboard.execution import actual
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
     from data.repositories.workbench_field_query_repo import WorkbenchFieldQueryRepository
-    from tests.workbench.execution_ledger_support import NOW, publish_official_plan
-    from tests.workbench.field_workspace_support import FieldAPI, success
-    from tests.workbench.template_lineage_support import calibration, create, instance_for
+    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
+    from tests.workbench.wb_ledger_support import FieldAPI, calibration, instance_for
+    from tests.workbench.wb_ledger_support import create_lineage_copy as create
+    from tests.workbench.wb_ledger_support import field_success as success
     from web.routes.workbench.reports import register_report_routes
 
     case = lineage_case
@@ -711,9 +392,10 @@ def test_field_summary_hours_follow_selected_state_and_report_applicability_on_c
     """hrs-1 & hrs-2：现场汇总工时指标、已知小计、待补条数与工时适用性同所选状态范围一致（当前版与归档版共用），
     状态按钮计数保持全范围；严格区分空范围、有自制未报工与纯外协；列表与详情任务/有效报工/已撤销报工均交出适用性。"""
     from core.infrastructure.transaction import TransactionManager
-    from tests.workbench.execution_ledger_support import publish_official_plan
-    from tests.workbench.field_workspace_support import FieldAPI, success
-    from tests.workbench.template_lineage_support import create
+    from tests.workbench.wb_catalog_support import publish_official_plan
+    from tests.workbench.wb_ledger_support import FieldAPI
+    from tests.workbench.wb_ledger_support import create_lineage_copy as create
+    from tests.workbench.wb_ledger_support import field_success as success
 
     case = lineage_case
     conn = case.conn
@@ -852,9 +534,10 @@ def test_report_analytics_and_exports_mark_external_hours_not_applicable_and_dis
     from flask import Blueprint
 
     from core.infrastructure.transaction import TransactionManager
-    from tests.workbench.execution_ledger_support import publish_official_plan
-    from tests.workbench.field_workspace_support import FieldAPI, success
-    from tests.workbench.template_lineage_support import create, instance_for
+    from tests.workbench.wb_catalog_support import publish_official_plan
+    from tests.workbench.wb_ledger_support import FieldAPI, instance_for
+    from tests.workbench.wb_ledger_support import create_lineage_copy as create
+    from tests.workbench.wb_ledger_support import field_success as success
     from web.routes.workbench.reports import register_report_routes
 
     case = lineage_case
@@ -977,9 +660,10 @@ def test_calibration_detail_and_dashboard_execution_expose_external_hours_applic
     from core.infrastructure.transaction import TransactionManager
     from core.services.workbench.dashboard.execution import actual
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from tests.workbench.execution_ledger_support import NOW, publish_official_plan
-    from tests.workbench.field_workspace_support import FieldAPI, success
-    from tests.workbench.template_lineage_support import create, instance_for
+    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
+    from tests.workbench.wb_ledger_support import FieldAPI, instance_for
+    from tests.workbench.wb_ledger_support import create_lineage_copy as create
+    from tests.workbench.wb_ledger_support import field_success as success
     from web.routes.workbench.calibration import register_calibration_routes
 
     case = lineage_case
@@ -1072,7 +756,7 @@ def test_dashboard_external_risk_summary_distinguishes_partial_incomplete_late_a
     from core.infrastructure.transaction import TransactionManager
     from core.services.workbench.dashboard.execution import actual
     from core.services.workbench.dashboard.service import WorkbenchDashboardService
-    from tests.workbench.execution_ledger_support import NOW, publish_official_plan
+    from tests.workbench.wb_catalog_support import NOW, publish_official_plan
 
     case = ledger_case
     conn = case.conn

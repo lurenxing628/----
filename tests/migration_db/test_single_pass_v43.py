@@ -13,11 +13,7 @@ from core.infrastructure.single_pass_indexes_schema import ADDED
 from core.infrastructure.sqlite_integrity import BackupIntegrityError, BackupVersionIncompatibleError
 from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
 from data.repositories.workbench_resource_table_repo import WorkbenchResourceTableRepository
-from tests.workbench.plan_catalog_support import (
-    ensure_history_head,
-    insert_schedule_row,
-    insert_schedule_rows,
-)
+from tests.workbench.wb_catalog_support import ensure_history_head, insert_schedule_row, insert_schedule_rows
 
 LOGGER = logging.getLogger(__name__)
 

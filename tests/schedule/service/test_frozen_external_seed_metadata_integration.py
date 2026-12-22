@@ -10,9 +10,9 @@ from core.services.workbench.batch.facts import BatchFacts
 from core.services.workbench.batch.scope import BatchFactScope
 from core.services.workbench.facts.retention import RetentionSource
 from core.services.workbench.run.input import PreparedBusinessInput
-from tests.workbench.plan_catalog_support import update_schedule_rows
-from tests.workbench.run_compute_support import compute_run, unchanged
-from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
+from tests.workbench.wb_catalog_support import update_schedule_rows
+from tests.workbench.wb_run_support import compute_run, unchanged
+from tests.workbench.wb_run_support import run_case as _run_case  # noqa: F401
 
 
 def _external_plan(case, with_execution):

@@ -12,7 +12,7 @@ from flask import Flask
 
 from core.infrastructure import runtime_paths
 from core.services.workbench.facts.system_journal import system_journal_directory
-from tests.workbench.system_maintenance_support import SystemTestAPI
+from tests.workbench.wb_web_api_support import SystemTestAPI
 from web.bootstrap import factory, launcher_paths
 from web.bootstrap import launcher_stop as stop_mod
 from web.bootstrap.workbench_system_restore_recovery import (

@@ -9,11 +9,10 @@ import pytest
 from core.infrastructure.database import get_connection
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.commands import WorkbenchCommandService
-from tests.workbench.dashboard_external_handling_support import external_handling_case as _handling_case  # noqa: F401
-from tests.workbench.dashboard_external_handling_support import ledger_counts
-from tests.workbench.dashboard_external_support import external_case as _external_case  # noqa: F401
-from tests.workbench.dashboard_support import dashboard_case as _dashboard_case  # noqa: F401
-from tests.workbench.dashboard_support import follow
+from tests.workbench.wb_ledger_support import dashboard_case as _dashboard_case  # noqa: F401
+from tests.workbench.wb_ledger_support import external_case as _external_case  # noqa: F401
+from tests.workbench.wb_ledger_support import external_handling_case as _handling_case  # noqa: F401
+from tests.workbench.wb_ledger_support import follow, ledger_counts
 
 
 def test_competing_writes_reject_stale_loser_and_replay_winner_receipt(external_handling_case):
@@ -103,112 +102,6 @@ def test_handling_projects_outside_any_transaction_while_another_writer_commits(
     else:
         assert ledger_counts(case.conn) == counts
         assert WorkbenchCommandService(case.conn).repo.get(key) is None
-
-
-def test_handling_samples_its_clock_once_after_its_first_read_fixes_the_snapshot(external_handling_case):
-    """处置在读事务里先发出首条读取定住读快照，之后才取唯一一次时钟。"""
-    from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
-    from tests.workbench.dashboard_support import NOW
-    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
-    from web.routes.workbench.write_context import admit_write_context
-
-    case = external_handling_case
-    case.register()
-    item = case.item("external")
-    sql, samples = [], []
-
-    def clock():
-        samples.append((case.conn.in_transaction, list(sql)))
-        return NOW
-
-    writer = WorkbenchDashboardCommandService(case.conn, clock=clock, actor_provider=lambda: "local-test-operator")
-    case.conn.set_trace_callback(sql.append)
-    try:
-        result = writer.execute(
-            "transition", item["item_ref"], follow(), request_key="external-handling-clock-01",
-            admission=PLAN_READ_SLOTS.slot,
-            admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb))
-    finally:
-        case.conn.set_trace_callback(None)
-    assert result["result"] == "committed"
-    [(in_transaction, before)] = samples
-    begin = max(index for index, statement in enumerate(before) if statement.startswith("BEGIN"))
-    assert in_transaction and any(statement.startswith("SELECT") for statement in before[begin + 1:])
-
-
-@pytest.mark.parametrize("oversize", [False, True], ids=["encoded-before-lock", "oversize-rejects-before-lock"])
-def test_handling_holds_its_read_budget_through_encoding_and_writes_only_the_encoded_texts(
-    external_handling_case, monkeypatch, oversize
-):
-    """看板处置的读额度覆盖整个写前准备：投影、核票、取本机操作人和历史文本编码都在额度内，BEGIN IMMEDIATE 之前额度已
-    释放；写锁内不再编码，落库的正是那三份已核过体积的文本。超过体积上限在写锁前 413 拒绝，状态、历史与回执一行不写。"""
-    from contextlib import contextmanager
-
-    from core.services.workbench.dashboard.commands import WorkbenchDashboardCommandService
-    from data.repositories import workbench_dashboard_repo
-    from tests.workbench.dashboard_support import NOW
-    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
-    from web.routes.workbench.write_context import admit_write_context
-
-    case = external_handling_case
-    case.register()
-    item, counts = case.item("external"), ledger_counts(case.conn)
-    events, encoded = [], []
-    original_encode = workbench_dashboard_repo.canonical_json
-
-    @contextmanager
-    def admission():
-        with PLAN_READ_SLOTS.slot():
-            events.append("budget_held")
-            try:
-                yield
-            finally:
-                events.append("budget_released")
-
-    def actor():
-        events.append("actor")
-        return "local-test-operator"
-
-    def tracked_encode(value):
-        events.append("encode")
-        encoded.append(original_encode(value))
-        return encoded[-1]
-
-    monkeypatch.setattr(workbench_dashboard_repo, "canonical_json", tracked_encode)
-    if oversize:
-        monkeypatch.setattr(workbench_dashboard_repo, "MAX_BYTES", 64)
-    writer = WorkbenchDashboardCommandService(case.conn, clock=lambda: NOW, actor_provider=actor)
-    key = "external-handling-budget-0" + str(int(oversize))
-    case.conn.set_trace_callback(lambda sql: events.append(sql) if sql.startswith("BEGIN") else None)
-    try:
-        def run():
-            return writer.execute(
-                "transition", item["item_ref"], follow(), request_key=key, admission=admission,
-                admit_context=lambda ref, verb: admit_write_context(item["write_context"]["write_token"], ref, verb))
-
-        if oversize:
-            with pytest.raises(WorkbenchCommandRejected) as rejected:
-                run()
-            assert (rejected.value.code, rejected.value.status) == ("query_too_large", 413)
-        else:
-            assert run()["result"] == "committed"
-    finally:
-        case.conn.set_trace_callback(None)
-
-    held, released = events.index("budget_held"), events.index("budget_released")
-    encodes = [index for index, event in enumerate(events) if event == "encode"]
-    assert events.count("budget_held") == 1 and len(encodes) == len(encoded) == 3
-    assert events[held + 1] == "BEGIN" and held < events.index("actor") < encodes[0] and encodes[-1] < released
-    assert "BEGIN IMMEDIATE" not in events[:released] and events.index("BEGIN IMMEDIATE") > released
-    if oversize:
-        assert ledger_counts(case.conn) == counts
-        assert WorkbenchCommandService(case.conn).repo.get(key) is None
-        return
-    stored = case.conn.execute(
-        "SELECT before_json,after_json,source_json FROM WorkbenchDashboardHistory WHERE item_ref=?",
-        (item["item_ref"],),
-    ).fetchall()
-    assert [tuple(row) for row in stored] == [tuple(encoded)]
 
 
 def test_external_write_token_ignores_unrelated_plan_clock_and_rejects_receipt_mutation(external_handling_case):

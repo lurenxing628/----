@@ -7,9 +7,11 @@ import pytest
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.execution.projection import overlapping_segments
 from core.services.workbench.execution.field_report_files_codec import decode_reports, encode_reports
-from tests.workbench.execution_ledger_support import all_rows
-from tests.workbench.field_workspace_support import BASE, _ledger_fixture, success  # noqa: F401
-from tests.workbench.field_workspace_support import field_api as _field_api  # noqa: F401
+from tests.workbench.wb_catalog_support import all_rows
+from tests.workbench.wb_catalog_support import ledger_case as _ledger_fixture  # noqa: F401
+from tests.workbench.wb_ledger_support import FIELD_BASE as BASE  # noqa: F401
+from tests.workbench.wb_ledger_support import field_api as _field_api  # noqa: F401
+from tests.workbench.wb_ledger_support import field_success as success
 
 
 def _at(hour, minute=0):

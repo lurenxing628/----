@@ -181,6 +181,21 @@ func TestSamplePointsIsDeterministicAndBounded(t *testing.T) {
 	}
 }
 
+func TestMutantTimeoutBounds(t *testing.T) {
+	if got := mutantTimeout(0); got != 5*time.Second {
+		t.Fatalf("0 基线下限 = %v，期望 5s", got)
+	}
+	if got := mutantTimeout(time.Second); got != 10*time.Second {
+		t.Fatalf("1s 基线 = %v，期望 10s", got)
+	}
+	if got := mutantTimeout(4 * time.Second); got != 15*time.Second {
+		t.Fatalf("4s 基线封顶 = %v，期望 15s", got)
+	}
+	if got := mutantTimeout(10 * time.Second); got != 25*time.Second {
+		t.Fatalf("10s 慢包保底 = %v，期望 25s", got)
+	}
+}
+
 func TestRunTestBinaryReturnsErrorWhenTheBinaryCannotStart(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "project.test")

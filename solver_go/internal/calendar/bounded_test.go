@@ -146,7 +146,11 @@ var statusNames = map[ForwardStatus]string{ForwardOK: "ok", ForwardDeadlineExcee
 func TestForwardBoundedAgainstReference(t *testing.T) {
 	hits := map[string]int{}
 	r := &source{state: 20261216}
-	for i := 0; i < 80; i++ {
+	n := 80
+	if testing.Short() {
+		n = 16
+	}
+	for i := 0; i < n; i++ {
 		sc := genScenario(r)
 		c, rejection, ok := AdmitEval(sc.t)
 		if !ok {

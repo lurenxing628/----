@@ -148,7 +148,7 @@ def _chain(importer: Dict[str, Optional[str]], module: str) -> str:
 
 
 def test_execution_ledger_fixture_closure_reaches_no_kernel_module():
-    importer = _static_closure("tests.workbench.execution_ledger_support")
+    importer = _static_closure("tests.workbench.wb_catalog_support")
     assert "core.services.workbench.execution.production_report" in importer
     assert "core.services.execution.plan_identity" in importer
     assert FACTS_PACKAGE + ".gantt_graph" in importer

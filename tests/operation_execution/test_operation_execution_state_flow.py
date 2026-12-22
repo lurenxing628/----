@@ -13,8 +13,8 @@ from core.services.execution.projection import classify_execution_state
 from core.services.scheduler.execution.execution_fact_provider import execution_facts_for_plan_rows
 from core.services.scheduler.execution.execution_ledger_adapter import ledger_read_snapshot
 from data.repositories.sqlite_rows import sql_execution_state_expr
-from tests.workbench.execution_ledger_support import ledger_case as _ledger_case  # noqa: F401
-from tests.workbench.scheduler_execution_ledger_support import operation_rows, plan_rows
+from tests.workbench.wb_catalog_support import ledger_case as _ledger_case  # noqa: F401
+from tests.workbench.wb_catalog_support import operation_rows, plan_rows
 
 
 def test_event_time_parsing_preserves_stored_contract():

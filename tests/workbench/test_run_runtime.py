@@ -15,17 +15,13 @@ from core.services.workbench.run.worker import WorkbenchRunWorker
 from core.services.workbench.run.worker_claim import RunClaimBusy
 from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
 from tests._support.sqlite_connection import open_test_connection
-from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
-from tests.workbench.run_runtime_support import (
-    BASE,
-    hold_sqlite_lock,
-    install,
-    intent,
-    paused_compute,
-    wait_runtime_idle,
-)
-from tests.workbench.run_runtime_support import owned_case as _owned_case  # noqa: F401
-from tests.workbench.run_runtime_support import runtime_api as _runtime_api  # noqa: F401
+from tests.workbench.wb_run_support import SCHEDULING_BASE as BASE
+from tests.workbench.wb_run_support import hold_sqlite_lock, paused_compute, wait_runtime_idle
+from tests.workbench.wb_run_support import install_runtime as install
+from tests.workbench.wb_run_support import job_case as _job_case  # noqa: F401
+from tests.workbench.wb_run_support import owned_case as _owned_case  # noqa: F401
+from tests.workbench.wb_run_support import runtime_api as _runtime_api  # noqa: F401
+from tests.workbench.wb_run_support import runtime_intent as intent
 from web.bootstrap import workbench_run_runtime as run_runtime
 from web.bootstrap.workbench_run_runtime_lock import RunRuntimeLockProof
 
@@ -265,30 +261,6 @@ def test_shutdown_without_wait_returns_and_a_claimed_run_settles_interrupted_bef
         "WHERE j.run_ref=?", (ref,)).fetchone()
     assert state == "interrupted" and json.loads(result_json)["error"]["code"] == "run_interrupted"
     assert runtime.status["reason"] == "runtime_shutdown"
-
-
-def test_worker_failure_reuses_already_loaded_job_row_without_rereading_capture(owned_case, solve_host, monkeypatch):
-    from contextlib import nullcontext
-    from datetime import datetime
-
-    from core.services.workbench.facts.candidate_store import CandidateStore
-
-    case = owned_case
-    ref = case.accept("worker-failure-reuse-row-01")["run_ref"]
-
-    def explode(*_args, **_kwargs):
-        raise RuntimeError("boom during compute")
-
-    def forbid_capture(_self, _run_ref):
-        raise AssertionError("CandidateStore.capture must not re-read WorkbenchRunJobs on parent failure")
-
-    monkeypatch.setattr(CandidateStore, "capture", forbid_capture)
-    monkeypatch.setattr(run_worker, "compute_archived_run", explode)
-    worker = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host)
-    with pytest.raises(RuntimeError, match="boom during compute"):
-        worker.execute(ref, admit_claim=nullcontext(True))
-    row = case.conn.execute("SELECT state FROM WorkbenchRunJobs WHERE run_ref=?", (ref,)).fetchone()
-    assert tuple(row) == ("failed",)
 
 
 def test_queue_lookup_transient_sqlite_lock_retries_without_stopping_worker(owned_case, monkeypatch):

@@ -8,8 +8,11 @@ from core.infrastructure.transaction import TransactionManager
 from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.resource.calendars import WorkbenchCalendarService
-from tests.workbench.plan_catalog_support import insert_schedule_rows
-from tests.workbench.trial_support import change, changed, create, official, read_draft, trial_case
+from tests.workbench.wb_catalog_support import insert_schedule_rows
+from tests.workbench.wb_trial_support import official, read_draft, trial_case
+from tests.workbench.wb_trial_support import trial_change as change
+from tests.workbench.wb_trial_support import trial_changed as changed
+from tests.workbench.wb_trial_support import trial_create as create
 
 __all__ = ["trial_case"]
 
@@ -221,7 +224,7 @@ def test_closed_out_anchor_reuses_projection_bounds_and_report_timeline_resource
     """结案实绩锚直接复用 ExecutionProjection 的起止字符串；自制按工序取报工时间线的主报工资源（首段正时长实占，真零时长
     完工取首条报工），外协不解析报工时间线。"""
     from core.services.workbench.trial import execution_anchors
-    from tests.workbench.trial_adoption_support import external_operation
+    from tests.workbench.wb_trial_support import external_operation
 
     case = trial_case
     ext_op = external_operation(case)

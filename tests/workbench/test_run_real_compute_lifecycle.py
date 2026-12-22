@@ -32,7 +32,7 @@ from tests._support.wufenchang_business import (
     open_database,
     stored_settings,
 )
-from tests.workbench.system_restore_entrypoint_legacy_support import system_api as _system_api  # noqa: F401
+from tests.workbench.wb_web_api_support import system_api as _system_api  # noqa: F401
 
 pytestmark = SKIP_WITHOUT_WUFENCHANG_DEMO
 

@@ -19,19 +19,21 @@ python3.8 -m venv .venv
 
 ## 质量治理入口
 
-日常按变更选测。产品回归在 `tests/`，分组见 `tools/test_registry_data.py`，检查工具自身的测试在 `tools/host_tests/`。
+日常按变更与细粒度工作台子域选测，并发执行快棘轮与 `pytest-xdist`；产品回归在 `tests/`，分组见 `tools/test_registry_data.py`，工具与扫描器自测在 `tools/host_tests/`。
 
 ```bash
 .venv/bin/python scripts/run_daily_quality_gate.py
+.venv/bin/python tools/run_solver_go_gate.py --mode daily
 .venv/bin/python scripts/sync_debt_ledger.py check
 ```
 
 [技术债务治理台账](技术债务治理台账.md)由同步脚本核对，扫描命令见[工具说明](../.codestable/reference/tools.md)和[检查基线](../.codestable/checkup/README.md)。
 
-终验在最终提交的干净工作区执行。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
+终验在最终提交的干净工作区执行（并发跑全量静态棘轮、合并循环依赖、`dead_code_islands`、Pyright×2、Go 全量含变异门禁，再以 `pytest -n auto --dist loadscope` 零失败零 `xfail` 跑全量回归）。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
 
 ```bash
-.venv/bin/python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache
+.venv/bin/python scripts/run_quality_gate.py --require-clean-worktree
+.venv/bin/python tools/run_solver_go_gate.py --mode full
 ```
 
-完整业务验收还要跑动态现场对账、Go 检查和模糊测试，用真实浏览器走通工作台。记录实际运行的项目和失败项，结果位置见[运行记录](../evidence/README.md)。
+完整业务验收还要跑动态现场对账（`tools/verify_dynamic_site_e2e.py`）、Go 模糊测试（`tools/run_solver_go_fuzz.py`），以及真实浏览器工作台 CDP 冒烟（`.venv/bin/python -m tools.verify_ui_cdp_smoke`）。记录实际运行的项目和失败项，结果位置见[运行记录](../evidence/README.md)。

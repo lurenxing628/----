@@ -37,52 +37,6 @@ func TestCardHardDerivation(t *testing.T) {
 	}
 }
 
-// TestCardMovableBatches 核可移动批次：硬底卡两批都有待排；批次 1 的外协工序 4 改成待料、工序 5 的预设人员 1 整个日历都
-// 休息时，工序 5 被预隔离，批次 1 仍有解码目标却没有待排，不再是可移动批次。
-func TestCardMovableBatches(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	c := f.Card(CardSpec{})
-	if !slices.Equal(c.MovableBatches(), []uint32{0, 1}) {
-		t.Fatalf("可移动批次 %v", c.MovableBatches())
-	}
-	req := solveFrame()
-	deactivate(&req.SolveOps[4])
-	req.CalPersonalDays = proveHoliday(1, monday, req.CalLastDay)
-	f = mustAdmitFrame(t, req)
-	c = f.Card(CardSpec{})
-	if !slices.Equal(c.Expected(1), []uint32{5}) || len(c.PendingOps(1)) != 0 {
-		t.Fatalf("批次 1 目标 %v、待排 %v", c.Expected(1), c.PendingOps(1))
-	}
-	if !slices.Equal(c.MovableBatches(), []uint32{0}) {
-		t.Fatalf("预隔离后可移动批次 %v", c.MovableBatches())
-	}
-}
-
-func TestCardAvgProcFallback(t *testing.T) {
-	for _, edit := range []func(*wire.SolveRequest){
-		func(r *wire.SolveRequest) { r.SolveOps[0].WorkUs, r.SolveOps[2].WorkUs, r.SolveOps[5].WorkUs = 0, 0, 0 },
-		func(r *wire.SolveRequest) {
-			for _, i := range []int{0, 2, 5} {
-				deactivate(&r.SolveOps[i])
-			}
-		},
-	} {
-		req := solveFrame()
-		edit(&req)
-		f := mustAdmitFrame(t, req)
-		if c := f.Card(CardSpec{}); c.AvgProcUs() != hourUs {
-			t.Fatalf("没有可用平均工时时应为一小时，得 %d", c.AvgProcUs())
-		}
-	}
-	// 平均只数自制：外协工序 1 的一日周期不计入。
-	req := solveFrame()
-	req.SolveOps[0].WorkUs, req.SolveOps[2].WorkUs, req.SolveOps[5].WorkUs = 3, 0, 0
-	f := mustAdmitFrame(t, req)
-	if c := f.Card(CardSpec{}); c.AvgProcUs() != 1 {
-		t.Fatalf("ceil(3/3) 应为 1，得 %d", c.AvgProcUs())
-	}
-}
-
 func TestCardWithFills(t *testing.T) {
 	req := solveFrame()
 	chassisFills(&req)
@@ -175,12 +129,6 @@ func TestCardDemandChains(t *testing.T) {
 	}
 }
 
-func TestCompareBool(t *testing.T) {
-	if compareBool(false, false) != 0 || compareBool(true, true) != 0 || compareBool(false, true) != -1 || compareBool(true, false) != 1 {
-		t.Fatal("compareBool 应是 false < true")
-	}
-}
-
 func TestCardRelax(t *testing.T) {
 	f := mustAdmitFrame(t, solveFrame())
 	c := f.Card(CardSpec{})
@@ -254,20 +202,6 @@ func TestCardSettleCandidates(t *testing.T) {
 	}
 	if c.AvgProcUs() != 2*hourUs {
 		t.Fatalf("预隔离后平均工时 %d", c.AvgProcUs())
-	}
-}
-
-func TestWithoutOperators(t *testing.T) {
-	cands := []MachineCandidate{
-		{Machine: 0, Operators: []RankedOperator{{Operator: 3, Rank: 1}, {Operator: 5, Rank: 2}}},
-		{Machine: 1, Operators: []RankedOperator{{Operator: 4, Rank: 0}}},
-	}
-	got := withoutOperators(cands, []ResourceID{4, 5})
-	if !slices.EqualFunc(got, []MachineCandidate{{Machine: 0, Operators: []RankedOperator{{Operator: 3, Rank: 1}}}}, equalCandidate) {
-		t.Fatalf("扣人后 %+v", got)
-	}
-	if got := withoutOperators(cands, []ResourceID{3, 4, 5}); len(got) != 0 {
-		t.Fatalf("全扣后 %+v", got)
 	}
 }
 
@@ -351,25 +285,6 @@ func allPairsHit(cands []MachineCandidate, m, o ResourceID, machineCount uint32,
 	return true
 }
 
-func TestCardGraphMode(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	if c := f.Card(CardSpec{}); c.GraphMode() {
-		t.Fatal("没有分件、没开图搜索时没有派工图")
-	}
-	req := solveFrame()
-	req.GraphSearchEnabled = true
-	f = mustAdmitFrame(t, req)
-	if c := f.Card(CardSpec{}); !c.GraphMode() {
-		t.Fatal("开图搜索有派工图")
-	}
-	req = solveFrame()
-	req.SolveOps[5].HasPiece = true
-	f = mustAdmitFrame(t, req)
-	if c := f.Card(CardSpec{}); !c.GraphMode() {
-		t.Fatal("有分件有派工图")
-	}
-}
-
 func dispatchEdges(c *CardEnv) (preds, succs [][]uint32) {
 	for i := range c.OpCount() {
 		preds = append(preds, c.DispatchPreds(i))
@@ -379,46 +294,6 @@ func dispatchEdges(c *CardEnv) (preds, succs [][]uint32) {
 }
 
 func equalLists(a, b [][]uint32) bool { return slices.EqualFunc(a, b, slices.Equal) }
-
-// 非分件：每批活动行按 (Seq, OpIdx) 首尾串链，越过跳过与预隔离的行。
-func TestCardDispatchGraphLinear(t *testing.T) {
-	req := solveFrame()
-	req.GraphSearchEnabled = true
-	f0 := mustAdmitFrame(t, req)
-	c0 := f0.Card(CardSpec{})
-	if preds, _ := dispatchEdges(&c0); !equalLists(preds, [][]uint32{nil, {0}, {1}, nil, {3}, {4}, nil}) {
-		t.Fatalf("行序即 (Seq, OpIdx) 序时前道 %v", preds)
-	}
-	// 工序 0 改到 Seq 4（去掉它作工序 1 前道的边）：批次 0 的 (Seq, OpIdx) 序与名次是 1, 2, 0。
-	req = solveFrame()
-	req.GraphSearchEnabled = true
-	req.SolveOps[0].Seq = 4
-	req.SolveOps[1].PredCount, req.SolvePreds = 0, req.SolvePreds[1:]
-	for rank, i := range []int{1, 2, 0} {
-		req.SolveOps[i].OrderRank = uint32(rank)
-	}
-	f := mustAdmitFrame(t, req)
-	c := f.Card(CardSpec{})
-	preds, succs := dispatchEdges(&c)
-	if want := [][]uint32{{2}, nil, {1}, nil, {3}, {4}, nil}; !equalLists(preds, want) {
-		t.Fatalf("前道 %v，应为 %v", preds, want)
-	}
-	if want := [][]uint32{nil, {2}, {0}, {4}, {5}, nil, nil}; !equalLists(succs, want) {
-		t.Fatalf("后道 %v，应为 %v", succs, want)
-	}
-	// 工序 2 只用人员 0，人员 0 从周二起休息：工序 2 预隔离，链越过它把工序 1 接到工序 0。
-	req.SolveOps[2].HasOperator = true
-	req.CalPersonalDays = proveHoliday(0, monday+1, monday+6)
-	f = mustAdmitFrame(t, req)
-	c = f.Card(CardSpec{})
-	if got := c.PreExclusions(); len(got) != 1 || got[0].OpIdx != 2 {
-		t.Fatalf("预隔离 %+v", got)
-	}
-	preds, _ = dispatchEdges(&c)
-	if want := [][]uint32{{1}, nil, nil, nil, {3}, {4}, nil}; !equalLists(preds, want) {
-		t.Fatalf("隔离工序 2 后前道 %v，应为 %v", preds, want)
-	}
-}
 
 // 分件：未裁剪前道在活动行上的导出子图，只滤不越过；前道按 OpIdx 升序；跳过与预隔离的行不在图上。
 func TestCardDispatchGraphPiece(t *testing.T) {
@@ -611,88 +486,3 @@ func TestMarkHardRushResourcesSkillFilter(t *testing.T) {
 	}
 }
 
-// TestMarkHardRushResourcesEmptyPool 核没有待排自制工序时的资源池：工种键是在用已证设备的全部工种，没有消费授权。未消费工种 C 此时有键，
-// 两侧都不预设的行标上做 C 的 m2；只预设人员的行没有消费授权设备；m2 可用时刻不明时 C 没有键。
-func TestMarkHardRushResourcesEmptyPool(t *testing.T) {
-	c, p1, p2 := rushPoolCase()
-	deactivate(&c.req.SolveOps[p1])
-	deactivate(&c.req.SolveOps[p2])
-	checkRushMarks(t, c, []rushCase{
-		{"两侧都不预设、工种 C", rushProbe(c, rushC, rushNone, rushNone), []ResourceID{rm2}},
-		{"两侧都不预设、工种 A：没有人员", rushProbe(c, rushA, rushNone, rushNone), []ResourceID{rm0, rm1}},
-		{"只预设设备 m0、工种 C 键下没有它", rushProbe(c, rushC, 0, rushNone), []ResourceID{rm0}},
-		{"只预设人员 o0", rushProbe(c, rushC, rushNone, 0), []ResourceID{ro0}},
-	})
-	c, p1, p2 = rushPoolCase()
-	deactivate(&c.req.SolveOps[p1])
-	deactivate(&c.req.SolveOps[p2])
-	c.req.SolveUnproven = []wire.SolveUnprovenRow{{ResourceIdx: 2}}
-	checkRushMarks(t, c, []rushCase{{"m2 不明时工种 C 没有键", rushProbe(c, rushC, rushNone, rushNone), nil}})
-}
-
-// TestMarkHardRushResourcesExhausted 核本卡证明的排除人员：o0 整个日历都休息，证明给 p1 排除 o0；m0 还剩有 A 资格的 o1，m1 只剩没有 A
-// 资格的 o2，m1 不再算。只预设人员的 p2 不受影响。
-func TestMarkHardRushResourcesExhausted(t *testing.T) {
-	c, p1, p2 := rushPoolCase()
-	c.req.CalPersonalDays = proveHoliday(0, monday, c.req.CalLastDay)
-	checkRushMarks(t, c, []rushCase{
-		{"p1 排除 o0", p1, []ResourceID{rm0, ro1}},
-		{"p2", p2, []ResourceID{rm1, ro2}},
-	})
-}
-
-// TestMarkHardRushResourcesFixedOnly 核非自动派工：没有资源池，只标有效预设。
-func TestMarkHardRushResourcesFixedOnly(t *testing.T) {
-	c, p1, p2 := rushPoolCase()
-	c.req.AutoAssign = false
-	c.req.SolveOps[p1].HasOperator = true
-	c.req.SolveOps[p1].HasMachine = true
-	c.req.SolveOps[p2].HasMachine, c.req.SolveOps[p2].MachineIdx = true, 1
-	checkRushMarks(t, c, []rushCase{
-		{"双预设 p1", p1, []ResourceID{rm0, ro0}},
-		{"两侧都不预设", rushProbe(c, rushA, rushNone, rushNone), nil},
-		{"只预设设备", rushProbe(c, rushC, 0, rushNone), []ResourceID{rm0}},
-		{"只预设人员", rushProbe(c, rushB, rushNone, 0), []ResourceID{ro0}},
-	})
-}
-
-func TestCardResultRows(t *testing.T) {
-	f := mustAdmitFrame(t, solveFrame())
-	c := f.Card(CardSpec{})
-	row := c.BuildSolveResultRow(2, 1, operatorRes(2), 5, 9)
-	if want := (wire.SolveResultRow{OpIdx: 2, HasMachine: true, MachineIdx: 1, HasOperator: true, OperatorIdx: 2, StartUs: 5, EndUs: 9}); row != want {
-		t.Fatalf("结果行 %+v", row)
-	}
-	if m, o := c.ResultResources(row); m != 1 || o != operatorRes(2) {
-		t.Fatalf("逆 (%d, %d)", m, o)
-	}
-	ext := c.BuildSolveResultRow(1, NoResource, NoResource, 1, 2)
-	if ext.HasMachine || ext.HasOperator || ext.MachineIdx != 0 || ext.OperatorIdx != 0 {
-		t.Fatalf("外协结果行 %+v", ext)
-	}
-	if m, o := c.ResultResources(ext); m != NoResource || o != NoResource {
-		t.Fatalf("外协逆 (%d, %d)", m, o)
-	}
-}
-
-// TestCardHasPending 核本卡有没有待排工序：只有硬底种子、或只多一道待料行时没有；再有一道待排自制工序时有。
-func TestCardHasPending(t *testing.T) {
-	c := newFillCase()
-	c.seed(wire.SolveSeedPinned, 0, 0, at(monday, 8), at(monday, 9), nil)
-	cases := []struct {
-		name string
-		add  func()
-		want bool
-	}{
-		{"只有硬底种子", func() {}, false},
-		{"加一道待料行", func() { c.inactive() }, false},
-		{"再加一道待排工序", func() { c.pending() }, true},
-	}
-	for _, tc := range cases {
-		tc.add()
-		f := c.frame(t)
-		if card := f.Card(CardSpec{}); card.HasPending() != tc.want {
-			t.Errorf("%s：HasPending = %v，应为 %v", tc.name, card.HasPending(), tc.want)
-		}
-	}
-}

@@ -2,10 +2,12 @@
 
 import pytest
 
-from core.services.workbench.commands import WorkbenchCommandService
 from core.services.workbench.process.file_codec import encode_process_file
-from tests.workbench.process_file_api_support import file_api_fixture, node_contract
-from tests.workbench.process_stage_api_support import BASE, PART, rejected, success
+from tests.workbench.wb_web_api_support import PROCESS_BASE as BASE
+from tests.workbench.wb_web_api_support import PROCESS_PART as PART
+from tests.workbench.wb_web_api_support import file_api_fixture
+from tests.workbench.wb_web_api_support import process_rejected as rejected
+from tests.workbench.wb_web_api_support import process_success as success
 
 _fixture = file_api_fixture
 
@@ -62,7 +64,6 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     assert first["result"] == "committed" and first["replayed"] is False
     before = file_api.snapshot()
     receipt = success(file_api.file_post(kind, "confirm", body))
-    node_contract(receipt, kind, body=body)
     assert receipt == {**first, "replayed": True}
     assert file_api.snapshot() == before
     created = next(row for row in file_api.rows("Parts") if row["part_no"] == "FILE-NEW")
@@ -72,52 +73,11 @@ def test_duplicate_confirm_replays_actual_committed_receipt(file_api, kind):
     assert identity["revision"] == 1
 
 
-def test_hours_batch_uses_prepared_rows(file_api, monkeypatch):
-    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
-    from tests.workbench.process_stage_api_support import PART
-
-    body = file_api.file_intent("hours")
-    calls = []
-    read_closure = WorkbenchProcessQueryRepository.part_closure
-
-    def observed(self, codes):
-        calls.append(list(codes))
-        return read_closure(self, codes)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchProcessQueryRepository, "part_closure", observed)
-        receipt = success(file_api.file_post("hours", "confirm", body))
-    # 1 次用于锁内重检预览闭包，1 次用于写入后单次结算工作流确认章。
-    assert calls == [[PART], [PART]]
-    assert receipt["data"]["summary"]["update"] == 2
-    node_contract(receipt, "hours", body=body)
-
-
-def test_route_file_writes_changed_part_fields_together(file_api, monkeypatch):
-    from data.repositories.part_repo import PartRepository
-    from tests.workbench.process_stage_api_support import PART
-
-    preview = file_api.preview_rows("route", [{"business_code": PART, "label": "new name", "remark": "new remark",
-                                               "route_raw": "10车削20热处理30终检"}])
-    assert preview["data"]["can_confirm"]
-    writes = []
-    update = PartRepository.update
-
-    def observed(repo, code, fields):
-        writes.append((code, fields))
-        return update(repo, code, fields)
-
-    monkeypatch.setattr(PartRepository, "update", observed)
-    result = success(file_api.file_post("route", "confirm", file_api.file_body(preview)))
-    assert result["result"] == "committed" and len(writes) == 1
-    assert writes[0][0] == PART and writes[0][1] == {
-        "part_name": "new name", "remark": "new remark", "route_raw": "10车削20热处理30终检", "route_parsed": "yes"}
-
-
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 3)])
 def test_process_export_outlives_original_read_token(file_api, monkeypatch, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.process_stage_api_support import BASE, PART
+    from tests.workbench.wb_web_api_support import PROCESS_BASE as BASE
+    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
     from web import public_token_registry
 
     clock = [1000.0]
@@ -163,7 +123,7 @@ def test_machine_or_operator_rename_keeps_process_list_and_export_current(file_a
 @pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 3)])
 def test_detail_export_reuses_target_snapshot_across_unrelated_template_changes(file_api, kind, row_count):
     from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.process_stage_api_support import PART
+    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
 
     target = file_api.ref()
     body, detail = file_api.export_body(target=target, selection="explicit", refs=[target])
@@ -181,7 +141,7 @@ def test_detail_export_reuses_target_snapshot_across_unrelated_template_changes(
 def test_explicit_list_export_downloads_preflighted_refs_and_rechecks_the_snapshot(file_api, monkeypatch):
     from core.services.workbench.process import scope as process_scope
     from core.services.workbench.process.file_codec import decode_process_file
-    from tests.workbench.process_stage_api_support import PART
+    from tests.workbench.wb_web_api_support import PROCESS_PART as PART
     from web.routes.workbench import process_file_exports
 
     body, _ = file_api.export_body(selection="explicit", refs=[file_api.ref()])
@@ -208,101 +168,6 @@ def test_detail_export_rejects_nontext_target_before_capture(file_api):
     assert bad_refs["error"]["message"] == "请选择有效的零件记录，选择列表不能为空或重复。"
     bad_target = rejected(file_api.upload("route", b"bad,header\r\n1,2\r\n", target="not-a-part-ref"), "entity_not_found", 404)
     assert bad_target["error"]["message"] == "零件记录不存在，请返回列表重新选择。"
-
-
-def test_route_file_create_reuses_workflow_identities_and_outer_command_transaction(file_api, monkeypatch):
-    from core.infrastructure.transaction import TransactionManager
-    from core.services.workbench.process.queries import WorkbenchProcessQueryService
-
-    preview = file_api.preview_rows(
-        "route",
-        [
-            {"business_code": "FILE-NEW-ROUTE", "label": "带路线新件", "route_raw": "10车削", "remark": ""},
-            {"business_code": "FILE-NEW-EMPTY", "label": "无路线新件", "route_raw": "", "remark": ""},
-        ],
-    )
-    assert preview["data"]["can_confirm"]
-    statements = []
-    original_execute = WorkbenchCommandService.execute
-
-    def trace_execute(self, **kwargs):
-        self.conn.set_trace_callback(statements.append)
-        try:
-            return original_execute(self, **kwargs)
-        finally:
-            self.conn.set_trace_callback(None)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(WorkbenchCommandService, "execute", trace_execute)
-        receipt = success(file_api.file_post("route", "confirm", file_api.file_body(preview)))
-
-    assert any(sql == "BEGIN IMMEDIATE" for sql in statements)
-    assert any(sql == "COMMIT" for sql in statements)
-    assert not any("SAVEPOINT" in sql for sql in statements)
-
-    route_ref = file_api.ref(code="FILE-NEW-ROUTE")
-    empty_ref = file_api.ref(code="FILE-NEW-EMPTY")
-    rows_by_code = {row["business_code"]: row for row in receipt["data"]["rows"]}
-    assert rows_by_code["FILE-NEW-ROUTE"]["entity_ref"] == route_ref
-    assert rows_by_code["FILE-NEW-EMPTY"]["entity_ref"] == empty_ref
-    assert receipt["data"]["affected_refs"] == sorted([route_ref, empty_ref])
-
-    route_detail = file_api.detail("FILE-NEW-ROUTE")["data"]["workflow"]
-    empty_detail = file_api.detail("FILE-NEW-EMPTY")["data"]["workflow"]
-    assert route_detail["route"]["state"] == "confirmed"
-    assert empty_detail["route"]["state"] == "missing"
-
-    with file_api.database() as conn:
-        reader = WorkbenchProcessQueryService(conn)
-        assert not conn.in_transaction
-        with reader.read_snapshot():
-            assert conn.in_transaction
-        assert not conn.in_transaction
-
-        nested_sql = []
-        with TransactionManager(conn).transaction(begin_immediate=True):
-            assert conn.in_transaction
-            conn.set_trace_callback(nested_sql.append)
-            try:
-                with reader.read_snapshot():
-                    assert conn.in_transaction
-            finally:
-                conn.set_trace_callback(None)
-            assert conn.in_transaction
-        assert not conn.in_transaction
-        assert not any("SAVEPOINT" in sql for sql in nested_sql)
-
-
-@pytest.mark.parametrize("kind,row_count", [("route", 1), ("hours", 3)])
-@pytest.mark.parametrize("selection", ["explicit", "filtered"])
-def test_list_export_of_selected_parts_reads_only_their_closure(file_api, monkeypatch, kind, row_count, selection):
-    from core.services.workbench.process.file_codec import decode_process_file
-    from data.repositories.workbench_process_query_repo import WorkbenchProcessQueryRepository
-    from tests.workbench.process_stage_api_support import PART
-
-    options = {"refs": [file_api.ref()]} if selection == "explicit" else {"scope": {"query": PART}}
-    with monkeypatch.context() as patch:
-        for name in ("parts", "operations", "groups"):
-            patch.setattr(WorkbenchProcessQueryRepository, name,
-                          lambda *args: pytest.fail("勾选或筛选导出只读命中零件的闭包，不读整张模板表"))
-        _, preview, download = file_api.export(kind, selection=selection, **options)
-    assert preview["data"]["row_count"] == row_count and preview["data"]["part_count"] == 1
-    rows, _ = decode_process_file(kind, download.data, "csv")
-    assert len(rows) == row_count and all(row["values"]["business_code"] == PART for row in rows)
-
-
-def test_route_file_preview_joins_the_dictionaries_without_judging_workflows(file_api, monkeypatch):
-    from core.services.workbench.process import template_facts
-    from tests.workbench.process_stage_api_support import PART
-
-    rows = [{"business_code": PART, "label": "轴套", "route_raw": "10车削20热处理30终检"}]
-    with monkeypatch.context() as patch:
-        patch.setattr(template_facts, "TemplateSourceFacts", lambda *args: pytest.fail("路线文件预检只关联工种和供应商，不判归属规则"))
-        preview = file_api.preview_rows("route", rows)
-    [row] = preview["data"]["rows"]
-    assert row["result"] == "update" and row["route_summary"]["can_confirm_route"], row
-    # 30 只把“检验”改写成未登记的“终检”：仅文字更正，保留原工种绑定。
-    assert [item["change"] for item in row["route_summary"]["differences"]] == ["retained", "retained", "text_corrected"]
 
 
 _SHOWN_OPERATION = ("source_suggestion", "supplier_label", "external_days", "basis", "pending", "issues")

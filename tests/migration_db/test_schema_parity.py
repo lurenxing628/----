@@ -382,7 +382,7 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
 ) -> None:
     import json
 
-    from tests.workbench.plan_catalog_support import ensure_history_head
+    from tests.workbench.wb_catalog_support import ensure_history_head
 
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))
@@ -459,13 +459,7 @@ def test_history_entry_adoption_check_rejects_pending_and_accepts_direct_receipt
 def test_schedule_rows_reference_the_version_batch_head(tmp_path: Path) -> None:
     """排程行按 ``(version, batch_id)`` 引用这一版的版本批次头：版本里没有这一批的批次头，就写不进这一批的排程行。"""
     from core.shared.refs import new_ref
-    from tests.workbench.plan_catalog_support import (
-        END,
-        START,
-        ensure_history_head,
-        insert_schedule_row,
-        seed_operation,
-    )
+    from tests.workbench.wb_catalog_support import END, START, ensure_history_head, insert_schedule_row, seed_operation
 
     conn = get_connection(str(build_fresh_database(tmp_path)))
     try:
@@ -517,7 +511,7 @@ def test_run_catalog_machines_are_permanent(tmp_path: Path) -> None:
 
 
 def test_v48_execution_report_identity_trigger_and_unified_dashboard_external_item(tmp_path: Path) -> None:
-    from tests.workbench.plan_catalog_support import ensure_history_head
+    from tests.workbench.wb_catalog_support import ensure_history_head
 
     db_path = build_fresh_database(tmp_path)
     conn = get_connection(str(db_path))

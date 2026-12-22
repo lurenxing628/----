@@ -12,7 +12,7 @@ from core.services.scheduler.config.config_field_spec import list_config_fields
 from core.services.scheduler.config.config_snapshot import build_schedule_config_snapshot
 from core.services.workbench.run.worker import WorkbenchRunWorker
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
-from tests.workbench.run_jobs_support import JobCase
+from tests.workbench.wb_run_support import JobCase
 
 
 def create_application():

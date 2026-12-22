@@ -27,8 +27,9 @@ const (
 	maxMutants           = 25
 	minEffectiveMutants  = 8
 	maxMutationWorkers   = 8
-	mutantTimeoutFloor   = 20 * time.Second
-	mutantTimeoutPerBase = 10
+	mutantTimeoutFloor   = 5 * time.Second
+	mutantTimeoutCap     = 15 * time.Second
+	mutantTimeoutPerBase = 5
 )
 
 // mutationSwaps 是单点变异的算子对：比较的边界与方向、等与不等、加与减。
@@ -126,7 +127,7 @@ func runMutation(dir, goBin string, static *staticResult) ([]diag, string, error
 	mutantErrs := make([]error, len(mutants))
 	inCopies(copies, len(mutants), func(copyDir string, i int) {
 		m := mutants[i]
-		timeout := m.suite.baseline*mutantTimeoutPerBase + mutantTimeoutFloor
+		timeout := mutantTimeout(m.suite.baseline)
 		m.suite.outcomes[m.index], mutantErrs[i] = runMutant(copyDir, goBin, m.suite.rel, m.suite.sample[m.index], timeout)
 	})
 	if err := errors.Join(mutantErrs...); err != nil {
@@ -325,12 +326,16 @@ func runPackageTests(copyDir, goBin, rel string, timeout time.Duration) (time.Du
 	return elapsed, result, output.String(), err
 }
 
+func mutantTimeout(baseline time.Duration) time.Duration {
+	return max(min(baseline*mutantTimeoutPerBase+mutantTimeoutFloor, mutantTimeoutCap), baseline*2+mutantTimeoutFloor)
+}
+
 // runTestBinary 在 dir 里运行测试二进制：进程启动后以非 0 退出或超时算测试失败；
 // 进程没能启动（文件不可执行、目录不存在等）返回 error 中止门禁，不能当成变异被击杀。
 func runTestBinary(bin, dir string, timeout time.Duration, output io.Writer) (time.Duration, testRun, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+5*time.Second)
 	defer cancel()
-	test := exec.CommandContext(ctx, bin, "-test.count=1", "-test.timeout="+timeout.String())
+	test := exec.CommandContext(ctx, bin, "-test.count=1", "-test.failfast", "-test.timeout="+timeout.String())
 	test.Dir = dir
 	test.Stdout, test.Stderr = output, output
 	started := time.Now()

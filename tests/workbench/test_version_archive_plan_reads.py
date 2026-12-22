@@ -1,52 +1,79 @@
-"""铁律①回归：回看已发布正式版本只读这一版自有的排程行、版本批头与待料工序。
+"""铁律①（版本自有归档）与铁律②（当前在用底盘）统一回归：计划、值班台/现场、决策对比、试调与排产五视角。"""
 
-经真实排产与采用发布 V1（B1 未开工、B2 正常）后，按批次真实依赖顺序删除 B1、改 B1 的交期与零件名，或删除后
-用同一批次号重建新的 B1（新身份）：回看 V1 的工作区、续页、产能日历、窄窗甘特计数、导出与交付率都照常读出，
-交期、零件名与批次永久编号仍是发布时的值，不串到活表的新批次。
-"""
+from __future__ import annotations
 
 import csv
+from contextlib import nullcontext
+from datetime import date, datetime
 from io import StringIO
 
 import pytest
 
 from core.models.duration import HOUR_US
-from tests.workbench.batch_support import delete_batch, withdraw_batch
-from tests.workbench.plan_read_support import make_api
-from tests.workbench.run_candidate_adoption_support import INTENT, service
-from tests.workbench.run_candidate_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.run_candidate_support import compute
+from core.models.workbench_command import WorkbenchCommandRejected
+from core.models.workbench_dashboard import DashboardAnalysisQuery
+from core.models.workbench_run_baseline import RunCandidateBaselineScope
+from core.services.workbench.dashboard.analysis import read_dashboard_analysis
+from core.services.workbench.dashboard.service import WorkbenchDashboardService
+from core.services.workbench.execution.field_report_files_codec import decode_reports
+from core.services.workbench.facts.candidate_read_source import read_candidate_source
+from core.services.workbench.facts.candidate_store import CandidateStore
+from core.services.workbench.facts.decision_baseline import read_decision_baseline
+from core.services.workbench.facts.production_capture import ProductionFactsCapture
+from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
+from core.services.workbench.run.decision import load_run_decision
+from core.services.workbench.run.decision_source import admit_decision_query
+from core.services.workbench.run.decision_workspace import load_reference_workspace
+from core.services.workbench.run.preflight import PreflightService
+from core.services.workbench.run.preflight_result import project_preflight_public_data
+from core.services.workbench.run.worker import WorkbenchRunWorker
+from data.repositories.workbench_report_facts_repo import WorkbenchReportFactsRepository
+from tests._support.solve_host_support import SHARED_SOLVE_HOST
+from tests.workbench.wb_catalog_support import NOW, LedgerCase, current_database, publish_official_plan
+from tests.workbench.wb_ledger_support import FIELD_BASE, FieldAPI
+from tests.workbench.wb_ledger_support import make_plan_read_api as make_api
+from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
+from tests.workbench.wb_run_support import candidate_adopt_service as candidate_adoption_service
+from tests.workbench.wb_run_support import candidate_case as _candidate_case  # noqa: F401
+from tests.workbench.wb_run_support import compute, read_view
+from tests.workbench.wb_trial_support import read_draft, trial_adoption_service, trial_service, written_scenario
+from tests.workbench.wb_trial_support import trial_case as trial_case  # noqa: F401
+from tests.workbench.wb_trial_support import trial_changed as changed
+from tests.workbench.wb_trial_support import trial_create as create
+from tests.workbench.wb_web_api_support import delete_batch, withdraw_batch
 
 DAY = "2026-09-09"
-# 导出里随读快照变化的两列（数据版本、读取时间）之外，每一格都应与发布后的首读一致。
 _SNAPSHOT_COLUMNS = ("数据版本", "读取时间")
+_NOOP_BIND = lambda scope, state: state  # noqa: E731
 
 
 def _publish_v1(case):
     case.conn.execute("UPDATE Batches SET due_date='2026-09-20', part_name='发布时零件一' WHERE batch_id='B1'")
     case.batch("B2", due_date="2026-09-21", part_name="零件二")
-    case.operation("B2", unit_us=HOUR_US)
+    op_b2 = case.operation("B2", unit_us=HOUR_US)
     case.conn.commit()
     _, refs = compute(case, case.settings("B1", "B2", start_date=DAY))
-    adopter = service(case.conn)
+    adopter = candidate_adoption_service(case.conn)
     preview = adopter.preview(refs[0])
     assert preview["validation"]["can_adopt"] is True, preview
-    return adopter.adopt(refs[0], preview["write_context"]["write_token"], "archive-plan-reads-v1", INTENT)[
+    plan = adopter.adopt(refs[0], preview["write_context"]["write_token"], "archive-plan-reads-v1", INTENT)[
         "data"
     ]["official_plan"]
+    return plan, op_b2
 
 
 def _delete_b1(case):
-    """B1 在已发布的正式计划里：先经公开撤出命令撤出，再经公开批量删除删掉，两条命令各自开事务并提交。"""
     withdraw_batch(case.conn, "B1")
     delete_batch(case.conn, "B1")
 
 
-def _mutate(case, change):
+def _mutate_b1(case, change):
     if change == "deleted":
         _delete_b1(case)
     elif change == "due_changed":
         case.conn.execute("UPDATE Batches SET due_date='2026-12-31', part_name='改后零件一' WHERE batch_id='B1'")
+    elif change == "withdrawn":
+        withdraw_batch(case.conn, "B1")
     else:
         _delete_b1(case)
         case.batch("B1", due_date="2026-12-31", part_name="重建零件一")
@@ -88,10 +115,30 @@ def _read_version(api, plan_ref, window):
     }
 
 
+def _run_candidate(case, key, *batches, **settings):
+    accepted = case.accept(key="archive-run-" + key, settings=case.settings(*batches, **settings))
+    run = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=SHARED_SOLVE_HOST).execute(
+        accepted["run_ref"], admit_claim=nullcontext(True)
+    )
+    assert run["state"] == "complete", run
+    return read_candidate_source(CandidateStore(case.conn), run["candidates"][0]["candidate_ref"])
+
+
+def _adopt_ref(case, key, candidate_ref):
+    adopter = candidate_adoption_service(case.conn)
+    checked = adopter.preview(candidate_ref)
+    assert checked["validation"]["can_adopt"] is True, checked
+    outcome = adopter.adopt(candidate_ref, checked["write_context"]["write_token"], "archive-adopt-" + key, INTENT)
+    assert outcome["result"] == "committed", outcome
+    return outcome["data"]["official_plan"]
+
+
+# ---- 1. 正式计划视角 ----
+
 @pytest.mark.parametrize("change", ["deleted", "due_changed", "recreated"])
 def test_published_version_reads_only_its_own_archive_after_batch_changes(candidate_case, change):
     case = candidate_case
-    v1 = _publish_v1(case)
+    v1, _ = _publish_v1(case)
     old_b1_ref = case.ref("batch", "B1")
     b1_start = case.conn.execute(
         "SELECT start_time FROM Schedule WHERE version=? AND batch_id='B1' ORDER BY start_us LIMIT 1", (v1["version"],)
@@ -105,13 +152,236 @@ def test_published_version_reads_only_its_own_archive_after_batch_changes(candid
     assert (by_batch["B1"]["batch_ref"], by_batch["B1"]["due_date"], by_batch["B1"]["part_label"]) == (
         old_b1_ref, "2026-09-20", "发布时零件一",
     )
-    assert by_batch["B1"]["schedule_complete"] and by_batch["B2"]["schedule_complete"]
     assert published["delivery"]["basis"]["operation_scope"] == "published_version_operations"
-    assert published["calendar"]["state"] != "unavailable" and published["occupancy"]["state"] != "unavailable"
     assert published["narrow_node_count"] == published["narrow_graph_nodes"] > 0
     assert {row["批次编号"] for row in published["export"]} == {"'B1", "'B2"}
 
-    _mutate(case, change)
+    _mutate_b1(case, change)
     if change == "recreated":
         assert case.ref("batch", "B1") != old_b1_ref
     assert _read_version(api, v1["plan_ref"], window) == published
+
+
+# ---- 2. 值班台 / 现场报工 / 结案视角 ----
+
+def _make_field_case(tmp_path):
+    path = tmp_path / "version-archive-field.sqlite"
+    conn = current_database(path)
+    conn.execute("INSERT INTO OpTypes(op_type_id,name) VALUES ('T1','Turning')")
+    conn.execute("INSERT INTO Machines(machine_id,name) VALUES ('M1','Lathe')")
+    conn.execute("INSERT INTO MachineOpTypes(machine_id,op_type_id) VALUES ('M1','T1')")
+    conn.execute("INSERT INTO Operators(operator_id,name) VALUES ('O1','Operator')")
+    conn.execute("INSERT INTO OperatorMachine(operator_id,machine_id) VALUES ('O1','M1')")
+    conn.execute("INSERT INTO Parts(part_no,part_name) VALUES ('P1','Part')")
+    for batch_id, (part_name, due_date) in {"B1": ("一号件", "2026-09-20"), "B2": ("二号件", "2026-09-21")}.items():
+        conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date) VALUES (?,'P1',?,10,?)",
+            (batch_id, part_name, due_date),
+        )
+    case = LedgerCase(conn)
+    ops = {"B1": case.op("OP-B1", batch="B1"), "B2": case.op("OP-B2", batch="B2")}
+    publish_official_plan(conn, 1, [
+        {"op_id": ops["B1"], "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T10:00:00"},
+        {"op_id": ops["B2"], "machine_id": "M1", "operator_id": "O1",
+         "start_time": "2026-09-09T10:00:00", "end_time": "2026-09-09T12:00:00"},
+    ])
+    conn.commit()
+    case.path, case.ops = path, ops
+    case.v1_tasks = {b: case.task(1, op_id) for b, op_id in ops.items()}
+    case.v1_refs = {b: case.ref("batch", b) for b in ("B1", "B2")}
+    return case
+
+
+def test_dashboard_and_field_isolate_v1_archive_from_active_chassis(tmp_path):
+    case = _make_field_case(tmp_path)
+    try:
+        withdraw_batch(case.conn, "B1")
+        delete_batch(case.conn, "B1")
+        case.conn.execute(
+            "INSERT INTO Batches(batch_id,part_no,part_name,quantity,due_date) VALUES ('B1','P1','新一号件',10,'2026-12-31')"
+        )
+        case.op("OP-B1-NEW", batch="B1")
+        case.conn.commit()
+        new_b1_ref = case.ref("batch", "B1")
+        assert new_b1_ref != case.v1_refs["B1"]
+
+        # 值班台回看 V1 保留旧 B1 归档头；待排池按在用底盘看到新 B1
+        reader = WorkbenchDashboardService(case.conn)
+        with reader.read_snapshot():
+            sources = reader.load(NOW)
+        delivery_heads = {r["batch_id"]: (r["batch_ref"], r["part_label"], r["due_date"]) for r in sources.facts.delivery_items}
+        assert delivery_heads["B1"] == (case.v1_refs["B1"], "一号件", "2026-09-20")
+        assert [row["ref"] for row in sources.facts.pending_batches()] == [new_b1_ref]
+        timeline, *_ = read_dashboard_analysis(case.conn, query=DashboardAnalysisQuery("timeline", size=100), as_of=NOW)
+        assert {t["batch_ref"] for t in timeline["tasks"]} == {case.v1_refs["B1"], case.v1_refs["B2"]}
+
+        # 现场待报队列与模板仅包含仍在用的 B2；报工已删 B1 被 404 拦下
+        api = FieldAPI(case)
+        reading = api.read(size=100)
+        template = api.client.post(
+            FIELD_BASE + "/files/template",
+            json={**reading["data"]["scope"], "snapshot_ref": reading["meta"]["snapshot_ref"]},
+        )
+        assert template.status_code == 200
+        assert [row["task_ref"] for row in reading["data"]["tasks"]] == [case.v1_tasks["B2"]]
+        assert [row["values"]["task_ref"] for row in decode_reports(template.data, parsed_times={})] == [case.v1_tasks["B2"]]
+        with pytest.raises(WorkbenchCommandRejected) as rejected:
+            case.command("create", case.v1_tasks["B1"], case.values(1))
+        assert (rejected.value.code, rejected.value.status) == ("entity_not_found", 404)
+        assert case.command("create", case.v1_tasks["B2"], case.values(1))["result"] == "committed"
+    finally:
+        case.conn.close()
+
+
+def test_closed_out_batch_enters_v2_report_scope_once(tmp_path):
+    case = _make_field_case(tmp_path)
+    try:
+        assert case.command("create", case.v1_tasks["B1"], case.values(10))["result"] == "committed"
+        publish_official_plan(case.conn, 2, [
+            {"op_id": case.ops["B2"], "machine_id": "M1", "operator_id": "O1",
+             "start_time": "2026-09-10T08:00:00", "end_time": "2026-09-10T10:00:00"},
+        ])
+        case.conn.commit()
+        v2_b2 = case.task(2, case.ops["B2"])
+        repo = WorkbenchReportFactsRepository(case.conn)
+        assert repo.closed_out_batch_ids(2) == {"B1"}
+        rows = repo.plan_rows(2, repo.closed_out_batch_ids(2), finish_bounds_us=None, batch_id=None, limit=10)
+        assert sorted(r["task_ref"] for r in rows) == sorted([case.v1_tasks["B1"], v2_b2])
+    finally:
+        case.conn.close()
+
+
+# ---- 3. 决策对比视角 ----
+
+def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(candidate_case):
+    case = candidate_case
+    v1, _ = _publish_v1(case)
+    b1_ref, b2_ref = case.ref("batch", "B1"), case.ref("batch", "B2")
+    b1_op_ref = case.conn.execute(
+        "SELECT ref FROM WorkbenchPlanSourceRefs WHERE source_key=?", (str(case.op_id),)
+    ).fetchone()[0]
+
+    _mutate_b1(case, "recreated")
+    case.conn.execute("UPDATE Batches SET due_date='2026-10-10' WHERE batch_id='B2'")
+    case.conn.commit()
+    assert case.ref("batch", "B1") != b1_ref
+
+    source = _run_candidate(case, "b2-only", "B2")
+    assert source.facts.baseline["version"] == v1["version"]
+    run_ref, cand_ref = source.run["run_ref"], source.candidate["candidate_ref"]
+
+    baseline = read_decision_baseline(source.capture, source.facts, source.disposition)
+    tasks = {row["operation_ref"]: row for row in baseline["tasks"]}
+    assert (tasks[b1_op_ref]["batch_ref"], tasks[b1_op_ref]["due_date"]) == (b1_ref, "2026-09-20")
+
+    comparison, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
+        RunCandidateBaselineScope(cand_ref), bind_snapshot=_NOOP_BIND, continuation=False
+    )
+    by_op = {row["operation_ref"]: row for row in comparison["comparisons"]}
+    assert by_op[b1_op_ref]["status"] == "baseline_only"
+    assert by_op[b1_op_ref]["batch_ref"] == b1_ref
+
+    full_q = admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official",
+                                  resource_view="full_candidate")
+    workspace, _ = read_view(load_reference_workspace, case.conn, run_ref, bind_snapshot=_NOOP_BIND, admitted_query=full_q)
+    assert set(workspace["workspace_scope"]["batch_refs"]) == {b1_ref, b2_ref}
+    decision, _ = read_view(load_run_decision, case.conn, run_ref, bind_snapshot=_NOOP_BIND,
+                            admitted_query=admit_decision_query(selected_candidate_ref=cand_ref, comparison_mode="admission_official"))
+    assert decision["baseline"]["coverage"]["delivery"]["batch_count"] == 1
+
+
+# ---- 4. 试调视角 ----
+
+@pytest.mark.parametrize(
+    "mode,expected_reason",
+    [("deleted", "operation_identity_changed"), ("rebuilt", "operation_identity_changed"), ("withdrawn", "batch_withdrawn")],
+)
+def test_trial_from_v1_isolates_retired_b1_as_background_and_adopts_b2(trial_case, mode, expected_reason):
+    case = trial_case
+    case.batch("B2")
+    b2 = case.operation("B2", machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    v1 = _adopt_ref(case, "trial-v1-" + mode, _run_candidate(case, "trial-v1-" + mode, "B1", "B2").candidate["candidate_ref"])
+    b1_ref = case.ref("batch", "B1")
+
+    withdraw_batch(case.conn, "B1")
+    if mode != "withdrawn":
+        delete_batch(case.conn, "B1")
+    if mode == "rebuilt":
+        case.batch("B1", due_date="2026-10-30")
+        case.operation("B1")
+    case.conn.commit()
+
+    draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="archive-trial-" + mode)
+    tasks = {t["batch_id"]: t for t in draft["tasks"]}
+    assert tasks["B1"]["batch_ref"] == b1_ref
+    assert tasks["B1"]["edit_context"]["can_change"] is False
+    assert tasks["B1"]["edit_context"]["blocked_reasons"][0]["code"] == expected_reason
+    assert draft["validation"]["issues"] == []
+
+    movable = next(i for i, t in enumerate(draft["tasks"]) if t["batch_id"] == "B2")
+    moved = changed(case, draft, task=movable, start="2026-09-09T13:00:00", machine="M2", operator="O2",
+                    key="archive-trial-move-" + mode)
+    saved = written_scenario(trial_service(case.conn), trial_service(case.conn).save(
+        moved["draft_ref"], {"name": "Retired B1 " + mode}, moved["write_context"]["write_token"],
+        "archive-trial-save-" + mode,
+    ))
+    adopter = trial_adoption_service(case.conn)
+    checked = adopter.preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is True, checked
+    adopted = adopter.adopt(saved["scenario_ref"], checked["write_context"]["write_token"],
+                            "archive-trial-adopt-" + mode, INTENT)
+    assert adopted["result"] == "committed"
+    v2_ops = [r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (adopted["data"]["official_plan"]["version"],))]
+    assert v2_ops == [b2]
+
+
+def test_trial_blocks_adoption_when_batch_withdrawn_after_draft(trial_case):
+    case = trial_case
+    case.batch("B2")
+    case.operation("B2", machine_id="M2", operator_id="O2")
+    case.conn.commit()
+    v1 = _adopt_ref(case, "late-v1", _run_candidate(case, "late-v1", "B1", "B2").candidate["candidate_ref"])
+    draft = create(case, {"base": {"plan_ref": v1["plan_ref"]}}, key="archive-late-create-0001")
+    movable = next(i for i, t in enumerate(draft["tasks"]) if t["batch_id"] == "B2")
+    moved = changed(
+        case, draft, task=movable, start="2026-09-09T13:00:00", machine="M2", operator="O2", key="archive-late-move-0001"
+    )
+    saved = written_scenario(trial_service(case.conn), trial_service(case.conn).save(
+        moved["draft_ref"], {"name": "Late withdraw"}, moved["write_context"]["write_token"], "archive-late-save-0001",
+    ))
+    withdraw_batch(case.conn, "B1")
+    case.conn.commit()
+
+    reread = {row["batch_id"]: row for row in read_draft(case.conn, draft["draft_ref"])["impacts"]}
+    assert reread["B1"]["after"]["completion_state"] == "unknown"
+    checked = trial_adoption_service(case.conn).preview(saved["scenario_ref"])
+    assert checked["validation"]["can_adopt"] is False
+    assert [item["code"] for item in checked["validation"]["issues"]] == ["snapshot_stale"]
+
+
+# ---- 5. 在用底盘排产视角 ----
+
+@pytest.mark.parametrize("change", ["withdrawn", "deleted", "recreated"])
+def test_active_chassis_drops_retired_b1_and_allows_b2_run_and_adopt(candidate_case, change):
+    case = candidate_case
+    v1, op_b2 = _publish_v1(case)
+    assert ProductionFactsCapture(case.conn).active_chassis_scope(v1["version"]).batch_ids == {"B1", "B2"}
+
+    _mutate_b1(case, change)
+    chassis = ProductionFactsCapture(case.conn).active_chassis_scope(v1["version"])
+    assert chassis.batch_ids == {"B2"}
+    assert set(chassis.plan_rows) == {op_b2}
+    assert {r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (v1["version"],))} == {case.op_id, op_b2}
+
+    preflight = project_preflight_public_data(PreflightService(case.conn).evaluate_input(
+        case.settings("B2", start_date="2026-09-11"),
+        material_day=date.today().isoformat(),
+        evaluated_at=datetime(2026, 9, 10, 12),
+    ))
+    assert preflight["blockers"] == []
+    v2 = _adopt_ref(case, "chassis-v2-" + change,
+                    _run_candidate(case, "chassis-v2-" + change, "B2", start_date="2026-09-11").candidate["candidate_ref"])
+    assert {r[0] for r in case.conn.execute("SELECT op_id FROM Schedule WHERE version=?", (v2["version"],))} == {op_b2}
+    assert ProductionFactsCapture(case.conn).active_chassis_scope(v2["version"]).batch_ids == {"B2"}

@@ -211,6 +211,9 @@ func checkScenario(t *testing.T, name string, sc scenario, h *hits) {
 			}
 		}
 	}
+	if c.Covers(dayStart(first), dayStart(first+1)) || !c.Covers(dayStart(first+1), dayStart(last+1)) {
+		t.Fatalf("%s：Covers 未在 FirstDay+1 处截断可查询视界 [%d, %d]", name, first+1, last)
+	}
 	for _, d := range sc.t.Downtimes {
 		for day := first; day <= last; day++ {
 			for _, w := range m.policy(global, day).windows {
@@ -357,7 +360,11 @@ func checkKnownQueries(t *testing.T, name string, s Subject, w Span, p Projectio
 func TestPropertyAgainstReference(t *testing.T) {
 	var h hits
 	r := &source{state: 20261214}
-	for i := 0; i < 1500; i++ {
+	n := 1500
+	if testing.Short() {
+		n = 300
+	}
+	for i := 0; i < n; i++ {
 		checkScenario(t, fmt.Sprintf("随机用例 %d", i), genScenario(r), &h)
 	}
 	t.Logf("%s", h.String())

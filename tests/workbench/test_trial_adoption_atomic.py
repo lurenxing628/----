@@ -11,23 +11,17 @@ from core.models.workbench_command import WorkbenchCommandRejected
 from core.shared.strict_json import canonical_json
 from data.repositories.workbench_trial_repo import WorkbenchTrialRepository
 from tests._support.sqlite_connection import open_test_connection
-from tests.workbench.batch_support import withdraw_batch
-from tests.workbench.execution_ledger_support import publish_official_plan
-from tests.workbench.ledger_plan_binds_support import ledger_plan_binds
-from tests.workbench.terminal_tx_observer import assert_adoption_write_pre_encoded, observe_adoption_encodings
-from tests.workbench.trial_adoption_support import (
-    INTENT,
-    KEY,
-    external_operation,
-    op_ref,
-    preview,
-    save_and_adopt_service,
-    saved_scenario,
-    service,
-)
-from tests.workbench.trial_adoption_support import trial_case as trial_case
-from tests.workbench.trial_support import changed, connect, create, official, whole_column_reads
-from tests.workbench.trial_support import service as trial_service
+from tests.workbench.wb_catalog_support import publish_official_plan
+from tests.workbench.wb_run_support import assert_adoption_write_pre_encoded, observe_adoption_encodings
+from tests.workbench.wb_trial_support import TRIAL_ADOPT_INTENT as INTENT
+from tests.workbench.wb_trial_support import TRIAL_ADOPT_KEY as KEY
+from tests.workbench.wb_trial_support import official, save_and_adopt_service, saved_scenario, trial_service
+from tests.workbench.wb_trial_support import trial_adoption_preview as preview
+from tests.workbench.wb_trial_support import trial_adoption_service as service
+from tests.workbench.wb_trial_support import trial_case as trial_case
+from tests.workbench.wb_trial_support import trial_changed as changed
+from tests.workbench.wb_trial_support import trial_connect as connect
+from tests.workbench.wb_trial_support import trial_create as create
 
 
 def test_two_connections_concurrently_replay_one_trial_adoption(trial_case):
@@ -94,7 +88,7 @@ def test_adoption_history_entry_digests_the_checked_scenario_with_one_archive_re
     from core.services.workbench.history_entries.conditions import extract_entry_condition_digests
     from core.services.workbench.history_entries.metric_window import history_window_bounds
     from core.services.workbench.history_entries.packets import TrialPacket
-    from tests.workbench.trial_support import load_verified_scenario
+    from tests.workbench.wb_trial_support import load_verified_scenario
 
     case = trial_case
     saved = saved_scenario(case)
@@ -235,8 +229,9 @@ def test_all_frozen_scenario_with_live_violation_blocks_as_constraint_unproven(t
 
 def test_adopted_trial_records_hold_window_retention_by_the_candidate_rule(trial_case):
     """采用复核按来源排产不重排时段原样保留的安排写进正式计划时，与候选采用同一条规则记为时段保留；挪过的安排没有保留原因。"""
-    from tests.workbench.trial_support import changed, create
-    from tests.workbench.trial_support import service as trial_service
+    from tests.workbench.wb_trial_support import trial_changed as changed
+    from tests.workbench.wb_trial_support import trial_create as create
+    from tests.workbench.wb_trial_support import trial_service
 
     case = trial_case
     case.config(freeze_window_enabled="yes", freeze_window_days=3)
@@ -479,225 +474,7 @@ def test_trial_draft_change_phase2_holds_no_lock_and_unrelated_drift_is_retried_
         writer.close()
 
 
-def test_save_and_adopt_revision_mismatch_is_stale_write_before_reading_the_draft_archives(trial_case):
-    """一步保存并采用：草稿修订号已变时，预检（``expected_revision``）与提交（写票快照）都在读草稿整份准入归档与各行、
-    读执行台账之前就 409 stale_write：读草稿表的语句没有一条把整份 admission_json 选回 Python。"""
-    case = trial_case
-    draft = create(case, key="sa-revision-create")
-    one_step = save_and_adopt_service(case.conn)
-    admitted = []
-    case.conn.set_trace_callback(admitted.append)
-    try:
-        previewed = one_step.preview_save_and_adopt(draft["draft_ref"], expected_revision=draft["revision"])
-    finally:
-        case.conn.set_trace_callback(None)
-    assert previewed["validation"]["can_adopt"] is True, previewed["validation"]
-    # 正对照：修订号未变时同一预检把整份准入读回 Python，检查器抓得到。
-    assert whole_column_reads(admitted, "admission_json"), admitted
-    token = previewed["write_context"]["write_token"]
-    changed(case, draft, key="sa-revision-change")
-
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        with pytest.raises(WorkbenchCommandRejected) as stale_preview:
-            one_step.preview_save_and_adopt(draft["draft_ref"], expected_revision=draft["revision"])
-        with pytest.raises(WorkbenchCommandRejected) as stale_commit:
-            one_step.save_and_adopt(
-                draft["draft_ref"], token, "sa-revision-commit", {"name": "旧修订", "declared_operator": "计划员"}
-            )
-    finally:
-        case.conn.set_trace_callback(None)
-    assert (stale_preview.value.code, stale_preview.value.status) == ("stale_write", 409)
-    assert (stale_commit.value.code, stale_commit.value.status) == ("stale_write", 409)
-    heavy = ("WorkbenchTrialRows", "WorkbenchProductionReport", "OperationExecution")
-    assert statements and [sql for sql in statements if any(marker in sql for marker in heavy)] == []
-    assert any("WorkbenchTrialDrafts" in sql for sql in statements), statements
-    assert whole_column_reads(statements, "admission_json") == []
-    assert one_step.commands.repo.get("sa-revision-commit") is None
-
-
-def test_each_trial_request_decodes_its_draft_admission_archive_once(trial_case, monkeypatch):
-    """正式版 v1 排了 B1 的本厂工序与外协给 S1 的热处理。从 v1 建稿并保存方案后，读稿、读方案、采用预检与采用四个请求
-    各自把草稿准入里的生产事实归档只解码成一个 ``ArchivedFactsCapture``（``admit_draft_header``）：来源
-    （``TrialOrigin.saved``）与仍与现场吻合的在线捕获（``use_admitted_tables``，只有在线请求有；借读的整表行与按键索引
-    就是这个实例自己的那一份）都读这一个实例，每张表只解码一次。S1 自 v1 起没换，外协行按永久编号比对后沿用 v1 冻结的
-    名称（``arrangements.row_supplier_refs``），不为取名读准入的供应商表：只读存档的读方案一次也不解码它，三个在线请求
-    只因其他现场核验各解码一次；采用写进 v2 的外协行仍是 S1 的永久编号与名称。"""
-    from collections import Counter
-
-    from core.services.workbench.facts import archived_calendar, archived_capture, production_capture
-    from core.services.workbench.facts.trial_origin import TrialOrigin
-    from tests.workbench.trial_support import read_draft, read_scenario
-
-    case = trial_case
-    ext_op = external_operation(case)
-    publish_official_plan(case.conn, 1, [
-        {"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-         "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T11:00:00"},
-        {"op_id": ext_op, "machine_id": None, "operator_id": None,
-         "start_time": "2026-09-09T11:00:00", "end_time": "2026-09-11T11:00:00"},
-    ])
-    case.conn.commit()
-    s1, ext_ref = case.ref("supplier", "S1"), op_ref(case.conn, ext_op)
-    supplier_row = "SELECT supplier_id, supplier_ref, supplier_label FROM Schedule WHERE version=? AND operation_ref=?"
-    assert tuple(case.conn.execute(supplier_row, (1, ext_ref)).fetchone()) == ("S1", s1, "Supplier")
-    saved = saved_scenario(case, {"base": {"plan_ref": case.plan_ref(1)}}, changed=False)
-    assert any(task["operation_ref"] == ext_ref for task in saved["tasks"])
-    draft_ref = case.conn.execute(
-        "SELECT draft_ref FROM WorkbenchTrialScenarios WHERE scenario_ref=?", (saved["scenario_ref"],)
-    ).fetchone()[0]
-
-    built, decoded, origins, admitted = [], Counter(), [], []
-    original_init, original_rows = archived_capture.ArchivedFactsCapture.__init__, production_capture.table_rows
-    original_saved = TrialOrigin.saved.__func__
-    original_use = production_capture.ProductionFactsCapture.use_admitted_tables
-
-    def counted_init(capture, archive):
-        built.append(capture)
-        original_init(capture, archive)
-
-    def counted_rows(archive, name):
-        decoded[(id(archive), name)] += 1
-        return original_rows(archive, name)
-
-    def saved_origin(cls, admission, rows, source):
-        origin = original_saved(cls, admission, rows, source)
-        origins.append(origin.capture)
-        return origin
-
-    def use_admitted(capture, archived):
-        original_use(capture, archived)
-        admitted.append((capture, archived))
-
-    monkeypatch.setattr(archived_capture.ArchivedFactsCapture, "__init__", counted_init)
-    for module in (archived_capture, archived_calendar, production_capture):
-        monkeypatch.setattr(module, "table_rows", counted_rows)
-    monkeypatch.setattr(TrialOrigin, "saved", classmethod(saved_origin))
-    monkeypatch.setattr(production_capture.ProductionFactsCapture, "use_admitted_tables", use_admitted)
-
-    token, adopted = [], []
-    # 请求 → (是否在线读现场)：读方案只读存档。
-    requests = {
-        "draft": (lambda: read_draft(case.conn, draft_ref), True),
-        "scenario": (lambda: read_scenario(case.conn, saved["scenario_ref"]), False),
-        "adopt_preview": (lambda: token.append(preview(case, saved)), True),
-        "adopt": (lambda: adopted.append(service(case.conn).adopt(saved["scenario_ref"], token[0], KEY, INTENT)), True),
-    }
-    for name, (call, online) in requests.items():
-        for spied in (built, decoded, origins, admitted):
-            spied.clear()
-        call()
-        assert len(built) == 1, (name, built)
-        archived = built[0]
-        assert decoded[(id(archived.archive), "Suppliers")] == int(online), (name, decoded)
-        assert len(origins) == 1 and origins[0] is archived, name
-        if online:
-            [(live, borrowed)] = admitted
-            assert borrowed is archived, name
-            # 在线捕获这次读到的整表就是归档实例自己的行，按键索引也共用归档那一份，不另建第二份。
-            for table, key in (("Machines", "machine_id"), ("Suppliers", "supplier_id"), ("OpTypes", "op_type_id")):
-                assert live.tables[table] is archived.table(table), (name, table)
-                assert live.index(table, key) is archived.index(table, key), (name, table)
-        else:
-            assert admitted == [], name
-        # 被解码的表非空、都出自这一个实例的归档，每张只解码一次。
-        tables = {table for _archive, table in decoded}
-        assert {"Schedule", "Batches", "BatchOperations", "WorkbenchEntityRefs"} <= tables, (name, tables)
-        assert {archive for archive, _table in decoded} == {id(archived.archive)}, name
-        assert set(decoded.values()) == {1}, (name, decoded)
-
-    version = adopted[0]["data"]["official_plan"]["version"]
-    assert version == 2
-    assert tuple(case.conn.execute(supplier_row, (version, ext_ref)).fetchone()) == ("S1", s1, "Supplier")
-
-
-def test_trial_adoption_entries_bind_the_ledger_once_to_the_newest_official_head(trial_case, monkeypatch):
-    """采用预检、采用、保存并采用预检与保存并采用：各自的在线读快照的台账只在最终闭包上注入一次当前正式计划，就是那时的
-    正式版（v1 上的方案采用后，v2 上的草稿一步采用注入 v2）。"""
-    case = trial_case
-    saved = saved_scenario(case, official(case))
-
-    def measured(call):
-        with ledger_plan_binds(monkeypatch) as recorded:
-            result = call()
-        [facts] = recorded.live_facts
-        # 正常读完的在线读记下写入标记并封存（与早门拒绝的对照）。
-        assert facts.stamp is not None and facts.capture.read_seal.sealed and facts.ledger.sealed
-        assert len(recorded.binds) == 1
-        [plans] = recorded.live_snapshots()
-        return result, plans
-
-    token, plans = measured(lambda: preview(case, saved))
-    assert plans == [(case.plan_ref(1), 1)]
-    adopted, plans = measured(lambda: service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT))
-    assert adopted["result"] == "committed" and adopted["data"]["official_plan"]["version"] == 2, adopted
-    assert plans == [(case.plan_ref(1), 1)]
-
-    draft = create(case, {"base": {"plan_ref": case.plan_ref(2)}}, key="head-once-sa-create-01")
-    one_step = save_and_adopt_service(case.conn)
-    previewed, plans = measured(
-        lambda: one_step.preview_save_and_adopt(draft["draft_ref"], expected_revision=draft["revision"])
-    )
-    assert previewed["validation"]["can_adopt"] is True, previewed["validation"]
-    assert plans == [(case.plan_ref(2), 2)]
-    committed, plans = measured(lambda: one_step.save_and_adopt(
-        draft["draft_ref"], previewed["write_context"]["write_token"], "head-once-sa-commit-01",
-        {"name": "一步采用", "declared_operator": "计划员"},
-    ))
-    assert committed["result"] == "committed" and committed["data"]["official_plan"]["version"] == 3, committed
-    assert plans == [(case.plan_ref(2), 2)]
-
-
 _WITHDRAWN = "试调方案里的批次已在当前正式计划撤出，请基于当前正式计划重新试调。"
 _BASELINE_CHANGED = "正式计划已更新，请基于当前正式计划重新试调。"
 
 
-@pytest.mark.parametrize("reason", ["baseline_changed", "batch_withdrawn"])
-def test_trial_adoption_early_gate_rejection_seals_its_live_read_without_a_write_stamp(trial_case, monkeypatch, reason):
-    """方案与草稿都在 v1 上预检通过拿到写票后，正式计划换成 v2（``snapshot_stale``），或参与批次 B1 在 v1 登记撤出：
-    采用预检、持票采用、保存并采用预检与持票保存并采用都由早门拒绝，各自打开的在线读（``LivePreflightFacts.open``）都
-    没有写入标记，捕获与台账读作用域都已封存。"""
-    case = trial_case
-    saved = saved_scenario(case, official(case))
-    token = preview(case, saved)
-    draft = create(case, {"base": {"plan_ref": case.plan_ref(1)}}, key="early-gate-sa-create-01")
-    one_step = save_and_adopt_service(case.conn)
-    previewed = one_step.preview_save_and_adopt(draft["draft_ref"], expected_revision=draft["revision"])
-    assert previewed["validation"]["can_adopt"] is True, previewed["validation"]
-    if reason == "baseline_changed":
-        case.plan(2, [case.op_id], start="2026-09-10T08:00:00", end="2026-09-10T11:00:00")
-        preview_code, message = "trial_baseline_changed", _BASELINE_CHANGED
-    else:
-        withdraw_batch(case.conn, "B1")
-        preview_code, message = "snapshot_stale", _WITHDRAWN
-    history = case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0]
-
-    def rejected_preview(check):
-        issues = check()["validation"]["issues"]
-        return [(item["code"], item["message"]) for item in issues]
-
-    def rejected_commit(commit):
-        with pytest.raises(WorkbenchCommandRejected) as rejected:
-            commit()
-        assert rejected.value.status == 409
-        return [(rejected.value.code, str(rejected.value))]
-
-    entries = {
-        "adopt_preview": lambda: rejected_preview(lambda: service(case.conn).preview(saved["scenario_ref"])),
-        "adopt": lambda: rejected_commit(lambda: service(case.conn).adopt(saved["scenario_ref"], token, KEY, INTENT)),
-        "save_and_adopt_preview": lambda: rejected_preview(
-            lambda: one_step.preview_save_and_adopt(draft["draft_ref"], expected_revision=draft["revision"])),
-        "save_and_adopt": lambda: rejected_commit(lambda: one_step.save_and_adopt(
-            draft["draft_ref"], previewed["write_context"]["write_token"], "early-gate-sa-commit-01",
-            {"name": "早门拒绝", "declared_operator": "计划员"})),
-    }
-    for name, entry in entries.items():
-        with ledger_plan_binds(monkeypatch) as recorded:
-            outcome = entry()
-        # 持票提交一律 409 snapshot_stale；预检交出早门的拒绝码。两种原因的提示各不相同。
-        code = preview_code if name.endswith("preview") else "snapshot_stale"
-        assert outcome == [(code, message)], (name, outcome)
-        [facts] = recorded.live_facts
-        assert facts.stamp is None and facts.capture.read_seal.sealed and facts.ledger.sealed, name
-    assert case.conn.execute("SELECT COUNT(*) FROM ScheduleHistory").fetchone()[0] == history

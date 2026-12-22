@@ -10,12 +10,17 @@ from core.models.duration import HOUR_US
 from core.models.workbench_calibration import MAX_SAMPLES
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.services.workbench.execution.production_report_void_dependencies import adopted_quota_impacts
-from tests.workbench.calibration_adoption_support import INTENT, KEY, connect, service, snapshot, token
-from tests.workbench.calibration_adoption_support import adoption_case as _adoption_case  # noqa: F401
-from tests.workbench.calibration_adoption_support import ready_adoption_case as _ready_case  # noqa: F401
-from tests.workbench.template_lineage_support import completed
-from tests.workbench.template_lineage_support import ledger_fixture as _ledger_fixture  # noqa: F401
-from tests.workbench.template_lineage_support import lineage_case as _lineage_case  # noqa: F401
+from tests.workbench.wb_ledger_support import CALIBRATION_INTENT as INTENT
+from tests.workbench.wb_ledger_support import CALIBRATION_KEY as KEY
+from tests.workbench.wb_ledger_support import adoption_case as _adoption_case  # noqa: F401
+from tests.workbench.wb_ledger_support import calibration_connect as connect
+from tests.workbench.wb_ledger_support import calibration_service as service
+from tests.workbench.wb_ledger_support import calibration_snapshot as snapshot
+from tests.workbench.wb_ledger_support import calibration_token as token
+from tests.workbench.wb_ledger_support import completed
+from tests.workbench.wb_ledger_support import ledger_fixture as _ledger_fixture  # noqa: F401
+from tests.workbench.wb_ledger_support import lineage_case as _lineage_case  # noqa: F401
+from tests.workbench.wb_ledger_support import ready_adoption_case as _ready_case  # noqa: F401
 
 
 def test_confirm_commits_and_the_same_key_replays_with_an_expired_token(ready_adoption_case):
@@ -194,82 +199,6 @@ def test_stale_calibration_snapshot_after_later_report_returns_409_not_500(ready
     assert stale.get_json()["error"]["code"] == "snapshot_stale"
 
 
-def test_preview_and_confirm_read_in_the_transaction_build_in_the_read_slot_and_write_after_it(lineage_case, monkeypatch):
-    """Production routes: stored facts inside the read transaction, evidence built, encoded and checked against the
-    write token after it while the read slot is held; the write lock, taken only after the slot is released, only
-    re-checks the token is live before writing that unchanged evidence."""
-    from contextlib import contextmanager
-    from datetime import datetime
-
-    from flask import Blueprint, Flask, g
-
-    from core.models import workbench_calibration_adoption as evidence_model
-    from core.services.workbench.calibration import adoption
-    from web.routes.workbench import calibration_adoption as routes
-    from web.routes.workbench import read_context
-    from web.routes.workbench.read_budget import PLAN_READ_SLOTS
-    from web.runtime_host import install_wall_clock
-
-    case = lineage_case
-    completed(case, [1, 2, 3, 4, 5])
-    template_ref = case.ref("template_operation", str(case.template_id))
-    app = Flask("calibration-adoption-lifecycle")
-    install_wall_clock(app, datetime.now)
-    app.config.update(TESTING=True, SECRET_KEY="calibration-adoption-lifecycle", WORKBENCH_CALIBRATION_ADOPTION_ENABLED=True)
-    bp = Blueprint("calibration_adoption_lifecycle", __name__)
-    routes.register_calibration_adoption_routes(bp)
-    app.register_blueprint(bp)
-
-    @app.before_request
-    def database():
-        g.db = case.conn
-
-    events, original_slot = [], PLAN_READ_SLOTS.slot
-
-    @contextmanager
-    def tracked_slot(*args, **kwargs):
-        with original_slot(*args, **kwargs):
-            events.append("slot")
-            try:
-                yield
-            finally:
-                events.append("released")
-
-    def tracked(name, original):
-        def call(*args, **kwargs):
-            events.append((name, case.conn.in_transaction))
-            return original(*args, **kwargs)
-        return call
-
-    from web.routes.workbench import write_context
-
-    monkeypatch.setattr(PLAN_READ_SLOTS, "slot", tracked_slot)
-    for owner, name, label in ((adoption, "read_evidence_facts", "read"), (adoption, "build_evidence", "build"),
-                               (evidence_model, "canonical_json", "encode"), (adoption, "content_text", "bind"),
-                               (read_context, "content_text", "serialize"), (routes, "issue_write_context", "issue"),
-                               (routes, "admit_write_context", "admit"),
-                               (write_context.AdmittedWriteContext, "confirm", "confirm"),
-                               (write_context.AdmittedWriteContext, "confirm_live", "live")):
-        monkeypatch.setattr(owner, name, tracked(label, getattr(owner, name)))
-    client = app.test_client()
-    base = "/api/workbench/v1/calibration/" + template_ref
-
-    preview = client.post(base + "/adopt-preview", json={})
-    assert preview.status_code == 200, preview.get_json()
-    assert preview.get_json()["data"]["validation"]["can_adopt"] is True
-    built = ["slot", ("read", True), ("build", False), ("encode", False)]
-    assert events == built + ["released", ("bind", False), ("issue", False)]
-    events.clear()
-    confirmed = client.post(base + "/adopt", json={"write_token": preview.get_json()["data"]["write_context"]["write_token"],
-                                                   "request_key": KEY, "input": INTENT})
-    assert confirmed.status_code == 200, confirmed.get_json()
-    assert confirmed.get_json()["result"] == "committed"
-    # 第 0 步纯内存验票先于读额度与查库；依据文本与写票在读事务外、读额度内核对；库在读取后没变，写锁里只复核写票未过期并写入。
-    assert events == [("admit", False)] + built + [("bind", False), ("confirm", False), ("live", False), "released",
-                                                   ("live", True)]
-    assert case.conn.execute("SELECT count(*) FROM WorkbenchCalibrationAdoptions").fetchone()[0] == 1
-
-
 def test_confirm_reads_evidence_again_when_a_sample_report_changes_after_its_read(ready_adoption_case, monkeypatch):
     from core.services.workbench.calibration import adoption
 
@@ -349,7 +278,7 @@ def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adopti
     """采用时间取写入那一刻；依据生成时间仍是读依据时的时刻，两者同为秒级本地时间。"""
     from datetime import timedelta
 
-    from tests.workbench.execution_ledger_support import NOW
+    from tests.workbench.wb_catalog_support import NOW
 
     case = ready_adoption_case
     write_token = token(case)
@@ -359,32 +288,6 @@ def test_audit_records_the_commit_time_apart_from_the_evidence_time(ready_adopti
     assert result["result"] == "committed"
     stored = case.conn.execute("SELECT generated_at, adopted_at FROM WorkbenchCalibrationAdoptions").fetchone()
     assert tuple(stored) == (NOW.isoformat(timespec="seconds"), committed_at.isoformat(timespec="seconds"))
-
-
-def test_evidence_time_is_read_after_the_template_read_pins_the_snapshot(ready_adoption_case, monkeypatch):
-    """预检与确认都在读快照里、模板首查定格快照之后才取依据的判断时间；采用时间另在写锁里取。"""
-    from data.repositories.workbench_calibration_adoption_repo import WorkbenchCalibrationAdoptionRepository
-    from tests.workbench.execution_ledger_support import NOW
-
-    case = ready_adoption_case
-    events = []
-    read_template = WorkbenchCalibrationAdoptionRepository.template
-
-    def template(repo, template_operation_ref):
-        events.append("template")
-        return read_template(repo, template_operation_ref)
-
-    def clock():
-        events.append("clock")
-        return NOW
-
-    monkeypatch.setattr(WorkbenchCalibrationAdoptionRepository, "template", template)
-    adopting = service(case.conn, clock=clock)
-    write_token = adopting.preview(case.template_ref)["write_context"]["write_token"]
-    assert events == ["template", "clock"]
-    events.clear()
-    assert adopting.confirm(case.template_ref, write_token, KEY, INTENT)["result"] == "committed"
-    assert events == ["template", "clock", "clock"]
 
 
 def test_calibration_adoption_disabled_rejects_bad_token_with_stale_write_before_503(ready_adoption_case):

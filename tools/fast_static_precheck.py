@@ -204,7 +204,7 @@ def _print_scope_notice(base_ref: str) -> None:
     print("pyright 默认跳过；不是 pyright_gate_full，也不是 pyright_tools_full。", flush=True)
     print(
         "最终收口仍需运行：PYTHONDONTWRITEBYTECODE=1 .venv/bin/python "
-        "scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache",
+        "scripts/run_quality_gate.py --require-clean-worktree",
         flush=True,
     )
     if base_ref:

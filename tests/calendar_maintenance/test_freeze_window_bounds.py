@@ -5,9 +5,9 @@ from datetime import datetime
 from core.models.duration import HOUR_US
 from core.services.workbench.run.freeze_window import build_freeze_window_seed
 from core.shared.local_datetime import datetime_to_us
-from tests.workbench.plan_catalog_support import update_schedule_rows
-from tests.workbench.run_compute_support import compute_run, selected_candidate, unchanged
-from tests.workbench.run_compute_support import run_case as _run_case  # noqa: F401
+from tests.workbench.wb_catalog_support import update_schedule_rows
+from tests.workbench.wb_run_support import compute_run, selected_candidate, unchanged
+from tests.workbench.wb_run_support import run_case as _run_case  # noqa: F401
 
 
 def test_freeze_window_bounds(run_case):

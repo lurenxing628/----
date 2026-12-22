@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """Run the fast local development gate.
 
-This script is intentionally smaller than scripts/run_quality_gate.py. It is a
-push-time smoke gate for obvious mistakes, not the final clean proof.
+This script is intentionally smaller than scripts/run_quality_gate.py:
+- Runs the 7 fast static ratchets concurrently via ThreadPoolExecutor (~10s wall clock).
+- Keeps slow scans (scan_dead_code_islands, scan_import_cycles --all-scopes) in run_quality_gate.py.
+- Uses `tools/run_solver_go_gate.py --mode daily` when Go files change.
+- Uses `pytest -n auto --dist loadscope` when pytest-xdist is installed.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Sequence, Tuple
 
 if __name__ == "__main__":
@@ -30,22 +36,16 @@ from tools.daily_gate_scope import (
 )
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.quality_gate_shared import (
-    ENTRY_IMPORT_CYCLES_PRODUCTION,
-    IMPORT_CYCLE_CHECK_IDS,
     GateCheckSpec,
     debt_ledger_sync_spec,
     solver_go_gate_spec,
 )
 
-# Every daily run includes these two real application contracts. If an impact
-# target already includes their files, that execution also supplies the smoke proof.
+# Every daily run includes these two real application contracts.
 FOCUSED_PYTEST_NODEIDS: Tuple[str, ...] = (
-    "tests/app_runtime/test_launcher_startup.py::test_app_create_app_smoke",
+    "tests/app_runtime/test_runtime_delivery_contracts.py::test_app_create_app_smoke",
     "tests/app_runtime/test_frontend_offline_static_assets.py::test_frontend_static_assets_are_offline_local",
 )
-#: 两档循环依赖都要跑时合成的那一步：同一进程依次扫两档，含测试档复用生产档已提取的源码导入项。
-#: 完整门禁仍按两份规格各自执行、各写 receipt。
-IMPORT_CYCLES_ALL_SCOPES_LABEL = "import_cycles_all_scopes"
 
 
 def _gate_env() -> Dict[str, str]:
@@ -57,8 +57,13 @@ def _gate_env() -> Dict[str, str]:
     return env
 
 
-def _commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tuple[str, List[str]]]:
-    required_targets, ruff_plan = scope.impact_plan.target_paths, scope.ruff_plan
+def _xdist_available() -> bool:
+    return importlib.util.find_spec("xdist") is not None
+
+
+def build_fast_static_commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tuple[str, List[str]]]:
+    """构造可并发执行的快静态检查批（staged artifacts + ruff + 5 快棘轮 + debt ledger sync）。"""
+    ruff_plan = scope.ruff_plan
     commands: List[Tuple[str, List[str]]] = [
         (
             "block staged runtime artifacts",
@@ -75,47 +80,59 @@ def _commands(scope: DailyGateScope, specs: Sequence[GateCheckSpec]) -> List[Tup
             )
         )
     selected_scanners = set(ruff_plan.boundary_scanners)
-    both_cycle_scopes = selected_scanners.issuperset(IMPORT_CYCLE_CHECK_IDS)
     commands.extend(
         (spec.check_id, [sys.executable, *spec.args[1:]])
         for spec in specs
-        if spec.check_id in selected_scanners and not (both_cycle_scopes and spec.check_id in IMPORT_CYCLE_CHECK_IDS)
+        if spec.check_id in selected_scanners
     )
-    if both_cycle_scopes:
-        # 循环依赖两档登记在扫描器规格末尾，合成的这一步照样排在棘轮之后。
-        production = next(spec for spec in specs if spec.check_id == ENTRY_IMPORT_CYCLES_PRODUCTION)
-        commands.append((IMPORT_CYCLES_ALL_SCOPES_LABEL, [sys.executable, *production.args[1:], "--all-scopes"]))
     if scope.debt_ledger_sync:
         ledger_check = debt_ledger_sync_spec()
         commands.append((ledger_check.check_id, [sys.executable, *ledger_check.args[1:]]))
-    if scope.solver_go_gate:
-        go_gate = solver_go_gate_spec()
-        commands.append((go_gate.check_id, [sys.executable, *go_gate.args[1:]]))
+    return commands
 
+
+def build_pytest_command(
+    required_targets: Sequence[str],
+    *,
+    use_xdist: Optional[bool] = None,
+) -> Tuple[str, List[str]]:
     covered_files = {target for target in required_targets if "::" not in target}
     pytest_targets = list(required_targets)
     for nodeid in FOCUSED_PYTEST_NODEIDS:
         if nodeid not in pytest_targets and nodeid.split("::", 1)[0] not in covered_files:
             pytest_targets.append(nodeid)
-    # One process and one collection; no xdist startup or repeated focused runs.
-    commands.append(
-        (
-            "impact and focused pytest" if required_targets else "focused pytest",
-            [sys.executable, "-m", "pytest", "-q", "-rfE", *pytest_targets],
+
+    enable_xdist = _xdist_available() if use_xdist is None else bool(use_xdist)
+    command = [sys.executable, "-m", "pytest", "-q", "-rfE"]
+    if enable_xdist and len(pytest_targets) >= 2:
+        command.extend(["-n", "auto", "--dist", "loadscope"])
+    command.extend(pytest_targets)
+    label = "impact and focused pytest" if required_targets else "focused pytest"
+    return label, command
+
+
+def _commands(
+    scope: DailyGateScope,
+    specs: Sequence[GateCheckSpec],
+    *,
+    use_xdist: Optional[bool] = None,
+) -> Tuple[List[Tuple[str, List[str]]], List[Tuple[str, List[str]]]]:
+    fast_static = build_fast_static_commands(scope, specs)
+    sequential: List[Tuple[str, List[str]]] = []
+    if scope.solver_go_gate:
+        go_gate = solver_go_gate_spec(
+            mode="daily",
+            include_gatecheck_tests=scope.solver_go_gatecheck_tests,
         )
-    )
-    return commands
+        sequential.append((go_gate.check_id, [sys.executable, *go_gate.args[1:]]))
+    sequential.append(build_pytest_command(scope.impact_plan.target_paths, use_xdist=use_xdist))
+    return fast_static, sequential
 
 
 _FAILED_SUMMARY_RE = re.compile(r"^(FAILED|ERROR)\s+(\S+)")
 
 
 def _extract_failed_nodeids(output: str) -> List[str]:
-    """从 pytest 短摘要（-rfE）里抽出 FAILED/ERROR 的用例标识，供失败时直接点名。
-
-    只认形如 `FAILED <nodeid>` / `ERROR <path.py>` 的真用例标识（含 :: 或以 .py 结尾），
-    借此避开 pytest log_cli 输出的 `ERROR <logger>:...` 这类日志行被误抓成用例。
-    """
     found: List[str] = []
     for raw_line in str(output or "").splitlines():
         match = _FAILED_SUMMARY_RE.match(raw_line.strip())
@@ -131,10 +148,6 @@ def _extract_failed_nodeids(output: str) -> List[str]:
 
 
 def _failure_log_path(repo_root: str) -> Optional[str]:
-    """失败日志落点：.git/aps-hook-cache 下单个固定文件，覆盖写、最多常驻一份、随 git 忽略隐身。
-
-    任何解析/建目录异常都吞掉返回 None——失败日志只是排错便利，绝不能反过来影响门禁判定。
-    """
     try:
         completed = subprocess.run(
             ["git", "rev-parse", "--git-common-dir"],
@@ -157,7 +170,6 @@ def _failure_log_path(repo_root: str) -> Optional[str]:
 
 
 def _persist_failure_log(log_path: Optional[str], chunks: Sequence[str]) -> Optional[str]:
-    """把本次运行的全程输出写到单个失败日志（覆盖写）。返回写成功的路径，失败返回 None。"""
     if not log_path:
         return None
     try:
@@ -169,7 +181,6 @@ def _persist_failure_log(log_path: Optional[str], chunks: Sequence[str]) -> Opti
 
 
 def _remove_failure_log(log_path: Optional[str]) -> None:
-    """门禁通过后清掉上一轮残留的失败日志，让「文件在＝上次失败」语义干净。"""
     if not log_path:
         return
     try:
@@ -179,10 +190,55 @@ def _remove_failure_log(log_path: Optional[str]) -> None:
         pass
 
 
+def _run_step_captured(
+    repo_root: str,
+    label: str,
+    command: Sequence[str],
+    env: Dict[str, str],
+) -> Tuple[str, int, str, float]:
+    started = time.monotonic()
+    completed = subprocess.run(
+        list(command),
+        cwd=repo_root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    elapsed = time.monotonic() - started
+    return label, int(completed.returncode), completed.stdout or "", elapsed
+
+
+def run_parallel_static_batch(
+    repo_root: str,
+    commands: Sequence[Tuple[str, Sequence[str]]],
+    env: Dict[str, str],
+    *,
+    max_workers: Optional[int] = None,
+) -> Tuple[int, List[Tuple[str, int, str, float]], float]:
+    if not commands:
+        return 0, [], 0.0
+    workers = max_workers if max_workers is not None else min(len(commands), max(4, os.cpu_count() or 4))
+    batch_started = time.monotonic()
+    results_by_index: Dict[int, Tuple[str, int, str, float]] = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        future_map = {
+            executor.submit(_run_step_captured, repo_root, label, cmd, env): idx
+            for idx, (label, cmd) in enumerate(commands)
+        }
+        for future in as_completed(future_map):
+            idx = future_map[future]
+            results_by_index[idx] = future.result()
+    ordered = [results_by_index[idx] for idx in range(len(commands))]
+    wall_elapsed = time.monotonic() - batch_started
+    first_rc = next((rc for _label, rc, _out, _sec in ordered if rc != 0), 0)
+    return first_rc, ordered, wall_elapsed
+
+
 def _run_step_streaming(repo_root: str, command: Sequence[str], env: Dict[str, str]) -> Tuple[int, str]:
-    """跑一步命令：实时把输出转发到终端，同时捕获全文返回（供失败点名 + 落盘）。"""
     if sys.platform == "win32" and list(command[1:3]) == ["-m", "pytest"] and len(subprocess.list2cmdline(command)) >= 32767:
-        # pytest reads one complete argument per line, preserving markers and paths with spaces.
         with tempfile.TemporaryDirectory(prefix="aps-pytest-args-") as argument_dir:
             argument_file = os.path.join(argument_dir, "pytest.args")
             with open(argument_file, "w", encoding="utf-8") as handle:
@@ -210,7 +266,6 @@ def _run_step_streaming(repo_root: str, command: Sequence[str], env: Dict[str, s
 
 
 def _read_pre_push_scope(path: str) -> ChangedPathSet:
-    """hook 写给目标 worktree 的范围文件（`daily_gate_scope_payload` 的形状）只在这里准入一次。"""
     with open(path, encoding="utf-8") as handle:
         scope = json.load(handle)
     if not isinstance(scope, dict) or type(scope.get("scope_known")) is not bool:
@@ -229,6 +284,11 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
     parser.add_argument("--pre-push-to-ref", default="")
     parser.add_argument("--pre-push-remote-name", default="")
     parser.add_argument("--pre-push-scope-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--static-only",
+        action="store_true",
+        help="only run the concurrent fast static ratchets without Go gate or pytest",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
     args.pre_push_scope = None
     if args.pre_push_scope_file:
@@ -240,7 +300,6 @@ def _parse_args(argv: Optional[Sequence[str]]) -> argparse.Namespace:
 
 
 def daily_gate_scope_for_args(repo_root: str, args: argparse.Namespace, specs: Sequence[GateCheckSpec]) -> DailyGateScope:
-    """本次运行的计划：本地未提交变更并上推送目标（hook 给的范围文件，或按 ref / 上游分支算出的差异）。"""
     target = (
         args.pre_push_scope
         if args.pre_push_scope is not None
@@ -251,22 +310,23 @@ def daily_gate_scope_for_args(repo_root: str, args: argparse.Namespace, specs: S
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _parse_args(argv)
-
     print("FAST DAILY GATE ONLY: not final clean proof", flush=True)
-    print("快速日常门禁只挡明显问题，不声明 full-test-debt / clean proof。", flush=True)
+    print("快速日常门禁并发执行快棘轮与细粒度测试，不声明全量封板证明。", flush=True)
     print(
         "最终收口必须运行：PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "
-        ".venv/bin/python scripts/run_quality_gate.py --require-clean-worktree --long-gate-cache",
+        ".venv/bin/python scripts/run_quality_gate.py --require-clean-worktree",
         flush=True,
     )
+
     env = _gate_env()
     ctx = GateContext(resolve_repo_root())
     specs = scanner_specs(ctx.repo_root)
     scope = daily_gate_scope_for_args(ctx.repo_root, args, specs)
     impact_plan = scope.impact_plan
     ruff_plan = scope.ruff_plan
+
     if impact_plan.target_paths:
-        mode = "all required groups" if impact_plan.all_required_groups else "matched required groups"
+        mode = "all required groups" if impact_plan.all_required_groups else "matched groups"
         print(
             f"[daily-fast-gate] impact pytest: {mode}; "
             f"groups={','.join(impact_plan.selected_group_ids)}; "
@@ -285,7 +345,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     else:
         print("[daily-fast-gate] ruff: skipped; reason=" + ruff_plan.reason, flush=True)
-    print("[daily-fast-gate] solver_go gate: " + ("run" if scope.solver_go_gate else "skipped"), flush=True)
+    print("[daily-fast-gate] solver_go gate: " + ("run (daily)" if scope.solver_go_gate else "skipped"), flush=True)
     print("[daily-fast-gate] debt ledger sync: " + ("run" if scope.debt_ledger_sync else "skipped"), flush=True)
 
     failure_log = _failure_log_path(ctx.repo_root)
@@ -296,11 +356,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if saved:
             print(f"[daily-fast-gate] 完整输出已留存：{saved}", file=sys.stderr, flush=True)
 
-    commands = _commands(scope, specs)
-    for index, (label, command) in enumerate(commands, start=1):
-        print(f"[daily-fast-gate] {index}/{len(commands)} {label}", flush=True)
+    fast_static_commands, sequential_commands = _commands(scope, specs)
+    if fast_static_commands:
+        labels = ", ".join(label for label, _cmd in fast_static_commands)
+        print(
+            f"[daily-fast-gate] parallel fast static ({len(fast_static_commands)} checks): {labels}",
+            flush=True,
+        )
+        batch_rc, results, wall_elapsed = run_parallel_static_batch(ctx.repo_root, fast_static_commands, env)
+        for label, rc, step_output, elapsed in results:
+            status = "PASS" if rc == 0 else f"FAIL(rc={rc})"
+            print(f"  - [{status}] {label} ({elapsed:.2f}s)", flush=True)
+            run_log.append(f"\n# [parallel] {label} ({elapsed:.2f}s, rc={rc})\n")
+            run_log.append(step_output)
+            if rc != 0 and step_output.strip():
+                sys.stderr.write(step_output)
+                if not step_output.endswith("\n"):
+                    sys.stderr.write("\n")
+                sys.stderr.flush()
+        print(f"[daily-fast-gate] parallel fast static finished in {wall_elapsed:.2f}s", flush=True)
+        if batch_rc != 0:
+            _announce_failure_log()
+            return batch_rc
+
+    if args.static_only:
+        _remove_failure_log(failure_log)
+        print("[daily-fast-gate] static-only passed", flush=True)
+        return 0
+
+    for index, (label, command) in enumerate(sequential_commands, start=1):
+        print(f"[daily-fast-gate] {index}/{len(sequential_commands)} {label}", flush=True)
         returncode, step_output = _run_step_streaming(ctx.repo_root, command, env)
-        run_log.append(f"\n# [{index}/{len(commands)}] {label}\n")
+        run_log.append(f"\n# [{index}/{len(sequential_commands)}] {label}\n")
         run_log.append(step_output)
         if returncode != 0:
             print(f"[daily-fast-gate] failed: {label} returncode={returncode}", file=sys.stderr, flush=True)
@@ -311,6 +398,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  - {entry}", file=sys.stderr, flush=True)
             _announce_failure_log()
             return returncode
+
     _remove_failure_log(failure_log)
     print("[daily-fast-gate] passed", flush=True)
     return 0

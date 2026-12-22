@@ -72,6 +72,17 @@ func checkDecodedOrder(t *testing.T, card *model.CardEnv, out *decode.Outcome, w
 	}
 }
 
+func checkWaveOrder(t *testing.T, o *ops, ranks []uint32, where string) {
+	t.Helper()
+	for k, ss := range o.flow.succ {
+		for _, s := range ss {
+			if ranks[o.pending[k]] > ranks[o.pending[s]] {
+				t.Fatalf("%s：秩违反派工图 %d → %d：%v", where, o.pending[k], o.pending[s], ranks)
+			}
+		}
+	}
+}
+
 // TestProposalsAreValid：三个车间与两张混合卡（逾期最重的批次或中间批次没有待排工序，可移动批次下标不连续）、全部改进阶段与主目标的三个搜索方向、
 // 线性与带秩（及批次序）当前解上，连续三代收集的每个候选都合法、能解码，且一代不超过槽数。每个阶段都至少收到过候选。
 func TestProposalsAreValid(t *testing.T) {
@@ -130,6 +141,73 @@ func TestProposalsAreValid(t *testing.T) {
 		for _, stage := range o.stages() {
 			if got[stage] == 0 {
 				t.Fatalf("阶段 %d 一个候选都没收到，合法性检查空跑", stage)
+			}
+		}
+	}
+}
+
+// TestOpsStructuralInvariants 核对算子层四项核心结构性质（见 [TestOpsStructuralInvariants]）：批次剩余工作量非零、
+// 无阻塞内制工序产能压力为 0、因果阻塞锚点给出 2 条替代钉选、machineView 只收正时长段。
+func TestOpsStructuralInvariants(t *testing.T) {
+	req := fxCapShop()
+	card := fxCard(t, &req)
+	base := fxConfigured(&card)
+	o := newOps(&card, base)
+	_, bucket, work, _ := o.workBuckets()
+	rem, _ := o.batchWorkload(bucket, work)
+	positive := 0
+	for k, w := range rem {
+		if self := work[bucket[k]]; self > 0 {
+			if w < self {
+				t.Fatalf("待排工序 %d 批次剩余工作量 = %d < 自身工时 %d", k, w, self)
+			}
+			positive++
+		}
+	}
+	if positive == 0 {
+		t.Fatal("样本中没有任何正工时待排工序")
+	}
+	rc := residualCapacity{internal: true, has: true, window: 4 * featureHourUs * model.FullEffBp, rest: 4 * featureHourUs * model.FullEffBp}
+	if df := o.dueFeatureOf(rc, 0, 0, featureHourUs, 4*featureHourUs, true); df.gate.Hi != 0 || df.gate.Lo != 0 {
+		t.Fatalf("零阻塞零瓶颈工序门值 = %+v，应为 0", df.gate)
+	}
+	// 因果阻塞：批0(op0, 8h, 按期) 在 (m0,o0) 上挡住批1(op1, 3h, 逾期)，批0 有 3 个替代配对，因果钉选应对锚点 op0 给出 2 条候选。
+	cShop := fxShop{
+		machines: 2, operators: 2,
+		types: [][2]uint32{{0, 1}, {1, 1}},
+		auths: [][3]int32{{0, 0, 0}, {0, 1, 1}, {1, 0, 2}, {1, 1, 3}},
+	}
+	cReq := cShop.request()
+	cReq.DispatchMode, cReq.AutoAssign = wire.SolveDispatchSgs, true
+	cReq.SolveBatches = []wire.SolveBatchRow{
+		fxBatch(wire.SolvePriorityCritical, fxMonday+2),
+		fxBatch(wire.SolvePriorityNormal, fxMonday),
+	}
+	cReq.SolveOps = []wire.SolveOpRow{
+		fxInternal(0, 10, 1, 1, 8*fxHour),
+		fxInternal(1, 20, 1, 1, 3*fxHour),
+	}
+	fxFinalize(&cReq, nil)
+	cCard := fxCard(t, &cReq)
+	cBase := fxConfigured(&cCard)
+	cBase.Pins = []decode.Pin{{Op: 0, Machine: 0, Operator: 2}, {Op: 1, Machine: 0, Operator: 2}}
+	cOps := newOps(&cCard, cBase)
+	cCur := fxAttempt(&cCard, cBase, 1)
+	pins := cOps.tardyResourceMoves(wire.SolveObjMinOverdue, &cCur)
+	if len(pins) < 2 || pins[0].dec.Pins[0].Op != 0 || pins[1].dec.Pins[0].Op != 0 {
+		t.Fatalf("因果阻塞锚点 op0 应给出 2 条替代钉选，得 %+v", pins)
+	}
+	ptReq := fxFlowShop()
+	ptReq.SolveOps[0].WorkUs = 0
+	ptCard := fxCard(t, &ptReq)
+	ptBase := fxConfigured(&ptCard)
+	ptOps := newOps(&ptCard, ptBase)
+	ptCur := fxAttempt(&ptCard, ptBase, 1)
+	ptView := ptOps.machineView(&ptCur)
+	for m, segs := range ptView.segs {
+		for _, s := range segs {
+			if s.startUs >= s.endUs {
+				t.Fatalf("机台 %d 视图混入零时长段 %+v", m, s)
 			}
 		}
 	}

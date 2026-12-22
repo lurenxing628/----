@@ -1,24 +1,22 @@
-"""日常门禁的范围计划：本次改了哪些路径，据此决定 pytest 影响组、ruff 范围、要跑的扫描器，以及要不要跑 solver_go 门禁与台账同步检查。
+"""日常门禁的范围计划：本次改了哪些路径，据此决定细粒度 pytest 影响组、ruff 范围、快棘轮列表，以及是否跑 solver_go 门禁与台账同步检查。
 
-日常门禁 CLI（`scripts/run_daily_quality_gate.py`）与 pre-push hook（`tools/git_hook_checks.py`）
-都只用这里的公开机制：先取得变更路径（`ChangedPathSet`），再由 `plan_daily_gate_scope` 一次算出计划，
-同一份变更路径得到同一份计划。扫描器、solver_go 门禁与台账同步检查的规格都取自 `tools/quality_gate_shared.py` 的共同规格，
-后两者与无 Python 改动时的扫描器同一条规则：改动落在规格声明的范围里就跑。
-完整门禁 `--long-gate-impact-explain` 取本地变更路径也用这里的 `local_changed_paths`。
+- 日常快档只调度 5 个快边界棘轮（`daily_fast_ratchet_specs`），不跑 `scan_dead_code_islands`（140s）
+  与 `scan_import_cycles --all-scopes`（30.5s），两项重扫描留在 `scripts/run_quality_gate.py` 全量发版档。
+- 工作台改动按子域拆细（trial / batch / process / material / resource / execution_field /
+  run_decision / dashboard_master_system / frontend），不再改一行工作台就全跑整组 196 个文件。
 """
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import subprocess
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 from tools.long_gate_schema import decode_nul_paths
 from tools.quality_gate_shared import (
-    BOUNDARY_RATCHET_CHECK_IDS,
-    IMPORT_CYCLE_CHECK_IDS,
     GateCheckSpec,
-    build_quality_gate_check_specs,
+    daily_fast_ratchet_specs,
     debt_ledger_sync_spec,
     solver_go_gate_spec,
 )
@@ -29,7 +27,6 @@ from tools.test_registry import (
 )
 
 ZERO_SHA = "0" * 40
-#: 取变更路径的唯一 diff 写法：重命名按删除旧路径加新增新路径计，旧路径所在的门禁范围照样触发。
 _GIT_DIFF_NAME_ONLY: Tuple[str, ...] = ("diff", "--no-renames", "--name-only", "-z")
 
 
@@ -57,11 +54,190 @@ class DailyGateScope(NamedTuple):
     changed: ChangedPathSet
     impact_plan: ImpactPlan
     ruff_plan: RuffPlan
-    #: 下面两项在变更范围未知，或改动落在对应门禁规格声明的范围里时为真；它们只由变更路径决定，不另写进范围文件。
     solver_go_gate: bool
-    #: 台账同步检查的范围是台账本身与它对账时读取的 Python 源码（`debt_ledger_sync_spec`）。
     debt_ledger_sync: bool
+    solver_go_gatecheck_tests: bool = False
 
+
+class _SubdomainRule(NamedTuple):
+    subdomain_id: str
+    source_scopes: Tuple[str, ...]
+    test_name_patterns: Tuple[str, ...]
+
+
+# 工作台细粒度子域路由：改动命中明确子域时仅跑该子域测试，改动命中公共内核（如 facts/commands/read_cache）则回退完整 workbench 组。
+_WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
+    _SubdomainRule(
+        "workbench:trial",
+        (
+            "core/services/workbench/trial/**/*.py",
+            "web/routes/workbench/trial*.py",
+            "tests/workbench/test_trial_*.py",
+            "tests/workbench/test_wb_suite_a_trial.py",
+            "tests/test_workbench_trial_facts.py",
+        ),
+        (
+            "test_trial_*.py",
+            "test_workbench_trial_facts.py",
+            "test_wb_suite_a_trial.py",
+            "test_version_archive_plan_reads.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:batch",
+        (
+            "core/services/workbench/batch/**/*.py",
+            "web/routes/workbench/batch*.py",
+            "tests/workbench/test_wb_suite_b_batches.py",
+        ),
+        (
+            "test_wb_suite_b_batches.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:process",
+        (
+            "core/services/workbench/process/**/*.py",
+            "web/routes/workbench/process*.py",
+            "web/routes/workbench/relation_files.py",
+            "tests/workbench/test_process_*.py",
+            "tests/workbench/test_wb_suite_b_process_resource.py",
+        ),
+        (
+            "test_process_*.py",
+            "test_wb_suite_b_process_resource.py",
+            "test_wb_suite_b_outsourcing_piece_files.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:material",
+        (
+            "core/services/workbench/material/**/*.py",
+            "web/routes/workbench/material*.py",
+            "tests/workbench/test_wb_suite_b_material_calendar.py",
+        ),
+        (
+            "test_wb_suite_b_material_calendar.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:resource",
+        (
+            "core/services/workbench/resource/**/*.py",
+            "web/routes/workbench/resource*.py",
+            "web/routes/workbench/calendar*.py",
+            "web/routes/workbench/operator_*.py",
+            "web/routes/workbench/downtimes.py",
+            "tests/workbench/test_resource_*.py",
+        ),
+        (
+            "test_resource_*.py",
+            "test_wb_suite_b_process_resource.py",
+            "test_wb_suite_b_material_calendar.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:execution_field",
+        (
+            "core/services/workbench/execution/**/*.py",
+            "core/services/workbench/report/**/*.py",
+            "core/services/workbench/outsourcing/**/*.py",
+            "web/routes/workbench/execution*.py",
+            "web/routes/workbench/field_progress.py",
+            "web/routes/workbench/outsourcing.py",
+            "web/routes/workbench/reports*.py",
+            "web/routes/workbench/actual_gantt.py",
+            "tests/workbench/test_execution_*.py",
+            "tests/workbench/test_report_*.py",
+            "tests/workbench/test_outsourcing_*.py",
+            "tests/workbench/test_piece_*.py",
+            "tests/workbench/test_wb_suite_b_field_execution.py",
+            "tests/workbench/test_wb_suite_b_outsourcing_piece_files.py",
+        ),
+        (
+            "test_execution_*.py",
+            "test_report_*.py",
+            "test_outsourcing_*.py",
+            "test_piece_*.py",
+            "test_wb_suite_b_field_execution.py",
+            "test_wb_suite_b_outsourcing_piece_files.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:run_decision",
+        (
+            "core/services/workbench/run/**/*.py",
+            "core/services/workbench/plan/**/*.py",
+            "core/services/workbench/history/**/*.py",
+            "core/services/workbench/history_entries/**/*.py",
+            "core/services/workbench/calibration/**/*.py",
+            "core/services/workbench/decision_file_export.py",
+            "web/routes/workbench/run_*.py",
+            "web/routes/workbench/plan_reads.py",
+            "web/routes/workbench/decision_history.py",
+            "web/routes/workbench/calibration*.py",
+            "web/routes/workbench/scheduling_jobs.py",
+            "web/routes/workbench/preflight.py",
+            "tests/workbench/test_run_*.py",
+            "tests/workbench/test_calibration_*.py",
+            "tests/workbench/test_solve_wire_contract.py",
+            "tests/workbench/test_version_archive_plan_reads.py",
+            "tests/workbench/test_wb_suite_a_decision_run.py",
+            "tests/workbench/test_wb_suite_a_preflight_diagnosis.py",
+            "tests/workbench/test_wb_suite_a_calibration_export.py",
+            "tests/workbench/test_wb_suite_b_plans_gantt.py",
+        ),
+        (
+            "test_run_*.py",
+            "test_calibration_*.py",
+            "test_solve_wire_contract.py",
+            "test_version_archive_plan_reads.py",
+            "test_wb_suite_a_decision_run.py",
+            "test_wb_suite_a_preflight_diagnosis.py",
+            "test_wb_suite_a_calibration_export.py",
+            "test_wb_suite_b_plans_gantt.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:dashboard_master_system",
+        (
+            "core/services/workbench/dashboard/**/*.py",
+            "core/services/workbench/master/**/*.py",
+            "core/services/workbench/system/**/*.py",
+            "web/routes/workbench/dashboard*.py",
+            "web/routes/workbench/master_overview.py",
+            "web/routes/workbench/system_*.py",
+            "tests/workbench/test_dashboard_*.py",
+            "tests/workbench/test_system_*.py",
+            "tests/workbench/test_wb_suite_b_dashboard.py",
+            "tests/workbench/test_wb_suite_a_cache_concurrency.py",
+        ),
+        (
+            "test_dashboard_*.py",
+            "test_system_*.py",
+            "test_wb_suite_b_dashboard.py",
+            "test_wb_suite_a_cache_concurrency.py",
+        ),
+    ),
+    _SubdomainRule(
+        "workbench:frontend",
+        (
+            "frontend/workbench/**/*",
+            "templates/workbench/**/*.html",
+            "static/workbench/**/*",
+            "tests/**/*.cjs",
+            "web/routes/workbench/pages.py",
+            "web/routes/workbench/navigation_*.py",
+            "web/routes/workbench/assets.py",
+            "web/routes/workbench/manual_*.py",
+            "tests/workbench/test_pure_js_*.py",
+        ),
+        (
+            "test_pure_js_*.py",
+            "test_wb_suite_b_plans_gantt.py",
+        ),
+    ),
+)
 
 _DOC_ONLY_EXTENSIONS: Tuple[str, ...] = (".md", ".rst", ".txt", ".adoc")
 _CODESTABLE_CONTENT_EXTENSIONS: Tuple[str, ...] = (".md", ".yaml", ".yml", ".json", ".txt", ".rst")
@@ -75,14 +251,12 @@ _RUFF_CONFIG_PATTERNS: Tuple[str, ...] = (
 )
 
 
-def scanner_specs(repo_root: str) -> Tuple[GateCheckSpec, ...]:
-    """复用完整门禁的边界棘轮与循环依赖扫描器规格。"""
-    specs_by_id = {spec.check_id: spec for spec in build_quality_gate_check_specs(repo_root)}
-    return tuple(specs_by_id[check_id] for check_id in (*BOUNDARY_RATCHET_CHECK_IDS, *IMPORT_CYCLE_CHECK_IDS))
+def scanner_specs(_repo_root: str = "") -> Tuple[GateCheckSpec, ...]:
+    """日常快档只返回 5 个快边界棘轮（不含 140s dead_code_islands 与 30.5s import_cycles）。"""
+    return daily_fast_ratchet_specs()
 
 
 def _spec_trigger_scopes(spec: GateCheckSpec) -> Tuple[str, ...]:
-    """门禁规格声明的全部范围：读取的输入、基线、工具、依赖与只看存在性的输入。"""
     return (
         *spec.input_file_scopes,
         *spec.config_file_scopes,
@@ -94,6 +268,17 @@ def _spec_trigger_scopes(spec: GateCheckSpec) -> Tuple[str, ...]:
 
 def _dedupe_paths(paths: Sequence[str]) -> List[str]:
     return list(dict.fromkeys(path for path in paths if path))
+
+
+def _filter_existing_targets(repo_root: str, targets: Sequence[str]) -> List[str]:
+    if not repo_root:
+        return _dedupe_paths(targets)
+    existing: List[str] = []
+    for target in _dedupe_paths(targets):
+        file_part = target.split("::", 1)[0]
+        if os.path.isfile(os.path.join(repo_root, file_part)):
+            existing.append(target)
+    return existing
 
 
 def _git_name_only(repo_root: str, args: Sequence[str]) -> Optional[List[str]]:
@@ -138,15 +323,12 @@ def _git_lines(repo_root: str, args: Sequence[str]) -> Optional[List[str]]:
 
 
 def branch_diff_paths(repo_root: str) -> ChangedPathSet:
-    """当前分支相对上游的已提交变更。"""
     upstream = _git_stdout(repo_root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])
     if not upstream:
         return ChangedPathSet([], False, "upstream not found")
-
     merge_base = _git_stdout(repo_root, ["merge-base", "HEAD", upstream])
     if not merge_base:
         return ChangedPathSet([], False, "merge-base not found")
-
     paths = _git_name_only(repo_root, [*_GIT_DIFF_NAME_ONLY, merge_base + "..HEAD"])
     if paths is None:
         return ChangedPathSet([], False, "branch diff failed")
@@ -158,7 +340,6 @@ def _new_branch_pre_push_paths(repo_root: str, to_ref: str, remote_name: str) ->
         return ChangedPathSet([], False, "pre-push to-ref not found")
     if not remote_name.strip():
         return ChangedPathSet([], False, "pre-push remote name not found")
-
     ancestors = _git_lines(
         repo_root, ["rev-list", to_ref, "--topo-order", "--reverse", "--not", "--remotes=" + remote_name]
     )
@@ -166,7 +347,6 @@ def _new_branch_pre_push_paths(repo_root: str, to_ref: str, remote_name: str) ->
         return ChangedPathSet([], False, "pre-push new branch ancestry detection failed")
     if not ancestors:
         return ChangedPathSet([], True, "pre-push has no new commits against remote")
-
     first_ancestor = ancestors[0]
     roots = _git_lines(repo_root, ["rev-list", "--max-parents=0", to_ref])
     if roots is None:
@@ -176,7 +356,6 @@ def _new_branch_pre_push_paths(repo_root: str, to_ref: str, remote_name: str) ->
         if paths is None:
             return ChangedPathSet([], False, "pre-push root tree listing failed")
         return ChangedPathSet(paths, True, "pre-push new branch includes root commit")
-
     source = _git_stdout(repo_root, ["rev-parse", first_ancestor + "^"])
     if not source:
         return ChangedPathSet([], False, "pre-push new branch source detection failed")
@@ -187,7 +366,6 @@ def _new_branch_pre_push_paths(repo_root: str, to_ref: str, remote_name: str) ->
 
 
 def pre_push_diff_paths(repo_root: str, from_ref: str, to_ref: str, remote_name: str) -> ChangedPathSet:
-    """推送目标 from_ref..to_ref 的已提交变更；没给 to_ref 时取当前分支相对上游的变更。"""
     to_value = to_ref.strip()
     from_value = from_ref.strip()
     if not to_value:
@@ -205,11 +383,10 @@ def pre_push_diff_paths(repo_root: str, from_ref: str, to_ref: str, remote_name:
 
 
 class LocalChangedPathsError(Exception):
-    """取本地变更路径的 git 命令失败；消息是 `git <参数>：<git 输出>`。"""
+    """取本地变更路径的 git 命令失败。"""
 
 
 def local_changed_paths(repo_root: str) -> List[str]:
-    """本地未提交的变更路径：未暂存、已暂存与未跟踪，重命名同时计旧路径与新路径；git 命令失败抛 `LocalChangedPathsError`。"""
     changed: List[str] = []
     for args in (
         _GIT_DIFF_NAME_ONLY,
@@ -226,7 +403,6 @@ def local_changed_paths(repo_root: str) -> List[str]:
 
 
 def with_local_changes(repo_root: str, target: ChangedPathSet) -> ChangedPathSet:
-    """本地未提交的变更并上目标变更；范围是否已知与理由取目标的，取不到本地变更时范围未知。"""
     try:
         local_paths = local_changed_paths(repo_root)
     except LocalChangedPathsError:
@@ -236,36 +412,21 @@ def with_local_changes(repo_root: str, target: ChangedPathSet) -> ChangedPathSet
 
 def _common_scope_patterns(common_policy: Dict[str, List[str]]) -> List[str]:
     patterns: List[str] = []
-    for key in (
-        "input_file_scopes",
-        "config_file_scopes",
-        "tool_file_scopes",
-        "dependency_file_scopes",
-    ):
+    for key in ("input_file_scopes", "config_file_scopes", "tool_file_scopes", "dependency_file_scopes"):
         patterns.extend(common_policy[key])
     return patterns
 
 
 def _common_static_scope_patterns(common_policy: Dict[str, List[str]]) -> List[str]:
     patterns: List[str] = list(_RUFF_CONFIG_PATTERNS)
-    for key in (
-        "config_file_scopes",
-        "tool_file_scopes",
-        "dependency_file_scopes",
-    ):
+    for key in ("config_file_scopes", "tool_file_scopes", "dependency_file_scopes"):
         patterns.extend(common_policy[key])
     return patterns
 
 
 def _group_scope_patterns(group: Dict[str, Any]) -> List[str]:
     patterns: List[str] = []
-    for key in (
-        "target_paths",
-        "input_file_scopes",
-        "config_file_scopes",
-        "tool_file_scopes",
-        "dependency_file_scopes",
-    ):
+    for key in ("target_paths", "input_file_scopes", "config_file_scopes", "tool_file_scopes", "dependency_file_scopes"):
         patterns.extend(group[key])
     return patterns
 
@@ -289,18 +450,39 @@ def _is_docs_only_path(path: str) -> bool:
     return False
 
 
-def _build_impact_plan(changed: ChangedPathSet) -> ImpactPlan:
+def _is_direct_test_file(path: str) -> bool:
+    return path.startswith("tests/") and os.path.basename(path).startswith("test_") and path.endswith(".py")
+
+
+def _select_workbench_subdomain_targets(
+    path: str, workbench_targets: Sequence[str]
+) -> Optional[Tuple[List[str], List[str]]]:
+    """命中明确工作台子域时，只挑出该子域对应的测试文件，避免整组 196 文件全跑。"""
+    matched_ids: List[str] = []
+    matched_targets: List[str] = []
+    for rule in _WORKBENCH_SUBDOMAIN_RULES:
+        if not _matches_any(path, rule.source_scopes):
+            continue
+        matched_ids.append(rule.subdomain_id)
+        for target in workbench_targets:
+            basename = os.path.basename(target)
+            if any(fnmatch.fnmatch(basename, pat) for pat in rule.test_name_patterns):
+                matched_targets.append(target)
+    if not matched_ids or not matched_targets:
+        return None
+    return matched_ids, _dedupe_paths(matched_targets)
+
+
+def _build_impact_plan(repo_root: str, changed: ChangedPathSet) -> ImpactPlan:
     groups = iter_required_regression_groups()
     common_policy = iter_required_regression_common_scope_policy()
-    all_targets = _dedupe_paths([target for group in groups for target in group["target_paths"]])
+    all_targets = _filter_existing_targets(repo_root, [t for g in groups for t in g["target_paths"]])
     all_group_ids = [group["group_id"] for group in groups]
 
     if not changed.scope_known:
         return ImpactPlan(all_targets, all_group_ids, True, changed.reason)
-
     if not changed.paths:
         return ImpactPlan([], [], False, "no changed paths detected")
-
     if all(_is_docs_only_path(path) for path in changed.paths):
         return ImpactPlan([], [], False, "documentation-only changed paths")
 
@@ -308,17 +490,35 @@ def _build_impact_plan(changed: ChangedPathSet) -> ImpactPlan:
     selected_targets: List[str] = []
     common_patterns = _common_scope_patterns(common_policy)
     group_scopes = [(group["group_id"], _group_scope_patterns(group), group["target_paths"]) for group in groups]
+
     for path in changed.paths:
         if _is_docs_only_path(path):
             continue
         if _matches_any(path, common_patterns):
             return ImpactPlan(all_targets, all_group_ids, True, "common quality gate scope changed: " + path)
 
+        # 直接修改单个测试文件（且文件仍存在）只跑该测试文件本身，不再拖出整组。
+        if _is_direct_test_file(path):
+            if not repo_root or os.path.isfile(os.path.join(repo_root, path)):
+                if "direct_test" not in selected_group_ids:
+                    selected_group_ids.append("direct_test")
+                selected_targets.append(path)
+            continue
+
         matched_group = False
         for group_id, scope_patterns, group_targets in group_scopes:
             if not _matches_any(path, scope_patterns):
                 continue
             matched_group = True
+            if group_id == "workbench":
+                narrowed = _select_workbench_subdomain_targets(path, group_targets)
+                if narrowed is not None:
+                    sub_ids, sub_targets = narrowed
+                    for sub_id in sub_ids:
+                        if sub_id not in selected_group_ids:
+                            selected_group_ids.append(sub_id)
+                    selected_targets.extend(sub_targets)
+                    continue
             if group_id not in selected_group_ids:
                 selected_group_ids.append(group_id)
             selected_targets.extend(group_targets)
@@ -331,7 +531,8 @@ def _build_impact_plan(changed: ChangedPathSet) -> ImpactPlan:
                 "changed path is outside known required regression scopes: " + path,
             )
 
-    return ImpactPlan(_dedupe_paths(selected_targets), selected_group_ids, False, "matched changed paths")
+    filtered_targets = _filter_existing_targets(repo_root, selected_targets)
+    return ImpactPlan(filtered_targets, selected_group_ids, False, "matched changed paths")
 
 
 def _build_ruff_plan(
@@ -340,7 +541,6 @@ def _build_ruff_plan(
     all_scanner_ids = tuple(spec.check_id for spec in specs)
     if not changed.scope_known:
         return RuffPlan([], True, changed.reason, all_scanner_ids)
-
     if impact_plan.all_required_groups:
         return RuffPlan([], True, impact_plan.reason, all_scanner_ids)
 
@@ -349,15 +549,13 @@ def _build_ruff_plan(
         if _matches_any(path, static_patterns):
             return RuffPlan([], True, "common static quality scope changed: " + path, all_scanner_ids)
 
-    # 删除 Python 文件同样会改变扫描结果（唯一调用方被删、模块被删后留下失效路径），所以扫描器看全部 Python 变更；
-    # ruff 只检查还存在的文件。
     python_paths = [path for path in changed.paths if path.endswith(".py")]
     if python_paths:
         target_paths = [path for path in python_paths if os.path.isfile(os.path.join(repo_root, path))]
         if target_paths:
             return RuffPlan(target_paths, False, "changed Python files", all_scanner_ids)
         return RuffPlan([], False, "changed Python files are all deleted: scanners only, ruff skipped", all_scanner_ids)
-    # 没有 Python 变更时，改动路径落在哪个扫描器规格声明的范围里就跑哪个。
+
     scanners: List[str] = []
     scope_paths: List[str] = []
     for spec in specs:
@@ -378,20 +576,27 @@ def _spec_scope_changed(changed: ChangedPathSet, spec: GateCheckSpec) -> bool:
     return any(_matches_any(path, scopes) for path in changed.paths)
 
 
+def _gatecheck_self_tests_needed(changed: ChangedPathSet) -> bool:
+    if not changed.scope_known:
+        return True
+    return any(path.startswith("solver_go/cmd/gatecheck/") for path in changed.paths)
+
+
 def plan_daily_gate_scope(repo_root: str, changed: ChangedPathSet, specs: Sequence[GateCheckSpec]) -> DailyGateScope:
-    """同一份变更路径得到的唯一计划：pytest 影响组、ruff 与扫描器（specs 取自 `scanner_specs`）、solver_go 门禁与台账同步检查。"""
-    impact_plan = _build_impact_plan(changed)
+    """同一份变更路径得到的唯一日常门禁计划。"""
+    impact_plan = _build_impact_plan(repo_root, changed)
+    run_go_gate = _spec_scope_changed(changed, solver_go_gate_spec(mode="daily"))
     return DailyGateScope(
         changed,
         impact_plan,
         _build_ruff_plan(repo_root, changed, impact_plan, specs),
-        _spec_scope_changed(changed, solver_go_gate_spec()),
+        run_go_gate,
         _spec_scope_changed(changed, debt_ledger_sync_spec()),
+        run_go_gate and _gatecheck_self_tests_needed(changed),
     )
 
 
 def daily_gate_scope_payload(scope: DailyGateScope) -> Dict[str, Any]:
-    """计划的 JSON 形状：hook 写给目标 worktree 的范围文件与日常缓存键都用它。"""
     changed, impact_plan, ruff_plan = scope.changed, scope.impact_plan, scope.ruff_plan
     return {
         "scope_known": changed.scope_known,

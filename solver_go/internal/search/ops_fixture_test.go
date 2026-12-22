@@ -296,40 +296,6 @@ func fxMixedCapShop() wire.SolveRequest {
 	return req
 }
 
-// fxEmptySlotShop 是只差空批位置的混合卡（启用图搜索）：批次 0 normal 交期周一、批次 2 normal 交期周二各一道 1h 自制；批次 1
-// critical 交期周五，只有一道周五钉死的种子，不可移动。按全部批次排时优先级策略是 1 0 2、交期策略是 0 2 1，只差空批 1 的位置；
-// 批次次序只排可移动批次，两者都是 0 2。
-func fxEmptySlotShop() wire.SolveRequest {
-	shop := fxShop{machines: 1, operators: 1, types: [][2]uint32{{0, 1}}, auths: [][3]int32{{0, 0, 0}}}
-	req := shop.request()
-	req.GraphSearchEnabled = true
-	req.SolveBatches = []wire.SolveBatchRow{fxBatch(wire.SolvePriorityNormal, fxMonday), fxBatch(wire.SolvePriorityCritical, fxMonday+4),
-		fxBatch(wire.SolvePriorityNormal, fxMonday+1)}
-	req.SolveOps = []wire.SolveOpRow{fxInternal(0, 10, 1, 1, fxHour), fxInternal(1, 20, 1, 1, fxHour), fxInternal(2, 30, 1, 1, fxHour)}
-	fxFinalize(&req, nil)
-	fxSeedBatch(&req, 1, 0, 0, fxAt(fxMonday+4, 8))
-	return req
-}
-
-// fxTrioShop 是三批小车间（批次序派工、自动派工）：设备 0、1 都做工种 1，人员 0、1 在两台设备上都有授权，于是每道自制有四个候选
-// 配对；批次 b 是一道 1h 自制（工序 b），交期都是周一。seeded 里的批次改成周二 (8+b):00 起钉在设备 0、人员 0 上的种子（逾期，不可
-// 移动）。
-func fxTrioShop(seeded ...uint32) wire.SolveRequest {
-	shop := fxShop{machines: 2, operators: 2, types: [][2]uint32{{0, 1}, {1, 1}},
-		auths: [][3]int32{{0, 0, 0}, {1, 1, 0}, {0, 1, 11}, {1, 0, 11}}}
-	req := shop.request()
-	req.DispatchMode = wire.SolveDispatchBatchOrder
-	for b := range uint32(3) {
-		req.SolveBatches = append(req.SolveBatches, fxBatch(wire.SolvePriorityNormal, fxMonday))
-		req.SolveOps = append(req.SolveOps, fxInternal(b, int64(10*(b+1)), 1, 1, fxHour))
-	}
-	fxFinalize(&req, nil)
-	for _, b := range seeded {
-		fxSeedBatch(&req, b, 0, 0, fxAt(fxMonday+1, 8+int64(b)))
-	}
-	return req
-}
-
 // fxSeen 是登记了决策 ds 的去重表。
 func fxSeen(c *model.CardEnv, ds ...decode.Decision) map[string]bool {
 	seen := map[string]bool{}
@@ -348,15 +314,3 @@ func fxPropose(o *ops, seen map[string]bool, reused *uint32, stage improveStage,
 	return g.props
 }
 
-// flowOps 是流水车间的改进算子与卡。
-func flowOps(t *testing.T) (ops, model.CardEnv) {
-	t.Helper()
-	req := fxFlowShop()
-	card := fxCard(t, &req)
-	return newOps(&card, fxConfigured(&card)), card
-}
-
-// row 是工序 op 在 (machine, 人员 p) 上 [s, e) 的结果行（时刻是离周一 0:00 的小时数）。
-func row(card *model.CardEnv, op uint32, machine, p model.ResourceID, s, e int64) wire.SolveResultRow {
-	return card.BuildSolveResultRow(op, machine, p, fxAt(fxMonday, s), fxAt(fxMonday, e))
-}

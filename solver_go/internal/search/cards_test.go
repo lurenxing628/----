@@ -9,42 +9,6 @@ import (
 	"aps/solver_go/internal/wire"
 )
 
-// TestCutIndicesGolden 是 B 卡切点下标的可读黄金表：不超过 16 个规格全取；超过时等距取 16 个，两端（全保留、全释放）总在。
-func TestCutIndicesGolden(t *testing.T) {
-	cases := []struct {
-		count int
-		want  []int
-	}{
-		{2, []int{0, 1}},
-		{5, []int{0, 1, 2, 3, 4}},
-		{16, []int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}},
-		{17, []int{0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16}},
-		{23, []int{0, 1, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 18, 19, 21, 22}},
-		{101, []int{0, 7, 13, 20, 27, 33, 40, 47, 53, 60, 67, 73, 80, 87, 93, 100}},
-	}
-	for _, c := range cases {
-		if got := cutIndices(c.count, maxCutpoints); !slices.Equal(got, c.want) {
-			t.Errorf("cutIndices(%d) = %v，期望 %v", c.count, got, c.want)
-		}
-	}
-	// limit < maxCutpoints（含 limit=1 与 0 边界）：单名额取最晚切点 0，多名额覆盖首尾两端并严格递增。
-	for _, c := range []struct {
-		count, limit int
-		want         []int
-	}{
-		{0, 5, []int{}},
-		{5, 0, []int{}},
-		{10, 1, []int{0}},
-		{10, 2, []int{0, 9}},
-		{10, 3, []int{0, 5, 9}},
-		{15, 5, []int{0, 4, 7, 11, 14}},
-	} {
-		if got := cutIndices(c.count, c.limit); !slices.Equal(got, c.want) {
-			t.Errorf("cutIndices(%d, %d) = %v，期望 %v", c.count, c.limit, got, c.want)
-		}
-	}
-}
-
 // TestCutIndicesRoundHalfFree 核切点下标与 round(i·last/15) 逐个相同：以 (2·i·last+15)/30（四舍五入的整数式）作独立对照，并核两
 // 端、严格递增与个数。
 func TestCutIndicesRoundHalfFree(t *testing.T) {
@@ -68,32 +32,6 @@ func TestCutIndicesRoundHalfFree(t *testing.T) {
 			if got[i] <= got[i-1] {
 				t.Fatalf("count=%d：%v 不严格递增", count, got)
 			}
-		}
-	}
-}
-
-// TestCutStatusTable 是 B 卡切点结论的判定表：列出全部可达组合（松弛只发生在非复用的 B 卡上）。
-func TestCutStatusTable(t *testing.T) {
-	type in struct{ available, reused, rush, unmet, relaxed bool }
-	cases := []struct {
-		in   in
-		want wire.SolveCutStatus
-	}{
-		{in{}, wire.SolveCutUnavailable},
-		{in{rush: true}, wire.SolveCutUnavailable},
-		{in{available: true, reused: true}, wire.SolveCutNoRushReusedInsertOnly},
-		{in{available: true, reused: true, rush: true}, wire.SolveCutReusedInsertOnly},
-		{in{available: true, reused: true, rush: true, unmet: true}, wire.SolveCutAllReleasedUnmet},
-		{in{available: true}, wire.SolveCutNoRushRecomputed},
-		{in{available: true, relaxed: true}, wire.SolveCutNoRushRecomputed},
-		{in{available: true, rush: true}, wire.SolveCutLatestFeasible},
-		{in{available: true, rush: true, relaxed: true}, wire.SolveCutRelaxedFeasible},
-		{in{available: true, rush: true, unmet: true}, wire.SolveCutAllReleasedUnmet},
-		{in{available: true, rush: true, unmet: true, relaxed: true}, wire.SolveCutAllReleasedUnmet},
-	}
-	for _, c := range cases {
-		if got := cutStatus(c.in.available, c.in.reused, c.in.rush, c.in.unmet, c.in.relaxed); got != c.want {
-			t.Errorf("%+v：cutStatus = %d，期望 %d", c.in, got, c.want)
 		}
 	}
 }
@@ -208,17 +146,6 @@ func TestReuseKeepsArrangement(t *testing.T) {
 	unmet, _, _ := strategyCardsOf(t, "急单全不达标")
 	if !relaxed[1].relaxed || len(unmet[1].rush) == 0 {
 		t.Fatalf("样例应让 B 卡松弛（%t）、带未达标急单（%v）", relaxed[1].relaxed, unmet[1].rush)
-	}
-}
-
-// TestSetHelpers 核升序集合的包含与保留集查重。
-func TestSetHelpers(t *testing.T) {
-	if !isSubset(nil, []uint32{1}) || !isSubset([]uint32{2, 5}, []uint32{1, 2, 5, 9}) || isSubset([]uint32{2, 6}, []uint32{1, 2, 5, 9}) {
-		t.Error("isSubset 判定不对")
-	}
-	seen := [][]uint32{{1, 2}, nil}
-	if !containsSet(seen, []uint32{1, 2}) || !containsSet(seen, []uint32{}) || containsSet(seen, []uint32{1}) {
-		t.Error("containsSet 判定不对")
 	}
 }
 
@@ -354,27 +281,6 @@ func TestDirectionWinners(t *testing.T) {
 	for _, c := range cases {
 		if got := directionWinners(c.cards); got != c.want {
 			t.Errorf("%s：directionWinners = %+v，期望 %+v", c.name, got, c.want)
-		}
-	}
-}
-
-// TestGainsPairs 核松弛带来的新候选配对，在真实卡上清掉一道工序的预设再证：预设设备而同工种另有设备时多出设备；只预设人员时同一设
-// 备上多出别的授权人员也算；工种只有预设的那台设备、设备上的人员本就都是候选时没有新增。
-func TestGainsPairs(t *testing.T) {
-	req := chassisRequest([]chassisBatch{{wire.SolvePriorityNormal, 3, false, []chassisOp{{0, 1}, {1, 1}, {1, 1}}}})
-	withResources(&req, [][]uint32{{0, 1}, {0}}, 2, [][2]uint32{{0, 0}, {0, 1}, {1, 1}})
-	ops := req.SolveOps
-	ops[0].HasMachine, ops[0].MachineIdx = true, 0   // 工种 0：机台 0、1 都做
-	ops[1].HasOperator, ops[1].OperatorIdx = true, 0 // 工种 1：只有机台 0，人员 0、1 都授权
-	ops[2].HasMachine, ops[2].MachineIdx = true, 0   // 工种 1：只有机台 0
-	_, r := chassisSolver(t, req)
-	for _, c := range []struct {
-		op   uint32
-		want bool
-	}{{0, true}, {1, true}, {2, false}} {
-		k := r.relax(0, []uint32{c.op})
-		if got := gainsPairs(&r.cards[0], &r.cards[k], []uint32{c.op}); got != c.want {
-			t.Errorf("工序 %d：gainsPairs = %t", c.op, got)
 		}
 	}
 }

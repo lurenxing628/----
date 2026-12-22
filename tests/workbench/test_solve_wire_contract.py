@@ -56,7 +56,7 @@ from tests._support.wufenchang_business import (
     open_database,
     stored_settings,
 )
-from tests.workbench.execution_ledger_support import publish_official_plan
+from tests.workbench.wb_catalog_support import publish_official_plan
 from web.bootstrap.sample_constraint_checks import CapacitySpan, check_positive_interval_capacity
 
 _OPERATIONS, _BATCHES = 858, 93

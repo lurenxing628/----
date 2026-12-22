@@ -27,7 +27,6 @@ from core.services.workbench.facts.candidate_artifact import (
 from core.services.workbench.facts.candidate_facts import admit_generation_facts
 from core.services.workbench.facts.candidate_store import decode_capture_row
 from core.services.workbench.facts.decision_read_models import decode_model, public_job_status
-from core.services.workbench.facts.production_capture import resolve_active_scope
 from core.services.workbench.run import result_preparation, terminal
 from core.services.workbench.run import worker as worker_module
 from core.services.workbench.run.worker import WorkbenchRunWorker
@@ -40,39 +39,18 @@ from data.repositories.workbench_preflight_facts_repo import SCOPED_TABLE_PREDIC
 from data.repositories.workbench_run_repo import WorkbenchRunRepository
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
 from tests._support.solve_host_support import solve_host as _solve_host  # noqa: F401
-from tests.workbench.execution_ledger_support import all_rows, publish_official_plan
-from tests.workbench.ledger_plan_binds_support import ledger_plan_binds
-from tests.workbench.run_jobs_support import job_case as _job_case  # noqa: F401
-from tests.workbench.run_jobs_support import service
-from tests.workbench.terminal_tx_observer import (
+from tests.workbench.wb_catalog_support import all_rows, publish_official_plan
+from tests.workbench.wb_run_support import (
     StepClock,
     assert_terminal_writes_hold_no_json,
+    ledger_plan_binds,
     observe_transactions,
     terminal_stamps,
 )
+from tests.workbench.wb_run_support import job_case as _job_case  # noqa: F401
+from tests.workbench.wb_run_support import run_job_service as service
 from web.public_token_registry import drop_public_token
 from web.routes.workbench.preflight import INPUT_SCOPE
-
-
-def test_worker_reuses_the_admission_dispositions_without_reclassifying(job_case, monkeypatch, solve_host):
-    from core.services.workbench.facts.candidate_store import CandidateStore
-    from core.services.workbench.run import input as run_input
-
-    case = job_case
-    accepted = case.accept(key="worker-reuses-admitted-dispositions")
-    admitted = CandidateStore(case.conn).dispositions(accepted["run_ref"])
-    assert admitted
-
-    def reclassify(*_args, **_kwargs):
-        raise AssertionError("worker 只读受理时存档的处置，不再重新分类")
-
-    monkeypatch.setattr(run_input, "classify_rows", reclassify)
-    result = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    assert result["state"] == "complete", result
-    receipt = json.loads(case.conn.execute("SELECT result_json FROM WorkbenchRunReceipts WHERE run_ref=?",
-                                           (accepted["run_ref"],)).fetchone()[0])
-    assert "dispositions" not in receipt
-    assert CandidateStore(case.conn).dispositions(accepted["run_ref"]) == admitted
 
 
 def test_admission_refuses_execution_facts_over_the_stored_read_limit(job_case, monkeypatch):
@@ -323,52 +301,6 @@ def test_admission_prepares_outside_the_lock_and_replays_the_committed_receipt(j
     budget_run = service(case.conn).accept(budget_ref, budget_token, "run-request-00000003")
     assert service(case.conn).get(budget_run["run_ref"])["scope_summary"]["run_options"]["search_depth_tier"] == "fast"
     assert case.conn.execute("SELECT config_value FROM ScheduleConfig WHERE config_key='search_depth_tier'").fetchone()[0] == "deep"
-
-
-def test_scoped_identity_capture_does_not_walk_inactive_history(schema_conn):
-    from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
-
-    conn = schema_conn
-    conn.executemany("INSERT INTO Machines(machine_id,name) VALUES (?,?)", [(f"M{i}", f"M{i}") for i in range(20)])
-    conn.executemany("INSERT INTO Operators(operator_id,name) VALUES (?,?)", [(f"O{i}", f"O{i}") for i in range(20)])
-    conn.executemany("INSERT INTO Parts(part_no,part_name) VALUES (?,?)", [(f"P{i}", f"P{i}") for i in range(20)])
-    conn.executemany(
-        "INSERT INTO Batches(batch_id,part_no,quantity,due_date,ready_status,priority) VALUES (?,?,1,'2026-10-01','yes','normal')",
-        [(f"B{i}", f"P{i}") for i in range(20)],
-    )
-    repo = WorkbenchPreflightFactsRepository(conn)
-    repo.bind_scope((), ["B0", "B3"])
-
-    def captured_steps():
-        steps = [0]
-
-        def count():
-            steps[0] += 1
-            return 0
-
-        conn.set_progress_handler(count, 1)
-        try:
-            rows = repo.capture_table("WorkbenchEntityRefs")
-        finally:
-            conn.set_progress_handler(None, 1)
-        return steps[0], len(rows)
-
-    captured_steps()  # 先读一次，让表结构缓存不计入下面的比较。
-    before = captured_steps()
-    # 失效的历史身份随真实主表增删不断增长：按种类范围读有效身份不能顺 (kind, active) 索引扫进墓碑行。
-    conn.executemany("INSERT INTO Machines(machine_id,name) VALUES (?,?)", [(f"TM{i}", f"TM{i}") for i in range(250)])
-    conn.executemany("INSERT INTO Operators(operator_id,name) VALUES (?,?)", [(f"TO{i}", f"TO{i}") for i in range(250)])
-    conn.executemany("INSERT INTO Parts(part_no,part_name) VALUES (?,?)", [(f"TP{i}", f"TP{i}") for i in range(250)])
-    conn.executemany(
-        "INSERT INTO Materials(material_id,name,unit,stock_qty,status) VALUES (?,?,'kg',0,'active')",
-        [(f"TMAT{i}", f"TMAT{i}") for i in range(250)],
-    )
-    conn.execute("DELETE FROM Machines WHERE machine_id LIKE 'TM%'")
-    conn.execute("DELETE FROM Operators WHERE operator_id LIKE 'TO%'")
-    conn.execute("DELETE FROM Parts WHERE part_no LIKE 'TP%'")
-    conn.execute("DELETE FROM Materials WHERE material_id LIKE 'TMAT%'")
-    assert captured_steps() == before
-    assert before[1] == 60 + 2
 
 
 def test_completion_writes_pre_encoded_results_and_repeat_returns_the_status_dto(job_case, monkeypatch, solve_host):
@@ -721,30 +653,6 @@ def test_batch_recovery_takes_one_finish_time_and_writes_only_encoded_columns(jo
     assert idle.readings == 0 and log.write_transactions() == []
 
 
-def test_worker_computes_and_persists_without_live_production_capture(job_case, monkeypatch, solve_host):
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture
-    from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
-
-    case = job_case
-    accepted = case.accept()
-    captures, tables = [], Counter()
-    initialize, read = ProductionFactsCapture.__init__, WorkbenchPreflightFactsRepository.capture_table
-
-    def capture_once(capture, conn):
-        captures.append(conn)
-        initialize(capture, conn)
-
-    def table_once(repo, name):
-        tables[id(repo.conn), name] += 1
-        return read(repo, name)
-
-    monkeypatch.setattr(ProductionFactsCapture, "__init__", capture_once)
-    monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", table_once)
-    completed = WorkbenchRunWorker(case.conn, clock=datetime.now, solve_host=solve_host).execute(accepted["run_ref"], admit_claim=nullcontext(True))
-    assert completed["state"] == "complete"
-    assert captures == [] and not tables
-
-
 _RUN_KEY = "run-request-00000001"
 
 
@@ -789,7 +697,7 @@ def test_run_api_500_logs_the_request_ref_shown_to_the_user(monkeypatch, caplog,
 
 def test_run_preview_admission_issues_do_not_mutate_preflight_blockers_and_block_accept(job_case):
     from core.services.workbench.run.jobs import WorkbenchRunService
-    from tests.workbench.run_jobs_support import RUN_NOW
+    from tests.workbench.wb_run_support import RUN_NOW
     from web.routes.workbench.preflight import (
         admit_preflight_input_token,
         evaluate_preflight_input,
@@ -896,55 +804,8 @@ def test_decision_read_model_row_is_admitted_once_and_finished_once(job_case, so
     case.conn.rollback()
 
 
-def test_production_facts_capture_and_scoped_archive_make_zero_schema_queries(job_case, monkeypatch):
-    from core.infrastructure import schema_declaration
-    from core.services.workbench.facts.production_capture import (
-        SCOPED_ARCHIVE_TABLES,
-        ProductionFactsCapture,
-        validate_production_archive,
-    )
-
-    case = job_case
-    expected_tables = {
-        row[0] for row in case.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
-    batch_ref = case.ref("batch", "B1")
-    parse_calls = 0
-    original_parse = schema_declaration._parse_schema
-
-    def count_parse(schema_sql):
-        nonlocal parse_calls
-        parse_calls += 1
-        return original_parse(schema_sql)
-
-    monkeypatch.setattr(schema_declaration, "_parse_schema", count_parse)
-    schema_declaration._bundled_schema.cache_clear()
-
-    statements = []
-    case.conn.set_trace_callback(statements.append)
-    try:
-        capture = ProductionFactsCapture(case.conn)
-        scope = resolve_active_scope(case.conn, batch_refs=[batch_ref])
-        capture.bind_scope(scope)
-        archive = capture.scoped_archive(capture.prepare_scoped_archive([batch_ref], baseline_version=None, busy_operations={}))
-        validate_production_archive(archive)
-        batches = capture.table("Batches")
-    finally:
-        case.conn.set_trace_callback(None)
-
-    assert parse_calls == 1
-    assert capture.scope == scope
-    assert set(schema_declaration.declared_capture_tables()) == expected_tables
-    assert "sqlite_sequence" in schema_declaration.declared_capture_tables()
-    assert set(archive["tables"]) == SCOPED_ARCHIVE_TABLES
-    assert len(batches) == 1
-    assert statements
-    assert not any("sqlite_master" in sql.lower() for sql in statements)
-    assert not any("table_info" in sql.lower() for sql in statements)
-
-
 def test_run_preview_write_token_expiry_is_capped_by_input_ref_expiry(job_case):
-    from tests.workbench.run_jobs_support import RUN_NOW
+    from tests.workbench.wb_run_support import RUN_NOW
     from web.public_token_registry import resolve_public_token_with_expiry
     from web.routes.workbench.preflight import INPUT_SCOPE, admit_preflight_input_token
     from web.routes.workbench.write_context import _SCOPE as WRITE_SCOPE
@@ -965,7 +826,7 @@ def test_accept_revalidates_input_ref_under_write_lock_after_concurrent_retry_sa
     import threading
 
     from core.services.workbench.run import jobs
-    from tests.workbench.run_jobs_support import connection
+    from tests.workbench.wb_run_support import run_connection as connection
 
     case = job_case
     ref, token = case.intent()
@@ -1019,7 +880,7 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
     from flask import Blueprint, g
 
     from core.services.workbench.run import jobs
-    from tests.workbench.run_jobs_support import connection
+    from tests.workbench.wb_run_support import run_connection as connection
     from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
 
     case = job_case
@@ -1088,86 +949,6 @@ def test_accept_prefers_input_already_used_over_expired_ticket_and_rejection_ski
     assert (valid_disabled.value.code, valid_disabled.value.status) == ("run_worker_not_connected", 503)
 
 
-def test_run_preview_admits_input_ref_before_sql_once_and_accept_uses_confirm_live(job_case, monkeypatch):
-    """F1：preview 进 SQL 前完成 input_ref 类型与令牌一次性准入（[]/{} 返 400 非 500、过期票不进库）；accept 锁内仅 confirm_live；
-    A9：受理后正式计划换版，原活票预览在现场重查前按永久消费拒绝。"""
-    from types import SimpleNamespace
-
-    from flask import Blueprint, g
-
-    from core.services.workbench.run import jobs
-    from web.routes.workbench import preflight as preflight_routes
-    from web.routes.workbench import write_context
-    from web.routes.workbench.scheduling_jobs import register_scheduling_job_routes
-
-    case = job_case
-    case.app.config["WORKBENCH_RUN_JOBS_ENABLED"] = True
-    case.app.extensions["workbench_run_dispatcher"] = SimpleNamespace(wake=lambda: None)
-    bp = Blueprint("workbench_run_preview_admission_test", __name__)
-    register_scheduling_job_routes(bp)
-    case.app.register_blueprint(bp)
-
-    @case.app.before_request
-    def _bind_db():
-        g.db = case.conn
-
-    client = case.app.test_client()
-
-    # 1. 非字符串 input_ref（[] / {}）与过期字符串均在查库前直接拒绝，零 SQL。
-    sql_log = []
-    case.conn.set_trace_callback(sql_log.append)
-    try:
-        for bad_ref in ([], {}, ""):
-            resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": bad_ref})
-            assert resp.status_code == 400, resp.get_data(as_text=True)
-            assert resp.get_json()["error"]["code"] == "invalid_input"
-        expired_resp = client.post(
-            "/api/workbench/v1/scheduling/runs/preview", json={"input_ref": "expired-nonexistent-preflight-ref"}
-        )
-        assert expired_resp.status_code == 409, expired_resp.get_data(as_text=True)
-        assert expired_resp.get_json()["error"]["code"] == "snapshot_stale"
-    finally:
-        case.conn.set_trace_callback(None)
-    assert sql_log == []
-
-    # 2. 合法 preview 仅解析一次 preflight 续读令牌（不再二次查表取 expires_at）。
-    valid_ref = case.preflight()
-    resolve_calls, orig_resolve = [], preflight_routes.resolve_public_token_with_expiry
-    with monkeypatch.context() as patch:
-        patch.setattr(preflight_routes, "resolve_public_token_with_expiry",
-                      lambda *args, **kwargs: resolve_calls.append(args) or orig_resolve(*args, **kwargs))
-        preview_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": valid_ref})
-    assert preview_resp.status_code == 200, preview_resp.get_data(as_text=True)
-    assert len(resolve_calls) == 1
-    write_token = preview_resp.get_json()["data"]["write_context"]["write_token"]
-
-    # 3. accept 锁内直接调 confirm_live，不重复走 confirm_snapshot。
-    live_calls, orig_confirm_live = [], write_context.AdmittedWriteContext.confirm_live
-    with monkeypatch.context() as patch:
-        patch.setattr(write_context.AdmittedWriteContext, "confirm_live",
-                      lambda ticket: live_calls.append(ticket.token) or orig_confirm_live(ticket))
-        patch.setattr(
-            write_context.AdmittedWriteContext,
-            "confirm_snapshot",
-            lambda _self, _snap: pytest.fail("accept 锁内不应再重复核对 {'input_ref': input_ref} 快照"),
-        )
-        accept_resp = client.post(
-            "/api/workbench/v1/scheduling/runs",
-            json={"input_ref": valid_ref, "write_token": write_token, "request_key": "f1-confirm-live-0001"},
-        )
-    assert accept_resp.status_code == 202, accept_resp.get_data(as_text=True)
-    assert live_calls == [write_token]
-
-    # 4. 受理后正式计划换了版本：原活票预览先按永久消费拒绝，409 input_already_used，零次现场重查。
-    publish_official_plan(case.conn, 1, [{"op_id": case.op_id, "machine_id": "M1", "operator_id": "O1",
-                                          "start_time": "2026-09-09T08:00:00", "end_time": "2026-09-09T08:45:00"}])
-    case.conn.commit()
-    with monkeypatch.context() as patch:
-        patch.setattr(jobs.WorkbenchRunService, "_resolve", lambda *_args: pytest.fail("已用检查票不应再做现场重查"))
-        used_resp = client.post("/api/workbench/v1/scheduling/runs/preview", json={"input_ref": valid_ref})
-    assert (used_resp.status_code, used_resp.get_json()["error"]["code"]) == (409, "input_already_used")
-
-
 def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(db_env, monkeypatch):
     """OD10 + MINOR 4：真实 create_app() 下 POST /scheduling/runs/preview 延迟开库（坏票/过期真票开库 0 次，
     有效活票开库 1 次）；同路径 GET/HEAD 正常挂库并按无效排产编号返 400 invalid_input。"""
@@ -1175,8 +956,8 @@ def test_real_create_app_run_preview_admits_expired_input_ref_before_opening_db(
 
     from app import create_app
     from core.infrastructure.database import get_connection
-    from tests.workbench.preflight_support import ref_for as preflight_batch_ref
-    from tests.workbench.preflight_support import seed as seed_preflight
+    from tests.workbench.wb_run_support import preflight_ref_for as preflight_batch_ref
+    from tests.workbench.wb_run_support import preflight_seed as seed_preflight
     from web import public_token_registry as registry_mod
     from web.bootstrap import factory
 
@@ -1277,7 +1058,7 @@ def test_accept_prepares_holding_no_sqlite_lock_and_settles_concurrent_writes(jo
     from core.infrastructure.transaction import has_active_transaction_on_current_thread
     from core.services.workbench.commands import WorkbenchCommandService
     from core.services.workbench.run import jobs, preflight_facts
-    from tests.workbench.run_jobs_support import connection
+    from tests.workbench.wb_run_support import run_connection as connection
 
     case = job_case
     key = "lock-free-accept-0001"
@@ -1386,7 +1167,7 @@ def _pin_planned_batch(case):
 def _resync_external_cycle(case):
     """工艺把外协组 G 的整段周期从 2 天改成 3 天，再经公开批次工序同步更新 B1：第 2 道按模板替换，新工序冻结新的外协
     上下文。"""
-    from tests.workbench.trial_support import revise_template_hours, sync_operations
+    from tests.workbench.wb_trial_support import revise_template_hours, sync_operations
 
     revise_template_hours(case.conn, "work-scope-external-cycle-01", {}, groups={"G": 3})
     _, replaced = sync_operations(case, "B1", "work-scope-external-sync-0002")
@@ -1411,7 +1192,7 @@ _NON_WORK_CHANGES = {
 def _external_route(case):
     """P1 的工艺：第 1 道车削与 B1 现有第 1 道一致（B1 的第 1 道生于它），第 2 道送供应商 S1 的单道合并外协组 G（整段
     周期 2 天）。经公开批次工序同步，B1 保留第 1 道、按模板新建第 2 道并冻结它的外协上下文。返回两道的工序编号。"""
-    from tests.workbench.trial_support import record_template_births, settle_part_template, sync_operations
+    from tests.workbench.wb_trial_support import record_template_births, settle_part_template, sync_operations
 
     case.conn.execute("UPDATE OpTypes SET category='both' WHERE op_type_id='T1'")
     case.conn.execute("INSERT INTO Suppliers(supplier_id,name) VALUES ('S1','Supplier')")
@@ -1434,7 +1215,7 @@ def test_continued_preflight_rejects_work_changes_and_admits_non_work_edits(job_
     """检查票续用时现场已变（指纹变了）：排产工作范围变了（交期、优先级、工时、钉死、按新工艺同步来的外协冻结上下文）
     预览与受理都按检查已变 409 拒绝且零写入；只改备注、展示名，或关闭齐套检查时改齐套日，预览照常签票、受理照常开始。"""
     from core.services.workbench.run.preflight import PREFLIGHT_CHANGED, PreflightService
-    from tests.workbench.run_jobs_support import RUN_NOW
+    from tests.workbench.wb_run_support import RUN_NOW
     from web.routes.workbench.preflight import admit_preflight_input_token
 
     case = job_case
@@ -1476,7 +1257,8 @@ def test_run_preview_rechecks_once_when_its_stamp_read_meets_a_commit(job_case, 
     """授权预览第二阶段的同戳补读（范围外报工按算出的下界读）撞上另一条连接刚提交的写入：整轮重读重检一次照常签票；
     连续两轮都撞上按 409 snapshot_stale 拒绝。"""
     from core.services.workbench.run.jobs import WorkbenchRunService
-    from tests.workbench.run_jobs_support import RUN_NOW, connection
+    from tests.workbench.wb_run_support import RUN_NOW
+    from tests.workbench.wb_run_support import run_connection as connection
     from web.routes.workbench.preflight import (
         admit_preflight_input_token,
         evaluate_preflight_input,

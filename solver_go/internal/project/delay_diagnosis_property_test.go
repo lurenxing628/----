@@ -784,6 +784,14 @@ func verifyDelayInvariants(t *testing.T, req wire.ProjectRequest, resp wire.Proj
 			if cal.WorkingUsBetween(opSubj, node.Urgent, p.StartUs, p.EndUs) <= 0 {
 				t.Fatalf("容量证明区间 [%d, %d) 不含有效班内工时: proof=%+v", p.StartUs, p.EndUs, p)
 			}
+			_, _, st := cal.ForwardBounded(opSubj, node.Urgent, p.StartUs, node.WorkUs, calendar.DayOf(p.EndUs), true, p.EndUs)
+			wantKind := wire.DelayProofSufficientCapacity
+			if st != calendar.ForwardOK {
+				wantKind = wire.DelayProofInsufficientBeforeBarrier
+			}
+			if p.Kind != wantKind {
+				t.Fatalf("容量证明类型与 ForwardBounded 不符: got=%d want=%d proof=%+v", p.Kind, wantKind, p)
+			}
 		}
 
 		// 3) Top-3 直接用字面量 3 断言。

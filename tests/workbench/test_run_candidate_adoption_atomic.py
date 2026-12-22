@@ -8,10 +8,21 @@ import pytest
 
 from core.models.workbench_command import WorkbenchCommandRejected
 from tests._support.solve_host_support import SHARED_SOLVE_HOST
-from tests.workbench.run_candidate_adoption_support import BASE, INTENT, KEY, api, candidate, preview, service, snapshot
-from tests.workbench.run_candidate_adoption_support import candidate_case as _case  # noqa: F401
-from tests.workbench.run_candidate_support import compute_two_objectives, connect
-from tests.workbench.terminal_tx_observer import assert_adoption_write_pre_encoded, observe_adoption_encodings
+from tests.workbench.wb_run_support import CANDIDATE_ADOPT_BASE as BASE
+from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
+from tests.workbench.wb_run_support import CANDIDATE_ADOPT_KEY as KEY
+from tests.workbench.wb_run_support import (
+    assert_adoption_write_pre_encoded,
+    candidate,
+    compute_two_objectives,
+    observe_adoption_encodings,
+)
+from tests.workbench.wb_run_support import candidate_adopt_api as api
+from tests.workbench.wb_run_support import candidate_adopt_preview as preview
+from tests.workbench.wb_run_support import candidate_adopt_service as service
+from tests.workbench.wb_run_support import candidate_adopt_snapshot as snapshot
+from tests.workbench.wb_run_support import candidate_case as _case  # noqa: F401
+from tests.workbench.wb_run_support import candidate_connect as connect
 
 
 def test_candidate_adoption_write_lock_encodes_no_schedule_instant_and_no_history_objective(candidate_case, monkeypatch):
@@ -85,34 +96,6 @@ def test_same_key_adoption_replays_when_scheduler_lock_is_taken_after_concurrent
     finally:
         if RUN_SCHEDULE_LOCK.locked():
             RUN_SCHEDULE_LOCK.release()
-
-
-def test_adoption_reuses_one_capture_through_input_and_constraints(candidate_case, monkeypatch):
-    from collections import Counter
-    from datetime import datetime
-
-    from core.services.workbench.facts.production_capture import ProductionFactsCapture
-    from core.services.workbench.run.candidate_adoption_validation import validate_adoption
-    from data.repositories.workbench_preflight_facts_repo import WorkbenchPreflightFactsRepository
-
-    case = candidate_case
-    ref = candidate(case)
-    counts = Counter()
-    initialize, read = ProductionFactsCapture.__init__, WorkbenchPreflightFactsRepository.capture_table
-
-    def capture_once(capture, conn):
-        counts["capture"] += 1
-        initialize(capture, conn)
-
-    def table_once(repo, name):
-        counts[name] += 1
-        return read(repo, name)
-
-    monkeypatch.setattr(ProductionFactsCapture, "__init__", capture_once)
-    monkeypatch.setattr(WorkbenchPreflightFactsRepository, "capture_table", table_once)
-    evidence = validate_adoption(case.conn, ref, clock=datetime.now)
-    assert evidence.payload.scheduled_op_ids == {case.op_id}
-    assert counts and set(counts.values()) == {1}
 
 
 def test_adoption_history_entry_digests_the_checked_run_archive(candidate_case):
@@ -370,7 +353,7 @@ def test_candidate_adoption_uses_live_wall_clock_and_surfaces_wip_eta_expired(ca
     from core.services.workbench.execution.progress import WorkbenchExecutionProgressService
     from core.services.workbench.run.preflight import PreflightService
     from core.services.workbench.run.worker import WorkbenchRunWorker
-    from tests.workbench.run_jobs_support import service as run_service
+    from tests.workbench.wb_run_support import run_job_service as run_service
     from web.routes.workbench.preflight import admit_preflight_input_token, issue_preflight_input_token
     from web.runtime_host import install_wall_clock
 

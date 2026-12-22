@@ -3,18 +3,20 @@
 from core.infrastructure.migration_state import CURRENT_SCHEMA_VERSION
 from core.models.workbench_plan_scope import PlanReadScope
 from core.services.workbench.plan.queries import WorkbenchPlanQueryService
-from tests.workbench.piece_chain_support import (
+from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
+from tests.workbench.wb_run_support import candidate_adopt_service as candidate_adoption
+from tests.workbench.wb_trial_support import (
     adopt_candidate,
     adopt_trial,
     artifact,
     piece_candidate,
+    read_scenario,
     saved_trial,
 )
-from tests.workbench.piece_chain_support import trial_case as trial_case  # noqa: F401
-from tests.workbench.run_candidate_adoption_support import INTENT
-from tests.workbench.run_candidate_adoption_support import service as candidate_adoption
-from tests.workbench.trial_adoption_support import service as trial_adoption
-from tests.workbench.trial_support import connect, read_scenario, snapshot
+from tests.workbench.wb_trial_support import trial_adoption_service as trial_adoption
+from tests.workbench.wb_trial_support import trial_case as trial_case  # noqa: F401
+from tests.workbench.wb_trial_support import trial_connect as connect
+from tests.workbench.wb_trial_support import trial_snapshot as snapshot
 
 
 def workspace(conn, ref):
