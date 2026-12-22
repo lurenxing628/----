@@ -93,6 +93,31 @@ def test_frontend_static_assets_are_offline_local() -> None:
     assert not violations, "\n".join(violations)
 
 
+def test_workbench_favicons_are_empty_and_need_no_static_files():
+    from html.parser import HTMLParser
+    from urllib.parse import unquote
+    from xml.etree import ElementTree
+
+    class Icons(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.urls = []
+
+        def handle_starttag(self, tag, attrs):
+            link = dict(attrs)
+            if tag == "link" and "icon" in link.get("rel", "").split():
+                self.urls.append(link["href"])
+
+    for name in ("index", "page_base", "unavailable", "recovery"):
+        icons = Icons()
+        icons.feed((REPO_ROOT / "templates" / "workbench" / (name + ".html")).read_text(encoding="utf-8"))
+        assert len(icons.urls) == 1, name
+        mime, svg = icons.urls[0].split(",", 1)
+        assert mime == "data:image/svg+xml", name
+        root = ElementTree.fromstring(unquote(svg))
+        assert root.tag == "{http://www.w3.org/2000/svg}svg" and len(root) == 0, name
+
+
 def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
     from urllib.parse import unquote, urlsplit
 
@@ -101,7 +126,7 @@ def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
     static = REPO_ROOT / "static"
     manifest = json.loads((static / "workbench/asset-manifest.json").read_text(encoding="utf-8"))
     assert len(manifest["scripts"]) <= 4 and len(manifest["styles"]) <= 2
-    for relative in manifest["scripts"] + manifest["styles"] + [manifest["theme_script"], manifest["icon"]]:
+    for relative in manifest["scripts"] + manifest["styles"] + [manifest["theme_script"]] + manifest["notices"]:
         assert (static / relative).is_file(), relative
     for relative in manifest["styles"]:
         sheet = static / relative

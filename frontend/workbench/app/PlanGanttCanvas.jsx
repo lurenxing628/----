@@ -23,11 +23,13 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
       const chosen = picked(item);
       const isCursor = focused && item === (cursorItem || row.items[0]);
       const related = !row.before && active.related.has(item.task.task_ref), critical = !row.before && active.critical.has(item.task.task_ref);
-      const edge = chosen || isCursor || related || critical ? colors.gold : colors[tone].edge, lineWidth = chosen || isCursor || critical ? 2 : related ? 1.5 : 1;
+      const edge = chosen ? colors.selected : related || critical ? colors.gold : colors[tone].edge;
+      const lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
       if (row.point) {
         const x = (item.start - model.start) * scale - left, cy = row.before ? 13 : 27;
         ctx.save(); if (active.target && !row.before && !related && !critical) ctx.globalAlpha = .66;
         G.paint(ctx, x, cy, colors[tone].fill, edge, chosen || isCursor, lineWidth);
+        if (isCursor) V.paintFocus(ctx, colors.text, x - 7, cy - 7, 14, 14);
         ctx.restore();
         continue;
       }
@@ -41,6 +43,7 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
         textColor: colors[tone].ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !row.before && !!active.target && !related && !critical,
         onTime: !row.before && deliveryRow && deliveryRow.risk === 'on_time', statusColor: colors.success.edge });
+      if (isCursor) V.paintFocus(ctx, colors.text, paintX, body.y, painted, body.height);
     }
   }, V.palette, [items, selectedRef, selectedBefore, selectedSegment, cursorBarKey, focused, active, width, left, viewport, deliveryRisks]);
   const at = (event, click) => { const box = ref.current.getBoundingClientRect(); onPointer(event, event.clientX - box.left + left, event.clientY - box.top, click); };
@@ -88,7 +91,7 @@ function Overview({ model, prepared: facts, cache, width, viewport, left, onPan 
     ctx.fillStyle = colors.primary.edge;
     for (const bar of facts.bars) { const barHeight = 3 + bar.ratio * (h - 8); ctx.fillRect(bar.x, h - barHeight, 1, barHeight); }
     for (const x of facts.points) PointGanttModel.paint(ctx, x, 8, colors.plan.fill, colors.plan.edge, false);
-    ctx.strokeStyle = colors.gold; ctx.lineWidth = 2;
+    ctx.strokeStyle = colors.selected; ctx.lineWidth = 2;
     ctx.strokeRect(left / width * w + 1, 1, Math.max(1, Math.min(w - 2, viewport / width * w - 2)), h - 2);
   }, V.palette, [model.start, model.end, prepared, width, left, viewport]);
   return <div className="plan-global">

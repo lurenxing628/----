@@ -4,7 +4,7 @@
     .field-workspace .field-space{flex:1}.field-workspace label{display:flex;flex-direction:column;gap:var(--space-2);min-width:0}
     .field-filters input[type=search]{width:260px}.field-filters label{font-size:var(--font-size-1);color:var(--muted)}
     .field-workspace .field-filters>label,.field-workspace .wb-pager-size{flex-direction:row;align-items:center;flex-wrap:nowrap;white-space:nowrap}
-    .field-states{display:flex;flex-basis:100%;gap:var(--space-1);flex-wrap:wrap}.field-states button{border:0;border-radius: var(--wb-radius-control);min-height:var(--wb-control-height);padding:5px var(--space-3);line-height:20px;background:transparent;color:var(--muted);cursor:pointer}.field-states button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600}
+    .field-states{display:flex;flex-basis:100%;gap:var(--space-2);border-top:1px solid var(--wb-hairline);padding-top:var(--space-2);flex-wrap:wrap}.field-states button{border:0;border-radius: var(--wb-radius-control);min-height:var(--wb-control-height);padding:5px var(--space-3);line-height:20px;background:transparent;color:var(--muted);cursor:pointer}.field-states button[aria-pressed=true]{background:var(--accent-soft);color:var(--accent);font-weight:600}
     .field-metrics{display:flex;gap:28px;padding:var(--space-3) 18px;background:var(--surface-2);border-bottom:1px solid var(--border);flex-wrap:wrap}.field-metrics span{color:var(--muted)}.field-metrics b{margin-left:var(--space-2);color:var(--text);font-variant-numeric:tabular-nums}
     .field-scroll{overflow:auto;min-width:0}.field-table{width:100%;border-collapse:collapse;table-layout:fixed}.field-table th{background:var(--surface-2);font-size:var(--font-size-1);color:var(--muted);text-align:left;font-weight:500}.field-table td,.field-table th{padding:11px var(--space-3);border-bottom:1px solid var(--border);overflow-wrap:anywhere;vertical-align:middle}.field-table td{font-variant-numeric:tabular-nums}.field-table small{display:block;color:var(--muted);margin-top:var(--space-1)}
     .field-workspace .field-link{border:0;background:none;color:var(--ui-info-text);padding:0;font:inherit;cursor:pointer;text-align:left}.field-state{display:inline-flex;align-items:center;padding:var(--space-1) 7px;border-radius: var(--wb-radius-control);background:var(--surface-2);white-space:nowrap}.field-state.complete{color:var(--ui-success-text);background:var(--ui-success-bg)}.field-state.partial{color:var(--accent);background:var(--accent-soft)}
@@ -17,34 +17,34 @@
 /* Field workspace owns its scroll budget; headers stick inside this frame. */
 .field-workspace > .field-toolbar { padding: 0 0 var(--space-3); border-bottom: 0; }
 .field-workspace > .field-toolbar .field-note { padding: 0; }
-.field-workspace > .field-filters { padding: var(--space-3); border: 1px solid var(--border); border-radius: var(--wb-radius-control); background: var(--surface); margin-bottom: var(--space-3); }
-.field-workspace > .field-metrics { padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-bottom: 0; background: var(--surface); border-radius: var(--wb-radius-control) var(--wb-radius-control) 0 0; }
+.field-workspace > .field-filters { padding: var(--space-2) 0; border-top: 1px solid var(--wb-rule); border-bottom: 0; }
+.field-workspace > .field-metrics { padding: var(--space-2) var(--space-3); border-top: 1px solid var(--wb-rule); border-bottom: 0; }
 /* the border override for .field-workspace > .field-scroll lives in 20-controls.css per the style contract. */
 body.aps-workbench .field-workspace > .field-scroll { background: var(--surface); }
-body.aps-workbench .field-workspace > .wb-pager { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--border); border-top: 0; background: var(--surface); border-radius: 0 0 var(--wb-radius-control) var(--wb-radius-control); }
+body.aps-workbench .field-workspace > .wb-pager { margin: 0; padding: var(--space-2) 0 0; border: 0; }
 .field-workspace > .field-detail { margin-top: var(--space-3); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--wb-radius-control); padding-inline: var(--space-3); }
 .field-workspace > .field-detail .field-detail-heading { padding-block: var(--space-2); }
-body.aps-workbench .field-workspace > .field-scroll { max-height: max(220px, calc(100vh - 450px)); }
+body.aps-workbench .field-workspace > .field-scroll { max-height: max(216px, calc(100vh - 326px)); }
 body.aps-workbench .field-workspace .field-scroll > .field-table { min-width: 940px; border-collapse: separate; border-spacing: 0; }
 body.aps-workbench .field-workspace .field-table :is(td,th) { padding: var(--wb-table-cell-py) var(--wb-table-cell-px); }
 body.aps-workbench .field-workspace .field-detail > .field-scroll { max-height: 300px; }
 body.aps-workbench .field-workspace .field-detail .field-table { min-width: 900px; }
-/* 列宽（原内联 colgroup）：任务表 任务 22 / 资源 16 / 时间 18 / 数量 12 / 剩余 8 / 状态 12 / 操作 12%；报工表 编号 14 / 数量 8 / 开工 15 / 结束 15 / 工时 8 / 资源 12 / 备注 8% + 操作 190px（两表都是 table-layout:fixed）。 */
-.field-table col.field-task-col-task { width: 22%; }
-.field-table col.field-task-col-resource { width: 16%; }
-.field-table col.field-task-col-time { width: 18%; }
-.field-table col.field-task-col-quantity { width: 12%; }
+/* 任务表按比例分列，报工明细的操作列按按钮宽度预留。 */
+.field-table col.field-task-col-task { width: 20%; }
+.field-table col.field-task-col-resource { width: 18%; }
+.field-table col.field-task-col-time { width: 20%; }
+.field-table col.field-task-col-quantity { width: 10%; }
 .field-table col.field-task-col-remaining { width: 8%; }
 .field-table col.field-task-col-state { width: 12%; }
 .field-table col.field-task-col-actions { width: 12%; }
-.field-table col.field-report-col-no { width: 14%; }
+.field-table col.field-report-col-no { width: 12%; }
 .field-table col.field-report-col-quantity { width: 8%; }
-.field-table col.field-report-col-start { width: 15%; }
-.field-table col.field-report-col-end { width: 15%; }
+.field-table col.field-report-col-start { width: 13%; }
+.field-table col.field-report-col-end { width: 13%; }
 .field-table col.field-report-col-hours { width: 8%; }
 .field-table col.field-report-col-resource { width: 12%; }
-.field-table col.field-report-col-remark { width: 8%; }
-.field-table col.field-report-col-actions { width: 190px; }
+.field-table col.field-report-col-remark { width: 16%; }
+.field-table col.field-report-col-actions { width: 176px; }
 .field-workspace .field-detail-title { max-width: 100%; overflow-wrap: anywhere; }
 .field-editor-heading { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
 .field-workspace .field-detail,
@@ -73,3 +73,27 @@ body.aps-workbench .field-workspace .field-detail .field-table { min-width: 900p
   .field-workspace .field-entry-grid[data-field-columns="2"] { grid-template-columns: 1fr; }
   .field-workspace .field-entry-grid section+section { border-left: 0; padding-left: 0; }
 }
+
+.field-workspace form.field-filters > label:first-child { flex: 1 1 236px; }
+body.aps-workbench .field-workspace form.field-filters input[type=search] {
+  flex: 1; width: auto; min-width: 110px;
+}
+.field-workspace .field-table small:empty { display: none; }
+.field-workspace .field-table small { margin-top: 2px; line-height: 16px; }
+.field-workspace .field-detail-heading .field-note { padding: 0; }
+.field-workspace .field-progress-actions,
+.field-workspace .field-progress-form { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); padding-block: var(--space-2); }
+.field-workspace .field-progress-form { align-items: end; border-top: 1px solid var(--ui-border); }
+@media (min-width: 1130px) {
+  .field-workspace .field-detail-heading { display: grid; grid-template-columns: fit-content(36%) minmax(0,1fr) auto auto auto; }
+  .field-workspace .field-detail-heading > .field-state { grid-column: 2; grid-row: 1; width: fit-content; }
+  .field-workspace .field-detail-heading > .field-note { grid-column: 1 / -1; }
+  .field-workspace .field-detail-heading > .wb-button-host { grid-row: 1; }
+  .field-workspace .field-detail-heading > .field-detail-title { grid-row: 1; grid-column: 1; }
+}
+@media (min-width: 1090px) and (max-width: 1249px) {
+  body.aps-workbench .field-workspace > .field-scroll > .field-table { min-width: 820px; }
+}
+.field-workspace > .field-scroll .field-table td:is(:nth-child(3),:nth-child(6)):not([colspan]) { border-left: 1px solid var(--wb-hairline); }
+body.aps-workbench .field-workspace .field-table td { vertical-align: middle; }
+.field-workspace .field-point-tip { border-radius: var(--wb-radius-overlay); }

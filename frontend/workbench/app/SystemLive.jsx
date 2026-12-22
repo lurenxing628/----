@@ -8,7 +8,6 @@ import APSWorkbenchTransport from './shared/network/transport.js';
 import SystemMaintenanceAPI from './SystemMaintenanceAPI.js';
 import SystemMaintenanceWorkspace from './SystemMaintenanceWorkspace.jsx';
 import { Button } from './SystemMaintenanceControls.jsx';
-import WorkbenchDensity from './WorkbenchDensity.js';
 import WorkbenchPageContext from './WorkbenchPageContext.jsx';
 import WorkbenchGuards from './WorkbenchGuards.js';
 import WorkbenchTerms from './WorkbenchTerms.js';
@@ -27,9 +26,6 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
   // 侧栏记住所在页签、每页条数与各清单的浏览位置：用户切页签、改每页条数时解除当前条目的侧栏锁。
   const { unlockSidebar } = WorkbenchPageContext.usePageLocate();
   const changePageSize = size => { unlockSidebar(); setPageSize(size); };
-  const [density, setDensity] = React.useState(() => WorkbenchDensity.get());
-  React.useEffect(() => WorkbenchDensity.subscribe(setDensity), []);
-  const compact = density.density === 'compact', setCompact = value => WorkbenchDensity.set(value ? 'compact' : 'comfortable');
   const [recordContexts, setRecordContexts] = React.useState(start.records);
   const recordContext = React.useCallback((kind, value) => setRecordContexts(previous => JSON.stringify(previous[kind]) === JSON.stringify(value) ? previous : { ...previous, [kind]: value }), []);
   const [readState, setReadState] = React.useState({ suspended: true, reason: '正在查询维护状态。' });
@@ -61,7 +57,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
   };
   const ready = local.checks.filter(item => item.status === 'available').length;
   const stateLabel = state => ({ available: '可读取', empty: '暂无记录', partial: '需核对', missing: '文件夹不存在', error: '读取失败', not_read: '未读取' }[state] || '未知');
-  return <div className={'sm-workbench' + (compact ? ' sm-compact' : '')} data-source="current" data-live="true">
+  return <div className="sm-workbench" data-source="current" data-live="true">
     <header className="sm-header"><div><h2 className="wb-page-title">系统管理</h2><p className="wb-page-context">本机备份恢复、日志与自动维护</p></div><div className="sm-actions">
       <Button icon="refresh-cw" aria-label="重新检查" disabled={loading || readSuspended} onClick={() => { refresh(); setNotice(null); }} />
       <Button transfer="export" disabled={read.result === null} onClick={exportDiagnostic}>导出页面诊断</Button>
@@ -81,7 +77,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
       }}><SMIcon name={{ overview: 'circle-check', backups: 'folder-open', logs: 'history', config: 'square-pen' }[key]} />{label}</button>)}</div>
     <div className="sm-tab-panel" id={'sm-panel-' + tab} role="tabpanel" aria-labelledby={'sm-tab-' + tab}>
       <SystemMaintenanceWorkspace tab={tab} theme={theme} onSetTheme={value => APSWorkbenchTheme.set(value)}
-        pageSize={pageSize} onPageSize={changePageSize} compact={compact} onCompact={setCompact} revision={revision}
+        pageSize={pageSize} onPageSize={changePageSize} revision={revision}
         onChanged={refresh} onReadSuspendedChange={onReadState} recordContexts={recordContexts} onRecordContext={recordContext}
         onNavigate={onNavigate}>
         {loading && <p role="status" className="sm-note">正在读取本机状态…</p>}

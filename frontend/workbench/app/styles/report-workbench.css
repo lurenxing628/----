@@ -5,7 +5,7 @@
 .rw-workbench p {font-size:var(--font-size-1);color:var(--ui-info-muted);margin:4px 0 0;overflow-wrap:anywhere;}
 .rw-header,.rw-table-heading,.rw-section-heading {display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
 .rw-header {margin-bottom:8px;}
-.rw-header p {display:flex;flex-wrap:wrap;gap:4px 16px;}
+.rw-workbench .rw-header p {margin:0;display:flex;flex-wrap:wrap;gap:4px 16px;}
 .rw-asof {font-variant-numeric:tabular-nums;}
 .rw-actions {display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;min-width:0;margin-left:auto;}
 .rw-workbench .rw-actions svg,.rw-workbench .rw-icon-button svg {width:16px;height:16px;flex:none;vertical-align:middle;}
@@ -37,8 +37,8 @@
 /* 报表表格的最小宽由各列宽下限累加成 --wb-table-min，列宽按表头给定的宽度分配。 */
 .rw-workbench .rw-table {table-layout:fixed;}
 .rw-table-scroll table.wb-table thead th {border-top:0!important;}
-/* override: workbench-ui.css table.wb-table thead th / tbody td padding:9px 8px!important; 报表单元格内距随表格密度（--wb-table-cell-py / -px），ReportTable 的动作列宽按控件高加两侧内距计算，两边取同一组 token。 */
-.rw-workbench .wb-table td {white-space:pre-wrap!important;overflow-wrap:anywhere;vertical-align:top!important;padding:var(--wb-table-cell-py) var(--wb-table-cell-px)!important;}
+/* override: workbench-ui.css table.wb-table thead th / tbody td padding:9px 8px!important; 报表单元格采用共用内距（--wb-table-cell-py / -px），ReportTable 的动作列宽按控件高加两侧内距计算，两边取同一组 token。 */
+.rw-workbench .wb-table td {white-space:pre-wrap!important;overflow-wrap:anywhere;vertical-align:top;padding:var(--wb-table-cell-py) var(--wb-table-cell-px)!important;}
 .rw-workbench .wb-table th {padding:var(--wb-table-cell-py) var(--wb-table-cell-px)!important;}
 .rw-stack {display:flex;flex-direction:column;gap:3px;min-width:0;overflow-wrap:anywhere;}
 .rw-header > div,.rw-section-heading > div {min-width:0;}

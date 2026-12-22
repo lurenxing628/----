@@ -30,7 +30,7 @@ body.aps-workbench :is(button,input,select,textarea,summary,[role="button"],[rol
   /* override: body.aps-workbench :is(button,input,select,textarea,summary,[role="button"],[role="tab"],a[href]):focus-visible; preserve shared control geometry against legacy inline and prototype declarations. */
   box-shadow: none !important;
 }
-body.aps-workbench :is(.sm-work-row,.hb-tile,.hb-cal-block,.cal-cell,.tr-bar,.gb-bar,.fg-bar,[role="tab"]):focus-visible {
+body.aps-workbench :is(.sm-work-row,.cal-cell,.tr-bar,.gb-bar,.fg-bar,[role="tab"]):focus-visible {
   outline-offset: -2px;
 }
 body.aps-workbench :is(button.wb-action,button.btn,button.mini,button.pg,button.cal-nav,button.hdr-pill,a.hdr-pill,button.sm-button,button.modal-x,button.hb-r-next,button.ph-help,button.gb-tb-btn,button.fg-icon-button,button.fg-return,button.aw-reset,button.aw-more,button.wb-picker-nav,input[type="button"],input[type="submit"],input[type="reset"]) {
@@ -55,7 +55,7 @@ body.aps-workbench :is(button.wb-action,button.btn,button.mini,button.pg,button.
   /* override: body.aps-workbench :is(button.wb-action,button.btn,button.mini,button.pg,button.cal-nav,button.hdr-pill,a.hdr-pill,button.sm-button,button.modal-x,button.hb-r-next,button.ph-help,button.gb-tb-btn,button.fg-icon-button,button.fg-return,button.aw-reset,button.aw-more,button.wb-picker-nav,input[type="button"],input[type="submit"],input[type="reset"]); preserve shared control geometry against legacy inline and prototype declarations. */
   background: var(--ui-card-bg) !important;
   /* override: body.aps-workbench :is(button.wb-action,button.btn,button.mini,button.pg,button.cal-nav,button.hdr-pill,a.hdr-pill,button.sm-button,button.modal-x,button.hb-r-next,button.ph-help,button.gb-tb-btn,button.fg-icon-button,button.fg-return,button.aw-reset,button.aw-more,button.wb-picker-nav,input[type="button"],input[type="submit"],input[type="reset"]); preserve shared control geometry against legacy inline and prototype declarations. */
-  font: 500 var(--font-size-2)/20px var(--font-family) !important;
+  font: 500 var(--wb-action-size, var(--font-size-2))/20px var(--font-family) !important;
   /* override: body.aps-workbench :is(button.wb-action,button.btn,button.mini,button.pg,button.cal-nav,button.hdr-pill,a.hdr-pill,button.sm-button,button.modal-x,button.hb-r-next,button.ph-help,button.gb-tb-btn,button.fg-icon-button,button.fg-return,button.aw-reset,button.aw-more,button.wb-picker-nav,input[type="button"],input[type="submit"],input[type="reset"]); preserve shared control geometry against legacy inline and prototype declarations. */
   white-space: normal !important;
   overflow-wrap: break-word;
@@ -186,7 +186,7 @@ body.aps-workbench :is(input:not([type]),input[type="text"],input[type="search"]
   min-height: var(--wb-field-height);
   min-width: 0;
   max-width: 100%;
-  border: 1px solid var(--ui-border);
+  border: 1px solid var(--wb-field-line);
   /* override: body.aps-workbench :is(input:not([type]),input[type="text"],input[type="search"],input[type="number"],input[type="email"],input[type="url"],input[type="tel"],input[type="password"],input[type="date"],input[type="datetime-local"],input[type="time"],input[type="month"],input[type="week"],select,textarea); preserve shared control geometry against legacy inline and prototype declarations. */
   border-radius: var(--wb-radius-control) !important;
   color: var(--ui-text);
@@ -498,15 +498,19 @@ body.aps-workbench .wb-picker-spacer { flex: 1 1 auto; }
   }
 }
 
+/* 工具栏命令与表格正文同级，行内按钮和分页保持次一级字号。 */
+body.aps-workbench .page-content { --wb-action-size: var(--font-size-3); }
+body.aps-workbench :is(td,.wb-pager) { --wb-action-size: var(--font-size-2); }
+
 /* Table compatibility is confined here while the imported prototype still owns important declarations. */
 /* override: table.wb-table; separate borders preserve sticky-cell edge painting while scrolling. */
 body.aps-workbench .wb-table-frame > table.wb-table { border-collapse: separate !important; }
 /* override: table.wb-table thead th; neutral headers use the dedicated table surface and shared font token. */
-body.aps-workbench table.wb-table thead th { color: var(--ui-text) !important; background: var(--ui-table-head-bg) !important; font-size: var(--font-size-2) !important; }
-/* override: table.wb-table thead th and tbody td; density changes padding only, retaining readable font size. */
+body.aps-workbench table.wb-table thead th { color: var(--ui-text-strong) !important; background: var(--ui-table-head-bg) !important; font-size: var(--font-size-3) !important; font-weight: 600 !important; }
+/* override: table.wb-table thead th and tbody td; workspace-specific padding shares the same readable font size. */
 body.aps-workbench table.wb-table :is(thead th,tbody td) { padding: var(--wb-table-cell-py) var(--wb-table-cell-px) !important; }
 /* override: table.wb-table tbody td; data text uses the shared integer font scale. */
-body.aps-workbench table.wb-table tbody td { font-size: var(--font-size-2) !important; font-variant-numeric: var(--num-variant); }
+body.aps-workbench table.wb-table tbody td { font-size: var(--font-size-3) !important; font-variant-numeric: var(--num-variant); }
 /* override: workbench-ui.css table.wb-table tbody tr background!important; 标准表格行的状态底色只在这里给：未选中行悬停或行内聚焦用行悬停底色，
    已选中行（下一条，同优先级排在后面）无论静止、悬停还是行内聚焦都保持选中底色；贴边固定列跟随同一状态见 21-table-frame.css。 */
 body.aps-workbench table.wb-table tbody tr:is(:hover,:focus-within) { background: var(--ui-table-row-hover-bg) !important; }
@@ -517,7 +521,7 @@ body.aps-workbench input[type="radio"]:not(:checked) { background: var(--ui-card
 /* override: shared display:flex/grid control rules; the native hidden attribute must always suppress rendering. */
 body.aps-workbench [hidden], body.aps-workbench :is(button,input,select,textarea,summary)[hidden] { display: none !important; }
 /* override: workbench-ui.css .wb-metric min-height/padding; plan summaries retain both text lines while reserving the first-screen Gantt area. */
-body.aps-workbench .plan-workspace .wb-metric { min-height: 56px !important; padding: var(--space-1) 10px !important; }
+body.aps-workbench .plan-workspace .wb-metric { --wb-metric-size: 18px; --wb-metric-height: 24px; min-height: 56px !important; padding: var(--space-1) 10px !important; }
 /* override: workbench-ui.css .wb-metrics/.wb-metric background; preserve the report summaries' transparent surface after style extraction. */
 body.aps-workbench .rw-workbench :is(.rw-metrics,.wb-metric) { background: transparent !important; }
 
@@ -544,25 +548,42 @@ body.aps-workbench .wb-select-tools .wb-select-typed { flex: none; margin: 0; fo
   body.aps-workbench .wb-fill-viewport .statline .wb-metric-value { font-size: var(--font-size-4) !important; line-height: 22px !important; }
 }
 
+/* override: workbench-ui.css .wb-metric min-height/padding/align-items/justify-content; summaries put label and number on one line so the table keeps the height. */
+body.aps-workbench :is(.resource-workspace .content .statline,.master-overview .mo-metrics) .wb-metric { min-height: 0 !important; padding: 5px 12px !important; flex-direction: row; align-items: baseline !important; justify-content: space-between !important; }
+/* override: plana.css .stat .sv font-size; compact metric numbers on summaries. */
+body.aps-workbench :is(.resource-workspace .content .statline,.master-overview .mo-metrics) .wb-metric-value { font-size: var(--font-size-4) !important; line-height: 22px !important; }
+
 /* 各工作区对原型样式的显式覆盖集中在这里：样式合同只允许本文件保留 !important，每条前一行写明被覆盖的选择器与原因。 */
 /* override: body.aps-workbench .plan-scope>.wb-metrics; workbench-ui.css gives the shared metric strip its own outer border and radius, but inside .plan-scope the containing surface supplies them. */
 body.aps-workbench .plan-scope>.wb-metrics { border-inline: 0 !important; border-bottom: 0 !important; border-radius: 0 !important; }
-/* override: body.aps-workbench .field-workspace > .field-scroll; the prototype .wb-table-frame removes borders, but the main field results surface must stay closed. */
-body.aps-workbench .field-workspace > .field-scroll { border: 1px solid var(--border) !important; }
+/* override: body.aps-workbench .field-workspace > .field-scroll; keep only horizontal rules between filters, results and paging. */
+body.aps-workbench .field-workspace > .field-scroll { border-block: 1px solid var(--wb-rule) !important; }
 /* override: .master-overview .mo-domains; workbench-ui.css forces a metric top border, but the two overview metric groups share one boundary. */
 .master-overview .mo-domains { border-top: 0 !important; }
 /* override: .master-overview :is(.mo-metrics,.mo-domains); workbench-ui.css resets metric side borders, but both overview groups must be closed at their sides. */
 .master-overview :is(.mo-metrics,.mo-domains) { border-left: 1px solid var(--ui-border) !important; border-right: 1px solid var(--ui-border) !important; }
 /* override: .master-overview .mo-domains>.wb-metric:nth-child(n+5) and :nth-child(4n); the shared metric reset removes row borders, but 36-analysis.css keeps the eight domain cards in four columns at every width above 900px, so the second row always needs its top border. */
 @media (min-width: 901px) { .master-overview .mo-domains>.wb-metric:nth-child(n+5) { border-top: 1px solid var(--ui-border) !important; } .master-overview .mo-domains>.wb-metric:nth-child(4n) { border-right: 0 !important; } }
-/* override: body.aps-workbench .sm-workbench .sm-metrics; workbench-ui.css resets metric side borders, but the source-and-status panel must be closed at its sides. */
-body.aps-workbench .sm-workbench .sm-metrics { border-left: 1px solid var(--ui-border) !important; border-right: 1px solid var(--ui-border) !important; }
-/* override: .master-overview .mo-domains .wb-metric; workbench-ui.css pins 78px / 11px 13px on every metric, but the eight domain cards sit in two rows of four and stay compact (moved here from 36-analysis.css, where the plain rule never took effect). */
-.master-overview .mo-domains .wb-metric { padding: var(--space-2) 10px !important; min-height: 72px !important; }
-/* override: .master-overview .mo-domains .wb-metric-value; workbench-ui.css pins the 30px value line, the compact domain cards use 28px. */
-.master-overview .mo-domains .wb-metric-value { line-height: 28px !important; }
-/* override: body.aps-workbench .batch-workspace .wb-col-actions button.btn; the shared 10px side padding plus the 8px icon gap push 查看/编辑 and 删除 onto two rows inside the 190px action column; 7px sides and a 6px gap keep both on one row. */
-body.aps-workbench .batch-workspace .wb-col-actions button.btn { padding: 5px 7px !important; gap: 6px; }
+@media (min-width: 361px) and (max-width: 900px) {
+  /* override: workbench-ui.css .wb-metrics uses three columns, leaving a single fourth count on a separate row. */
+  .master-overview :is(.mo-metrics,.mo-domains) { grid-template-columns: repeat(2,minmax(0,1fr)) !important; }
+  /* override: workbench-ui.css .wb-metric:nth-child(3n) drops separators inside two-column overview rows. */
+  .master-overview :is(.mo-metrics,.mo-domains) > .wb-metric:nth-child(odd) { border-right: 1px solid var(--wb-rule) !important; }
+  /* override: workbench-ui.css .wb-metric border-right duplicates the outer border at each two-column row end. */
+  .master-overview :is(.mo-metrics,.mo-domains) > .wb-metric:nth-child(even) { border-right: 0 !important; }
+}
+/* override: .master-overview .mo-domains .wb-metric; workbench-ui.css pins a vertical flex stack at 78px, but the count sits beside two labels in the overview. */
+.master-overview .mo-domains .wb-metric { display: grid !important; padding: 6px var(--space-3) !important; min-height: 0 !important; }
+/* override: workbench-ui.css button.wb-metric:hover uses a neutral surface even when a category is selected. */
+.master-overview .mo-domains .mo-domain[aria-pressed=true] { background: var(--ui-choice-bg) !important; }
+/* override: workbench-ui.css .wb-metric-label uses the helper tone. Give the category a distinct heading above its helper. */
+.master-overview .mo-domains .wb-metric-label { color: var(--ui-text) !important; }
+/* override: workbench-ui.css .wb-metric-value uses 22/30. The domain count shares the smaller size of the summary above it. */
+.master-overview .mo-domains .wb-metric-value { font-size: var(--font-size-4) !important; line-height: 24px !important; }
+/* override: body.aps-workbench button.mini; keep both resource actions together within the 176px column at the minimum table width. */
+body.aps-workbench .resource-workspace .wb-col-actions .rowact button.mini { padding-inline: 4px !important; gap: 4px; }
+/* override: body.aps-workbench .batch-workspace .wb-col-actions button.btn; keep 查看/编辑、钉死或解除钉死、删除 on one row in the 242px action column. */
+body.aps-workbench .batch-workspace .wb-col-actions button.btn { padding: 5px 4px !important; gap: 4px; }
 /* override: body.aps-workbench .plana .toolbar button.btn.wb-action; plana.css:417 pins these toolbar buttons to height:32px !important at (0,4,0), beating the shared height:auto — a wrapped label would spill out of the fixed box, so every button keeps the same grow-from-32px rule. */
 body.aps-workbench .plana .toolbar button.btn.wb-action { height: auto !important; min-height: var(--wb-control-height) !important; }
 /* override: body.aps-workbench .rw-detail-pager .wb-pager button.btn; 工序详情抽屉里的记录分页行走 30px mini 档，合同钉的 32px / 5px 10px 要压掉。 */

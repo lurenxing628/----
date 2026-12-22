@@ -436,15 +436,15 @@ html[data-theme="dark"] .plana {
 
 .plana .modal-b b { color: var(--ui-text); font-weight: 600; }
 
-.plana .modal-f { display: flex; justify-content: flex-end; gap: 10px; padding: 14px 20px; background: var(--ui-surface-muted); border-top: 1px solid var(--ui-border); }
+.plana .modal-f { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--ui-surface-muted); border-top: 1px solid var(--wb-rule); }
 
 @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
 
-.plana .modal-head { display: flex; align-items: flex-start; gap: 13px; padding: 18px 20px 15px; border-bottom: 1px solid var(--ui-border); }
+.plana .modal-head { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--wb-rule); }
 
-.plana .modal-ico { width: 38px; height: 38px; border-radius: var(--wb-radius-control); background: var(--ui-primary-soft); color: var(--ui-primary); display: grid; place-items: center; flex: none; }
+.plana .modal-ico { width: 32px; height: 32px; border-radius: var(--wb-radius-control); background: var(--ui-primary-soft); color: var(--ui-primary); display: grid; place-items: center; flex: none; }
 
-.plana .modal-h2 { font-size: var(--font-size-4); font-weight: 600; letter-spacing: 0; }
+.plana .modal-h2 { font-size: 18px; line-height: 24px; font-weight: 600; letter-spacing: 0; }
 
 .plana .modal-hs { font-size: var(--font-size-2); color: var(--ui-muted); margin-top: 3px; line-height: 1.5; }
 
@@ -814,31 +814,25 @@ html[data-theme="dark"] .plana {
 .plana .cal-title, .plana .cal-side h3 { font-size: var(--font-size-4); font-weight: 600; }
 .plana .cal-wd, .plana .cal-cell .tag { font-size: var(--font-size-1); }
 
-/* ============================================================
-   产能链主线 · 中心枢纽（方案 3 / hb-）— 替换原 flow/stage/chains 串联视图
-   Approved rail exception: retain the backup's radii, frames and shadows.
-   These hb-* components render only inside .plana .rail.
-   ============================================================ */
+/* 产能链 */
 .plana .hb-hub { display: grid; grid-template-columns: minmax(190px, 1fr) 52px minmax(420px, 1.7fr) 52px minmax(200px, 1fr); align-items: stretch; }
 
-.plana .hb-block { display: flex; flex-direction: column; height: 100%; padding: 18px; border: 1px solid var(--ui-border); border-radius: 14px; background: var(--ui-card-bg); box-shadow: 0 1px 2px rgb(15 23 42 / .04); min-width: 0; transition: border-color .15s, box-shadow .15s; }
-.plana .hb-block.on { border-color: var(--ui-primary); box-shadow: 0 0 0 3px rgb(37 99 235 / .12); }
-.plana .hb-cal-block { cursor: pointer; transition: border-color .14s, box-shadow .14s, transform .14s; }
-.plana .hb-cal-block:hover { border-color: var(--kit-border-strong); box-shadow: 0 8px 20px -14px rgb(15 23 42 / .35); transform: translateY(-1px); }
-.plana .hb-cal-block:focus-visible { outline: none; border-color: var(--ui-primary); box-shadow: 0 0 0 3px rgb(37 99 235 / .12); }
+.plana .hb-block { display: flex; flex-direction: column; min-width: 0; }
+.plana .hb-cal-block { cursor: pointer; border: 1px solid transparent; border-radius: var(--wb-radius-control); background: transparent; }
+.plana .hb-cal-block:hover { border-color: var(--kit-border-strong); background: var(--ui-surface-soft); }
 .plana .hb-bhead { display: flex; align-items: center; gap: 9px; min-height: 28px; margin-bottom: 15px; }
 .plana .hb-bdot { width: 9px; height: 9px; border-radius: 2px; flex: none; }
 .plana .hb-bdot.io { background: var(--ui-muted); }
 .plana .hb-bdot.fk { background: var(--ui-primary); }
 .plana .hb-bdot.cal { background: var(--ui-success); }
 .plana .hb-bname { font-size: var(--font-size-3); font-weight: 700; letter-spacing: -.01em; white-space: nowrap; }
-.plana .hb-bmeas { font-size: var(--font-size-1); font-weight: 700; padding: 2px 9px; border-radius: 999px; background: var(--ui-surface-muted); color: var(--ui-muted); white-space: nowrap; flex: none; }
+.plana .hb-bmeas { font-size: var(--font-size-1); font-weight: 700; padding: 2px 9px; border-radius: var(--wb-radius-control); background: var(--ui-surface-muted); color: var(--ui-muted); white-space: nowrap; flex: none; }
 .plana .hb-bnum { margin-left: auto; font-size: var(--font-size-1); font-weight: 700; color: var(--ui-muted); font-variant-numeric: tabular-nums; flex: none; white-space: nowrap; }
 .plana .hb-bbody { display: flex; flex-direction: column; gap: 12px; flex: 1; }
 
-.plana .hb-tile { position: relative; display: flex; align-items: center; gap: 12px; padding: 13px 15px; min-height: 64px; border: 1px solid var(--ui-border); border-radius: 12px; background: var(--ui-card-bg); color: var(--ui-text); cursor: pointer; text-align: left; box-shadow: var(--ui-shadow-sm); transition: border-color .15s, transform .15s, box-shadow .15s, background-color .15s; font-family: inherit; flex: 1; }
-.plana .hb-tile:hover { transform: translateY(-1px); box-shadow: 0 10px 22px -14px rgb(15 23 42 / .34); border-color: var(--kit-border-strong); }
-.plana .hb-tico { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none; transition: .15s; }
+.plana .hb-tile { position: relative; display: flex; align-items: center; border: 1px solid var(--ui-border); border-radius: var(--wb-radius-control); background: var(--ui-card-bg); color: var(--ui-text); cursor: pointer; text-align: left; font-family: inherit; }
+.plana .hb-tile:hover { border-color: var(--kit-border-strong); background: var(--ui-surface-muted); }
+.plana .hb-tico { display: grid; place-items: center; flex: none; border-radius: var(--wb-radius-control); }
 .plana .hb-tico svg { width: 20px; height: 20px; }
 .plana .hb-tile.io  .hb-tico { background: var(--ui-surface-soft); color: var(--ui-muted); }
 .plana .hb-tile.int .hb-tico { background: var(--kit-int-fill); color: var(--ui-primary); }
@@ -848,33 +842,25 @@ html[data-theme="dark"] .plana {
 .plana .hb-tmeta { font-size: var(--font-size-1); color: var(--ui-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .plana .hb-nstat { position: absolute; top: 11px; right: 11px; width: 8px; height: 8px; border-radius: 50%; }
 .plana .hb-nstat.warn { background: var(--ui-warning); box-shadow: 0 0 0 3px var(--ui-warning-bg); }
-.plana .hb-tile.io.on { border-color: var(--ui-primary); background: var(--ui-primary-soft); box-shadow: 0 0 0 3px rgb(37 99 235 / .12); }
-.plana .hb-tile.io.on .hb-tico { background: var(--ui-card-bg); color: var(--ui-primary); }
-.plana .hb-tile.io.on .hb-tname { color: var(--ui-info-text); }
-.plana .hb-tile.int.on { border-color: var(--ui-primary); background: var(--ui-primary-soft); box-shadow: 0 0 0 3px rgb(37 99 235 / .12); }
-.plana .hb-tile.int.on .hb-tname { color: var(--ui-info-text); }
-.plana .hb-tile.ext.on { border-color: var(--ui-warning); background: var(--ui-warning-bg); box-shadow: 0 0 0 3px rgb(217 119 6 / .12); }
-.plana .hb-tile.ext.on .hb-tname { color: var(--ui-warning-text); }
-
 .plana .hb-lane { display: flex; flex-direction: column; gap: 9px; }
 .plana .hb-lane-head { display: flex; align-items: center; gap: 8px; min-height: 22px; }
 .plana .hb-lane-dot { width: 8px; height: 8px; border-radius: 2px; flex: none; }
 .plana .hb-lane.intl .hb-lane-dot { background: var(--ui-primary); }
 .plana .hb-lane.extl .hb-lane-dot { background: var(--ui-warning); }
 .plana .hb-lane-name { font-size: var(--font-size-2); font-weight: 700; letter-spacing: -.01em; }
-.plana .hb-lane-meas { font-size: var(--font-size-1); font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
+.plana .hb-lane-meas { font-size: var(--font-size-1); font-weight: 700; padding: 2px 8px; border-radius: var(--wb-radius-control); white-space: nowrap; }
 .plana .hb-lane.intl .hb-lane-meas { background: var(--kit-int-fill); color: var(--ui-info-text); }
 .plana .hb-lane.extl .hb-lane-meas { background: var(--kit-ext-fill); color: var(--ui-warning-text); }
 .plana .hb-lane-count { margin-left: auto; font-size: var(--font-size-1); font-weight: 700; color: var(--ui-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .plana .hb-lane-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; }
-.plana .hb-lane + .hb-lane { margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--ui-border); }
+.plana .hb-lane + .hb-lane { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--ui-border); }
 
 /* 工序块撑满整列：两条链平分高度，瓦片随之拉伸 */
 .plana .hb-ops .hb-bbody { gap: 0; justify-content: stretch; }
 .plana .hb-ops .hb-lane { flex: 1 1 0; min-height: 0; justify-content: center; }
 .plana .hb-ops .hb-lane-row { flex: 1 1 auto; align-content: stretch; }
 .plana .hb-ops .hb-lane-row .hb-tile { display: grid; grid-template-columns: 28px minmax(0, 1fr); gap: 8px; padding: 12px; min-width: 0; height: 100%; min-height: 72px; }
-.plana .hb-ops .hb-tico { width: 28px; height: 28px; border-radius: 8px; }
+.plana .hb-ops .hb-tico { width: 28px; height: 28px; }
 .plana .hb-ops .hb-tico svg { width: 16px; height: 16px; }
 .plana .hb-ops .hb-tile .hb-tname { font-size: var(--font-size-2); line-height: 1.45; letter-spacing: 0; white-space: normal; overflow-wrap: anywhere; }
 .plana .hb-ops .hb-tmeta { white-space: normal; overflow-wrap: anywhere; }

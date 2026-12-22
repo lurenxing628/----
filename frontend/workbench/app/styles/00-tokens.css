@@ -5,7 +5,11 @@
   --wb-z-modal: 10000;
   --wb-z-popup: 12000;
   --wb-z-toast: 13000;
-  --wb-header-height: 60px;
+  --wb-header-height: 52px;
+  --wb-rule: var(--ui-rule);
+  --wb-hairline: var(--ui-hairline);
+  --wb-heading-bg: var(--ui-heading-bg);
+  --wb-field-line: var(--ui-field-line);
   /* 矮屏阈值：视口高 ≤ 此值时收紧上下内距并启用表格填满视口链；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 32-process-trial 里的 820px 要与此同步。 */
   --wb-short-screen-max: 820px;
   --wb-sticky-top: 0px;
@@ -24,7 +28,7 @@
   --wb-col-qty-min: 96px;
   --wb-col-status-min: 96px;
   --wb-col-actions-min: 120px;
-  --wb-content-padding: 24px;
+  --wb-content-padding: var(--space-4);
   --wb-table-cell-py: 9px;
   --wb-table-cell-px: 8px;
   --wb-table-max-height: calc(100vh - 280px);
@@ -79,11 +83,6 @@ html[data-theme="dark"] {
   --wb-primary-button-text: var(--ui-bg);
   --wb-primary-button-hover-bg: var(--ui-primary-hover);
   --wb-modal-backdrop-dim: brightness(.5);
-  /* dark.css 把 --ui-table-head-bg 钉成卡片底色，20-controls 又把它用在所有 .wb-table 表头上，而其它表格表头用 --ui-surface-muted，深色下就成了两种表头底色；统一到 surface-muted。 */
-  --ui-table-head-bg: var(--ui-surface-muted);
-}
-
-html[data-density="compact"] {
-  --wb-table-cell-py: 5px;
-  --wb-table-cell-px: 6px;
+  /* 两种主题都使用独立的表头层次，选中列仍用业务色。 */
+  --ui-table-head-bg: var(--wb-heading-bg);
 }

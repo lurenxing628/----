@@ -3705,6 +3705,7 @@ async function stage54bR2ShardCContracts(h, assert) {
       assert(aCanvas(), '51 次报工启用 ActualGanttCanvas.DenseRow');
       // 核验极短 1 分钟报工在密集 Canvas 上绘制宽 >= 4px
       const drawnRects = [];
+      let selectedReports = 0;
       const origGetCtx = aCanvas().dom.getContext;
       aCanvas().dom.clientWidth = aCanvas().props.style.width;
       aCanvas().dom.clientHeight = 88;
@@ -3712,8 +3713,8 @@ async function stage54bR2ShardCContracts(h, assert) {
         const ctx2d = origGetCtx.call(aCanvas().dom, type);
         return {
           ...ctx2d,
-          save() {}, restore() {}, clearRect() {}, setTransform() {}, setLineDash() {},
-          strokeRect() {},
+          save() {}, restore() {}, clearRect() { selectedReports = 0; }, setTransform() {}, setLineDash() {},
+          strokeRect(x, y, w, h) { if (this.lineWidth === 2 && h === 36) selectedReports++; },
           fillRect(x, y, w, h) { drawnRects.push({ x, y, w, h }); },
         };
       };
@@ -3747,6 +3748,8 @@ async function stage54bR2ShardCContracts(h, assert) {
       assert.equal(aCanvas().props['data-active-mark'], shortReports[2].report_ref, '实际甘特方向键移动游标至 R2');
       const repSelectAfterArrow = h.walk(aMount.tree).find(n => n.type === 'select' && n.props['aria-label'] === '选择报工详情');
       assert.equal(repSelectAfterArrow && repSelectAfterArrow.props.value, shortReports[1].report_ref, '实际甘特方向键不改变已选报工');
+      await new Promise(resolve => h.runtime.setTimeout(resolve, 10));
+      assert.equal(selectedReports, 1, '选择一次报工只高亮对应色块，不连带同工序的其他报工');
       aMount.unmount();
     } finally {
       SessionQuery.useQuery = origUseQuery;

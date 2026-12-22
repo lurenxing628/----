@@ -175,7 +175,6 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
             },
             __wbStubs: {
               'shared/runtime/theme.js': { get: () => ({ theme: 'light', error: '' }), subscribe: () => () => {}, set() {} },
-              'WorkbenchDensity.js': { get: () => ({ density: 'comfortable', error: '' }), subscribe: () => () => {}, set() {} },
               'WorkbenchScrollShadows.js': { attach: () => () => {} },
               'BatchAPI.js': { create: () => ({}) },
               'ResourceControls.jsx': { Icon: () => null, hasOpenModal: () => false },
@@ -399,7 +398,6 @@ def test_system_maintenance_config_dirty_guard_and_cleanup_status_contract():
             'shell/SystemManagementScreen.jsx': { SMUnavailable: () => null, SMStatus: () => null },
             'shared/ui/Metric.jsx': { MetricStrip: 'div', Metric: 'div' },
             'shared/runtime/environment.js': { inspectEnvironment: () => ({ schemaVersion: 1, checkedAt: '2026-10-30T08:00:00Z', protocol: 'http:', checks: [] }) },
-            'WorkbenchDensity.js': { get: () => ({ density: 'comfortable' }), subscribe: () => () => {}, set() {} },
             'WorkbenchPageContext.jsx': { useSnapshot() {} },
             'WorkbenchFormat.js': { dateTime: String, instant: String, number: String },
             'WorkbenchReferences.jsx': { WorkbenchReference: 'reference', WorkbenchError: 'error-box' },
@@ -447,7 +445,7 @@ def test_system_maintenance_config_dirty_guard_and_cleanup_status_contract():
           cursor = 0;
           const tree = renderNode(React.createElement(SystemMaintenanceConfig, {
             revision: '1:0', command, active: isActive, tab: currentTab,
-            theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
           }));
           while (layoutEffects.length) layoutEffects.shift()();
           while (effects.length) effects.shift()();
@@ -2117,7 +2115,6 @@ def test_build_strict_module_style_asset_and_retired_cleanup_contracts(tmp_path,
         ("styles/index.css", '@import "./tokens.css";\n@import "./typography.css";\n'),
         ("styles/tokens.css", ":root { --ink: #111; }\n"),
         ("styles/typography.css", '@font-face { font-family: "Test"; src: url("../assets/MicrosoftYaHei-Regular.ttf"); }\n'),
-        ("assets/logo-mark.svg", "<svg/>"),
         ("assets/lucide-LICENSE", "ISC\n"),
     ):
         (app_dir / rel).write_text(content, encoding="utf-8")
@@ -2134,7 +2131,7 @@ def test_build_strict_module_style_asset_and_retired_cleanup_contracts(tmp_path,
 
     for target_rel, extra_rel, missing_pat, extra_pat in (
         ("styles/tokens.css", "styles/extra.css", r"Live styles not ready; missing=tokens\.css; unlisted=", r"Live styles not ready; missing=; unlisted=extra\.css"),
-        ("assets/logo-mark.svg", "assets/unlisted.svg", r"App assets out of sync; missing=app/assets/logo-mark\.svg; unlisted=", r"App assets out of sync; missing=; unlisted=app/assets/unlisted\.svg"),
+        ("assets/lucide-LICENSE", "assets/unlisted.svg", r"App assets out of sync; missing=app/assets/lucide-LICENSE; unlisted=", r"App assets out of sync; missing=; unlisted=app/assets/unlisted\.svg"),
     ):
         target_file, extra_file = app_dir / target_rel, app_dir / extra_rel
         saved = target_file.read_bytes()
@@ -2148,7 +2145,7 @@ def test_build_strict_module_style_asset_and_retired_cleanup_contracts(tmp_path,
         extra_file.unlink()
 
     for stale_rel in (
-        "prototype/assets/MicrosoftYaHei-Regular.ttf", "prototype/assets/logo-mark.svg",
+        "prototype/assets/MicrosoftYaHei-Regular.ttf", "app/assets/logo-mark.svg",
         "prototype/ui_kits/workbench/assets/lucide-LICENSE", "prototype/styles.css",
         "/".join(("assets", "foundation-0123456789abcdef.js")), "app/styles/legacy/old.css", "app/assets/stale/old.svg", "app/retired.js",
     ):
@@ -2158,12 +2155,12 @@ def test_build_strict_module_style_asset_and_retired_cleanup_contracts(tmp_path,
 
     built = build_mod.build(project_root, output_dir)
     assert built["status"] == "built"
-    for removed in ("prototype", "assets", "app/styles", "app/assets/stale", "app/retired.js"):
+    for removed in ("prototype", "assets", "app/styles", "app/assets/stale", "app/assets/logo-mark.svg", "app/retired.js"):
         assert not (output_dir / removed).exists()
-    for kept in ("app/theme.js", "app/main.js", "app/workbench.css", "app/assets/logo-mark.svg", "app/assets/lucide-LICENSE", "app/assets/MicrosoftYaHei-Regular.ttf"):
+    for kept in ("app/theme.js", "app/main.js", "app/workbench.css", "app/assets/lucide-LICENSE", "app/assets/MicrosoftYaHei-Regular.ttf"):
         assert (output_dir / kept).is_file()
     manifest = json.loads((output_dir / "asset-manifest.json").read_text(encoding="utf-8"))
-    assert manifest["icon"] == "workbench/app/assets/logo-mark.svg"
+    assert "icon" not in manifest
     assert manifest["notices"][2] == "workbench/app/assets/lucide-LICENSE"
 
     caller_dir = tmp_path / "caller_cwd"
@@ -2780,7 +2777,7 @@ def test_r2_frontend_behavioral_fixes_and_guards():
           let wsRev = 0;
           const renderWs = () => {
             const tree = wsHooks.render(() => SystemMaintenanceWorkspace({
-              tab: 'overview', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+              tab: 'overview', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
               revision: wsRev, onChanged() { wsRev++; }, onReadSuspendedChange() {}, recordContexts: {}, onRecordContext() {}, children: null,
             }));
             const walkRender = n => {
@@ -8383,7 +8380,7 @@ def test_v52_final_r2_frontend_contracts():
               let rev = 0;
               const defaultCtx = { backups: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null }, logs: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null } };
               const renderSM = () => sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(SystemMaintenanceWorkspace, {
-                tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+                tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
                 revision: rev, onChanged() { changedCalls++; rev++; if (throwOnChanged) throw new Error('ui callback failure'); }, onReadSuspendedChange() {},
                 recordContexts: defaultCtx, onRecordContext() {}, children: null,
               })));
@@ -9132,7 +9129,7 @@ def test_v52_final_r2_frontend_contracts():
                 logs: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null },
               };
               const renderWS = () => sb.ctx.ReactDOM.flushSync(() => root18.render(R.createElement(SystemMaintenanceWorkspace, {
-                tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+                tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
                 revision: 0, onChanged() {}, onReadSuspendedChange() {}, recordContexts: filteredCtx, onRecordContext() {}, children: null,
               })));
               renderWS();
@@ -9178,7 +9175,7 @@ def test_v52_final_r2_frontend_contracts():
               });
               sb.ctx.ReactDOM.flushSync(() => cfgRoot.render(R.createElement(SystemMaintenanceConfig, {
                 revision: 0, command: lockedConfigCmd, active: true, tab: 'config',
-                theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+                theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
               })));
               await sb.turns();
               const cfgSaveBtn = sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '保存维护配置');
@@ -12727,7 +12724,7 @@ def test_unified_shell_scroll_ownership_and_detail_viewport_visibility():
               'WorkbenchNavigation.js': { PLAN_CENTER: [], href: () => '/workbench', title: () => '值班台', helpUrl: () => '/help', historyView: () => false },
               'WorkbenchScrollShadows.js': { attach: () => () => {} },
               'ResourceControls.jsx': { Icon: () => null, Button: 'button', hasOpenModal: () => modalOpen },
-              'WorkbenchCaption.jsx': { Caption: () => null }, 'WorkbenchDensity.js': { set() {} },
+              'WorkbenchCaption.jsx': { Caption: () => null },
               'WorkbenchGuards.js': {}, 'TrialContract.js': {}, 'WorkbenchControlStyles.jsx': () => null,
               'WorkbenchControls.jsx': () => null, 'WorkbenchNumberControls.jsx': () => null,
               'WorkbenchGuardHost.jsx': () => null, 'WorkbenchPageContext.jsx': {}, 'WorkbenchBoundary.jsx': () => null,
@@ -12744,7 +12741,7 @@ def test_unified_shell_scroll_ownership_and_detail_viewport_visibility():
           vm.runInContext(compiled.outputs[2].code, ctx);
           const { WorkbenchShell } = ctx.__wbRuntime.getModule('shell/main.jsx');
           scope.render('shell', () => WorkbenchShell({
-            page: { view: 'dashboard', context: {}, key: 0 }, theme: 'light', density: 'comfortable',
+            page: { view: 'dashboard', context: {}, key: 0 }, theme: 'light',
             navigate() {}, switchTab() {}, openHelp() {}, messages: [], dismissMessage() {}, navigationError: null, children: null,
           }));
           scope.flush();

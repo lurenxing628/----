@@ -6,7 +6,7 @@ import { Button, Modal, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
 
 // “齐套显示”列（单元格与列筛选值）显示的是有效齐套，其余列按字段原值显示。
-const FIXED_WIDTHS = { selection: 44, actions: 160 };
+const FIXED_WIDTHS = { selection: 30, actions: 242 };
 const cellLabel = (key, value) => key === 'ready_status' ? B.readyLabel(value) : B.label(key, value);
 function ColumnFilter({ scope, field, onApply, onClose }) {
   const id = React.useId();
@@ -58,7 +58,7 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
       {B.columns.map(({ key, label: name, minWidth, maxWidth }) => {
         const hasFilter = Object.prototype.hasOwnProperty.call(scope.column_filters, key);
         const colClass = key === 'business_code' ? 'wb-col-key batch-col-resizable' : 'batch-col-resizable';
-        return <th key={key} scope="col" className={colClass} style={{ width: widths[key] }} aria-sort={scope.sort === key ? scope.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
+        return <th key={key} data-column={key} scope="col" className={colClass} style={{ width: widths[key] }} aria-sort={scope.sort === key ? scope.direction === 'asc' ? 'ascending' : 'descending' : 'none'}>
         {key === 'progress' ? name : <div className="batch-head"><Button className="linkbtn batch-sort-btn" disabled={disabled} onClick={() => onSort(key)} title={'排序' + name} aria-label={name}><span className="batch-sort-label">{name}</span></Button>
           <Button className={'linkbtn wb-column-filter' + (hasFilter ? ' is-active' : '')} icon="filter" aria-label={'筛选' + name} aria-pressed={hasFilter} onClick={() => onFilter(key)} disabled={disabled} /></div>}
         <span role="separator" tabIndex={disabled ? -1 : 0} aria-label={'调整' + name + '列宽'} aria-orientation="vertical" aria-valuenow={widths[key]} aria-valuemin={minWidth} aria-valuemax={maxWidth}
@@ -67,13 +67,13 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
           onPointerMove={event => { if (drag.current && drag.current.key === key) resize(key, drag.current.width + event.clientX - drag.current.x); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} />
       </th>;
       })}<th scope="col" className="wb-col-actions" style={{ width: actionsWidth }}>操作</th></tr></thead>
-    <tbody>{rows.map(row => <tr key={row.ref}><td><input id={id + '-row-' + row.ref} type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
+    <tbody>{rows.map(row => <tr key={row.ref} data-selected={selectedSet.has(row.ref)}><td><input id={id + '-row-' + row.ref} type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td className="wb-col-key"><Button className="linkbtn" onClick={() => onOpen(row.ref)} disabled={disabled}>{row.business_code}</Button>{row.pinned && <span className="pill warn" data-batch-pinned={row.ref}>已钉死</span>}</td><td>{cellLabel('plan_code', row.plan_code)}</td><td><strong>{row.relationships.part_no}</strong><div className="muted">{row.label}</div></td>
-      <td>{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{cellLabel('due_date', row.fields.due_date)}</td><td><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>
+      <td data-column="quantity">{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{cellLabel('due_date', row.fields.due_date)}</td><td data-column="progress"><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>
         <OperationOverview row={row} /></td>
       {['priority', 'ready_status', 'status'].map(key => {
         const val = key === 'status' ? row.status : key === 'ready_status' ? row.display_ready_status : row.fields[key];
-        return <td key={key}><span className={'pill ' + (key === 'ready_status' ? val === 'yes' ? 'ok' : 'warn' : key === 'priority' ? val === 'normal' ? 'off' : 'warn' : val === 'completed' ? 'ok' : val === 'processing' ? 'warn' : 'off')}>{cellLabel(key, val)}</span></td>;
+        return <td key={key} data-column={key}><span className={'pill ' + (key === 'ready_status' ? val === 'yes' ? 'ok' : 'warn' : key === 'priority' ? val === 'normal' ? 'off' : 'warn' : val === 'completed' ? 'ok' : val === 'processing' ? 'warn' : 'off')}>{cellLabel(key, val)}</span></td>;
       })}
       <td className="wb-col-actions"><div className="batch-head"><Button icon="square-pen" onClick={() => onOpen(row.ref)} disabled={disabled}>查看/编辑</Button>{onPin && <Button icon="lock" data-batch-pin-action={row.ref} aria-label={(row.pinned ? '解除钉死批次 ' : '钉死批次 ') + row.business_code} onClick={() => onPin(row)} disabled={disabled} reasonDisplay="tooltip" reason={row.pin_action.reason}>{row.pinned ? '解除钉死' : '钉死'}</Button>}<Button icon="trash-2" className="btn danger" aria-label={'删除批次 ' + row.business_code} onClick={() => onDelete(row)} disabled={disabled} reasonDisplay="tooltip" reason={B.reason(row.write_context, 'delete')}>删除</Button></div></td>
     </tr>)}{!rows.length && <tr><td colSpan={B.columns.length + 2}><EmptyState kind={loading ? 'loading' : error ? 'error' : filtered ? 'filtered' : 'empty'} error={error}

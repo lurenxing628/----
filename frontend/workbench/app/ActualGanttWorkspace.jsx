@@ -128,7 +128,8 @@ function Content({ onNavigate, initialContext }) {
     const previous = shownSelection.current;
     if (!selectionKey) return;
     shownSelection.current = selectionKey;
-    if (previous && previous !== selectionKey && detailBody.current) detailBody.current.scrollTop = 0;
+    // 从展开的关键链定位时保留当前段和键盘焦点所在的滚动位置。
+    if (previous && previous !== selectionKey && detailBody.current && !document.activeElement?.matches?.('[data-chain-node][aria-current]')) detailBody.current.scrollTop = 0;
   }, [selectionKey]);
   function collapseDetails() {
     edit({ details: false });
@@ -746,7 +747,7 @@ function Content({ onNavigate, initialContext }) {
               onSelect={ref => { locate(ref); }} />
           </div></details>
           {data.gantt_graph.state === 'available' && data.gantt_graph.critical_task_refs.length > 0 && <details className="wb-gantt-detail-section" open={chainOpen} onToggle={e => setChainOpen(e.currentTarget.open)}><summary>计划关键链</summary>{chainOpen && <div className="wb-gantt-detail-section-body">
-            <Chain index={graph} model={model} onLocate={(ref, segIndex) => locate(ref, segIndex, { critical: true })} /></div>}</details>}
+            <Chain index={graph} model={model} selected={view.selected} report={view.report} onLocate={(ref, segIndex) => locate(ref, segIndex, { critical: true })} /></div>}</details>}
         </> : <p className="fg-muted">点击工序查看详情与完整工艺路线。</p>}</div>
       </aside>}</div></>}
     {hover && model && <div className="fg-tip" role="tooltip" style={{ left: Math.max(8, Math.min(hover.x + 12, window.innerWidth - 368)), top: Math.max(8, Math.min(hover.y + 12, window.innerHeight - 360)) }}>{hoverTip}</div>}

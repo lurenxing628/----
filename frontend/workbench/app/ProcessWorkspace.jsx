@@ -179,7 +179,7 @@ function ProcessWorkspace({ onCommitted, onNavigate, admittedContext, rememberEn
   }
   const activeStage = effectiveScope.stage === undefined ? '' : effectiveScope.stage;
   const blocked = !!dialog;
-  return <div className="process-workspace wb-fill-viewport" data-process-workspace>
+  return <div className="process-workspace" data-process-workspace>
     {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
     <div className="statline wb-metrics" style={{ '--wb-columns': 4 }}>
       {[['total', '零件总数', 'primary'], ['source', '待定归属', 'warn'], ['hours', '待填工时', 'warn'], ['ready', '已就绪', 'ok']].map(([key, label, tone]) =>

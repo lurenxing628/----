@@ -33,7 +33,11 @@ function Toolbar({ view, patch, model, data, zoom, width, onZoom, onFit, onLocat
   </div>;
 }
 const edgeLabels = { process: '工艺先后', machine: '设备接续', operator: '人员接续' };
-function Chain({ index, model, onLocate }) {
+function chainRange(start, end) {
+  const first = M.time(start), last = M.time(end);
+  return first.slice(0, 10) === last.slice(0, 10) ? first + ' → ' + last.slice(11) : first + ' 至 ' + last;
+}
+function Chain({ index, model, selected, report, onLocate }) {
   const { graph, nodes } = index, locateRef = React.useRef(onLocate);
   locateRef.current = onLocate;
   const sequence = React.useMemo(() => {
@@ -69,15 +73,16 @@ function Chain({ index, model, onLocate }) {
         const part = hasSeg ? parts[segIndex] : (parts.length === 1 ? parts[0] : null);
         const segText = hasSeg && part ? prefix + '第 ' + (segIndex + 1) + ' / ' + parts.length + ' 段' + (part.kind === 'planned' ? '计划' : '实占') : null;
         const start = part ? part.start : node.start, end = part ? part.end : node.end;
+        const current = ref === selected && (!hasSeg || part?.report_ref === report);
         return <Button key={role || 'single'} className="fg-chain-node" icon="search" data-chain-node={ref} data-chain-segment={segIndex !== null ? segIndex : undefined}
-          data-chain-segment-role={role || undefined}
+          data-chain-segment-role={role || undefined} aria-current={current ? 'step' : undefined}
           title={M.taskLabel(node) + (segText ? ' · ' + segText : '') + ' · ' + M.time(start) + ' 至 ' + M.time(end)} onClick={() => locateRef.current(ref, segIndex)}>
-          <span className="fg-chain-node-label"><span>{node.batch_id} · {M.pieceLabel(node)}</span><small>{node.sequence} {node.process_label}</small>
-            <small>{segText ? segText + ' · ' : ''}{M.time(start)} 至 {M.time(end)}{!model.shownRefs.has(ref) && ' · 当前视图外'}</small></span>
+          <span className="fg-chain-node-label"><strong>{node.batch_id} · {M.pieceLabel(node)}</strong><small>{node.sequence} {node.process_label}</small>
+            <small>{segText ? segText + ' · ' : ''}{chainRange(start, end)}{!model.shownRefs.has(ref) && ' · 当前视图外'}</small></span>
         </Button>;
       })}
     </div>;
-  }), [sequence, nodes, model.shownRefs]);
+  }), [sequence, nodes, model.shownRefs, selected, report]);
   const shownCount = React.useMemo(() => graph.critical_task_refs.reduce((count, ref) => count + (model.shownRefs.has(ref) ? 1 : 0), 0), [graph.critical_task_refs, model.shownRefs]);
   return <div className="fg-chain-strip" aria-label="所选计划关键链">
     <div className="fg-chain-flow" role="group" aria-label="关键链工序">{steps}</div>

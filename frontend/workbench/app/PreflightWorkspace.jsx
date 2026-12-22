@@ -392,6 +392,8 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
     ['工时 / 工艺 / 外协', counts ? gapTasks.length + ' 道缺资料，' + counts.no_route_batches + ' 批未生成工艺。' : '尚未检查必填资料。', 'gaps', '处理缺项'],
     ['班表与产能', counts ? '已对通过前置检查的保留安排与在制续占核对停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。' : '检查排产时会核对保留安排与在制续占停机；全量班表与产能留到计算阶段排入，可到「工作日历」核对。', null, null]
   ];
+  const checkFooter = <div className="pf-footer"><span className="pf-muted">{data ? '排产检查不生成版本、不写入业务或审计数据。' : '点「开始排产检查」检查已选批次和在用计划；不额外选批时直接按在用计划检查。'}</span>
+      <div className="pf-tools"><Button icon="search" className={currentStep === 2 ? 'btn primary' : 'btn'} busy={busy} disabled={unread || !!initial.error || splitBusy} onClick={check}>{data ? '重新检查' : '开始排产检查'}</Button></div></div>;
   return <div className="plana preflight-workspace" data-preflight-workspace>
     <div className="pf-heading"><h2 className="wb-page-title">执行排产</h2><span className="pf-muted wb-page-context">当前生产资料 · 单次排产范围</span>{actions && <div className="pf-tools">{actions}</div>}</div>
     <section className="pf-scope" aria-label="排产范围">
@@ -419,20 +421,22 @@ function PreflightWorkspace({ onNavigate, initialContext, resumed = false, rende
         guardOwner={splitGuardOwner} onCommitted={commitSplit} />} />
       <section aria-labelledby="pf-check-title"><h3 id="pf-check-title">排产检查</h3><div className="pf-rows">{checks.map(([title, description, kind, action]) => <div className="pf-check" key={title}>
         <div><strong>{title}</strong><p>{description}</p></div>{kind && <Button disabled={!data || busy || !(kind === 'resources' ? counts.missing_resource_tasks : kind === 'unready' ? counts.unready_batches : gapTasks.length + counts.no_route_batches)} onClick={() => navigate(kind)}>{action}</Button>}
-      </div>)}</div></section></div>
-    <ErrorBox error={error} />{unread && !busy && error && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>刷新排产偏好</Button></div>}
-    {prefKey.unconfirmed && !busy && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={replayPref}>重试核对上次结果</Button>
-      <Button icon="x" disabled={splitBusy} onClick={abandonPref}>放弃上次未确认保存并修改参数</Button></div>}{needsRecheck && <p className="pf-recheck" role="status">排产参数已变化，请重新检查后再开始计算。</p>}{busy && <p role="status">正在读取批次、设备人员和报工记录，还没开始排产。</p>}
-    {data && <><p className="pf-muted" role="status">检查时间：{WorkbenchFormat.dateTime(result.response.meta.as_of)} · 结果有效至 {WorkbenchFormat.dateTime(data.input_expires_at)}</p>
-      <CapacityOverview overview={data.capacity_overview} disabled={inputDisabled} onAdoptEndDate={adoptRecommendedEndDate} />
+      </div>)}</div>
+        <ErrorBox error={error} />{unread && !busy && error && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={rereadPreferences}>刷新排产偏好</Button></div>}
+        {prefKey.unconfirmed && !busy && <div className="pf-tools"><Button icon="refresh-cw" className="btn primary" onClick={replayPref}>重试核对上次结果</Button>
+          <Button icon="x" disabled={splitBusy} onClick={abandonPref}>放弃上次未确认保存并修改参数</Button></div>}{needsRecheck && <p className="pf-recheck" role="status">排产参数已变化，请重新检查后再开始计算。</p>}{busy && <p role="status">正在读取批次、设备人员和报工记录，还没开始排产。</p>}
+        {data && <><p className="pf-muted" role="status">检查时间：{WorkbenchFormat.dateTime(result.response.meta.as_of)} · 结果有效至 {WorkbenchFormat.dateTime(data.input_expires_at)}</p>
+          <CapacityOverview overview={data.capacity_overview} disabled={inputDisabled} onAdoptEndDate={adoptRecommendedEndDate} /></>}
+        {!data && checkFooter}
+      </section></div>
+    {data && <>
       <HoldSummary key={'hold-' + data.input_ref} data={data} />
       <Details key={'details-' + data.input_ref} data={data} />
       {!!data.no_route_batches.length && <NoRoutes key={'no-routes-' + data.input_ref} rows={data.no_route_batches} />}
       <Reasons key={'reasons-' + data.input_ref} data={data}
         onOpenField={target => onNavigate('field', { operation_ref: target.operation_ref, return_to: runReturnTo })}
         onOpenMaintenance={target => onNavigate(target.view, { source: target.source, kind: target.kind, return_to: runReturnTo })} /></>}
-    <div className="pf-footer"><span className="pf-muted">{data ? '排产检查不生成版本、不写入业务或审计数据。' : '点「开始排产检查」检查已选批次和在用计划；不额外选批时直接按在用计划检查。'}</span>
-      <div className="pf-tools"><Button icon="search" className={currentStep === 2 ? 'btn primary' : 'btn'} busy={busy} disabled={unread || !!initial.error || splitBusy} onClick={check}>{data ? '重新检查' : '开始排产检查'}</Button></div></div></section>
+    {data && checkFooter}</section>
     {renderRunPanel(data, { onRecheck: recheckForRun, confirmationOwner: result && result.confirmationOwner })}
   </div>;
 }

@@ -38,12 +38,11 @@ function Page({ page, onChange, disabled, label = '' }) {
 }
 
 function Table({ rows, hasResult, selected, onSelect, onPart, disabled, scope, onSort, onFilter, widths, onResize, total, loading = false }) {
-  // 默认列宽（B1 样式包 2026-09-21 核定）：905 + 详情列 60 = 965，1280 视口整表放得下；
-  // 每个表头文字按 13px 字号加 16px 内距都放得进对应宽度，放不下时缩短文案而不是压宽度。
+  // 默认列宽合计 980px（含详情列 60px）。“可用记录数”还需留出列筛选按钮的位置。
   // 偏差列格里写带正负的偏差，排序按绝对偏差：只给这一列传排序名，取同页排序下拉的叫法。
   const columns = [
     ['part_no', '图号 / 零件', 190], ['operation_label', '工序 / 来源', 160], ['old_unit_hours', '原定额（小时/件）', 145],
-    ['suggested_unit_hours', '建议（小时/件）', 130], ['sample_count', '可用记录数', 95],
+    ['suggested_unit_hours', '建议（小时/件）', 130], ['sample_count', '可用记录数', 110],
     ['absolute_deviation_percent', '偏差', 90, CalibrationAPI.sorts.absolute_deviation_percent], ['status', '状态', 95]
   ];
   const actionWidth = 60;

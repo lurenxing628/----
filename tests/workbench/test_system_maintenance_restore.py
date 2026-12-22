@@ -4410,7 +4410,7 @@ function StatefulWorkspace(props) {
   return w.React.createElement(SystemMaintenanceWorkspace, { ...props, revision: rev, onChanged: bump });
 }
 const ws = h.mount(StatefulWorkspace, {
-  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
   onReadSuspendedChange() {},
   recordContexts: SystemMaintenanceAPI.pageContext({}).records, onRecordContext() {}, onNavigate() {}, children: null,
 });
@@ -4613,7 +4613,7 @@ function Host(props) {
   return w.React.createElement(SystemMaintenanceWorkspace, { ...props, revision: rev, onChanged: bump });
 }
 const ws = h.mount(Host, {
-  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+  tab: 'backups', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
   onReadSuspendedChange() {}, recordContexts: SystemMaintenanceAPI.pageContext({}).records, onRecordContext() {}, onNavigate() {},
 });
 let tree = await ws.settle();

@@ -392,7 +392,7 @@ function useCommand(onChanged, revision) {
 }
 
 // Keep this component mounted across tab changes: it owns the system maintenance command state.
-function SystemMaintenanceWorkspace({ tab, theme, onSetTheme, pageSize, onPageSize, compact, onCompact, revision, onChanged, onReadSuspendedChange, recordContexts, onRecordContext, onNavigate, children }) {
+function SystemMaintenanceWorkspace({ tab, theme, onSetTheme, pageSize, onPageSize, revision, onChanged, onReadSuspendedChange, recordContexts, onRecordContext, onNavigate, children }) {
   const command = useCommand(onChanged, revision);
   // 备份新增、删除、恢复等文件维护操作在途或结果待确认时注册离开守卫（配置保存由 SystemMaintenanceConfig 独占守护）。
   const fileOpBusy = Boolean(command.fileBusy || (command.busy && command.intent && command.intent.action !== 'config'));
@@ -428,7 +428,7 @@ function SystemMaintenanceWorkspace({ tab, theme, onSetTheme, pageSize, onPageSi
         initialContext={recordContexts[kind]} onReadContext={onRecordContext} onNavigate={onNavigate} />
     </div> : null)}
     {(visited.config || enabled && tab === 'config') && <div hidden={!configActive}><SystemMaintenanceConfig revision={revision} command={command} active={configActive} tab={tab}
-      theme={theme} onSetTheme={onSetTheme} pageSize={pageSize} onPageSize={onPageSize} compact={compact} onCompact={onCompact} /></div>}
+      theme={theme} onSetTheme={onSetTheme} pageSize={pageSize} onPageSize={onPageSize} /></div>}
   </div>;
 }
 

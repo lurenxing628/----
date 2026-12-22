@@ -13,6 +13,15 @@
   --ui-primary-hover: #1d4ed8;
   --ui-primary-soft: #eff6ff;   /* tint: active nav, result highlight */
 
+  --ui-rule: #c2cfdd;
+  --ui-hairline: #dae2ec;
+  --ui-heading-bg: #eef3f8;
+  --ui-field-line: #7b8ca3;
+  --ui-choice-bg: var(--ui-primary-soft);
+  --ui-choice-border: #5185d7;
+  --ui-choice-text: #214f9e;
+  --ui-choice-icon: #2359b7;
+
   /* ---- Core semantic colors ---- */
   --ui-success: #16a34a;
   --ui-danger: #dc2626;
@@ -21,16 +30,16 @@
   /* ---- Surfaces & ink ---- */
   --ui-bg: #f1f5f9;          /* app canvas */
   --ui-card-bg: #ffffff;     /* cards, panels */
-  --ui-text: #0f172a;        /* primary ink */
-  --ui-muted: #64748b;       /* secondary copy */
-  --ui-border: #e2e8f0;      /* hairline */
+  --ui-text: #263548;        /* primary ink */
+  --ui-muted: #586980;       /* secondary copy */
+  --ui-border: var(--ui-hairline);      /* hairline */
 
   --ui-surface: var(--ui-card-bg);
   --ui-surface-muted: #f8fafc;   /* table head, sub-cards, insets */
   --ui-surface-soft: #f1f5f9;    /* row hover, soft fills */
   --ui-surface-raised: #ffffff;
 
-  --ui-text-strong: var(--ui-text);
+  --ui-text-strong: #172033;
   --ui-text-subtle: var(--ui-muted);
   --ui-text-inverse: #ffffff;
 
@@ -53,7 +62,7 @@
 
   /* ---- Table tokens ---- */
   --ui-table-cell-py: 10px; --ui-table-cell-px: 12px;
-  --ui-table-head-bg: #f8fafc; --ui-table-row-hover-bg: #f1f5f9; --ui-table-row-even-bg: #fcfcfc;
+  --ui-table-head-bg: var(--ui-heading-bg); --ui-table-row-hover-bg: #f1f5f9; --ui-table-row-even-bg: #fcfcfc;
   --ui-scroll-shadow: rgba(15, 23, 42, 0.10);
 
   /* ---- Badge palette (status pills inside tables) ---- */

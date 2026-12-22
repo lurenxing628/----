@@ -15,15 +15,15 @@ const priority = Object.entries(WorkbenchTerms.batch_priorities);
 const ready = Object.entries(WorkbenchTerms.ready_statuses);
 const statuses = Object.entries(WorkbenchTerms.batch_statuses);
 const columns = [
-  { key: 'business_code', label: '批次号', defaultWidth: 130, minWidth: 96, maxWidth: 600 },
-  { key: 'plan_code', label: '计划号', defaultWidth: 110, minWidth: 84, maxWidth: 600 },
-  { key: 'part_no', label: '图号', defaultWidth: 150, minWidth: 96, maxWidth: 600 },
+  { key: 'business_code', label: '批次号', defaultWidth: 106, minWidth: 96, maxWidth: 600 },
+  { key: 'plan_code', label: '计划号', defaultWidth: 72, minWidth: 68, maxWidth: 600 },
+  { key: 'part_no', label: '图号', defaultWidth: 92, minWidth: 84, maxWidth: 600 },
   { key: 'quantity', label: '数量', defaultWidth: 68, minWidth: 56, maxWidth: 600 },
-  { key: 'due_date', label: '交期', defaultWidth: 110, minWidth: 88, maxWidth: 600 },
-  { key: 'progress', label: '工序进度', defaultWidth: 150, minWidth: 110, maxWidth: 600 },
-  { key: 'priority', label: '优先级', defaultWidth: 86, minWidth: 72, maxWidth: 600 },
-  { key: 'ready_status', label: '齐套显示', defaultWidth: 92, minWidth: 76, maxWidth: 600 },
-  { key: 'status', label: '状态', defaultWidth: 86, minWidth: 72, maxWidth: 600 },
+  { key: 'due_date', label: '交期', defaultWidth: 88, minWidth: 82, maxWidth: 600 },
+  { key: 'progress', label: '工序进度', defaultWidth: 128, minWidth: 110, maxWidth: 600 },
+  { key: 'priority', label: '优先级', defaultWidth: 72, minWidth: 68, maxWidth: 600 },
+  { key: 'ready_status', label: '齐套显示', defaultWidth: 84, minWidth: 76, maxWidth: 600 },
+  { key: 'status', label: '状态', defaultWidth: 62, minWidth: 56, maxWidth: 600 },
 ];
 const columnSpec = Object.fromEntries(columns.map(col => [col.key, col]));
 // 详情与列表行都带写入上下文（列表行只有能力与阻断原因、不带写票，也不发布拆批、撤销拆批与工序更新）：web/routes/workbench/batches.py。

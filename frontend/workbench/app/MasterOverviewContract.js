@@ -6,11 +6,12 @@ const domains = [['part', '零件'], ['route', '工艺路线'], ['opType', '工�
 const statuses = { attention: '待维护', checked: '已检查', inactive: '停用', unknown: '未检查' };
 const domainIds = domains.map(row => row[0]), statusKeys = Object.keys(statuses);
 const defaults = { view: 'issues', domain: 'all', status: 'all', query: '', sort: 'issue_count', direction: 'desc', size: 20, column_filters: {} };
-const common = [['business_code', '编号', 148], ['label', '名称', 178], ['domain', '资料类别', 96]];
+// 列宽同时决定表格最小宽度和宽屏分配比例。待维护项的 714px 包含右边 64px 维护列。
+const common = [['business_code', '编号', 125], ['label', '名称', 114], ['domain', '资料类别', 98]];
 const columns = {
-  entities: common.concat([['status', '检查状态', 92], ['filled_fields', '已填项', 80], ['checked_fields', '检查项', 80],
-    ['relation_count', '关联项', 76], ['issue_count', '待维护项', 82], ['summary', '检查结果', 214]]),
-  issues: common.concat([['title', '待维护项', 180], ['evidence', '当前记录', 260]])
+  entities: common.concat([['status', '检查状态', 98], ['filled_fields', '已填项', 86], ['checked_fields', '检查项', 86],
+    ['relation_count', '关联项', 86], ['issue_count', '待维护项', 98], ['summary', '检查结果', 145]]),
+  issues: common.concat([['title', '待维护项', 108], ['evidence', '当前记录', 205]])
 };
 const INVALID = '读到的基础资料不完整，请刷新后重试。';
 function scope(value) {

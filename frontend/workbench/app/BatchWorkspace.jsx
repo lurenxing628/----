@@ -422,13 +422,13 @@ function BatchWorkspace({ initialContext, onNav }) {
       onMaterials={() => setDialog({ type: 'materials' })} onWithdraw={openWithdraw}
       onSplit={() => setDialog({ type: 'preview', kind: 'split', preview: null, ticket: detailTicket })} onUnsplit={() => preview('unsplit', {})}
       onOperation={operationRef => setDialog({ type: 'operation', operationRef })} onSync={() => previewSync(EMPTY_SYNC_DRAFT)} onOpenBatch={openBatch} /> : <>
-      <div className="batch-list-controls"><form className="toolbar" onSubmit={event => { event.preventDefault(); if (!blocked) filter({ query }); }}><h2 className="wb-page-title">批次列表</h2>
+      <div className="batch-list-controls" data-filtered={Boolean(scope.status || scope.ready_status || columnFilterCount || scope.focus || scope.batch_ids) || undefined}><form className="toolbar" onSubmit={event => { event.preventDefault(); if (!blocked) filter({ query }); }}><h2 className="wb-page-title">批次列表</h2>
         <label className="search"><Icon name="search" /><input type="search" aria-label="搜索批次号、计划号、图号、零件名" placeholder="搜索批次号、计划号、图号、零件名…" value={query} disabled={blocked} onChange={event => setQuery(event.target.value)} /></label>
         <Button type="submit" icon="search" disabled={blocked}>搜索</Button><Button icon="filter" disabled={blocked} onClick={() => setDialog({ type: 'filters' })}>筛选</Button>
         <Button icon="refresh-cw" aria-label="刷新批次列表" disabled={blocked} onClick={refreshFirstPage} /><span className="tb-spacer" />
-        <Button transfer="import" disabled={blocked || !snapshot} onClick={() => setDialog({ type: 'files', mode: 'import', scope })}>批量导入</Button>
+        <div className="batch-list-actions"><Button transfer="import" disabled={blocked || !snapshot} onClick={() => setDialog({ type: 'files', mode: 'import', scope })}>批量导入</Button>
         <Button transfer="export" disabled={blocked || !snapshot} onClick={() => setDialog({ type: 'files', mode: 'export', scope })}>批量导出</Button>
-        <Button icon="plus" className="btn primary" disabled={blocked || !data} onClick={() => openEditor(true)}>新增批次</Button>
+        <Button icon="plus" className="btn primary" disabled={blocked || !data} onClick={() => openEditor(true)}>新增批次</Button></div>
       </form>
       <div className="toolbar">{[['status', B.statuses], ['ready_status', B.ready]].map(([key]) => scope[key] && <Button key={key} icon="x" data-wb-print-value disabled={blocked} onClick={() => filter({ [key]: undefined })}>{B.label(key, scope[key])}</Button>)}
         {columnFilterCount > 0 && <span>列筛选 {columnFilterCount} 项</span>}
@@ -442,10 +442,10 @@ function BatchWorkspace({ initialContext, onNav }) {
       <Pager page={data ? data.page : { number: scope.page, size: scope.size }} sizes={Array.from(new Set([20, 50, 100, data ? data.page.size : scope.size])).sort((a, b) => a - b)} unit="个批次" label="" sizeLabel="每页条数" showPageJump disabled={blocked || !data} busy={list.loading} onSize={size => filter({ size })} onPage={page => { if (page !== effectiveScope.page) unlockSidebar(); setScope(current => ({ ...current, page, snapshot_ref: snapshot })); }} />
       <div className="toolbar batch-selection"><span>已选 {selected.length} 个批次{selected.some(ref => !entityRefs || !entityRefs.has(ref)) ? ' · 含非当前页记录' : ''}</span>
         <Button onClick={selectFiltered} disabled={blocked || !snapshot}>全选当前筛选</Button><Button icon="x" disabled={blocked || !selected.length} onClick={() => select([])}>清除选择</Button>
-        <Button icon="square-pen" disabled={blocked || !selected.length} onClick={() => setDialog({ type: 'bulk' })}>批量修改</Button>
+        <div className="batch-list-actions"><Button icon="square-pen" disabled={blocked || !selected.length} onClick={() => setDialog({ type: 'bulk' })}>批量修改</Button>
         <Button icon="copy" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'copy', refs: selected, patch: {} })}>复制所选</Button>
         <Button icon="list-checks" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'generate_operations', refs: selected, patch: {} })}>批量生成工序</Button>
-        <Button icon="trash-2" className="btn danger" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'delete', refs: selected, patch: {} })}>删除所选</Button></div>
+        <Button icon="trash-2" className="btn danger" disabled={blocked || !selected.length} onClick={() => preview('bulk', { action: 'delete', refs: selected, patch: {} })}>删除所选</Button></div></div>
     </>}
     {dialog && dialog.type === 'base' && <BatchForms.BaseEditor creating={dialog.creating} partRef={dialog.partRef} basis={dialog.creating ? createBasis : detailBasis} onReadFailure={dialog.creating ? createBasis.fail : onBatchDetailFailure}
       subjectRetired={batch.retired} command={command} onClose={close} settlement={settlement} />}
@@ -460,7 +460,7 @@ function BatchWorkspace({ initialContext, onNav }) {
     {dialog && dialog.type === 'column' && <BatchTable.ColumnFilter scope={dialog.scope} field={dialog.field} onClose={close} onApply={values => {
       const filters = { ...scope.column_filters }; if (values === undefined) delete filters[dialog.field]; else filters[dialog.field] = values; filter({ column_filters: filters }); close();
     }} />}
-    {dialog && dialog.type === 'filters' && <Modal title="筛选批次" icon="filter" onClose={close} footer={<Button onClick={close}>完成</Button>}><div className="modal-b form batch-fields">
+    {dialog && dialog.type === 'filters' && <Modal title="筛选批次" icon="filter" onClose={close} footer={<Button onClick={close}>完成</Button>}><div className="modal-b form batch-fields batch-filters">
       {[['status', '状态', B.statuses], ['ready_status', '齐套显示', B.ready]].map(([key, label, options]) => <Field label={label} key={key}><select value={scope[key] == null ? '' : scope[key]} onChange={event => filter({ [key]: event.target.value === '' ? undefined : event.target.value })}>
         <option value="">全部</option>{options.map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></Field>)}
     </div></Modal>}

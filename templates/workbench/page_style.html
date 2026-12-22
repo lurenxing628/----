@@ -9,7 +9,7 @@ header { border-bottom:1px solid var(--line); margin-bottom:20px; padding-bottom
 h1 { font-size:22px; line-height:1.4; margin:0 0 8px; overflow-wrap:anywhere; }
 h2 { font-size:17px; margin:24px 0 12px; }
 a { color:var(--accent); text-underline-offset:3px; }
-button { font:inherit; padding:7px 15px; border:1px solid var(--line); border-radius:6px; cursor:pointer; background:var(--surface); color:var(--text); }
+button { font:inherit; padding:7px 15px; border:1px solid var(--line); border-radius:4px; cursor:pointer; background:var(--surface); color:var(--text); }
 button[type="submit"] { background:var(--accent); color:#ffffff; border-color:var(--accent); }
 button:disabled { opacity:.55; cursor:not-allowed; }
 section { margin-top:20px; padding-top:16px; border-top:1px solid var(--line); }
@@ -34,8 +34,8 @@ h3 { font-size:15px; margin:20px 0 10px; } h4 { font-size:14px; margin:16px 0 8p
 .manual-table { overflow:auto; max-width:100%; margin:12px 0; }
 .manual-table table { min-width:520px; }
 .manual-table th,.manual-table td { border:1px solid var(--line); padding:7px 10px; }
-.manual-code { padding:10px 12px; background:var(--surface); border:1px solid var(--line); border-radius:6px; }
-.manual-outline { margin:16px 0; padding:12px 16px; background:var(--surface); border:1px solid var(--line); border-radius:6px; }
+.manual-code { padding:10px 12px; background:var(--surface); border:1px solid var(--line); border-radius:4px; }
+.manual-outline { margin:16px 0; padding:12px 16px; background:var(--surface); border:1px solid var(--line); border-radius:4px; }
 .manual-outline ul { margin:0; padding-left:20px; }
 .manual-outline > ul { list-style:none; padding-left:0; }
 .manual-outline > ul > li { margin:8px 0; }
@@ -46,4 +46,32 @@ h3 { font-size:15px; margin:20px 0 10px; } h4 { font-size:14px; margin:16px 0 8p
 [data-preference-error="true"] .preference-error { display:block; }
 @media(max-width:640px) { main { padding:20px 14px 40px; } dl { grid-template-columns:1fr; gap:2px; } dd { margin-bottom:10px; } }
 @media print { body { background:#fff; color:#000; } .no-print { display:none!important; } main { max-width:none; margin:0; padding:0; } }
+@media screen {
+  main:has(.manual-source) {max-width:1280px;padding-top:16px}
+  main:has(.manual-source) > header {display:flex;flex-wrap:wrap;align-items:center;gap:12px;margin:0;padding-bottom:12px;border-bottom-color:var(--line)}
+  main:has(.manual-source) > header h1 {font:600 20px/28px "Microsoft YaHei",sans-serif;margin:0 auto 0 0}
+  main:has(.manual-source) .actions {margin:12px 0;gap:8px}
+  main:has(.manual-source) .actions a,main:has(.manual-source) > header a {display:inline-flex;align-items:center;min-height:32px;padding:4px 12px;color:var(--text);background:var(--surface);border:1px solid var(--line);border-radius:4px;text-decoration:none}
+  main:has(.manual-source) .actions a:hover,main:has(.manual-source) > header a:hover {color:var(--accent);border-color:currentColor}
+  .manual-outline,.manual-code {border-radius:0}
+  .manual-source {line-height:1.75;background:var(--surface);padding:12px 20px;border:1px solid var(--line);min-width:0}
+  .manual-source > :first-child {margin-top:0}
+  .manual-source h2,.manual-source h3 {font-weight:600;line-height:24px}
+  .manual-source h2:not(:first-child) {border-top:1px solid var(--line);padding-top:16px}
+  .manual-source :is(p,li) {line-height:1.75}
+  .manual-source :is(h3,h4) {font-size:16px;font-weight:600;line-height:24px}
+  .manual-source h4 {margin:16px 0 8px;border-top:1px solid var(--line);padding-top:16px}
+  .manual-source p>strong:first-child {font-weight:600}
+  .manual-table th {background:var(--page);color:var(--text)}
+}
+@media screen and (min-width:940px) {
+  main:has(.manual-source) {display:grid;grid-template-columns:260px minmax(0,1fr);align-items:start;column-gap:16px}
+  main:has(.manual-source) > * {grid-column:1/-1}
+  main:has(.manual-source) > .actions {grid-row:2;grid-column:1/-1;justify-self:end}
+  main:has(.manual-source) > p.muted {grid-row:2;grid-column:1/-1;justify-self:start;align-self:center;font-size:12px;margin:0}
+  main:has(.manual-source) > .manual-outline {grid-column:1;position:sticky;top:16px;max-height:calc(100vh - 32px);overflow:auto;margin:0;padding:4px 16px}
+  .manual-outline ul ul {display:grid;gap:4px;padding-left:12px}
+  main:has(.manual-source) > section {grid-column:2}
+  .manual-source {margin:0}
+}
 </style>

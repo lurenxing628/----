@@ -7,8 +7,7 @@
   /* ---- shell ---- */
   .app-container { display: flex; min-height: 100vh; min-width: 0; }
   .sidebar { width: var(--sidebar-width); background: var(--sidebar-bg); color: var(--sidebar-text); flex-shrink: 0; display: flex; flex-direction: column; border-right: 1px solid var(--sidebar-border); position: sticky; top: 0; height: 100vh; }
-  .sidebar-header { height: var(--header-height); display: flex; align-items: center; gap: 11px; padding: 0 18px; border-bottom: 1px solid var(--sidebar-border); flex: none; }
-  .brand-tile { width: 30px; height: 30px; border-radius: var(--wb-radius-control); background: var(--ui-primary); color: var(--ui-text-inverse); display: grid; place-items: center; font-size: var(--font-size-3); font-weight: 700; flex: none; }
+  .sidebar-header { height: var(--header-height); display: flex; align-items: center; padding: 0 18px; border-bottom: 1px solid var(--sidebar-border); flex: none; }
   .brand-word { font-weight: 700; font-size: var(--font-size-3); letter-spacing: 0.02em; color: var(--sidebar-text-strong); }
   .sidebar-nav { flex: 1; display: flex; flex-direction: column; gap: 2px; padding: 10px 10px 16px; overflow-y: auto; }
   .nav-group { display: flex; flex-direction: column; gap: 2px; }

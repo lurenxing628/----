@@ -34,11 +34,17 @@ function taskLines({ sequence, process, batch, piece, resource }, mode, width) {
   return { primary: width < 75 ? process : [sequence, process].filter(value => value !== null && value !== undefined && value !== '').join(' '),
     secondary: width < 75 ? '' : (mode === 'batch' ? [resource, piece] : [batch, resource, piece]).filter(Boolean).join(' · ') };
 }
+// 键盘焦点独立于当前选中和关键链，外框不覆盖任务本身的颜色与线型。
+function paintFocus(ctx, color, x, y, width, height) {
+  ctx.save(); ctx.setLineDash([]); ctx.strokeStyle = color; ctx.lineWidth = 2;
+  ctx.strokeRect(x - 2, y - 2, width + 4, height + 4);
+  ctx.restore();
+}
 function palette(node) {
   const style = getComputedStyle(node), value = key => style.getPropertyValue(key).trim(), colors = {};
   for (const tone of ['primary', 'critical', 'success', 'plan', 'overlap']) colors[tone] = {
     fill: value('--wb-gantt-' + tone + '-fill'), edge: value('--wb-gantt-' + tone + '-edge'), ink: value('--wb-gantt-' + tone + '-ink') };
-  return { ...colors, gold: value('--wb-gantt-gold'), text: value('--ui-text'), font: value('--wb-gantt-font') };
+  return { ...colors, gold: value('--wb-gantt-gold'), selected: value('--ui-choice-icon'), text: value('--ui-text'), font: value('--wb-gantt-font') };
 }
 function useCanvasPaint(ref, paint, colors, deps, printing = false) {
   const current = React.useRef(paint), printState = React.useRef(printing), request = React.useRef(null); current.current = paint; printState.current = printing;
@@ -383,6 +389,6 @@ function nearestByTime(items, centerTime) {
   }
   return best;
 }
-const GanttPresentation = { PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
-export { GanttPresentation, PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
+const GanttPresentation = { PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, paintFocus, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
+export { GanttPresentation, PRINT_WIDTH, axis, laneResource, taskLines, palette, layoutPrintLane, paintBar, paintFocus, barBody, barGeometry, isBarPaintedInViewport, visiblePaintedItems, paintedBarsAt, pickOption, overlapText, stepIndex, adjacentRow, nearestByTime, useCanvasPaint };
 export default GanttPresentation;

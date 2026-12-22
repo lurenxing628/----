@@ -220,7 +220,7 @@ async function main() {
   const appReads = { pending: false };
   const appStubs = {
     'shared/session/query.js': { hasPendingReads: () => appReads.pending },
-    'BatchAPI.js': { create: () => ({}) }, 'shared/runtime/theme.js': { get: () => ({}), subscribe: () => () => {} }, 'WorkbenchDensity.js': { get: () => ({}), subscribe: () => () => {} },
+    'BatchAPI.js': { create: () => ({}) }, 'shared/runtime/theme.js': { get: () => ({}), subscribe: () => () => {} },
     'WorkbenchGuards.js': { hasDirty: () => false, confirmLeave: async () => true }, 'WorkbenchPageContext.jsx': { Provider: 'remember' }, 'WorkbenchCaption.jsx': { Provider: 'caption' },
     'WorkbenchShell.jsx': 'shell', 'SystemLive.jsx': 'system'
   };
@@ -1491,7 +1491,7 @@ async function main() {
     'shared/ui/icons.jsx': { SMIcon: 'icon' }, 'shell/SystemManagementScreen.jsx': { SMStatus: 'sm-status', SMUnavailable: 'sm-unavailable' },
     'shared/runtime/environment.js': { inspectEnvironment: () => ({ checks: [], checkedAt: '2026-10-26T08:00:00Z' }) }, 'shared/runtime/theme.js': { set() {} },
     'SystemMaintenanceAPI.js': { pageContext: () => ({ tab: 'overview', page_size: 20, records: {} }) }, 'SystemMaintenanceWorkspace.jsx': 'maintenance',
-    'WorkbenchDensity.js': { get: () => ({ density: 'comfortable' }), subscribe: () => () => {}, set() {} }, 'WorkbenchPageContext.jsx': { useSnapshot() {} },
+    'WorkbenchPageContext.jsx': { useSnapshot() {} },
     'WorkbenchGuards.js': { confirmLeave: async () => true }, 'WorkbenchFormat.js': { dateTime: String, instant: String },
     'WorkbenchReferences.jsx': { WorkbenchError: 'workbench-error' } };
   const liveContext = vm.createContext({ window: {}, __wbStubs: liveStubs, React: liveHooks.React, AbortController });
@@ -2818,7 +2818,7 @@ async function main() {
     const shellHooks = hooks(), stubbed = ['DashboardWorkspace.jsx', 'SystemLive.jsx', 'ResourceLive.jsx', 'BatchWorkspace.jsx', 'SchedulingWorkspace.jsx',
       'ReportWorkspace.jsx', 'ReviewWorkspace.jsx', 'CalibrationWorkspace.jsx', 'MasterOverviewWorkspace.jsx', 'FieldWorkspace.jsx', 'ActualGanttWorkspace.jsx',
       'TrialWorkspace.jsx', 'TrialAdoptionAction.jsx', 'WorkbenchControlStyles.jsx', 'WorkbenchControls.jsx', 'WorkbenchNumberControls.jsx', 'WorkbenchGuardHost.jsx',
-      'WorkbenchBoundary.jsx', 'WorkbenchCaption.jsx', 'WorkbenchPageContext.jsx', 'WorkbenchScrollShadows.js', 'WorkbenchDensity.js', 'shared/runtime/theme.js'];
+      'WorkbenchBoundary.jsx', 'WorkbenchCaption.jsx', 'WorkbenchPageContext.jsx', 'WorkbenchScrollShadows.js', 'shared/runtime/theme.js'];
     const shellContext = vm.createContext({ window: { addEventListener() {}, removeEventListener() {} }, React: shellHooks.React,
       __wbStubs: { ...Object.fromEntries(stubbed.map(name => [name, { default: name }])), 'OutsourcingWorkspace.jsx': { default: 'outsourcing-workspace' },
         'ResourceControls.jsx': { Button: 'button', Icon: 'icon', default: { Button: 'button', Icon: 'icon' } } } });

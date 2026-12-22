@@ -121,38 +121,44 @@
       .master-overview h3 {font-size:var(--font-size-4);line-height:24px;margin:var(--space-1) 0;overflow-wrap:anywhere;}
       .master-overview p {margin:5px 0;overflow-wrap:anywhere;}
       .master-overview .mo-heading,.master-overview .mo-actions,.master-overview .mo-tools {display:flex;align-items:center;gap:var(--space-2);flex-wrap:wrap;min-width:0;}
-      .master-overview .mo-heading {justify-content:space-between;margin-bottom:var(--space-4);gap:var(--space-3);}
-      .master-overview .mo-heading p,.master-overview .mo-muted {font-size:var(--font-size-1);color:var(--ui-info-muted);}
+      .master-overview .mo-heading {justify-content:space-between;margin-bottom:10px;gap:var(--space-3);}
+      .master-overview .mo-actions {justify-content:flex-end;margin-inline-start:auto;}
+      .master-overview .mo-actions>:last-child {padding-inline-start:10px;border-inline-start:1px solid var(--wb-rule);}
+      .master-overview .mo-heading p,.master-overview .mo-muted {font-size:var(--font-size-2);color:var(--ui-info-muted);}
       .master-overview .mo-metrics {--wb-columns:4;display:grid;margin-bottom:0;}
       /* metric border overrides for .mo-domains / .mo-metrics live in 20-controls.css per the style contract. */
-      .master-overview .mo-domains {--wb-columns:4;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
-      .master-overview .mo-domains .wb-metric {min-width:0;overflow-wrap:anywhere;}
-      .master-overview .mo-controls {margin:var(--space-3) 0;padding:0 var(--space-3);background:var(--ui-card-bg);border:1px solid var(--ui-border);border-radius:var(--wb-radius-control);}
+      .master-overview .mo-domains {--wb-columns:4;margin:0;}
+      .master-overview .mo-domains .wb-metric {grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;min-width:0;overflow-wrap:anywhere;}
+      .master-overview .mo-domain .wb-metric-value {grid-column:2;grid-row:1 / 3;align-self:center;}
+      .master-overview .mo-domain .wb-metric-helper {margin-top:0;}
+      .master-overview .mo-controls {margin:0;padding:0;}
       /* compact padding / min-height / value line-height for .mo-domains .wb-metric live in 20-controls.css: workbench-ui.css pins them with !important, so the plain rules here never took effect. */
       .master-overview .mo-domain {cursor:pointer;text-align:left;}
-      .master-overview .mo-domain[aria-pressed=true] {outline:2px solid var(--ui-info-text);outline-offset:-2px;}
-      .master-overview .mo-tools {display:grid;grid-template-columns:minmax(100px,1fr) minmax(120px,1fr) minmax(160px,2fr) auto minmax(110px,1fr) auto auto;padding:10px 0;align-items:flex-end;}
+      .master-overview .mo-domain[aria-pressed=true] {--wb-metric-color:var(--ui-choice-text);outline:1px solid var(--ui-choice-border);outline-offset:-1px;}
+      .master-overview .mo-tools {display:grid;grid-template-columns:minmax(100px,1fr) minmax(120px,1fr) minmax(160px,2fr) auto minmax(110px,1fr) auto auto;padding:var(--space-2) 0;align-items:flex-end;}
       .master-overview .mo-tools label {display:flex;flex-wrap:wrap;min-width:0;}
       .master-overview .mo-tools select {width:100%;}
-      .master-overview label {display:flex;align-items:center;gap:var(--space-2);min-width:0;font-size:var(--font-size-1);}
+      .master-overview label {display:flex;align-items:center;gap:var(--space-1);min-width:0;font-size:var(--font-size-2);color:var(--ui-info-muted);}
       .master-overview .mo-search {flex:1 1 220px;}
       .master-overview .mo-search input {width:100%;}
       .master-overview .mo-tabs {display:flex;gap:18px;flex-wrap:wrap;border-bottom:1px solid var(--ui-border);}
-      .master-overview .mo-tabs button {border:0;border-bottom:2px solid transparent;padding:9px 0;background:transparent;color:var(--ui-info-muted);font:inherit;cursor:pointer;}
+      .master-overview .mo-tabs button {min-height:36px;border:0;border-bottom:2px solid transparent;padding:var(--space-2) 0;background:transparent;color:var(--ui-info-muted);font:inherit;cursor:pointer;}
       .master-overview .mo-tabs button[aria-selected=true] {border-bottom-color:var(--ui-info-text);color:var(--ui-info-text);font-weight:600;}
       .master-overview .mo-tabs button span {font-size:var(--font-size-1);margin-left:6px;}
-      .master-overview .mo-workspace {display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-items:start;}
+      .master-overview .mo-workspace {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-3);align-items:start;}
       .master-overview .mo-workspace.wb-detail-layout {grid-template-columns:minmax(0,1fr) auto;}
-      .master-overview .mo-list {min-width:0;background:var(--ui-card-bg);border:1px solid var(--ui-border);border-radius:var(--wb-radius-control);}
-      body.aps-workbench .master-overview .mo-list>.wb-pager {padding:var(--space-2) var(--space-3);}
+      .master-overview .mo-list {min-width:0;background:var(--ui-card-bg);border:1px solid var(--wb-rule);border-top:0;}
+      .master-overview .mo-list .wb-table-frame {--wb-table-max-height:calc(100vh - 464px);}
+      body.aps-workbench .master-overview .mo-list>.wb-pager {margin:0;padding:var(--space-2) var(--space-3);}
       .master-overview .mo-table {table-layout:fixed;}
-      .master-overview .mo-table td {white-space:normal;overflow-wrap:anywhere;padding:9px var(--space-2);vertical-align:top;}
-      .master-overview .mo-table th {vertical-align:top;}
+      .master-overview .mo-table td {white-space:normal;overflow-wrap:anywhere;vertical-align:middle;}
+      .master-overview .mo-table :is(td,th) {--wb-table-cell-px:5px;}
+      .master-overview .mo-table :is([data-column="title"],[data-column="summary"]) {border-inline-start:1px solid var(--wb-hairline);}
       .master-overview .mo-column {display:flex;align-items:center;justify-content:space-between;gap:2px;}
       .master-overview .mo-column span {overflow-wrap:normal;}
       .master-overview .mo-column .wb-column-filter {opacity:0;}
       .master-overview th:hover .wb-column-filter,.master-overview th:focus-within .wb-column-filter,.master-overview .wb-column-filter[aria-pressed=true] {opacity:1;}
-      .master-overview .wb-col-actions {width:64px;}
+      body.aps-workbench .master-overview table.mo-table :is(th,td).wb-col-actions {width:64px;text-align:center;}
       .master-overview .mo-link {padding:0;border:0;background:transparent;font:inherit;color:var(--ui-info-text);text-align:left;cursor:pointer;white-space:normal;overflow-wrap:anywhere;max-width:100%;}
       /* button.btn / .mo-icon 的几何与配色全部由 20-controls.css 合同（!important）决定：.mo-icon 走那里的 32px 图标按钮档，本文件原来的 30px/自定义配色从未生效，已删。 */
       .master-overview .mo-sort-asc svg {transform:rotate(180deg);}
@@ -178,7 +184,7 @@
       .master-overview button:focus-visible,.master-overview input:focus-visible,.master-overview select:focus-visible,.master-overview .mo-detail:focus-visible {outline:2px solid var(--ui-info-text);outline-offset:2px;}
       .master-overview .mo-workspace.wb-detail-layout[data-detail-stacked="true"] {grid-template-columns:minmax(0,1fr);}
       .master-overview .mo-workspace.wb-detail-layout[data-detail-stacked="true"] .mo-detail {border-left:0;border-top:1px solid var(--ui-border);padding:var(--space-4) 0 0;}
-      @media(max-width:1280px){.master-overview .mo-heading>.mo-actions {width:100%;}.master-overview .mo-filter-band input {width:100%;}}
+      @media(max-width:1280px){.master-overview .mo-filter-band input {width:100%;}}
       /* four-column row border overrides for .mo-domains>.wb-metric (901px to 1280px) live in 20-controls.css per the style contract. */
 
 /* 2026-09-21 B2：原“Supported workbench viewports”尾段对上面同名选择器的整体覆盖已并回各自首次定义
@@ -200,6 +206,11 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
   .dashboard-live .dy-rail {display:none;}
   .dashboard-live .dy-metric {min-height:90px;}
 }
+@media(max-width:760px) {
+  .master-overview .mo-controls .mo-tools {grid-template-columns:minmax(0,1fr) auto auto;}
+  .master-overview .mo-tools label:nth-of-type(-n+2) {grid-column:1 / -1;}
+  .master-overview .mo-controls .mo-tools label:last-of-type {grid-column:1;}
+}
 @media(max-width:1100px) {
   .master-overview .mo-tools {grid-template-columns:minmax(100px,1fr) minmax(120px,1fr) minmax(160px,2fr) auto;}
   .master-overview .mo-tools label:nth-last-of-type(1) {grid-column:1 / 3;}
@@ -216,3 +227,52 @@ body.aps-workbench .wb-sr-only {position:absolute;width:1px;height:1px;overflow:
 .dashboard-live .dy-gap-table td { background:var(--ui-card-bg); }
 .dashboard-live .dy-gap-table th:first-child:not(:last-child) { width:60%; }
 .dashboard-live .dy-gap-table tbody tr:last-child td { border-bottom:0; }
+
+/* 值班台。明细展开后单独占行，7 项风险指标的标签、读数从同一基线开始。 */
+@media screen {
+  .dashboard-live[data-dashboard-workspace] {
+    display:grid;
+    grid-template-columns:minmax(0,1fr) auto;
+    align-items:center;
+  }
+  .dashboard-live[data-dashboard-workspace] > * { grid-column:1/-1; min-width:0; }
+  .dashboard-live .dy-page-toolbar { margin:0 0 var(--space-2); flex-direction:row-reverse; }
+  .dashboard-live .dy-page-evidence { margin:0 0 var(--space-2); }
+  .dashboard-live .dy-page-evidence-body { border-radius:0; }
+  .dashboard-live .dy-metrics { margin-bottom:0; }
+  .dashboard-live .dy-metrics .dy-metric {
+    display:flex; flex:1 1 0; align-items:flex-start; flex-direction:column;
+    min-height:0; padding:10px var(--space-3); row-gap:2px; border-radius:0;
+  }
+  .dashboard-live .dy-metric > strong { font-size:20px; line-height:28px; font-variant-numeric:tabular-nums; }
+  .dashboard-live .dy-metric:has([data-overview-scope="external"]) { flex-grow:1.28; }
+  .dashboard-live .dy-metric > span { font-size:var(--font-size-2); line-height:18px; color:var(--ui-info-muted); }
+  .dashboard-live .dy-metric > small { font-size:var(--font-size-1); line-height:17px; }
+  .dashboard-live .dy-page-evidence > summary { border-left:1px solid var(--wb-rule); padding-left:var(--space-3); }
+  .dashboard-live .dy-section-head {
+    background:var(--ui-surface-muted);
+    align-items:center; justify-content:flex-start; padding:var(--space-2) var(--space-3);
+    border-bottom:1px solid var(--ui-border);
+  }
+  .dashboard-live .dy-rail h3 { min-height:49px; padding:var(--space-3); border-bottom:1px solid var(--ui-border); }
+  .dashboard-live .dy-category { border-radius:0; padding:var(--space-2) var(--space-3); }
+  .dashboard-live .dy-tabs { display:flex; gap:var(--space-1); padding:0; }
+  .dashboard-live .dy-tabs .dy-tab { border-radius:0; padding:var(--space-2) var(--space-3); }
+  .dashboard-live .dy-main .dy-panel { padding:var(--space-3) 0 0; }
+  .dashboard-live .dy-panel .wb-table-frame { border-inline:none; }
+  .dashboard-live .dy-panel .dy-filters { padding:0 var(--space-3); margin-bottom:var(--space-3); }
+}
+@media screen and (min-width:720px) {
+  .dashboard-live[data-dashboard-workspace] > .dy-page-toolbar { grid-area:1/1; margin-right:var(--space-3); }
+  .dashboard-live[data-dashboard-workspace] > .dy-page-evidence:not([open]) { grid-area:1/2; }
+}
+@media screen and (max-width:1330px) {
+  .dashboard-live .dy-metrics .dy-metric { padding-inline:var(--space-2); }
+  .dashboard-live .dy-metric > strong { font-size:18px; line-height:26px; }
+}
+@media screen and (max-width:1030px) {
+  .dashboard-live .dy-metrics .dy-metric { flex-basis:25%; }
+}
+@media screen and (max-width:650px) {
+  .dashboard-live .dy-metrics .dy-metric { flex-basis:50%; }
+}

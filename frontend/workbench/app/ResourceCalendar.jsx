@@ -99,7 +99,7 @@ function ResourceCalendar({ admittedContext, onOpenFile, rememberEnabled = true,
     {notice && <SavedNotice notice={notice} onClose={() => setNotice(null)} />}
     <ErrorBox error={request.error} /><Issues issues={result ? result.warnings : undefined} />
     <ErrorBox error={navigationError} />
-    <div className="cal-wrap" style={{ marginTop: 18 }}>
+    <div className="cal-wrap">
       <div className="cal-panel">
         <div className="cal-top">
           <Button className="cal-nav" icon="chevron-left" aria-label="上一月" disabled={blocked || request.loading || !data || !data.previous_month} onClick={() => changeMonth(data.previous_month)} />

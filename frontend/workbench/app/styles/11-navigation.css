@@ -20,8 +20,8 @@
   display: flex;
   align-items: stretch;
   flex-wrap: wrap;
-  gap: var(--space-3);
-  border-bottom: 1px solid var(--ui-border);
+  gap: var(--space-1);
+  border-bottom: 1px solid var(--wb-rule);
   margin-bottom: var(--space-3);
 }
 .wb-view-tabs > [role="tab"] {
@@ -31,7 +31,8 @@
   color: var(--ui-muted);
   background: transparent;
   font: inherit;
-  font-size: var(--font-size-2);
+  font-size: var(--font-size-3);
+  line-height: 20px;
   cursor: pointer;
 }
 .wb-view-tabs > [role="tab"][aria-selected="true"] {

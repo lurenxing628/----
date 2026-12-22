@@ -22,8 +22,6 @@ def _entry_paths(manifest):
         paths.extend(value)
     theme_script = manifest.get("theme_script")
     paths.append(theme_script)
-    if manifest.get("icon") is not None:
-        paths.append(manifest["icon"])
     if any(not isinstance(value, str) for value in paths):
         raise WorkbenchAssetsUnavailable("页面文件登记有误，页面没有打开。请联系维护人员重新安装本机程序。")
     if len(paths) != len(set(paths)):

@@ -4,13 +4,7 @@ import GanttPresentation from './GanttPresentation.js';
 import PointGanttModel from './PointGanttModel.js';
 import ActualGanttWindow from './ActualGanttWindow.js';
 
-function palette(node) {
-  const style = getComputedStyle(node), colors = {};
-  for (const [kind, tone] of [['plan', 'plan'], ['plan-point', 'plan'], ['actual', 'primary'], ['point', 'primary']])
-    colors[kind] = { fill: style.getPropertyValue('--wb-gantt-' + tone + '-fill').trim(), edge: style.getPropertyValue('--wb-gantt-' + tone + '-edge').trim() };
-  colors.selected = style.getPropertyValue('--wb-gantt-gold').trim(); return colors;
-}
-function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, printing = false, cursorMarkKey = null, selected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
+function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, printing = false, cursorMarkKey = null, markSelected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
   const ref = React.useRef(null);
   const pointerFocus = React.useRef(false), [focused, setFocused] = React.useState(false);
   const activeIndex = Math.max(0, marks.findIndex(mark => mark.key === cursorMarkKey)), active = marks[activeIndex];
@@ -18,30 +12,31 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
     const paintTrackWidth = printing ? w : width;
     const paintLeftOffset = printing ? 0 : left;
     const critical = graphActive.critical.has(row.item.task.task_ref), related = graphActive.related.has(row.item.task.task_ref);
-    const chosen = selected === row.item.task.task_ref;
     for (const mark of visibleMarks) {
+      const chosen = markSelected(row, mark);
       const box = ActualGanttWindow.markBox(mark, model, paintTrackWidth, paintLeftOffset);
       const paintX = box.paintLeft - paintLeftOffset, paintW = box.paintWidth;
       if (!printing && (paintX > w + 12 || paintX + paintW < -12)) continue;
       ctx.save();
       if (graphActive.target && !related && !critical) ctx.globalAlpha = .66;
-      ctx.fillStyle = colors[mark.kind].fill; ctx.strokeStyle = chosen || critical || related ? colors.selected : colors[mark.kind].edge;
+      const tone = mark.kind === 'plan' || mark.kind === 'plan-point' ? colors.plan : colors.primary;
+      ctx.fillStyle = tone.fill;
+      ctx.strokeStyle = chosen ? colors.selected : critical || related ? colors.gold : tone.edge;
       ctx.setLineDash([]);
-      if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, related ? 1.5 : 1);
+      if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, chosen || critical ? 2 : related ? 1.5 : 1);
       else {
         ctx.fillRect(paintX, mark.y, paintW, mark.height);
         ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, paintW);
         ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
         ctx.strokeRect(paintX + ctx.lineWidth / 2, mark.y + ctx.lineWidth / 2, paintW - ctx.lineWidth, mark.height - ctx.lineWidth);
-        if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.selected; ctx.fillRect(paintX, mark.y, paintW, 3); }
+        if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.gold; ctx.fillRect(paintX, mark.y, paintW, 3); }
       }
       if (!printing && focused && mark.key === active.key) {
-        ctx.setLineDash([]); ctx.lineWidth = 2; ctx.strokeStyle = colors.selected;
-        ctx.strokeRect(box.hitLeft - 2, mark.y - 2, box.hitWidth + 4, mark.height + 4);
+        GanttPresentation.paintFocus(ctx, colors.text, box.hitLeft, mark.y, box.hitWidth, mark.height);
       }
       ctx.restore();
     }
-  }, palette, [row, width, viewport, left, printing, selected, graphActive, focused, active.key], printing);
+  }, GanttPresentation.palette, [row, width, viewport, left, printing, markSelected, graphActive, focused, active.key], printing);
   function reveal(mark) {
     const board = ref.current.closest('[data-actual-scroll]'); if (!board) return;
     const box = ActualGanttWindow.markBox(mark, model, width);

@@ -103,7 +103,7 @@ def app_asset_inputs(root, css_asset_paths):
     assets_dir = app_dir / "assets"
     if not assets_dir.is_dir():
         raise ValueError("Live assets directory app/assets is missing")
-    expected = {"app/assets/logo-mark.svg", "app/assets/lucide-LICENSE"} | set(css_asset_paths)
+    expected = {"app/assets/lucide-LICENSE"} | set(css_asset_paths)
     found = {
         "app/assets/" + f.relative_to(assets_dir).as_posix()
         for f in assets_dir.rglob("*")
@@ -196,7 +196,6 @@ def build(root, output, node=None):
         "styles": [stylesheet],
         "scripts": scripts,
         "theme_script": theme_script,
-        "icon": "workbench/app/assets/logo-mark.svg",
         "notices": [
             "workbench/vendor/react.LICENSE",
             "workbench/vendor/react-dom.LICENSE",

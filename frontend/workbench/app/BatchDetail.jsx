@@ -43,7 +43,7 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
   const dueRaw = entity.fields.due_date, readyRaw = entity.fields.ready_date;
   const rawEntries = rawDateEntries(entity.fields);
   return <div data-batch-detail={entity.ref}>
-    <section className="batch-band"><div className="batch-section-head"><h2>批次详情 · {entity.business_code}</h2><div className="batch-section-actions">
+    <section className="batch-band batch-summary"><div className="batch-section-head"><h2>批次详情 · {entity.business_code}</h2><div className="batch-section-actions">
       <Button icon="arrow-left" onClick={onBack} disabled={disabled}>返回列表</Button>
       <Button icon="arrow-right" onClick={onSchedule} disabled={disabled}>去排产</Button>
       {onPin && <Button icon="lock" data-batch-pin-action={entity.ref} disabled={disabled} reasonDisplay="tooltip" reason={entity.pin_action.reason} onClick={() => onPin(entity)}>{entity.pinned ? '解除钉死' : '钉死'}</Button>}
@@ -59,25 +59,23 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
       {operationReason ? <div className="batch-restriction" role="status"><p>{operationReason}</p><details><summary>查看关联情况</summary>
         <p>{B.membership(entity.plan_membership)} · 报工记录 {entity.relationships.execution_reference_count} 条 · 外协登记 {entity.relationships.outsourcing_reference_count} 条 · 批次状态 {B.label('status', entity.status)}</p></details></div>
         : deleteReason && <p className="batch-restriction" role="status">{deleteReason}</p>}<Issues issues={entity.issues} /></section>
-    <section className="batch-band"><div className="batch-section-head"><h3>批次基础信息</h3><Button icon="square-pen" onClick={onEdit} disabled={disabled}>编辑基础信息</Button></div>
+    <section className="batch-band batch-basics"><div className="batch-section-head"><h3>批次基础信息</h3><div className="batch-section-actions"><Button icon="square-pen" onClick={onEdit} disabled={disabled}>编辑基础信息</Button><Button icon="box" onClick={onMaterials} disabled={disabled}>维护物料需求</Button></div></div>
       <dl className="batch-facts-grid"><div><dt>交期</dt><dd>{WorkbenchTerms.due_date(dueRaw)}</dd></div><div><dt>优先级</dt><dd>{B.label('priority', entity.fields.priority)}</dd></div>
         <div><dt>齐套状态</dt><dd>{B.readyLabel(entity.display_ready_status)}</dd></div><div><dt>齐套日期</dt><dd>{WorkbenchTerms.ready_date(readyRaw)}</dd></div><div className="batch-fact-full"><dt>备注</dt><dd>{B.label('', entity.fields.remark)}</dd></div></dl>
       {rawEntries && <WorkbenchReference label="原值" entries={rawEntries} />}
-      <Button icon="box" onClick={onMaterials} disabled={disabled}>维护物料需求</Button>
-      {entity.materials.count > 0 && <details><summary>物料齐套原记录 · {entity.materials.count} 项</summary><div className="wb-table-frame" data-sticky-head><table className="tbl wb-table" style={{ minWidth: 640 }} aria-label="批次物料齐套"><caption className="wb-visually-hidden">批次物料齐套</caption><thead><tr><th scope="col">物料</th><th scope="col">需求量</th><th scope="col">到料量</th><th scope="col">单位</th><th scope="col">齐套记录</th></tr></thead><tbody>
+      {entity.materials.count > 0 && <details><summary>物料齐套原记录 · {entity.materials.count} 项</summary><div className="wb-table-frame" data-sticky-head><table className="tbl wb-table" style={{ minWidth: 420 }} aria-label="批次物料齐套"><caption className="wb-visually-hidden">批次物料齐套</caption><thead><tr><th scope="col">物料</th><th scope="col">需求量</th><th scope="col">到料量</th><th scope="col">单位</th><th scope="col">齐套记录</th></tr></thead><tbody>
         {entity.materials.requirements.map((row, index) => <tr key={row.row_key || index}><td>{row.business_code} · {row.label}<Issues issues={row.issues} /></td><td>{B.amount(row.required_quantity)}</td><td>{B.amount(row.available_quantity)}</td><td>{row.unit || '未填写'}</td><td>{B.label('ready_status', row.ready_status)}</td></tr>)}
       </tbody></table></div></details>}</section>
-    <section className="batch-band batch-template"><div className="batch-section-head"><h3>从工艺模板更新工序</h3></div>
+    <section className="batch-band batch-template"><div className="batch-section-head"><h3>从工艺模板更新工序</h3><Button icon="refresh-cw" aria-label="预检工序更新" disabled={disabled} reasonDisplay="tooltip" reason={syncReason} onClick={onSync}>预检工序更新</Button></div>
       <dl className="batch-facts-grid"><div className="batch-fact-wide"><dt>来源工艺</dt><dd>{entity.relationships.part_no} · {entity.relationships.part_name}</dd></div><div><dt>有效工序</dt><dd>{template.operation_count} 道</dd></div>
         <div className="batch-fact-full"><dt>更新条件</dt><dd>{syncReason || '工艺资料齐全，可以预检本次更新。'}</dd></div></dl>
       <Issues issues={template.diagnostics} />
-      <div className="batch-template-action"><Button icon="refresh-cw" aria-label="预检工序更新" disabled={disabled} reasonDisplay="tooltip" reason={syncReason} onClick={onSync}>预检工序更新</Button>
-        <span className="muted">先查看工序变化和设备、人员指定的清除情况，再确认更新。</span></div></section>
-    <section className="batch-band"><h3>工序概况</h3><div className="batch-readiness"><span>工序总数：{entity.operations.length}</span>
+      <div className="batch-template-action"><span className="muted">先查看工序变化和设备、人员指定的清除情况，再确认更新。</span></div></section>
+    <section className="batch-band batch-totals"><h3>工序概况</h3><div className="batch-readiness"><span>工序总数：{entity.operations.length}</span>
       <span>自制：{entity.operations.filter(op => op.source === 'internal').length}</span><span>外协：{entity.operations.filter(op => op.source === 'external').length}</span>
       <span>已完工：{entity.relationships.completed_count}</span><span>待补齐：{entity.relationships.gap_count}</span></div></section>
-    <section className="batch-band"><h3>批次工序</h3><div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 1060 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
-      {['工序编码', '工序', '工种', '归属', '资源补充', '执行状态', '操作'].map((name, index) => <th key={name} scope="col" className={index === 0 ? 'wb-col-key' : index === 6 ? 'wb-col-actions' : undefined} style={{ width: [160, 80, 130, 80, 330, 100, 130][index] }}>{name}</th>)}</tr></thead><tbody>
+    <section className="batch-band batch-operations"><h3>批次工序</h3><div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 990 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
+      {['工序编码', '工序', '工种', '归属', '资源补充', '执行状态', '操作'].map((name, index) => <th key={name} scope="col" className={index === 0 ? 'wb-col-key' : index === 6 ? 'wb-col-actions' : undefined} style={{ width: [158, 72, 124, 78, 330, 98, 130][index] }}>{name}</th>)}</tr></thead><tbody>
       {entity.operations.map(op => <tr key={op.business_code}><td className="wb-col-key">{op.business_code}</td><td>{op.sequence}</td><td>{op.label}</td><td>{WorkbenchTerms.operation_sources[op.source]}</td>
         <td>{operationResourceCell(op)}<Issues issues={op.issues} /></td>
         <td>{WorkbenchTerms.execution_states[op.execution_state]}</td>

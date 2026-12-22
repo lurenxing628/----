@@ -54,14 +54,17 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
       const chosen = M.picks(pick, item, baseline);
       const isCursor = focused && item === (cursorItem || row.items[0]);
       if (baseline && row.baselinePoint) {
-        PointGanttModel.paint(ctx, (item.start - model.start) * paintScale - left, 15, colors.plan.fill, chosen || isCursor ? colors.gold : colors.plan.edge, chosen || isCursor);
+        const x = (item.start - model.start) * paintScale - left;
+        PointGanttModel.paint(ctx, x, 15, colors.plan.fill, chosen ? colors.selected : colors.plan.edge, chosen);
+        if (isCursor) P.paintFocus(ctx, colors.text, x - 7, 8, 14, 14);
         continue;
       }
       const geom = P.barGeometry(item.start, item.end, model.start, paintScale, false);
       const x = geom.x - left;
       if (baseline) {
-        P.paintBar(ctx, { x, y: body.y, width: geom.width, height: body.height, fill: 'transparent', edge: chosen || isCursor ? colors.gold : colors.plan.edge,
-          lineWidth: chosen || isCursor ? 2 : 1, dashed: true, viewport: w });
+        P.paintBar(ctx, { x, y: body.y, width: geom.width, height: body.height, fill: 'transparent', edge: chosen ? colors.selected : colors.plan.edge,
+          lineWidth: chosen ? 2 : 1, dashed: true, viewport: w });
+        if (isCursor) P.paintFocus(ctx, colors.text, x, body.y, geom.width, body.height);
         continue;
       }
       const external = ArrangementExecutor.isExternal(item.task.source), risk = risks.get(item.task.batch_ref);
@@ -72,11 +75,12 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
         batch: item.task.batch_label, piece: M.pieceLabel(item.task),
         resource: ArrangementExecutor.summary(item.task.source, item.task.supplier && item.task.supplier.label, P.laneResource(mode, kind => M.segmentResourceLabel(item.task, source, kind))) }, mode, geom.rawWidth);
       P.paintBar(ctx, { x, y: body.y, width: geom.width, height: body.height, fill: colorsForTask.fill,
-        edge: chosen || isCursor || related || critical ? colors.gold : colorsForTask.edge, lineWidth: chosen || isCursor || critical ? 2 : related ? 1.5 : 1,
+        edge: chosen ? colors.selected : related || critical ? colors.gold : colorsForTask.edge, lineWidth: chosen || critical ? 2 : related ? 1.5 : 1,
         dashed: external, texture: external ? 'external' : null, textureColor: colors.plan.edge,
         textColor: colorsForTask.ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !!active.target && !related && !critical,
         onTime: risk === 'on_time', retained: WorkbenchTerms.is_retained(item.task), statusColor: colors.success.edge });
+      if (isCursor) P.paintFocus(ctx, colors.text, x, body.y, geom.width, body.height);
     }
   }, P.palette, [items, model.start, model.end, mode, risks, width, left, viewport, printing, pick, cursorBarKey, focused, active], printing);
   function hits(event) {

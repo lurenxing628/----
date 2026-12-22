@@ -9,6 +9,10 @@ body.aps-workbench .modal-b .wb-table-frame { overscroll-behavior: auto; }
 body.aps-workbench .wb-table-frame > table.wb-table {
   width: 100%; min-width: var(--wb-table-min, 0px); border-spacing: 0;
 }
+body.aps-workbench .wb-table-frame > table.wb-table :is(th,td).wb-col-actions { vertical-align: middle; }
+body.aps-workbench .wb-table-frame:is(:not([data-sticky-actions]),[data-sticky-release]) > table.wb-table :is(th,td).wb-col-actions:not(:first-child) { border-left: 1px solid var(--wb-hairline); }
+body.aps-workbench .wb-table-frame > table.wb-table :is(.wb-th-title,.batch-sort-label,button.lnk,button.linkbtn) { font-size: var(--font-size-3); line-height: 20px; }
+body.aps-workbench .wb-table-frame > table.wb-table td :is(.muted,summary,.pill) { font-size: var(--font-size-2); line-height: 18px; }
 /* Editing columns need visible boundaries between independently entered values. */
 body.aps-workbench table.wb-table--editable :is(th,td) + :is(th,td) { border-left: 1px solid var(--ui-border); }
 body.aps-workbench table.wb-table--editable td :is(input:not([type="checkbox"]),select) { --wb-field-height: var(--wb-control-edit-height); width: 100%; }

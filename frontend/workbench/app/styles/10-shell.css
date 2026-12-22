@@ -1,12 +1,24 @@
+@media screen and (min-width: 901px) {
+  body.aps-workbench .operations-shell { --sidebar-width: clamp(184px,14.5vw,216px); }
+  body.aps-workbench .sidebar-nav .nav-item.active { font-weight: 600; }
+  body.aps-workbench .nav-group + .nav-group {
+    border-top: 1px solid var(--wb-hairline);
+    padding-top: var(--space-1);
+  }
+}
+@media screen and (min-width: 901px) and (min-height: 780px) {
+  body.aps-workbench .sidebar-nav { --wb-sidebar-item-h: 36px; --wb-sidebar-group-h: 26px; }
+  body.aps-workbench .sidebar-nav .nav-group + .nav-group { padding-block-start: var(--space-2); margin-block-start: var(--space-2); }
+}
 /* Shell dimensions are explicit so 1280 x 720 retains the complete navigation. */
 body.aps-workbench {
   --header-height: var(--wb-header-height);
   --ui-muted: var(--wb-secondary-copy);
 }
 body.aps-workbench .app-container { min-width: 0; max-width: 100%; }
-body.aps-workbench .sidebar { flex: 0 0 var(--sidebar-width); min-width: 0; height: 100vh; }
-body.aps-workbench .sidebar-header { height: var(--wb-header-height); min-height: var(--wb-header-height); }
-body.aps-workbench .sidebar-nav { min-height: 0; padding: var(--space-2) 10px var(--space-3); gap: 2px; }
+body.aps-workbench .sidebar { flex: 0 0 var(--sidebar-width); min-width: 0; height: 100vh; border-right-color: var(--wb-rule); }
+body.aps-workbench .sidebar-header { padding-inline: 18px; border-bottom-color: var(--wb-rule); height: var(--wb-header-height); min-height: var(--wb-header-height); }
+body.aps-workbench .sidebar-nav { min-height: 0; padding: var(--space-2) var(--space-2) var(--space-3); gap: 2px; }
 body.aps-workbench .nav-group { flex: none; gap: 0; }
 body.aps-workbench .nav-group + .nav-group { margin-top: var(--space-1); }
 body.aps-workbench .nav-group-title {
@@ -15,21 +27,23 @@ body.aps-workbench .nav-group-title {
 }
 body.aps-workbench .sidebar-nav .nav-item {
   height: var(--wb-sidebar-item-h); min-height: var(--wb-sidebar-item-h);
-  padding: 0 10px; font-size: var(--font-size-2); line-height: 20px;
+  padding: 0 10px; font-size: var(--font-size-3); line-height: 20px; font-weight: 400;
 }
 body.aps-workbench .nav-item:active { background: var(--ui-info-bg); }
 body.aps-workbench .main-content { min-width: 0; max-width: calc(100% - var(--sidebar-width)); }
 body.aps-workbench .top-header {
+  border-bottom-color: var(--wb-rule); box-shadow: none;
   height: var(--wb-header-height); min-height: var(--wb-header-height);
   gap: var(--space-3); padding: 0 var(--wb-content-padding);
 }
-body.aps-workbench .top-title { font-size: var(--font-size-4); line-height: 24px; }
+body.aps-workbench .top-title { color: var(--ui-text-strong); font-size: 18px; font-weight: 600; line-height: 24px; }
 body.aps-workbench .top-header .header-controls { display: flex; gap: var(--space-2); align-items: center; flex: none; }
-body.aps-workbench .page-content { min-width: 0; padding: 20px var(--wb-content-padding); }
+body.aps-workbench .page-content { min-width: 0; padding: var(--space-3) var(--wb-content-padding); }
 body.aps-workbench .page-content > * { min-width: 0; }
-body.aps-workbench .brand-word { font-size: var(--font-size-3); }
+body.aps-workbench .brand-word { font-size: 16px; line-height: 22px; font-weight: 600; }
 body.aps-workbench .operations-shell .top-title { flex: 0 1 auto; min-width: 0; }
 body.aps-workbench .operations-shell .cap-rich { flex: 1 1 260px; min-width: 0; }
+body.aps-workbench .operations-shell .wb-current-plan:not(:empty) { border-left: 1px solid var(--wb-rule); padding-left: var(--space-3); }
 body.aps-workbench .operations-shell .wb-current-plan {
   display: flex; align-items: center; flex-wrap: wrap; gap: 2px var(--space-2);
   font-size: var(--font-size-1); line-height: 18px; max-height: 54px;
@@ -59,6 +73,7 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
 }
 @media screen and (max-width: 900px) {
   body.aps-workbench .operations-shell { --sidebar-width: 56px; }
+  body.aps-workbench .operations-shell .sidebar-header,
   body.aps-workbench .operations-shell .nav-group-title { display: none; }
   body.aps-workbench .operations-shell .sidebar-nav { padding: 10px 5px; }
   body.aps-workbench .operations-shell .sidebar-nav .nav-item { height: 40px; min-height: 40px; padding: 0; }

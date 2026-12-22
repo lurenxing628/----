@@ -5,7 +5,6 @@ import WorkbenchNavigation from '../WorkbenchNavigation.js';
 import WorkbenchScrollShadows from '../WorkbenchScrollShadows.js';
 import ResourceControls from '../ResourceControls.jsx';
 import WorkbenchCaption from '../WorkbenchCaption.jsx';
-import WorkbenchDensity from '../WorkbenchDensity.js';
 import WorkbenchGuards from '../WorkbenchGuards.js';
 import TrialContract from '../TrialContract.js';
 import WorkbenchControlStyles from '../WorkbenchControlStyles.jsx';
@@ -49,7 +48,7 @@ function OutsourcingView({ initialContext, onNavigate }) {
       {back.view === 'dashboard' ? '返回值班台' : '返回' + boot.titles[back.view]}</ResourceControls.Button></div>}
     <OutsourcingWorkspace outsourcingRef={initialContext.outsourcing_ref} batchRef={initialContext.batch_ref} operationRef={initialContext.operation_ref} returnTo={back} /></div>;
 }
-function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, messages, dismissMessage, navigationError, children }) {
+function WorkbenchShell({ page, theme, navigate, switchTab, openHelp, messages, dismissMessage, navigationError, children }) {
   const view = page.view, active = boot.view_aliases[view] || view;
   // The plan-center tab strip only describes the plan views; inside 排产历史 it would contradict the header and content.
   const planTabs = WorkbenchNavigation.PLAN_CENTER, showPlanTabs = planTabs.includes(view) && !WorkbenchNavigation.historyView(boot, page);
@@ -88,9 +87,7 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
       event.preventDefault(); const panel = document.getElementById('wb-view-panel'); if (panel) panel.focus();
     }}>跳到主内容</a>
     <aside className="sidebar"><div className="sidebar-header">
-      <span className="brand-tile" aria-label="APS 智能排产"><svg viewBox="0 0 24 24" width="18" height="18" fill="var(--ui-text-inverse)" aria-hidden="true">
-        <rect x="4" y="6" width="10" height="3.2" rx="1.6" /><rect x="7" y="10.4" width="12" height="3.2" rx="1.6" fillOpacity="0.92" /><rect x="4" y="14.8" width="8" height="3.2" rx="1.6" fillOpacity="0.78" />
-      </svg></span><span className="brand-word">APS 智能排产</span>
+      <span className="brand-word">智能排产</span>
     </div><nav className="sidebar-nav">{boot.nav_groups.map(group => <div className="nav-group" key={group.title}>
       <div className="nav-group-title">{group.title}</div>{group.items.map(item => <a key={item.id}
         href={href(item.id)} title={item.label} className={'nav-item' + (active === item.id ? ' active' : '')}
@@ -108,8 +105,7 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
         }}>帮助</a>
         <button type="button" className="hdr-pill" onClick={() => APSWorkbenchTheme.set(theme === 'dark' ? 'light' : 'dark')}>
           <span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span>切换{theme === 'dark' ? '浅色' : '深色'}</button>
-        <button type="button" className="hdr-pill" aria-pressed={density === 'compact'}
-          onClick={() => WorkbenchDensity.set(density === 'compact' ? 'comfortable' : 'compact')}>紧凑表格</button></div>
+      </div>
     </header><main className="page-content" ref={scroller} data-wb-scroll-key="page-content" tabIndex={-1}>
       {messages.length > 0 && <section className="wb-server-messages" aria-label="操作结果">{messages.map((value, index) =>
         <div className="wb-server-message" data-kind={value.category} key={index} role={['error', 'danger', 'warning'].includes(value.category) ? 'alert' : 'status'}>
@@ -187,13 +183,11 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
     }, [pageToken]);
     const savedScroll = React.useCallback(key => WorkbenchNavigation.savedScroll(page, key), [page]);
     const [preference, setPreference] = React.useState(() => APSWorkbenchTheme.get());
-    const [density, setDensity] = React.useState(() => WorkbenchDensity.get());
     React.useEffect(() => {
       root.setAttribute('data-workbench-boot', 'ready');
       window.dispatchEvent(new Event('aps-workbench-ready'));
     }, []);
     React.useEffect(() => APSWorkbenchTheme.subscribe(setPreference), []);
-    React.useEffect(() => WorkbenchDensity.subscribe(setDensity), []);
     React.useEffect(() => {
       const previous = history.scrollRestoration; history.scrollRestoration = 'manual';
       const save = () => {
@@ -341,10 +335,9 @@ function WorkbenchShell({ page, theme, density, navigate, switchTab, openHelp, m
     return <><WorkbenchControlStyles /><WorkbenchControls /><WorkbenchNumberControls /><WorkbenchGuardHost />
     <WorkbenchPageContext.Provider key={view + ':' + page.key} remember={rememberPage} scrollRestored={scrollRestored} savedScroll={savedScroll} locateBoard={locateBoard} consumeLocateBoard={consumeLocateBoard} consumeEntry={consumeEntry} unlockSidebar={unlockSidebar}>
     <WorkbenchCaption.Provider key={view + ':' + page.key}>
-    <WorkbenchShell page={page} theme={preference.theme} density={density.density} navigate={navigate} switchTab={switchTab} openHelp={openHelp} messages={messages} navigationError={navigationError}
+    <WorkbenchShell page={page} theme={preference.theme} navigate={navigate} switchTab={switchTab} openHelp={openHelp} messages={messages} navigationError={navigationError}
       dismissMessage={index => setMessages(items => items.filter((_value, current) => current !== index))}>
       {preference.error && <p role="alert" className="sm-error">{preference.error}</p>}
-      {density.error && <p role="alert" className="sm-error">{density.error}</p>}
       <WorkbenchBoundary key={view + ':' + page.key}>
       {page.error ? <WorkbenchError error={page.error} fallback={NAVIGATION_FALLBACK} />
       : view === 'dashboard' ? <WorkbenchDashboardWorkspace key={view + ':' + page.key} onNavigate={navigate} initialContext={context} />

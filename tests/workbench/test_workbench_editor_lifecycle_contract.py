@@ -2005,7 +2005,7 @@ def test_v52_r2_command_session_and_lifecycle_contracts():
           SMC.default.Outcome = props => { latestCmd = props.command; return origOutcome(props); };
           const { SystemMaintenanceWorkspace } = getMod('SystemMaintenanceWorkspace.jsx');
           const mkProps = rev => ({
-            tab: 'overview', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            tab: 'overview', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
             revision: rev, onChanged() { changedCount++; }, onReadSuspendedChange() {}, recordContexts: {}, onRecordContext() {}, children: null,
           });
           const m1 = sb.mount(R.createElement(SystemMaintenanceWorkspace, mkProps(0)));
@@ -2635,7 +2635,7 @@ def test_v52_r3_closure_slice1_contracts():
           const origOutcome = SMC.Outcome;
           SMC.Outcome = props => { latestCmd = props.command; return origOutcome(props); };
           const m = sb.mount(R.createElement(SystemMaintenanceWorkspace, {
-            tab: 'config', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            tab: 'config', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
             revision: 0, onChanged() {}, onReadSuspendedChange() {},
             recordContexts: { backups: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null }, logs: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null } },
             onRecordContext() {}, children: null,
@@ -3161,7 +3161,7 @@ def test_r5_closure_shard1_frontend_contracts():
           const getMod = sb.load(['shared/contract/kit.js', 'resource-contract.js', 'shared/network/transport.js', 'shared/session/command-session.js', 'shared/session/query.js', 'SystemMaintenanceControls.jsx', 'SystemMaintenanceRecords.jsx', 'SystemMaintenanceConfig.jsx', 'SystemMaintenanceWorkspace.jsx']);
           const { SystemMaintenanceWorkspace } = getMod('SystemMaintenanceWorkspace.jsx');
           const m = sb.mount(R.createElement(SystemMaintenanceWorkspace, {
-            tab: 'config', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            tab: 'config', theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
             revision: 0, onChanged() {}, onReadSuspendedChange() {},
             recordContexts: { backups: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null }, logs: { filters: { query: '', type: '', status: '', level: '', file: '', start: '', end: '' }, page: 1, selection: null } },
             onRecordContext() {}, children: null,
@@ -8207,6 +8207,13 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             assert(modal(opTitle), '真实单工序弹窗已打开');
           };
 
+          // 两条路径都要等保存回执触发的详情和列表重读完成，固定轮数不能代表 React 已提交关窗。
+          const expectOperationSaved = async label => {
+            for (let i = 0; i < 50 && modal(opTitle); i++) await sb.turns(1);
+            assert(!modal(opTitle), label + ': 保存后刷新成功即关窗');
+            assert.equal(submits.length, 1, label + ': 保存后的重读不能重复提交');
+          };
+
           // ① 基础信息刷新拿到 T2 并采用 → 关窗 → 同批次单工序拿到最新工序（换型工时 3）与 T2。
           {
             submits.length = 0;
@@ -8228,9 +8235,7 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             assert.equal(submits.length, 1);
             assert.equal(submits[0].action, 'operation_update');
             assert.equal(submits[0].write_token, tok('2'), 'M1-⑤①: 单工序提交最新批次写票 T2');
-            // 宿主按这次回执重读列表与批次详情，读完才关窗；等读完再卸载，免得残留读取吃掉下一段的详情应答。
-            for (let i = 0; i < 50 && modal(opTitle); i++) await sb.turns(1);
-            assert(!modal(opTitle), 'M1-⑤①: 保存后刷新成功即关窗');
+            await expectOperationSaved('M1-⑤①');
             m.unmount();
           }
 
@@ -8263,8 +8268,7 @@ def test_m1_batch_resource_and_permission_write_basis_survive_close_reopen():
             await sb.turns(3);
             assert.equal(submits.length, 1);
             assert.equal(submits[0].write_token, tok('2'), 'M1-⑤②: 恢复后提交新票 T2');
-            await sb.turns(3);
-            assert(!modal(opTitle), 'M1-⑤②: 保存后刷新成功即关窗');
+            await expectOperationSaved('M1-⑤②');
             m.unmount();
           }
           unsubscribe();
@@ -13113,7 +13117,7 @@ def test_s2_system_config_and_backup_rejection_survives_acknowledge_until_reread
             'SystemMaintenanceAPI.js', 'SystemMaintenanceControls.jsx', 'SystemMaintenanceRecords.jsx', 'SystemMaintenanceConfig.jsx', 'SystemMaintenanceWorkspace.jsx']);
           const { SystemMaintenanceWorkspace } = getMod('SystemMaintenanceWorkspace.jsx');
           const page = tab => R.createElement(SystemMaintenanceWorkspace, {
-            tab, theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            tab, theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
             revision: 0, onChanged() {}, onReadSuspendedChange() {}, recordContexts, onRecordContext() {}, children: null,
           });
           const mount = tab => {
@@ -14497,7 +14501,7 @@ def test_r2_dirty_guards_skip_read_only_checks_and_settled_saves_show_one_status
           const { SystemMaintenanceWorkspace } = getMod('SystemMaintenanceWorkspace.jsx');
           // 宿主（SystemLive）在保存确收改动了数据时推进 revision，配置页按新 revision 重读八项配置。
           const page = (tab, revision) => R.createElement(SystemMaintenanceWorkspace, {
-            tab, theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {}, compact: false, onCompact() {},
+            tab, theme: 'light', onSetTheme() {}, pageSize: 10, onPageSize() {},
             revision, onChanged() { changes++; }, onReadSuspendedChange() {}, recordContexts, onRecordContext() {}, children: null,
           });
           reads.push(configRead(cfgValues, tok('1')));

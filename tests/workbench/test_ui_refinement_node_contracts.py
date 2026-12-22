@@ -209,7 +209,7 @@ def cold_navigation_samples():
     return samples
 
 
-@pytest.mark.parametrize("name", ("workbench-format.cjs", TERMS_CONTRACT, "workbench-density.cjs", "workbench-guards.cjs",
+@pytest.mark.parametrize("name", ("workbench-format.cjs", TERMS_CONTRACT, "workbench-trial-preferences.cjs", "workbench-guards.cjs",
                                   "workbench/analysis_ui_contract.cjs", "workbench/dashboard_analysis_pagination_contract.cjs",
                                   "workbench/ui_refinement_reports_review_contract.cjs",
                                   "workbench/batch_summary_contract.cjs",

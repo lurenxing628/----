@@ -11,7 +11,6 @@
     "workbench/app/main.js"
   ],
   "theme_script": "workbench/app/theme.js",
-  "icon": "workbench/app/assets/logo-mark.svg",
   "notices": [
     "workbench/vendor/react.LICENSE",
     "workbench/vendor/react-dom.LICENSE",

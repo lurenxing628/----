@@ -1,12 +1,14 @@
 /* Shared workspace boundaries. Workspace-specific layouts live in owner files. */
 body.aps-workbench {
   --wb-section-gap: var(--space-3);
-  --wb-section-padding: var(--space-4);
+  --wb-section-padding: var(--space-3);
 }
 body.aps-workbench .wb-surface {
   min-width:0; background:var(--ui-card-bg); border:1px solid var(--ui-border);
-  border-radius:var(--wb-radius-control);
+  border-radius:var(--wb-radius-surface);
+  box-shadow:none;
 }
+body.aps-workbench .page-content > .wb-surface { border-color:var(--wb-rule); }
 body.aps-workbench .wb-surface-row {
   display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap;
   gap:var(--space-2) var(--wb-section-gap); min-width:0;

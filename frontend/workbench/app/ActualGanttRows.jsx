@@ -72,7 +72,7 @@ function Bar({ mark, row, visibleMarks, model, width, printing, selected, active
   const span = model.end - model.start;
   if (mark.kind === 'plan-point' || mark.kind === 'point') return <PointGantt.Marker {...emphasis}
     task={mark.report ? { task_ref: mark.report.report_ref, start: mark.report.actual_start } : row.item.task}
-    x={printing ? (mark.start - model.start) / span * 100 + '%' : x} top={mark.y} title={title} tone={(mark.kind === 'plan-point' ? 'plan' : '') + (canvasPainted ? ' fg-canvas-point' : '')} selected={selected === row.item.task.task_ref}
+    x={printing ? (mark.start - model.start) / span * 100 + '%' : x} top={mark.y} title={title} tone={(mark.kind === 'plan-point' ? 'plan' : '') + (canvasPainted ? ' fg-canvas-point' : '')} selected={selected}
     data-actual-mark={mark.kind} data-actual-focus-key={focusKey} data-report-ref={mark.report && mark.report.report_ref} data-task-ref={row.item.task.task_ref}
     onSelect={handleClick} onHover={hover} onFocus={handleFocus} onBlur={() => onHover(null)} onKeyDown={keyDown} />;
   const outerStyle = printing
@@ -84,13 +84,17 @@ function Bar({ mark, row, visibleMarks, model, width, printing, selected, active
   return <button type="button" className={'fg-mark fg-' + kind} {...emphasis} data-actual-mark={mark.kind} data-actual-focus-key={focusKey} data-report-ref={mark.report && mark.report.report_ref} data-task-ref={row.item.task.task_ref}
     data-duration-ms={mark.end - mark.start} data-duration-width={size}
     style={outerStyle}
-    title={title} aria-label={title} aria-pressed={selected === row.item.task.task_ref} onClick={handleClick} onMouseEnter={hover} onMouseMove={hover} onMouseLeave={() => onHover(null)} onFocus={handleFocus} onBlur={() => onHover(null)} onKeyDown={keyDown}>
+    title={title} aria-label={title} aria-pressed={selected} onClick={handleClick} onMouseEnter={hover} onMouseMove={hover} onMouseLeave={() => onHover(null)} onFocus={handleFocus} onBlur={() => onHover(null)} onKeyDown={keyDown}>
     <span className="fg-mark-face" style={faceStyle}>{size >= 55 && mark.kind !== 'plan' && <><span>{mark.report.report_no}</span>
       {size >= 150 && <span>{currentReportValue(mark.report.completed_quantity, value => M.number(value) + ' 件') + (M.processingHoursApply(row.item) ? ' · ' + currentReportValue(mark.report.effective_processing_hours, M.hours) : '')}</span>}</>}</span>
   </button>;
 }
 function Rows({ model, view, width, viewport, left, top, height, labelWidth, dense, printing = false, printRowPaths = null, geometry = null, cursor = null, active, onSelect, onHover, onOverlap, onChainTarget, onFocusMark, onStep, patch }) {
   const scale = width / (model.end - model.start), nowX = (model.asOf - model.start) * scale;
+  // 冻结列标识整道工序。逐次报工只高亮对应标记，未指定报工时才选中整道。
+  const { selected, report = null } = view;
+  const markSelected = React.useCallback((row, mark) => row.item.task.task_ref === selected &&
+    (report === null || mark.report?.report_ref === report), [selected, report]);
   const visible = React.useMemo(() => {
     const rows = printing ? model.rows : M.visibleRows(model.rows, Math.max(0, top - 100), top + height + 100);
     return rows.map(row => ({
@@ -113,7 +117,7 @@ function Rows({ model, view, width, viewport, left, top, height, labelWidth, den
     const { item } = row, e = item.execution, t = item.task, marks = row.marks;
     const emptyText = row.kind === 'actual' && !row.reports.length ? emptyReports(row, view.mode) : '';
     const missingStart = row.kind === 'actual' && row.reports.some(r => !r.actual_start);
-    const renderMark = (mark, canvasPainted = false) => <Bar key={mark.key} {...{ mark, row, visibleMarks, model, width, printing, active, onSelect, onHover, onOverlap, onFocusMark, onStep, canvasPainted }} selected={view.selected} />;
+    const renderMark = (mark, canvasPainted = false) => <Bar key={mark.key} {...{ mark, row, visibleMarks, model, width, printing, active, onSelect, onHover, onOverlap, onFocusMark, onStep, canvasPainted }} selected={markSelected(row, mark)} />;
     const point = PointContract.isPoint(t);
     const reportCaption = row.kind === 'remaining'
       ? (point ? '零工时工序已安排 · 完成待确认' : '')
@@ -134,7 +138,7 @@ function Rows({ model, view, width, viewport, left, top, height, labelWidth, den
         {nowX >= 0 && nowX <= width && <i className="fg-now" style={{ left: printing ? nowX / width * 100 + '%' : nowX }} aria-hidden="true" />}
         {row.kind === 'actual' && !point && (row.baseline || row.reports.length > 0) && <i className="fg-baseline-end" data-plan-end={t.end} style={{ left: printing ? (row.planEnd - model.start) / (model.end - model.start) * 100 + '%' : (row.planEnd - model.start) * scale }} title={'计划完工 ' + M.time(t.end)} aria-hidden="true" />}
         {marks.length > 0 && ((dense || marks.length > 50)
-          ? <ActualGanttCanvas.DenseRow {...{ row, marks, visibleMarks, model, width, viewport, left, printing, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }} cursorMarkKey={cursor && cursor.rowKey === row.key ? cursor.markKey : null} graphActive={active} selected={view.selected} />
+          ? <ActualGanttCanvas.DenseRow {...{ row, marks, visibleMarks, model, width, viewport, left, printing, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }} cursorMarkKey={cursor && cursor.rowKey === row.key ? cursor.markKey : null} graphActive={active} markSelected={markSelected} />
           : visibleMarks.map(mark => renderMark(mark)))}
       </div>
       {printing && printRowPaths && geometry && <GanttGraphLayer.Lines geometry={geometry} paths={printRowPaths.get(row.key)} width={width} height={row.height} labelWidth={labelWidth} rowTop={row.top} />}</div>;

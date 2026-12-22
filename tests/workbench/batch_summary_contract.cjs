@@ -404,7 +404,7 @@ async function main() {
     const css = fs.readFileSync(path.join(app, 'styles/31-batches-resources.css'), 'utf8');
     assert(!css.includes('.batch-head > button:first-child'), 'Dead selector .batch-head > button:first-child is removed');
     assert(css.includes('th.batch-col-resizable') && css.includes('padding-right:calc(var(--wb-table-cell-px) + 4px) !important'),
-      'Resizable batch header reserves right clearance beyond 7px resizer in both normal and compact density');
+      'Resizable batch header reserves right clearance beyond 7px resizer');
     assert(css.includes('.batch-sort-btn::after') && css.includes('.batch-sort-label'), 'Sort indicator targets real .batch-sort-btn DOM');
     resizeEnv.h.unmount();
   }

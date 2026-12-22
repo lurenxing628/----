@@ -13,11 +13,20 @@ html[data-theme="dark"] {
   --shadow-md: 0 4px 6px -1px rgba(0,0,0,0.5);
 
   --ui-bg: #0f172a; --ui-card-bg: #1e293b;
-  --ui-text: #f1f5f9; --ui-muted: #94a3b8; --ui-border: #334155;
+  --ui-text: #f1f5f9; --ui-muted: #94a3b8; --ui-border: var(--ui-hairline);
   --ui-shadow-sm: 0 1px 2px 0 rgba(0,0,0,0.4);
   --ui-shadow-md: 0 4px 6px -1px rgba(0,0,0,0.5);
 
   --ui-primary: #3b82f6; --ui-primary-hover: #60a5fa; --ui-primary-soft: #13243a;
+
+  --ui-rule: #51637a;
+  --ui-hairline: #3d5068;
+  --ui-heading-bg: #172235;
+  --ui-field-line: #70859d;
+  --ui-choice-bg: #233e60;
+  --ui-choice-border: #82b3f3;
+  --ui-choice-text: #c6e0ff;
+  --ui-choice-icon: #a1cdff;
 
   --ui-surface: #1e293b; --ui-surface-muted: #162032;
   --ui-surface-soft: #111827; --ui-surface-raised: #1e293b;
