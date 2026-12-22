@@ -1,11 +1,13 @@
 {% extends "workbench/page_base.html" %}
 {% block content %}
+<div class="manual-meta-bar">
+{% if manual_mtime %}<p class="muted">说明书文件更新时间：{{ manual_mtime }}</p>{% endif %}
 <nav class="actions" aria-label="说明书操作">
 {% if back_url %}<a href="{{ back_url }}">{{ back_button_label }}</a>{% endif %}
 {% if download_url %}<a href="{{ download_url }}" download>{{ download_button_label }}</a>{% endif %}
 {% if manual_mode == "page" and full_manual_section_url %}<a href="{{ full_manual_section_url }}">{{ current_manual.full_manual_label }}</a>{% endif %}
 </nav>
-{% if manual_mtime %}<p class="muted">说明书文件更新时间：{{ manual_mtime }}</p>{% endif %}
+</div>
 {% if not manual_available %}<p class="notice" data-level="warning">说明书文件现在读不到，下面显示的是读取失败的原因；下载也暂时不可用。</p>{% endif %}
 <nav class="manual-outline" aria-label="说明书章节">
 <ul>{% for item in outline %}

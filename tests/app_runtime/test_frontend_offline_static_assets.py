@@ -98,6 +98,8 @@ def test_workbench_favicons_are_empty_and_need_no_static_files():
     from urllib.parse import unquote
     from xml.etree import ElementTree
 
+    from flask import Flask, render_template
+
     class Icons(HTMLParser):
         def __init__(self):
             super().__init__()
@@ -108,14 +110,70 @@ def test_workbench_favicons_are_empty_and_need_no_static_files():
             if tag == "link" and "icon" in link.get("rel", "").split():
                 self.urls.append(link["href"])
 
-    for name in ("index", "page_base", "unavailable", "recovery"):
-        icons = Icons()
-        icons.feed((REPO_ROOT / "templates" / "workbench" / (name + ".html")).read_text(encoding="utf-8"))
-        assert len(icons.urls) == 1, name
-        mime, svg = icons.urls[0].split(",", 1)
-        assert mime == "data:image/svg+xml", name
-        root = ElementTree.fromstring(unquote(svg))
-        assert root.tag == "{http://www.w3.org/2000/svg}svg" and len(root) == 0, name
+    app = Flask(
+        "favicon-render-contract",
+        template_folder=str(REPO_ROOT / "templates"),
+        static_folder=str(REPO_ROOT / "static"),
+    )
+    app.secret_key = "favicon-render-contract"
+    app.add_url_rule("/workbench", endpoint="workbench.index", view_func=lambda: "")
+
+    cases = (
+        (
+            "workbench/index.html",
+            {
+                "boot": {"titles": {"dashboard": "值班台"}, "view": "dashboard"},
+                "assets": {"theme_script": "workbench/theme.js", "styles": [], "scripts": []},
+            },
+        ),
+        ("workbench/page_base.html", {"title": "基础页"}),
+        ("workbench/unavailable.html", {"title": "暂不可用", "message": "维护中"}),
+        (
+            "workbench/recovery.html",
+            {
+                "uncertain": False,
+                "operation": None,
+                "host": None,
+                "reference": "",
+                "rows": [],
+                "history_loaded": False,
+                "action_origin": "test",
+                "source_facts": [],
+                "error": None,
+                "result": None,
+                "history_error": None,
+            },
+        ),
+        (
+            "workbench/manual.html",
+            {
+                "title": "使用说明",
+                "back_url": "/workbench",
+                "back_button_label": "返回工作台",
+                "download_url": "/help/download",
+                "download_button_label": "下载完整说明书",
+                "manual_mode": "full",
+                "full_manual_section_url": None,
+                "current_manual": None,
+                "manual_mtime": "2026-12-01 08:00",
+                "manual_available": True,
+                "outline": [],
+                "blocks": [],
+                "related_manuals": [],
+            },
+        ),
+    )
+
+    with app.test_request_context("/workbench"):
+        for template_name, context in cases:
+            rendered = render_template(template_name, **context)
+            icons = Icons()
+            icons.feed(rendered)
+            assert len(icons.urls) == 1, template_name
+            mime, svg = icons.urls[0].split(",", 1)
+            assert mime == "data:image/svg+xml", template_name
+            root = ElementTree.fromstring(unquote(svg))
+            assert root.tag == "{http://www.w3.org/2000/svg}svg" and len(root) == 0, template_name
 
 
 def test_workbench_entry_has_few_requests_and_all_bundled_css_targets_exist():
