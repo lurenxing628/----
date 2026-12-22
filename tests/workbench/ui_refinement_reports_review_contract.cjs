@@ -367,23 +367,61 @@ assert.equal(JSON.stringify(plainGanttContext.scope), JSON.stringify({ plan_ref:
   readState = { ...loadedState, result: { ...loadedState.result, data: { ...loadedState.result.data, scope: reportFilter } } };
   readState.shown = readState.result;
 }
-// 同一工序两条逐次报工，打开哪一条就只标哪一条，关闭详情后清除。
+// 同一工序两条逐次报工（合法 records/event_time 夹具）：打开哪一条就只标哪一条，
+// 快照与下钻 return_to 持久化 selectedReport，返回恢复后精准保留第 2 条身份；无 selectedReport 时不误标首条；关闭详情后清除。
 {
   const rows = [0, 1].map(index => ({ ...closedOutRow, projection_index: index, report_ref: String(index + 1).repeat(48), report_no: 'R' + index }));
-  readState = settledQuery({ ...loadedState.result, data: { ...loadedState.result.data, topic: 'records', rows } });
-  const render = () => nodes(renderReportWorkspace({ initialContext: {}, onNav }));
+  const recordsPage = { ...loadedState.result.data.page, sort: [{ field: 'event_time', direction: 'asc' }] };
+  readState = settledQuery({ ...loadedState.result, data: { ...loadedState.result.data, topic: 'records', page: recordsPage, rows } });
+  const mountRecords = (initialContext = { topic: 'records' }) => {
+    states.length = 0;
+    lastSnapshot = null;
+    navigations.length = 0;
+    return () => nodes(renderReportWorkspace({ initialContext, onNav }));
+  };
   const reportRows = tree => {
     const table = tree.find(node => node.type === T.Table);
     const grid = T.Table(table.props);
     return nodes(T.Grid(grid.props)).filter(node => node.type === 'tr' && node.props.key !== undefined);
   };
   const buttons = tree => nodes(reportRows(tree)).filter(node => node.type === ReportControls.Button);
+  const render = mountRecords();
   buttons(render())[1].props.onClick();
   const opened = render();
   assert.deepEqual(reportRows(opened).map(row => !!row.props['data-selected']), [false, true]);
   assert.deepEqual(buttons(opened).map(button => button.props['aria-expanded']), [false, true]);
-  opened.find(node => node.props.onOpenOperation).props.onClose();
-  assert.deepEqual(reportRows(render()).map(row => !!row.props['data-selected']), [false, false]);
+  assert.equal(lastSnapshot.topic, 'records');
+  assert.equal(lastSnapshot.table.sort, 'event_time');
+  assert.equal(lastSnapshot.selected, closedOutRow.operation_ref);
+  assert.equal(lastSnapshot.selectedReport, rows[1].report_ref, '页面快照持久化所选报工身份');
+  opened.find(node => node.props && node.props.onOpenOperation).props.onOpenOperation(closedOutRow.operation_ref, closedOutRow, 'field');
+  const returnContext = navigations[0][1].return_to.context;
+  assert.equal(returnContext.selected, closedOutRow.operation_ref);
+  assert.equal(returnContext.selectedReport, rows[1].report_ref, '下钻 return_to.context 保留 selectedReport');
+  // 从下钻返回后，按 return_to.context 重新挂载，精准标中第 2 条报工而非落回第 1 条。
+  const renderRestored = mountRecords(returnContext);
+  const restored = renderRestored();
+  assert.deepEqual(reportRows(restored).map(row => !!row.props['data-selected']), [false, true], '返回恢复精准保留第 2 条报工高亮');
+  assert.deepEqual(buttons(restored).map(button => button.props['aria-expanded']), [false, true]);
+  // 关闭详情后同时清除 selected 与 selectedReport。
+  restored.find(node => node.props && node.props.onOpenOperation).props.onClose();
+  const closed = renderRestored();
+  assert.deepEqual(reportRows(closed).map(row => !!row.props['data-selected']), [false, false]);
+  assert.equal(lastSnapshot.selected, null);
+  assert.equal('selectedReport' in lastSnapshot, false, '关闭详情后快照不再携带 selectedReport');
+  // 仅带 selected、不带 selectedReport 恢复 records 专题：详情按工序打开，但不擅自标中第 1 条报工。
+  const opOnly = mountRecords({ topic: 'records', selected: closedOutRow.operation_ref })();
+  assert.deepEqual(reportRows(opOnly).map(row => !!row.props['data-selected']), [false, false], '无 selectedReport 时不误标首条报工');
+  assert(opOnly.find(node => node.props && node.props.onOpenOperation), '工序详情抽屉仍按 selected 正常打开');
+  // 非法 selectedReport 准入拒绝（缺少 selected / selected 为 null / 非 48 位 ref）。
+  for (const badCtx of [
+    { topic: 'records', selectedReport: rows[1].report_ref },
+    { topic: 'records', selected: null, selectedReport: rows[1].report_ref },
+    { topic: 'records', selected: closedOutRow.operation_ref, selectedReport: 'bad-ref' },
+  ]) {
+    const badTree = mountRecords(badCtx)();
+    assert(badTree.find(node => node.type === ReportControls.ErrorBox && node.props.error), '非法 selectedReport 显式报错: ' + JSON.stringify(badCtx));
+  }
 }
 // 两处导出共用的读树工具：导出按钮、状态提示文字、错误框里的错误；turns 让已结束的导出跑完它的后续。
 controlMocks.ErrorBox = function ErrorBox() { return null; };
@@ -1397,6 +1435,31 @@ async function drilldownScopeCleanHoursAndCalibrationContract() {
     assert(resourceTopicChartsText.includes('逐次报工 3 条。'), resourceTopicChartsText);
     assert(resourceTopicChartsText.includes('已知小计 5 小时；工时未知 1 条。'), resourceTopicChartsText);
     assert(!resourceTopicChartsText.includes('逐次报工 2 条') && !resourceTopicChartsText.includes('已知小计 3 小时'), resourceTopicChartsText);
+
+    // 执行复盘分布图空态语义：按生产固定 3 档 finish 与 4 档 aging 覆盖各档位；仅两张均全 0 时输出 data-distributions-empty="true"。
+    const finishLabels = ['提前超过 10 分钟', '按时（偏差不超过 10 分钟）', '晚完成超过 10 分钟'];
+    const agingLabels = ['到期 10 分钟内', '超过 10 分钟到 1 小时', '超过 1 小时到 1 天', '超过 1 天'];
+    const finishBuckets = counts => finishLabels.map((label, index) => ({ label, count: counts[index] }));
+    const agingBuckets = counts => agingLabels.map((label, index) => ({ label, count: counts[index] }));
+    const expandedDistributionsEmpty = (finish, aging, loading = false, hasData = true) => {
+      const section = RealReviewCharts({
+        data: hasData ? {
+          summary: cleanSummary,
+          scope: { focus: 'all', actual_machine_ref: null, actual_operator_ref: null },
+          charts: { trend: [], finish, aging, insights: cleanSummary },
+          resources: { machines: [], people: [] },
+        } : null,
+        expanded: true, loading, resourceView: { kind: 'machine', page: 1 }, onResourceView() {}, onDrill() {}, onActualResource() {},
+      });
+      return section.props['data-distributions-empty'];
+    };
+    assert.equal(expandedDistributionsEmpty(finishBuckets([0, 0, 0]), agingBuckets([0, 0, 0, 0])), 'true', '两张分布图各档均为 0 时标 data-distributions-empty="true"');
+    assert.equal(expandedDistributionsEmpty(finishBuckets([0, 1, 0]), agingBuckets([0, 0, 0, 0])), undefined, '完工偏差非首档有正计数、未确认时长全 0 时不输出 data-distributions-empty');
+    assert.equal(expandedDistributionsEmpty(finishBuckets([0, 0, 2]), agingBuckets([0, 0, 0, 0])), undefined, '完工偏差末档有正计数、未确认时长全 0 时不输出 data-distributions-empty');
+    assert.equal(expandedDistributionsEmpty(finishBuckets([0, 0, 0]), agingBuckets([0, 0, 3, 0])), undefined, '完工偏差全 0、未确认时长非首档有正计数时不输出 data-distributions-empty');
+    assert.equal(expandedDistributionsEmpty(finishBuckets([1, 0, 2]), agingBuckets([0, 1, 0, 1])), undefined, '两张均有数据时不输出 data-distributions-empty');
+    assert.equal(expandedDistributionsEmpty(finishBuckets([0, 0, 0]), agingBuckets([0, 0, 0, 0]), true, true), undefined, '加载中不输出 data-distributions-empty');
+    assert.equal(expandedDistributionsEmpty([], [], false, false), undefined, '无结果时不输出 data-distributions-empty');
 
     // 3. 执行复盘主视图：直连导出 XLSX 复用两维 scope 与 snapshot_ref；onActualResource 原地叠加/取消交集，不跳离页面
     const reviewDownloads = [], reviewNavs = [];

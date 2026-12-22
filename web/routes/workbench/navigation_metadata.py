@@ -98,8 +98,9 @@ _PLAN_CENTER = [
                     "projection_page", "gantt_mode"),
            sidebar_requires={"plan_ref": ["plan_pinned"]}),
 ]
-_REPORT = [_state(("scope", "topic", "table", "selected", "chartsOpen", "catalogOpen", "resourceView", "detailView", _RETURN),
-                  sidebar=("scope", "topic", "table", "selected", "chartsOpen", "catalogOpen", "resourceView", "detailView"))]
+_REPORT = [_state(("scope", "topic", "table", "selected", "selectedReport", "chartsOpen", "catalogOpen", "resourceView", "detailView", _RETURN),
+                  requires={"selectedReport": ["selected"]},
+                  sidebar=("scope", "topic", "table", "selected", "selectedReport", "chartsOpen", "catalogOpen", "resourceView", "detailView"))]
 _PART_LOCATE = ("entity_ref", "stage", "template_operation_ref", "template_external_group_ref")
 _DASHBOARD = ("scope", "tab", "item_ref", "history_page", "analysis_batch_ref", "comparison")
 _CALIB = ("scope", "table", "selected", "sample_ref", "table_widths")

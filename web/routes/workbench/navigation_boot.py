@@ -412,6 +412,10 @@ def _report_restore_context(context):
         )
     if "selected" in context and context["selected"] is not None:
         reference(context["selected"])
+    if "selectedReport" in context and context["selectedReport"] is not None:
+        if context["selected"] is None:
+            _unreadable()
+        reference(context["selectedReport"])
     for key in ("chartsOpen", "catalogOpen"):
         if key in context and type(context[key]) is not bool:
             _invalid("页面地址里报表列表的展开状态填写不对，页面没有打开。请从侧栏进入「报表中心」重新进入。")

@@ -8,7 +8,8 @@ import { EmptyState } from './ResourceControls.jsx';
 const text = value => value == null ? '未知' : String(value);
 // 实际时间缺失写「未确认」，计划时间缺失写「未排」；由调用处按列传缺值说明。
 const time = (value, missing = '未确认') => value ? WorkbenchFormat.dateTime(value) : missing;
-// 表头已写明单位的列，格子里只放精确十进制数字；写在句子里的工时带「小时」；缺值只写「未知」，不拼单位。
+// 单据/明细表与指标卡保留精确十进制（表头已写明单位的列只放数字，写在句子里的工时带「小时」，缺值只写「未知」）；
+// 资源工时汇总表按 hoursWithTitle 与图表同口径（浏览态最多 3 位小数，悬停 title 保留精确原值）。
 const amount = value => value == null ? '未知' : WorkbenchFormat.number(value, { exact: true });
 const hoursText = value => value == null ? '未知' : WorkbenchFormat.hours(value, { exact: true });
 const minutes = value => value == null ? '未知' : WorkbenchFormat.number(value, { digits: 2, trim: true }) + ' 分钟';

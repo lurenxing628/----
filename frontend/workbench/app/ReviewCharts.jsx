@@ -62,7 +62,14 @@ function Charts({ data, open, onChange, onDrill, onActualResource, resourceView,
     time: new Date(row.date + 'T00:00:00').getTime(), label: row.date,
     planned: row.planned, actual: row.actual
   })) : [];
-  const items = (rows, tone) => rows.map(row => ({ ...row, id: row.label, tone }));
+  let hasDistributionData = false;
+  const items = (rows, tone) => rows.map(row => {
+    if (row.count > 0) hasDistributionData = true;
+    return { ...row, id: row.label, tone };
+  });
+  const finish = data ? items(data.charts.finish, 'info') : [];
+  const aging = data ? items(data.charts.aging, 'warning') : [];
+  const bothDistributionsEmpty = hasResult && !loading && !hasDistributionData;
   const body = <>
     <div className="er-overview-grid"><section className="er-section er-trend"><h3>计划与实际累计完工</h3><TrendChart points={points} label="范围内工序累计完工" loading={loading} hasResult={hasResult} /></section>
       <section className="er-section er-insights"><h3>记录要点</h3>{insights && <><p>已确认晚完成 {insights.finish_late} 道；到期未确认 {insights.unclosed_due} 道。</p>
@@ -70,12 +77,12 @@ function Charts({ data, open, onChange, onDrill, onActualResource, resourceView,
         {!noFeedback(insights) && <p>{insights.processing_hours_applicable === false ? '有效加工工时 不适用（外协工序不计有效工时）。' : insights.unknown_hour_events > 0 ? <>有效加工工时 {insightHours(insights.effective_processing_hours)}；已知小计 {insightHours(insights.known_effective_processing_hours)}；工时未知 {insights.unknown_hour_events} 条。</> : <>有效加工工时 {insightHours(insights.effective_processing_hours)}。</>}</p>}
         <div className="rw-actions">{[['finish_late', '晚完成明细'], ['unclosed', '未确认明细'], [data.scope.focus, '工序明细']].map(([focus, label]) =>
           <Button key={label} icon="arrow-right" disabled={disabled} onClick={() => onDrill('delivery', { focus })}>{label}</Button>)}</div></>}</section></div>
-    <div className="er-distribution-grid"><DistributionChart items={data ? items(data.charts.finish, 'info') : []} label="已确认整道完工偏差" loading={loading} hasResult={hasResult} />
-      <DistributionChart items={data ? items(data.charts.aging, 'warning') : []} label="到期未确认已过时长" loading={loading} hasResult={hasResult} /></div>
+    <div className="er-distribution-grid"><DistributionChart items={finish} label="已确认整道完工偏差" loading={loading} hasResult={hasResult} />
+      <DistributionChart items={aging} label="到期未确认已过时长" loading={loading} hasResult={hasResult} /></div>
     <p className="er-method">按当前完工记录汇总每日累计完工数；待确认时长从计划完工时间起计算。</p>
     <ResourceHours data={data} loading={loading} disabled={disabled} onSelect={onActualResource} view={resourceView} onChange={onResourceView} />
   </>;
-  if (expanded) return <section className="er-chart-disclosure er-chart-expanded" data-expanded="true" aria-label={title}><h3 className="er-chart-title">{title}</h3>{body}</section>;
+  if (expanded) return <section className="er-chart-disclosure er-chart-expanded" data-expanded="true" data-distributions-empty={bothDistributionsEmpty ? 'true' : undefined} aria-label={title}><h3 className="er-chart-title">{title}</h3>{body}</section>;
   return <details className="er-chart-disclosure" open={open} onToggle={toggle}><summary>{title}</summary>{body}</details>;
 }
 

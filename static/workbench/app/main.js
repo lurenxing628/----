@@ -31498,9 +31498,16 @@
       planned: row.planned,
       actual: row.actual
     })) : [];
-    const items = (rows2, tone2) => rows2.map((row) => ({ ...row, id: row.label, tone: tone2 }));
-    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工", loading, hasResult })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), insights && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", null, "已确认晚完成 ", insights.finish_late, " 道；到期未确认 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "有效加工工时 不适用（外协工序不计有效工时）。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "；已知小计 ", insightHours(insights.known_effective_processing_hours), "；工时未知 ", insights.unknown_hour_events, " 条。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [["finish_late", "晚完成明细"], ["unclosed", "未确认明细"], [data.scope.focus, "工序明细"]].map(([focus, label3]) => /* @__PURE__ */ react_default.createElement(Button, { key: label3, icon: "arrow-right", disabled, onClick: () => onDrill("delivery", { focus }) }, label3)))))), /* @__PURE__ */ react_default.createElement("div", { className: "er-distribution-grid" }, /* @__PURE__ */ react_default.createElement(DistributionChart, { items: data ? items(data.charts.finish, "info") : [], label: "已确认整道完工偏差", loading, hasResult }), /* @__PURE__ */ react_default.createElement(DistributionChart, { items: data ? items(data.charts.aging, "warning") : [], label: "到期未确认已过时长", loading, hasResult })), /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "按当前完工记录汇总每日累计完工数；待确认时长从计划完工时间起计算。"), /* @__PURE__ */ react_default.createElement(ResourceHours, { data, loading, disabled, onSelect: onActualResource, view: resourceView, onChange: onResourceView }));
-    if (expanded) return /* @__PURE__ */ react_default.createElement("section", { className: "er-chart-disclosure er-chart-expanded", "data-expanded": "true", "aria-label": title5 }, /* @__PURE__ */ react_default.createElement("h3", { className: "er-chart-title" }, title5), body);
+    let hasDistributionData = false;
+    const items = (rows2, tone2) => rows2.map((row) => {
+      if (row.count > 0) hasDistributionData = true;
+      return { ...row, id: row.label, tone: tone2 };
+    });
+    const finish = data ? items(data.charts.finish, "info") : [];
+    const aging = data ? items(data.charts.aging, "warning") : [];
+    const bothDistributionsEmpty = hasResult && !loading && !hasDistributionData;
+    const body = /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("div", { className: "er-overview-grid" }, /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-trend" }, /* @__PURE__ */ react_default.createElement("h3", null, "计划与实际累计完工"), /* @__PURE__ */ react_default.createElement(TrendChart, { points, label: "范围内工序累计完工", loading, hasResult })), /* @__PURE__ */ react_default.createElement("section", { className: "er-section er-insights" }, /* @__PURE__ */ react_default.createElement("h3", null, "记录要点"), insights && /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("p", null, "已确认晚完成 ", insights.finish_late, " 道；到期未确认 ", insights.unclosed_due, " 道。"), /* @__PURE__ */ react_default.createElement("p", null, "逐次报工 ", insights.production_reports, " 条。"), !noFeedback(insights) && /* @__PURE__ */ react_default.createElement("p", null, insights.processing_hours_applicable === false ? "有效加工工时 不适用（外协工序不计有效工时）。" : insights.unknown_hour_events > 0 ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "；已知小计 ", insightHours(insights.known_effective_processing_hours), "；工时未知 ", insights.unknown_hour_events, " 条。") : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, "有效加工工时 ", insightHours(insights.effective_processing_hours), "。")), /* @__PURE__ */ react_default.createElement("div", { className: "rw-actions" }, [["finish_late", "晚完成明细"], ["unclosed", "未确认明细"], [data.scope.focus, "工序明细"]].map(([focus, label3]) => /* @__PURE__ */ react_default.createElement(Button, { key: label3, icon: "arrow-right", disabled, onClick: () => onDrill("delivery", { focus }) }, label3)))))), /* @__PURE__ */ react_default.createElement("div", { className: "er-distribution-grid" }, /* @__PURE__ */ react_default.createElement(DistributionChart, { items: finish, label: "已确认整道完工偏差", loading, hasResult }), /* @__PURE__ */ react_default.createElement(DistributionChart, { items: aging, label: "到期未确认已过时长", loading, hasResult })), /* @__PURE__ */ react_default.createElement("p", { className: "er-method" }, "按当前完工记录汇总每日累计完工数；待确认时长从计划完工时间起计算。"), /* @__PURE__ */ react_default.createElement(ResourceHours, { data, loading, disabled, onSelect: onActualResource, view: resourceView, onChange: onResourceView }));
+    if (expanded) return /* @__PURE__ */ react_default.createElement("section", { className: "er-chart-disclosure er-chart-expanded", "data-expanded": "true", "data-distributions-empty": bothDistributionsEmpty ? "true" : void 0, "aria-label": title5 }, /* @__PURE__ */ react_default.createElement("h3", { className: "er-chart-title" }, title5), body);
     return /* @__PURE__ */ react_default.createElement("details", { className: "er-chart-disclosure", open, onToggle: toggle2 }, /* @__PURE__ */ react_default.createElement("summary", null, title5), body);
   }
   var ReviewCharts = Charts;
@@ -31642,6 +31649,8 @@
 
   // frontend/workbench/app/ReportWorkspace.jsx
   var pendingViewFocus = null;
+  var EMPTY_SELECTION = { selected: null, selectedReport: null };
+  var normalizeSelection = (selected, selectedReport = null) => selected ? { selected, selectedReport: selectedReport ?? null } : EMPTY_SELECTION;
   function admitResourceView(value6) {
     if (value6 === void 0) return { kind: "machine", page: 1 };
     if (!object(value6) || Object.keys(value6).some((key3) => key3 !== "kind" && key3 !== "page"))
@@ -31665,7 +31674,7 @@
   function Workspace4({ mode = "reports", initialContext, initialScope: initialScope2, initialState: initialState2, initialResourceView, initialDetailView, onNav }) {
     const [scope14, setScope] = react_default.useState(initialScope2);
     const [state, setState] = react_default.useState(initialState2);
-    const [revision, refresh2] = react_default.useReducer((value6) => value6 + 1, 0), [{ selected, selectedReport }, setSelection] = react_default.useState({ selected: initialContext.selected ?? null }), [format, setFormat] = react_default.useState("csv"), [catalog5, setCatalog] = react_default.useState(!!initialContext.catalogOpen), [chartsOpen, setChartsOpen] = react_default.useState(!!initialContext.chartsOpen);
+    const [revision, refresh2] = react_default.useReducer((value6) => value6 + 1, 0), [{ selected, selectedReport }, setSelection] = react_default.useState(() => normalizeSelection(initialContext.selected, initialContext.selectedReport)), [format, setFormat] = react_default.useState("csv"), [catalog5, setCatalog] = react_default.useState(!!initialContext.catalogOpen), [chartsOpen, setChartsOpen] = react_default.useState(!!initialContext.chartsOpen);
     const exported = useAsyncAction([scope14, state.topic, revision]);
     const exportStale = Boolean(exported.error && exported.error.code === "snapshot_stale");
     const [resourceView, setResourceView] = react_default.useState(initialResourceView);
@@ -31697,7 +31706,7 @@
       return response2;
     }, [scope14, inputKey, revision], { keep: state.topic });
     const response = request.result, data = response && response.data, shown = request.shown, view2 = shown && shown.data;
-    const selectedRow = selected && view2 && view2.rows.find((row) => row.operation_ref === selected && (!selectedReport || row.report_ref === selectedReport));
+    const selectedRow = selected && view2 && (view2.topic === "records" ? selectedReport ? view2.rows.find((row) => row.operation_ref === selected && row.report_ref === selectedReport) : null : view2.rows.find((row) => row.operation_ref === selected));
     const locked = request.loading || !response;
     const [catalogRead, setCatalogRead] = react_default.useState(null);
     const catalogBasis = response || (request.error ? null : catalogRead);
@@ -31724,6 +31733,7 @@
           direction: data.page.sort[0].direction
         },
         selected,
+        ...selectedReport ? { selectedReport } : {},
         chartsOpen,
         catalogOpen: catalog5,
         resourceView,
@@ -31739,18 +31749,18 @@
       unlockSidebar();
       setScope(next);
       setState((old) => ({ ...old, page: 1, snapshot_ref: void 0 }));
-      setSelection({ selected: null });
+      setSelection(EMPTY_SELECTION);
       setCatalog(false);
       setCatalogRead(null);
     };
     const changePage = (patch) => {
       unlockSidebar();
       setState((old) => ({ ...old, ...patch, snapshot_ref: response.meta.snapshot_ref }));
-      setSelection({ selected: null });
+      setSelection(EMPTY_SELECTION);
     };
-    const selectOperation = (selected2, selectedReport2) => {
+    const selectOperation = (selected2, selectedReport2 = null) => {
       unlockSidebar();
-      setSelection({ selected: selected2, selectedReport: selectedReport2 });
+      setSelection(normalizeSelection(selected2, selectedReport2));
       if (selected2 !== null) setDetailView({ page: 1, size: 10 });
     };
     const toggleCharts = (open) => {
@@ -31889,6 +31899,8 @@
       initialState2 = ReportAPI_default.table(initialContext.table, topic);
       if (initialContext.selected !== void 0 && initialContext.selected !== null && !ref48(initialContext.selected))
         throw failure("原工序编号无效，没有改选其他工序。");
+      if (initialContext.selectedReport !== void 0 && initialContext.selectedReport !== null && (!initialContext.selected || !ref48(initialContext.selectedReport)))
+        throw failure("原报工编号无效，没有改选其他记录。");
       initialResourceView = admitResourceView(initialContext.resourceView);
       initialDetailView = admitDetailView(initialContext.detailView);
     } catch (error2) {

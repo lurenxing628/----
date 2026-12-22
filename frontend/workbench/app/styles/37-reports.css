@@ -157,18 +157,18 @@ body.aps-workbench .rw-workbench :is(.rw-query,.rw-results) {border-inline:0;bor
   .rw-workbench .wb-detail-layout[data-detail-stacked="true"] .rw-detail-facts {grid-template-columns:repeat(3,minmax(0,1fr));}
 }
 .rw-workbench .er-overview-grid > *,.rw-workbench .er-distribution-grid > * {min-width:0;}
-/* 宽屏趋势图占左列。分布图无数据时，其空态与记录要点合用右列。 */
+/* 宽屏趋势图占左列。两张分布图均无数据时，其空态与记录要点合用右列。 */
 @media (min-width:1150px) {
  .rw-workbench .er-chart-disclosure {--review-columns:minmax(0,1.3fr) minmax(340px,1fr);}
  .rw-workbench :is(.er-overview-grid,.er-distribution-grid) {grid-template-columns:var(--review-columns);}
  .rw-workbench :is(.er-insights,.aw-distribution + .aw-distribution) {border-left:1px solid var(--wb-hairline);padding-left:var(--space-3);}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) {display:grid;grid-template-columns:var(--review-columns);column-gap:var(--space-3);align-items:start;}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) > * {grid-column:1/-1;}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) > .er-overview-grid {display:contents;}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) .er-trend {grid-area:2 / 1 / 4 / 2;}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) .er-insights {grid-area:2 / 2 / 3 / 3;}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) .er-distribution-grid {grid-area:3 / 2 / 4 / 3;display:grid;grid-template-columns:1fr;padding:var(--space-2) 0 0 var(--space-3);border-left:1px solid var(--wb-hairline);}
- .rw-workbench .er-chart-expanded:has(.aw-distribution .wb-empty-empty) .aw-distribution {border:0;padding:0;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] {display:grid;grid-template-columns:var(--review-columns);column-gap:var(--space-3);align-items:start;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] > * {grid-column:1/-1;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] > .er-overview-grid {display:contents;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] .er-trend {grid-area:2 / 1 / 4 / 2;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] .er-insights {grid-area:2 / 2 / 3 / 3;}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] .er-distribution-grid {grid-area:3 / 2 / 4 / 3;display:grid;grid-template-columns:1fr;padding:var(--space-2) 0 0 var(--space-3);border-left:1px solid var(--wb-hairline);}
+ .rw-workbench .er-chart-expanded[data-distributions-empty="true"] .aw-distribution {border:0;padding:0;}
  .rw-workbench .er-chart-expanded .aw-distribution:has(.wb-empty-empty) {display:flex;justify-content:space-between;align-items:center;gap:var(--space-2);}
  body.aps-workbench .rw-workbench .aw-distribution:has(.wb-empty-empty) :is(.aw-caption,.wb-empty-empty,.wb-empty-title) {padding:0;margin:0;min-height:0;color:var(--ui-info-muted);font-weight:400;font-size:var(--font-size-1);}
  .rw-workbench .er-chart-expanded .aw-bars > li + li {margin-top:var(--space-1);}
