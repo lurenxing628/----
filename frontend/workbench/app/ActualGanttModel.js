@@ -269,7 +269,7 @@ function criticalParts(node) {
 //   无正时长预约的已完工执行种子（外协/点事件）与零时长计划点事件沿用既有实绩/点锚契约。
 function graphLocations(model, graph) {
   const graphNodes = graph.nodes, hasGraph = graphNodes.size > 0;
-  const result = new Map(), reportBoxes = new Map(), planBoxes = new Map();
+  const result = new Map(), reportBoxes = new Map(), planBoxes = new Map(), rowBoxes = new Map();
   for (const row of model.rows) {
     if (row.kind !== 'actual') continue;
     const ref = row.item.task.task_ref, anchors = model.taskIndex.get(ref).anchors;
@@ -291,6 +291,11 @@ function graphLocations(model, graph) {
       if (mark.key === anchors.entry) point.in = box;
       if (mark.key === anchors.exit) point.out = box;
       if (!hasGraph) continue;
+      let byRow = rowBoxes.get(ref);
+      if (!byRow) rowBoxes.set(ref, byRow = new Map());
+      let list = byRow.get(row);
+      if (!list) byRow.set(row, list = []);
+      list.push(box);
       if (mark.key === 'plan') {
         planBoxes.set(ref, { mark, box, row });
       } else {
@@ -325,7 +330,7 @@ function graphLocations(model, graph) {
               box = found.box;
             } else {
               box = GanttGraph.anchorPoint(found.row, part.startMs, part.endMs, found.row.top + 14, 38);
-              point.boxes.push(box);
+              box.backingBoxes = [found.box];
             }
           }
         } else {
@@ -334,8 +339,13 @@ function graphLocations(model, graph) {
             if (planned && planned.row === targetRow && planned.mark.start === part.startMs && planned.mark.end === part.endMs) {
               box = planned.box;
             } else {
-              box = GanttGraph.anchorPoint(targetRow, part.startMs, part.endMs, targetRow.top + 74, 7);
-              point.boxes.push(box);
+              const backing = planned && planned.row === targetRow
+                ? [planned.box]
+                : (rowBoxes.get(ref)?.get(targetRow) || []);
+              if (backing.length) {
+                box = GanttGraph.anchorPoint(targetRow, part.startMs, part.endMs, targetRow.top + 74, 7);
+                box.backingBoxes = backing;
+              }
             }
           }
         }

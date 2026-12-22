@@ -197,7 +197,7 @@ function Content({ onNavigate, initialContext }) {
   modelRef.current = model;
   const stats = React.useMemo(() => data ? M.metrics(data) : null, [data]);
   const taskIndex = prepared && prepared.taskIndex;
-  const focusTarget = React.useMemo(() => model ? W.recentFocus(model) : { available: false, label: '定位最近报工' }, [model]);
+  const focusTarget = React.useMemo(() => result && model ? W.recentFocus(model) : { available: false, label: '定位最近报工' }, [result, model]);
   const snapshotPosition = model ? W.capture(position, viewport, model, zoom) : null;
   // 页面上下文（快照与返回链同一形状，gamma 导航分类）：查看范围 scope 与查看状态 actual_view 是 keep，进侧栏记忆；所看的计划版本、所选工序与报工
   // 是跨页带来或在这一版里点选的 entry，只放顶层 plan_ref / task_ref / report_ref（侧栏记忆不收），不嵌进 scope 或 actual_view。
@@ -252,6 +252,7 @@ function Content({ onNavigate, initialContext }) {
   const dense = Boolean(data && data.task_count >= 1000);
   function applyFocusTarget(target) {
     if (!model) return;
+    setLocateNotice('');
     const groupIds = model.groups.map(g => g.id);
     const needExpand = Boolean(target.groupId && SegmentLaneModel.isGroupCollapsed(target.groupId, {
       mode: view.mode, groupIds, collapsed: view.collapsed, printing,
@@ -401,7 +402,6 @@ function Content({ onNavigate, initialContext }) {
     const next = GanttPresentation.stepIndex(event.key, markIndex, row.marks.length);
     if (next !== undefined) {
       event.preventDefault(); event.stopPropagation();
-      if (next === markIndex) return;
       setHover(null);
       moveFocusTo(row, row.marks[next]);
       return;
@@ -614,7 +614,7 @@ function Content({ onNavigate, initialContext }) {
     height: printing ? model.height : position.height - 52,
     left: renderLeft,
     width: renderViewport,
-  }, { locationIndex }) : null, [active, model, renderWidth, printing, position.top, position.left, position.height, renderLeft, renderViewport, locationIndex]);
+  }, { locationIndex, actualBars: true }) : null, [active, model, renderWidth, printing, position.top, position.left, position.height, renderLeft, renderViewport, locationIndex]);
   const printRowPaths = React.useMemo(() => {
     if (!printing || !model || !geometry || !model.rows.length) return null;
     const buckets = GanttGraphLayer.bucketPaths(geometry.paths, model.rows.map(row => ({ top: row.top, bottom: row.top + row.height })));
@@ -738,17 +738,17 @@ function Content({ onNavigate, initialContext }) {
           <details className="wb-gantt-detail-section" open><summary>执行与完工偏差</summary><div className="wb-gantt-detail-section-body fg-detail-facts">
             {selectedLines}
             <label className="fg-report-selector">逐次报工 <select aria-label="选择报工详情" value={view.report === null ? '' : view.report} onChange={e => patch({ report: e.target.value === '' ? null : e.target.value })}><option value="">整道工序</option>{reportOptions}</select></label>
-            <Button icon="search" disabled={!report || !report.actual_start} onClick={() => locate()}>定位本次报工</Button>
+            <Button icon="search" disabled={!result || !report || !report.actual_start} onClick={() => locate()}>定位本次报工</Button>
             {gapReportButtons}
             {report && <p>登记：{M.time(report.recorded_at)} · 历史版本 {report.revision_count} 条</p>}
             <Button icon="arrow-right" onClick={openField}>到现场记录核对或补齐</Button>
           </div></details>
           <details className="wb-gantt-detail-section" open><summary>完整工艺路线</summary><div className="wb-gantt-detail-section-body">
-            <GanttRouteList index={graph} targetRef={selected.task.task_ref} loadedRefs={model.taskIndex}
+            <GanttRouteList index={graph} targetRef={selected.task.task_ref} loadedRefs={model.taskIndex} disabled={!result}
               onSelect={ref => { locate(ref); }} />
           </div></details>
           {data.gantt_graph.state === 'available' && data.gantt_graph.critical_task_refs.length > 0 && <details className="wb-gantt-detail-section" open={chainOpen} onToggle={e => setChainOpen(e.currentTarget.open)}><summary>计划关键链</summary>{chainOpen && <div className="wb-gantt-detail-section-body">
-            <Chain index={graph} model={model} selected={view.selected} report={view.report} criticalVisible={geometry.criticalVisible}
+            <Chain index={graph} model={model} selected={view.selected} report={view.report} criticalVisible={geometry.criticalVisible} disabled={!result}
               onLocate={(ref, segIndex) => locate(ref, segIndex, { critical: true })} /></div>}</details>}
         </> : <p className="fg-muted">点击工序查看详情与完整工艺路线。</p>}</div>
       </aside>}</div></>}

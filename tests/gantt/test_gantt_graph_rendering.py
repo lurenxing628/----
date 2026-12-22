@@ -21,7 +21,7 @@ for (const items of [data.tasks.map(task=>({task})),[],data.tasks.slice(0,1).map
   assert.equal(h.walk(tree).filter(node=>node.props['data-chain-edge-reason']).length,index.graph.critical_edges.length);
   buttons[0].props.onClick({currentTarget:{}});
   assert.equal(located.at(-1),expected[0]);
-  if (!items.length) assert(buttons.every(button=>h.text(button).includes('当前视图外')));
+  if (!items.length) assert(buttons.every(button=>h.text(button).includes('筛选范围外')));
 }
 return true;
 """)

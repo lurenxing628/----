@@ -9,6 +9,7 @@
   box-shadow:0 -2px var(--wb-gantt-gold);
 }
 .fg-live .fg-virtual-row[data-gantt-critical]>.fg-frozen { box-shadow:inset 2px 0 var(--wb-gantt-gold); }
+.fg-live .fg-virtual-row.is-selected[data-gantt-critical]>.fg-frozen { box-shadow:inset 2px 0 var(--wb-gantt-gold),inset 0 0 0 1px var(--ui-choice-border); }
 .fg-live .fg-frozen .fg-task-select { font-weight:500; }
 .fg-live .fg-virtual-row.is-selected .fg-task-select { font-weight:600;color:var(--ui-choice-text); }
 .fg-live .fg-detail-facts { font-size:var(--font-size-2);line-height:20px; }

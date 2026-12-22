@@ -10,10 +10,9 @@ function RouteGroup({ group, target, previous, loadedRefs, onSelect, disabled, c
   const label = group.pieceId === null ? '共同工序' : '分件 ' + group.pieceId;
   const children = (!collapsible || open) && <ul className="gantt-route-list">{group.nodes.map(node => {
     const outside = !loadedRefs.has(node.task_ref), parents = previous.get(node.task_ref);
-    const related = target.piece_id === null || node.piece_id === null || node.piece_id === target.piece_id;
     const start = F.dateTime(node.start), end = F.dateTime(node.end), sameDay = start.slice(0, 10) === end.slice(0, 10);
-    return <li key={node.task_ref} className="gantt-route-node" data-gantt-route-node={node.task_ref} data-selected={node.task_ref === target.task_ref || undefined}
-      data-related={related || undefined} data-outside={outside || undefined}>
+    return <li key={node.task_ref} className="gantt-route-node" data-gantt-route-node={node.task_ref}
+      data-outside={outside || undefined}>
       <Button className="btn gantt-route-select" data-wb-print-value disabled={disabled} aria-current={node.task_ref === target.task_ref ? 'step' : undefined}
         aria-label={'定位工序 ' + pieceLabel(node) + ' · ' + operationLabel(node)} onClick={() => onSelect(node.task_ref)}
         title={F.dateTime(node.start, { seconds: true, fractions: true }) + ' 至 ' + F.dateTime(node.end, { seconds: true, fractions: true })}>

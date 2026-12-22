@@ -1,4 +1,5 @@
 import { barBody, isBarPaintedInViewport } from './GanttPresentation.js';
+import SegmentLaneModel from './SegmentLaneModel.js';
 
 function create(graph) {
   const nodes = new Map(), operations = new Map(), batchFacts = new Map(), missingPredecessors = new Map();
@@ -129,7 +130,7 @@ function locationIndex(points) {
   for (const row of rows) { bottom = Math.max(bottom, row.bottom); row.lastBottom = bottom; }
   return { locations: points, rows };
 }
-function paths(active, model, width, viewport, { locationIndex: prepared, withInset = false }) {
+function paths(active, model, width, viewport, { locationIndex: prepared, withInset = false, actualBars = false }) {
   if (viewport.width <= 0 || viewport.height <= 0) return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active.target };
   const points = prepared.locations, visible = new Set(), visibleBoxes = new Set(), span = model.end > model.start ? model.end - model.start : 1, scale = width / span;
   const x = value => (value - model.start) * scale;
@@ -143,12 +144,19 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
   // 实际甘特的 critical 边读冻结端点（criticalIn / criticalOut / criticalSplit / criticalSegments），related 边读实时首尾 in / out；
   // 计划/候选甘特带段序号的边在未拆段整道回退（!point.split）时仅 batch 视图回退整道条，
   // machine / operator 泳道模式返回 null 省略未展开段边，不把其他资源段错画到整道包络条上。
+  const isSpanVisible = actualBars
+    ? (start, end) => {
+        const { paintLeft, paintWidth } = SegmentLaneModel.barHitBox((start - model.start) * scale, (end - start) * scale, width);
+        return paintLeft + paintWidth > leftPx && paintLeft < rightPx;
+      }
+    : (start, end) => isBarPaintedInViewport(start, end, leftPx, rightPx, model.start, scale, withInset);
+  const inViewport = box => (box.start === box.end
+    ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad
+    : isSpanVisible(box.start, box.end))
+    && box.markBottom > viewport.top && box.markTop < viewport.top + viewport.height;
   for (let row = low; row < prepared.rows.length && prepared.rows[row].top < viewport.top + viewport.height; row++) {
     for (const { ref, box } of prepared.rows[row].entries) {
-      const inTime = box.start === box.end
-        ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad
-        : isBarPaintedInViewport(box.start, box.end, leftPx, rightPx, model.start, scale, withInset);
-      if (inTime && box.markBottom > viewport.top && box.markTop < viewport.top + viewport.height) {
+      if (inViewport(box)) {
         visibleBoxes.add(box);
         if (!visible.has(ref)) { visible.add(ref); if (active.critical.has(ref)) criticalVisible++; if (active.related.has(ref)) relatedVisible++; }
       }
@@ -176,6 +184,8 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
     }
     return whole;
   };
+  const boxVisible = box => box && (visibleBoxes.has(box)
+    || (Array.isArray(box.backingBoxes) && inViewport(box) && box.backingBoxes.some(b => visibleBoxes.has(b))));
   const adjacency = active.adjacency, drawnEdges = [];
   for (const ref of visible) {
     const fromPoint = points.get(ref);
@@ -183,7 +193,9 @@ function paths(active, model, width, viewport, { locationIndex: prepared, withIn
       const { edge } = record, to = edge.to_task_ref;
       if (!visible.has(to)) continue;
       const from = edgeOut(fromPoint, edge), toBox = edgeIn(points.get(to), edge);
-      if (visibleBoxes.has(from) && visibleBoxes.has(toBox)) drawnEdges.push({ from, to: toBox, edge, order: record.order });
+      if (boxVisible(from) && boxVisible(toBox)) {
+        drawnEdges.push({ from, to: toBox, edge, order: record.order });
+      }
     }
   }
   drawnEdges.sort((a, b) => a.order - b.order);

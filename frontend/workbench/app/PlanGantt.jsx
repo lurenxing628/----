@@ -449,7 +449,6 @@ function PlanGantt({ data, prepared: facts, graph, asOf, selected, onSelect, que
     const next = V.stepIndex(event.key, index, row.items.length);
     if (next !== undefined) {
       event.preventDefault();
-      if (next === index) return;
       setHover(null);
       moveFocusTo(row, row.items[next]);
       return;

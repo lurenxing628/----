@@ -374,14 +374,14 @@ function ticks(start, end, width, left, visibleWidth) {
 function taskTitle(task, segIndex, conflict, critical = false) {
   const seg = segIndex === null ? null : task.occupied_segments[segIndex];
   const resource = kind => barLabel({ task, seg }, kind);
-  return [task.batch_id + ' · ' + task.sequence + ' ' + task.process_label, pieceLabel(task),
+  return [(critical ? '关键工序 · ' : '') + task.batch_id + ' · ' + task.sequence + ' ' + task.process_label, pieceLabel(task),
     '本工序目标量：' + quantityLabel(task.quantity) + ' · 计划来源整批量：' + quantityLabel(task.batch_quantity),
     task.quantity_reason ? quantityReasons[task.quantity_reason] : null,
     PointContract.isPoint(task) ? '零工时工序 · 0 小时 · 不占设备人员' : null,
     seg ? SegmentLaneModel.segmentOrdinal(segIndex, task.occupied_segments.length, seg) + timeLabel(seg.start) + ' 至 ' + timeLabel(seg.end) : timeLabel(task.start) + ' 至 ' + timeLabel(task.end),
     seg ? '整道工序：' + timeLabel(task.start) + ' 至 ' + timeLabel(task.end) : null,
     executorText(task, resource('machine') + ' / ' + resource('operator')),
-    critical ? '关键工序' : null, conflict ? '资源时间冲突（安排重叠）' : null].filter(Boolean).join('\n');
+    conflict ? '资源时间冲突（安排重叠）' : null].filter(Boolean).join('\n');
 }
 // 选中的一条（selected = { task, before, segIndex }）在 mode 维度、显式日期窗内有没有甘特条，与搜索和“只看变化”无关
 // （与泳道同一套条与段身份：SegmentLaneModel.bars 入窗，barPicked 判断这一条是否代表所选的段），区分“被筛选藏起”和“本就在日期窗外”。

@@ -37,16 +37,16 @@ try {
     .props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
   let tree = page.update();
   const routeNode = (root, ref) => h.walk(root).find(node => node.props && node.props['data-gantt-route-node'] === ref);
+  const routeButton = (root, ref) => h.walk(routeNode(root, ref)).find(node => node.type === 'button' && String(node.props['aria-label']).startsWith('定位工序'));
   const hidden = routeNode(tree, second);
   assert(hidden, 'The full route lists the loaded operation');
   assert.strictEqual(hidden.props['data-outside'], undefined, 'A loaded operation hidden by the local search is not outside the range');
   assert(!h.text(hidden).includes('范围外'));
-  h.walk(hidden).find(node => node.type === 'button' && String(node.props['aria-label']).startsWith('定位工序'))
-    .props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
+  routeButton(tree, second).props.onClick({ currentTarget: {}, preventDefault() {}, stopPropagation() {} });
   tree = page.update();
   assert(!h.text(tree).includes('这道工序不在当前日期、资源或批次范围内'), 'Locating a loaded operation is not refused');
   assert(!h.text(tree).includes('选中工序在当前筛选范围外'), 'Locating clears the local search that hid it');
-  assert.strictEqual(routeNode(tree, second).props['data-selected'], true);
+  assert.strictEqual(routeButton(tree, second).props['aria-current'], 'step');
   page.unmount();
 } finally {
   SessionQuery.useQuery = origUseQuery;
@@ -199,9 +199,10 @@ try {
   h.walk(page.tree).find(n => n.type === 'button' && n.props['aria-controls'] === 'actual-gantt-detail').props.onClick(clickEvt());
   page.update();
   const routeNode = (root, ref) => h.walk(root).find(n => n.props && n.props['data-gantt-route-node'] === ref);
-  h.walk(routeNode(page.tree, second)).find(n => n.type === 'button' && String(n.props['aria-label']).startsWith('定位工序')).props.onClick(clickEvt());
+  const routeButton = (root, ref) => h.walk(routeNode(root, ref)).find(n => n.type === 'button' && String(n.props['aria-label']).startsWith('定位工序'));
+  routeButton(page.tree, second).props.onClick(clickEvt());
   page.update();
-  assert.strictEqual(routeNode(page.tree, second).props['data-selected'], true, '隐藏的自制工序被成功选中定位');
+  assert.strictEqual(routeButton(page.tree, second).props['aria-current'], 'step', '隐藏的自制工序被成功选中定位');
   assert.strictEqual(extToggle().props['aria-expanded'], false, '定位隐藏自制工序后已手动折叠的 external 外协组保持折叠');
   page.unmount();
 } finally {
@@ -245,11 +246,12 @@ try {
   const countText = () => h.text(h.walk(page.tree).find(n => n.props && n.props['data-actual-count']));
   assert(countText().includes('1 / 3 道工序'), countText());
   const routeNode = ref => h.walk(page.tree).find(n => n.props && n.props['data-gantt-route-node'] === ref);
-  h.walk(routeNode(third)).find(n => n.type === 'button' && String(n.props['aria-label']).startsWith('定位工序')).props.onClick(clickEvt());
+  const routeButton = ref => h.walk(routeNode(ref)).find(n => n.type === 'button' && String(n.props['aria-label']).startsWith('定位工序'));
+  routeButton(third).props.onClick(clickEvt());
   await page.settle();
   assert.strictEqual(onlySelectedInput().props.checked, true, 'Locating another operation keeps onlySelected enabled');
   assert(countText().includes('1 / 3 道工序'), 'View stays 1 / 3 instead of expanding to 3 / 3: ' + countText());
-  assert.strictEqual(routeNode(third).props['data-selected'], true);
+  assert.strictEqual(routeButton(third).props['aria-current'], 'step');
   // 放大并记下定位后的目标横坐标，手动横向平移远离目标后再次定位同一任务 third -> 立即精确滚回目标位置
   h.walk(page.tree).find(n => n.type === 'button' && n.props['aria-label'] === '放大时间轴').props.onClick(clickEvt());
   await page.settle();

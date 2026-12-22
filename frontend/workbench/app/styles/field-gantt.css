@@ -65,27 +65,6 @@
 .fg-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 12px; min-width: 0; margin: 0; }
 .fg-lg { display: inline-flex; align-items: center; gap: 7px; font-size: var(--font-size-1); font-weight: 400; color: var(--wb-gantt-muted); }
 .fg-lg i { flex: none; }
-.fg-chain-unavailable { display: inline-flex; align-items: center; gap: 6px; font-size: var(--font-size-1); line-height: 18px; color: var(--wb-gantt-muted); }
-.fg-chain-unavailable svg { width: 14px; height: 14px; flex: none; }
-.fg-chain-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: var(--font-size-2); color: var(--ui-text); }
-.fg-chain-caption { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; min-height: 20px; min-width: 0; margin-bottom: 6px; font-size: var(--font-size-1); line-height: 18px; color: var(--wb-gantt-muted); }
-.fg-chain-caption strong { flex: 1; min-width: 0; color: var(--ui-text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.fg-chain-caption small { flex: none; font-size: var(--font-size-1); }
-.fg-chain-context { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.fg-chain-duration { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; color: var(--ui-text); font-size: var(--font-size-1); line-height: 16px; font-variant-numeric: tabular-nums; }
-.fg-tick-hint { white-space: nowrap; color: var(--wb-gantt-muted); font-size: var(--font-size-1); line-height: 18px; }
-.fg-chain-list { display: flex; align-items: flex-start; overflow-x: auto; overflow-y: hidden; gap: 6px; height: 58px; box-sizing: border-box; }
-.fg-chain-filtered { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: var(--font-size-1); line-height: 16px; color: var(--wb-gantt-muted); }
-.fg-chain-filtered { display: block; height: 16px; }
-.fg-chain-empty { color: var(--wb-gantt-muted); font-size: var(--font-size-1); line-height: 40px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fg-chain-node:disabled { opacity: 1; border-color: var(--ui-border); color: var(--wb-gantt-muted); cursor: default; }
-.fg-chain-link { display: flex; align-items: center; height: 40px; flex: none; color: var(--wb-gantt-gold); }
-.fg-chain-link svg { width: 14px; height: 14px; }
-.fg-chain-lines { position: absolute; left: 0; top: 0; z-index: 1; pointer-events: none; overflow: visible; }
-.fg-chain-edge, .fg-chain-arrow { fill: none; stroke: var(--wb-gantt-gold); stroke-width: 1.5px; }
-.fg-chain-edge.resource { stroke-dasharray: 5 4; }
-.fg-chain-edge { pointer-events: stroke; }
-.fg-scope .is-chain-task { --fg-mark: var(--wb-gantt-gold); outline: none; box-shadow: inset 0 0 0 2px var(--fg-mark); }
 .fg-sw-plan, .fg-sw-act { width: 26px; height: 14px; border-radius: var(--wb-gantt-radius-bar); box-sizing: border-box; }
 .fg-sw-ref { width: 0; height: 16px; border-left: 2px solid var(--wb-gantt-plan-edge); }
 .fg-sw-start { width: 7px; height: 16px; border-left: 3px solid var(--wb-gantt-primary-edge); }
@@ -111,11 +90,6 @@
 .fg-reference-row .gb-res-main { padding-top: 6px; padding-bottom: 6px; }
 .fg-reference-row .fg-state { padding-top: 4px; padding-bottom: 4px; }
 .fg-reference-row .fg-state-badge { padding: 2px 4px; gap: 0; }
-.fg-scope .is-selected-task .gb-res-main { box-shadow: inset 3px 0 0 var(--wb-gantt-primary-edge); }
-.fg-scope [data-chain-kind]:focus-visible { --fg-mark: var(--ui-primary); outline: none; box-shadow: inset 0 0 0 1px var(--fg-mark); }
-.fg-scope .fg-ref.is-chain-task, .fg-scope .fg-ref:focus-visible,
-.fg-scope .fg-start.is-chain-task, .fg-scope .fg-start:focus-visible { border-left-color: var(--fg-mark); }
-.fg-scope .fg-ref.is-chain-task::before, .fg-scope .fg-ref:focus-visible::before { border-top-color: var(--fg-mark); }
 .fg-row-heading { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; color: var(--ui-text); font-size: var(--font-size-1); font-weight: 500; }
 .fg-row-heading strong { margin-left: auto; font-size: var(--font-size-1); line-height: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .fg-row-heading.is-actual { color: var(--wb-gantt-primary-ink); }

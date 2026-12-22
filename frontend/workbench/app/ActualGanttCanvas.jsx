@@ -6,7 +6,7 @@ import ActualGanttWindow from './ActualGanttWindow.js';
 
 function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, printing = false, cursorMarkKey = null, markSelected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
   const ref = React.useRef(null);
-  const pointerFocus = React.useRef(false), [focused, setFocused] = React.useState(false);
+  const [focused, setFocused] = React.useState(false);
   const activeIndex = Math.max(0, cursorMarkKey ? marks.findIndex(mark => mark.key === cursorMarkKey) : marks.findIndex(mark => markSelected(row, mark)));
   const active = marks[activeIndex], critical = graphActive.critical.has(row.item.task.task_ref);
   GanttPresentation.useCanvasPaint(ref, (ctx, w, h, colors) => {
@@ -67,8 +67,8 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
   }
   const label = '第 ' + (activeIndex + 1) + ' / ' + marks.length + ' 个色块；' + M.markTitle(active, row.item, model.labels, critical) + '；方向键切换色块，Home/End 跳到首末，Enter/空格查看详情';
   return <><canvas ref={ref} className="fg-row-canvas" data-actual-canvas data-actual-canvas-row={row.key} data-active-mark={active.key} role="button" tabIndex={0} aria-pressed={markSelected(row, active)} style={{ left, width: viewport }} aria-label={label}
-    onMouseDown={() => { setFocused(false); pointerFocus.current = true; }} onMouseUp={() => { pointerFocus.current = false; }}
-    onFocus={() => { setFocused(!pointerFocus.current); if (!pointerFocus.current) reveal(active); pointerFocus.current = false; }} onBlur={() => { setFocused(false); onHover(null); }}
+    onMouseDown={() => setFocused(false)}
+    onFocus={e => { const visible = e.currentTarget.matches(':focus-visible'); setFocused(visible); if (visible) reveal(active); }} onBlur={() => { setFocused(false); onHover(null); }}
     onClick={e => {
       const hits = hitsAt(e);
       if (hits.length === 1) {

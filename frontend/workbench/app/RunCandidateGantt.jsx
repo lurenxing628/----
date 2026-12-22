@@ -52,6 +52,7 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
   const selectedIndex = row.items.findIndex(item => M.picks(pick, item, baseline));
   const cursorIndex = cursorBarKey ? row.items.findIndex(item => itemKey(item) === cursorBarKey) : selectedIndex;
   const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
+  const stepFrom = cursorIndex >= 0 ? cursorIndex : cursorItem ? row.items.indexOf(cursorItem) : -1;
   P.useCanvasPaint(ref, (ctx, w, h, colors) => {
     const paintScale = (printing ? w : width) / (model.end - model.start);
     let focusBox;
@@ -123,13 +124,14 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
       else if (found.length > 1) onOverlap({ x: event.clientX, y: event.clientY, options: found.map(option), trigger: event.currentTarget, choose: item => choose(item, true) });
     }}
     onKeyDown={event => {
-      setFocused(true);
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        if (!busy) choose(cursorItem || row.items[0], true);
+        const item = cursorItem || row.items[0];
+        if (!busy && item) choose(item, true);
         return;
       }
-      onStep(event, row, cursorIndex);
+      setFocused(true);
+      onStep(event, row, stepFrom);
     }} />;
 }
 function TaskCells({ task: t, planned, busy, onDetails, print }) {
@@ -284,7 +286,6 @@ function RunCandidateGantt({ data, prepared: facts, busy, canCompare, changedOps
     const next = GanttPresentation.stepIndex(event.key, index, row.items.length);
     if (next !== undefined) {
       event.preventDefault();
-      if (next === index) return;
       setHover(null);
       moveFocusTo(row, row.items[next]);
       return;

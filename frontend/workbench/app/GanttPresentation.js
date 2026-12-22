@@ -33,8 +33,11 @@ function axis({ start, end, width, left = 0, viewport = width }) {
   const step = PlanGanttModel.tickStep(start, end, width);
   if (left === 0 && (!ticks.length || ticks[0].x > 75)) ticks.unshift({ at: start, x: 0, label: PlanGanttModel.wire(start) });
   return { bands, ticks: ticks.map(tick => {
-    const label = step >= DAY * 28 ? tick.label.slice(0, 7) : step >= DAY ? tick.label.slice(5, 10)
-      : step < 60000 ? tick.label.slice(11, 19) : tick.label.slice(11, 16);
+    const label = unit === 'year'
+      ? tick.label.slice(0, 7)
+      : unit === 'month'
+        ? tick.label.slice(5, 10)
+        : tick.label.slice(11, step < 60000 ? 19 : 16);
     // 保留边缘网格线，只有能完整放下的刻度才印文字。
     const showLabel = tick.x >= left && tick.x + label.length * 8 + 12 <= Math.min(width, left + viewport);
     return { ...tick, label, showLabel };
@@ -309,9 +312,10 @@ function paintBar(ctx, { x, y, width, height, fill, edge, lineWidth = 1, dashed 
   }
   if (lines && lines.primary) {
     const textX = Math.max(0, x) + 4, room = Math.min(viewport, x + width) - textX - 4;
+    const dotReserve = width >= 28 && x + width - 8 < viewport ? 10 : 0;
     ctx.font = font; ctx.fillStyle = textColor;
-    ctx.fillText(fitText(ctx, lines.primary, room), textX, y + (lines.secondary ? 16 : height / 2 + 4));
-    if (lines.secondary) ctx.fillText(fitText(ctx, lines.secondary, room), textX, y + 31);
+    ctx.fillText(fitText(ctx, lines.primary, Math.max(0, room - (retained && lines.secondary ? dotReserve : 0))), textX, y + (lines.secondary ? 16 : height / 2 + 4));
+    if (lines.secondary) ctx.fillText(fitText(ctx, lines.secondary, Math.max(0, room - (onTime ? dotReserve : 0))), textX, y + 31);
   }
   if (width >= 28 && (onTime || retained)) {
     ctx.fillStyle = statusColor;

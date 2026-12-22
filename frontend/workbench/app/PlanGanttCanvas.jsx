@@ -16,6 +16,7 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
     ? row.items.findIndex(item => SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey)
     : row.items.findIndex(picked);
   const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
+  const stepFrom = cursorIndex >= 0 ? cursorIndex : cursorItem ? row.items.indexOf(cursorItem) : -1;
   V.useCanvasPaint(ref, (ctx, w, _h, colors) => {
     let focusBox;
     for (const item of items) {
@@ -55,9 +56,9 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
     onMouseDown={() => setFocused(false)} onFocus={e => setFocused(e.currentTarget.matches(':focus-visible'))} onBlur={() => setFocused(false)}
     onMouseMove={event => at(event, false)} onMouseLeave={() => onPointer(null, 0, 0, false)} onClick={event => at(event, true)}
     onKeyDown={event => {
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); const item = cursorItem || row.items[0]; if (item) onSelect(item.task, row.before, item.segIndex); return; }
       setFocused(true);
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); const item = cursorItem || row.items[0]; onSelect(item.task, row.before, item.segIndex); return; }
-      onStep(event, cursorIndex);
+      onStep(event, stepFrom);
     }} />;
 }
 // 全局时间轴：按每道当前安排真实占用的时间统计像素桶，有实占段的逐段计（历史实绩段与计划尾段，段间空档不计），没有展开段的计整道起止；

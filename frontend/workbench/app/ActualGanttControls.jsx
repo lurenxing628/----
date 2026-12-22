@@ -33,17 +33,16 @@ function Toolbar({ view, patch, model, data, zoom, width, onZoom, onFit, onLocat
   </div>;
 }
 const edgeLabels = { process: '工艺先后', machine: '设备接续', operator: '人员接续' };
-function chainTime(value) {
-  const time = M.time(value);
-  return time.includes('.') ? time.replace(/0+$/, '') : time;
+function formatChainTime(exact) {
+  return exact.endsWith(':00') ? exact.slice(0, -3) : exact.replace(/(\.\d*?[1-9])0+$/, '$1');
 }
-function chainRange(start, end) {
-  const first = chainTime(start), last = chainTime(end);
+function chainRange(start, end, range) {
+  const first = formatChainTime(range.startExact), last = formatChainTime(range.endExact);
   const sameDay = first.slice(0, 10) === last.slice(0, 10);
   return <small className="fg-chain-range"><time dateTime={start}>{first}</time>
     <time dateTime={end}>{sameDay ? '→ ' + last.slice(11) : '至 ' + last}</time></small>;
 }
-function Chain({ index, model, selected, report, criticalVisible, onLocate }) {
+function Chain({ index, model, selected, report, criticalVisible, disabled = false, onLocate }) {
   const { graph, nodes } = index, locateRef = React.useRef(onLocate);
   locateRef.current = onLocate;
   const sequence = React.useMemo(() => {
@@ -79,17 +78,18 @@ function Chain({ index, model, selected, report, criticalVisible, onLocate }) {
         const part = hasSeg ? parts[segIndex] : (parts.length === 1 ? parts[0] : null);
         const segText = hasSeg && part ? prefix + '第 ' + (segIndex + 1) + ' / ' + parts.length + ' 段' + (part.kind === 'planned' ? '计划' : '实占') : null;
         const start = part ? part.start : node.start, end = part ? part.end : node.end;
+        const range = WorkbenchFormat.rangeParts(start, end);
         const current = ref === selected && (!hasSeg || part?.report_ref === report);
-        return <Button key={role || 'single'} className="fg-chain-node" icon="search" data-chain-node={ref} data-chain-segment={segIndex !== null ? segIndex : undefined}
+        return <Button key={role || 'single'} className="fg-chain-node" icon="search" disabled={disabled} data-chain-node={ref} data-chain-segment={segIndex !== null ? segIndex : undefined}
           data-chain-segment-role={role || undefined} aria-current={current ? 'step' : undefined}
-          title={M.taskLabel(node) + (segText ? ' · ' + segText : '') + ' · ' + M.time(start) + ' 至 ' + M.time(end)} onClick={() => locateRef.current(ref, segIndex)}>
+          title={M.taskLabel(node) + (segText ? ' · ' + segText : '') + ' · ' + range.title} onClick={() => locateRef.current(ref, segIndex)}>
           <span className="fg-chain-node-label"><strong>{node.batch_id} · {M.pieceLabel(node)}</strong><small>{node.sequence} {node.process_label}</small>
-            {segText && <small>{segText}</small>}{chainRange(start, end)}
+            {segText && <small>{segText}</small>}{chainRange(start, end, range)}
             {!model.shownRefs.has(ref) && <small>筛选范围外</small>}</span>
         </Button>;
       })}
     </div>;
-  }), [sequence, nodes, model.shownRefs, selected, report]);
+  }), [sequence, nodes, model.shownRefs, selected, report, disabled]);
   const shownCount = React.useMemo(() => graph.critical_task_refs.reduce((count, ref) => count + (model.shownRefs.has(ref) ? 1 : 0), 0), [graph.critical_task_refs, model.shownRefs]);
   return <div className="fg-chain-strip" aria-label="所选计划关键链">
     <div className="fg-chain-flow" role="group" aria-label="关键链工序">{steps}</div>

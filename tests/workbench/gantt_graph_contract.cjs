@@ -745,7 +745,25 @@ assert(daily.ticks.some(t => t.showLabel), '缩写后仍显示中间刻度');
 const partialAxis = P.axis({ start, end, width: 840, left: 465, viewport: 180 });
 assert.equal(partialAxis.bands[0].label, '');
 assert.equal(partialAxis.bands[1].x, 480);
-assert(partialAxis.ticks.filter(t => t.showLabel).every(t => t.x >= 465 && t.x < 645));
+assert.deepEqual(Array.from(partialAxis.ticks.filter(t => t.showLabel), t => t.x), [480], '局部视口仅显示落入范围的 00:00 刻度（非空数组断言）');
+// 月级视图步长 >= 28 天时下层显示 MM-DD 避免与上层「YYYY年M月」重复；日级视图步长 = 1 天时下层显示 HH:MM 避免与上层日期重复。
+const monthAxis = P.axis({ start: Date.parse('2026-09-01T00:00:00Z'), end: Date.parse('2026-12-01T00:00:00Z'), width: 900 });
+assert(monthAxis.bands.length > 0 && monthAxis.bands[0].label === '2026年9月');
+assert(monthAxis.ticks.filter(t => t.showLabel).length > 0 && monthAxis.ticks.filter(t => t.showLabel).every(t => /^\d{2}-\d{2}$/.test(t.label)), '月级长跨度下层刻度写月日，不与上层年月重复');
+const oneDayStepAxis = P.axis({ start: Date.parse('2026-09-07T00:00:00Z'), end: Date.parse('2026-09-12T00:00:00Z'), width: 5 * 140 });
+assert(oneDayStepAxis.bands[0].label.startsWith('09-07'));
+assert(oneDayStepAxis.ticks.filter(t => t.showLabel).length > 0 && oneDayStepAxis.ticks.filter(t => t.showLabel).every(t => /^\d{2}:\d{2}$/.test(t.label)), '日级单天步长下层刻度写时分，不与上层日期重复');
+// A-05: 日级视图下 2 天步长（80px/天）与 7 天步长（56px/天）上层已按日分格，下层均写 HH:MM 不重复日期。
+const twoDayStart = Date.parse('2026-09-07T00:00:00Z'), twoDayEnd = twoDayStart + 10 * dayMs;
+assert.equal(PlanGanttModel.tickStep(twoDayStart, twoDayEnd, 10 * 80), 2 * dayMs, 'A-05: 80px/天命中 2 天步长');
+const twoDayStepAxis = P.axis({ start: twoDayStart, end: twoDayEnd, width: 10 * 80 });
+assert(twoDayStepAxis.bands[0].label.startsWith('09-07'), 'A-05: 2 天步长上层为日级分格');
+assert(twoDayStepAxis.ticks.filter(t => t.showLabel).length > 0 && twoDayStepAxis.ticks.filter(t => t.showLabel).every(t => /^\d{2}:\d{2}$/.test(t.label)), 'A-05: 日级 2 天步长下层写 HH:MM，不与上层日期重复');
+const sevenDayEnd = twoDayStart + 20 * dayMs;
+assert.equal(PlanGanttModel.tickStep(twoDayStart, sevenDayEnd, 20 * 56), 7 * dayMs, 'A-05: 56px/天命中 7 天步长');
+const sevenDayStepAxis = P.axis({ start: twoDayStart, end: sevenDayEnd, width: 20 * 56 });
+assert(sevenDayStepAxis.bands[0].label.startsWith('09-07'), 'A-05: 7 天步长上层为日级分格');
+assert(sevenDayStepAxis.ticks.filter(t => t.showLabel).length > 0 && sevenDayStepAxis.ticks.filter(t => t.showLabel).every(t => /^\d{2}:\d{2}$/.test(t.label)), 'A-05: 日级 7 天步长下层写 HH:MM，不与上层日期重复');
 assert(axis.ticks.every(tick => /^\d{2}:\d{2}$/.test(tick.label)), 'Normal zoom omits seconds');
 assert(P.axis({ start, end: start + 10000, width: 840 }).ticks.every(tick => /^\d{2}:\d{2}:\d{2}$/.test(tick.label)), 'Second-level zoom retains seconds');
 assert.equal(P.taskLines({ sequence: 20, process: '车削', batch: 'B1', piece: '分件 A', resource: 'M1' }, 'machine', 50).primary, '车削');
@@ -1498,7 +1516,7 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
       // 纵向与绘制同一份条身（当前安排 y=7、高 40）：条身上下缘之外不命中，上缘命中、下缘开区间。
       assert.deepEqual([hitRefs(122, 6), hitRefs(122, 7), hitRefs(122, 46), hitRefs(122, 47)], [[], [tinyTask.task_ref], [tinyTask.task_ref], []],
         'The shared hit test only resolves pointers inside the painted bar body');
-      // 键盘：没有选中时 ArrowRight 落到第一条、End 落到最后一条，Enter / 空格选定第一条；选中第二条后 ArrowLeft / Home 回到第一条、Enter 选定第二条。
+      // 键盘：没有选中时当前下标为 -1，ArrowRight / Enter 落到第一条、End 落到最后一条；选中第二条后 ArrowLeft / Home 回到第一条、空格选定第二条。
       const key = (canvas, value) => canvas.props.onKeyDown({ key: value, preventDefault() {} });
       for (const value of ['ArrowRight', 'End', 'Enter']) key(denseCanvas, value);
       dense.unmount();
@@ -1508,7 +1526,7 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
       const pickedCanvas = h.walk(picked.tree).find(n => n.type === 'canvas');
       for (const value of ['ArrowLeft', 'Home', ' ']) key(pickedCanvas, value);
       picked.unmount();
-      // 画布只报按键与当前一条的下标（没选中是 -1），逐条切换由 PlanGantt 用共同的 GanttPresentation.stepIndex 算。
+      // 画布只报按键与当前下标（无选中时为 -1），逐条切换由 PlanGantt 用共同的 GanttPresentation.stepIndex 算。
       assert.deepEqual(denseSteps, [['ArrowRight', -1], ['End', -1], ['ArrowLeft', 1], ['Home', 1]], 'DenseRow reports the key and current index to the shared stepper');
       assert.deepEqual(denseSteps.map(([value, index]) => shortModel.rows[0].items[GanttPresentationMod.stepIndex(value, index, 2)].task.task_ref),
         [tinyTask.task_ref, mediumTask.task_ref, tinyTask.task_ref, tinyTask.task_ref], 'DenseRow arrows and Home / End step bar by bar');
@@ -1951,8 +1969,9 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
       assert.deepEqual(tailLocated, [[tailRef, 1]]);
     }
 
-    // Batch 5 R4 A7: 08:00 开工未结束报工在 10:00 暂停（冻结段 08:00–10:00）、下一急单 10:00 接用时，
-    // 设备、人员、批次三视图的关键链交接边均从 10:00 横坐标出边，实时开放报工菱形仍留在 08:00，折叠/撤销不画假边。
+    // Batch 5 R4 A7 + C-03 & A-01①: 08:00 开工未结束报工（partial，完成 5/10 件）在 10:00 暂停让机（冻结段 08:00–10:00）、
+    // 下一急单 B 在 M1 上 10:00–16:00 接用并成为全盘最晚完工瓶颈时，设备、人员、批次三视图的关键链交接边均绑定真实绘制标记：
+    // 仅当真实开放报工菱形在视口内时才从 10:00 横坐标出边，另一资源 M2 的原计划条入镜绝不幽灵激活 M1 交接边。
     {
       const PointGanttModel = h.module('PointGanttModel.js');
       const tPaused = h.reference(975), tRush = h.reference(976), openReportRef = h.reference(977);
@@ -1961,13 +1980,13 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
       const ms13 = PointGanttModel.instant(at('13:00:00'));
       const ms15 = PointGanttModel.instant(at('15:00:00'));
       const pausedTask = { ...mkTask(tPaused, 10, '13', '15', m2r, o2r), batch_id: 'B-PAUSED' };
-      const rushTask = { ...mkTask(tRush, 20, '10', '12', m1r, o1r), batch_id: 'B-RUSH' };
+      const rushTask = { ...mkTask(tRush, 20, '10', '16', m1r, o1r), batch_id: 'B-RUSH' };
       const pausedPrepared = ActualGanttModel.prepare({
         items: [
           {
             task: pausedTask,
             execution: {
-              execution_state: 'started', confirmed_finish: null, known_completed_quantity: 0, remaining_quantity: 10, completion_basis: null, data_gaps: [],
+              execution_state: 'partial', confirmed_finish: null, known_completed_quantity: 5, remaining_quantity: 5, completion_basis: null, data_gaps: [],
               reports: [mkReport(openReportRef, '08', null, m1r, o1r)],
             },
             deviation: { complete: false, finish_deviation_minutes: null, finish_late: false, unclosed: false },
@@ -1980,8 +1999,8 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
         ],
         resources: [{ ref: m1r, label: 'M1', business_code: 'M1' }, { ref: m2r, label: 'M2', business_code: 'M2' },
           { ref: o1r, label: 'O1', business_code: 'O1' }, { ref: o2r, label: 'O2', business_code: 'O2' }],
-        axis_span: { start: at('08:00:00'), end: at('15:00:00') },
-      }, at('15:00:00'));
+        axis_span: { start: at('08:00:00'), end: at('16:00:00') },
+      }, at('16:00:00'));
       const pausedGraph = GanttGraphMod.create({
         state: 'available',
         nodes: [
@@ -1991,7 +2010,7 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
             }),
             batch_id: 'B-PAUSED',
           },
-          { ...mkPlannedNode(tRush, 20, '10', '12', m1r, o1r), batch_id: 'B-RUSH' },
+          { ...mkPlannedNode(tRush, 20, '10', '16', m1r, o1r), batch_id: 'B-RUSH' },
         ],
         critical_task_refs: [tPaused, tRush],
         critical_edges: [{ from_task_ref: tPaused, from_segment: 0, to_task_ref: tRush, edge_type: 'machine' }],
@@ -2009,9 +2028,28 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
         assert.strictEqual(ptPaused.criticalSegments.get(0).end, ms10, `A7(${mode}): 冻结段 0 终点为 10:00`);
         assert.strictEqual(ptPaused.criticalSegments.get(1).start, ms13, `A7(${mode}): 尾段起点为 13:00`);
         assert.strictEqual(ptPaused.criticalSegments.get(1).end, ms15, `A7(${mode}): 尾段终点为 15:00`);
-        const geom = GanttGraphMod.paths(GanttGraphMod.selection(pausedGraph, { enabled: true }), model, 1000, { left: 0, top: 0, width: 1000, height: model.height }, { locationIndex: GanttGraphMod.locationIndex(pts) });
+        const locIdx = GanttGraphMod.locationIndex(pts);
+        const activeCrit = GanttGraphMod.selection(pausedGraph, { enabled: true });
+        const vpRange = (fromTime, toTime) => {
+          const s = PointGanttModel.instant(at(fromTime)), e = PointGanttModel.instant(at(toTime));
+          return { left: ((s - model.start) / (model.end - model.start)) * 1000, top: 0, width: ((e - s) / (model.end - model.start)) * 1000, height: model.height };
+        };
+        // ① 08:30–09:30：实时菱形 08:00 与所有计划条均在视口外，仅冻结虚拟锚点穿过视口 -> criticalVisible === 0, paths.length === 0
+        const midGeom = GanttGraphMod.paths(activeCrit, model, 1000, vpRange('08:30:00', '09:30:00'), { locationIndex: locIdx, actualBars: true });
+        assert.strictEqual(midGeom.criticalVisible, 0, `A-01①(${mode}): 08:30-09:30 冻结虚拟锚点不虚增画面可见关键工序数`);
+        assert.strictEqual(midGeom.paths.length, 0, `A-01①(${mode}): 08:30-09:30 两端均无真实绘制条时不画悬空边`);
+        // ② 09:30–10:30：B 在 10:00 入镜，但 A 的真实标记均在视口外 -> paths.length === 0
+        const bOnlyGeom = GanttGraphMod.paths(activeCrit, model, 1000, vpRange('09:30:00', '10:30:00'), { locationIndex: locIdx, actualBars: true });
+        assert.strictEqual(bOnlyGeom.criticalVisible, 1, `A-01①(${mode}): 09:30-10:30 仅 B 可见`);
+        assert.strictEqual(bOnlyGeom.paths.length, 0, `A-01①(${mode}): 09:30-10:30 A 真实标记不可见时不画交接边`);
+        // ③ 09:30–13:30：右界扩至 13:30 纳入 M2 原计划条（13:00–15:00），A 虽可见，但冻结段 0 绑定的 M1 开放报工菱形 08:00 仍在视口外 -> 绝不幽灵激活！
+        const ghostGeom = GanttGraphMod.paths(activeCrit, model, 1000, vpRange('09:30:00', '13:30:00'), { locationIndex: locIdx, actualBars: true });
+        assert.strictEqual(ghostGeom.criticalVisible, 2, `A-01①(${mode}): 09:30-13:30 M2 原计划条与 B 均入镜`);
+        assert.strictEqual(ghostGeom.paths.length, 0, `A-01①(${mode}): M2 原计划条入镜绝不幽灵激活 M1 的 10:00 交接边`);
+        // ④ 全视口：M1 真实菱形与 B 均可见，交接边正常从 10:00 引出
+        const geom = GanttGraphMod.paths(activeCrit, model, 1000, { left: 0, top: 0, width: 1000, height: model.height }, { locationIndex: locIdx, actualBars: true });
         const edge = geom.paths.find(p => p.from_task_ref === tPaused && p.to_task_ref === tRush);
-        assert(edge, `A7(${mode}): 绘制暂停冻结段到下一急单的关键链交接边`);
+        assert(edge, `A7(${mode}): 全视口绘制暂停冻结段到下一急单的关键链交接边`);
         const match = /^M([\d.]+),/.exec(edge.d);
         assert(match, `A7(${mode}): 交接边 SVG 路径合法`);
         const startX = Number(match[1]);
@@ -2022,6 +2060,71 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
       // 折叠 M1 或原报工已撤销时省略该段关键边，不借邻行画假边。
       const collapsedM1 = ActualGanttModel.layoutPrepared(ActualGanttModel.selectPrepared(ActualGanttModel.groupPrepared(pausedPrepared, 'machine'), { query: '', late: 'all', feedback: 'all', onlySelected: false, selected: null }), { [m1r]: true });
       assert.strictEqual(ActualGanttModel.graphLocations(collapsedM1, pausedGraph).get(tPaused).criticalSegments.has(0), false, 'A7: 折叠 M1 时暂停冻结段不借 M2 邻行画假边');
+    }
+
+    // A-01②: 实际甘特极短正时长条（rawWidth=0.625px，实际绘宽 4px）与 GanttGraph.paths(actualBars: true) 可见统计对齐及右边界回移。
+    {
+      const tShort = h.reference(978), tEdge = h.reference(979);
+      // 轴长 16 小时（57600s）映射到 1000px：
+      // tShort [02:52:48, 02:53:24]（36s）-> rawX = 180px, rawWidth = 0.625px -> 实际绘区 [180, 184)
+      const shortPrepared = ActualGanttModel.prepare({
+        items: [
+          {
+            task: {
+              ...mkTask(tShort, 10, '02', '03', m1r, o1r), batch_id: 'B-SHORT',
+              start: at('02:52:48'), end: at('02:53:24'), duration_seconds: 36,
+            },
+            execution: { execution_state: 'unreported', confirmed_finish: null, known_completed_quantity: 0, remaining_quantity: 10, completion_basis: null, data_gaps: [], reports: [] },
+            deviation: { complete: false, finish_deviation_minutes: null, finish_late: false, unclosed: false },
+          },
+        ],
+        resources: [{ ref: m1r, label: 'M1', business_code: 'M1' }, { ref: o1r, label: 'O1', business_code: 'O1' }],
+        axis_span: { start: at('00:00:00'), end: at('16:00:00') },
+      }, at('16:00:00'));
+      const shortModel = ActualGanttModel.layoutPrepared(ActualGanttModel.selectPrepared(ActualGanttModel.groupPrepared(shortPrepared, 'machine'), { query: '', late: 'all', feedback: 'all', onlySelected: false, selected: null }), {});
+      const shortGraph = GanttGraphMod.create({
+        state: 'available',
+        nodes: [{ ...mkPlannedNode(tShort, 10, '02', '03', m1r, o1r), batch_id: 'B-SHORT', start: at('02:52:48'), end: at('02:53:24'), reservation: { start: at('02:52:48'), end: at('02:53:24'), machine_ref: m1r, operator_ref: o1r, retention_reason: 'none' } }],
+        critical_task_refs: [tShort],
+        critical_edges: [],
+      });
+      const shortLoc = GanttGraphMod.locationIndex(ActualGanttModel.graphLocations(shortModel, shortGraph));
+      const shortActive = GanttGraphMod.selection(shortGraph, { enabled: true });
+      for (const scrollLeft of [180, 181, 182, 183]) {
+        const res = GanttGraphMod.paths(shortActive, shortModel, 1000, { left: scrollLeft, top: 0, width: 200, height: shortModel.height }, { locationIndex: shortLoc, actualBars: true });
+        assert.strictEqual(res.criticalVisible, 1, `A-01②: rawWidth=0.625px 实际绘宽 4px，scrollLeft=${scrollLeft} 时 actualBars:true 仍判可见`);
+      }
+      const past4 = GanttGraphMod.paths(shortActive, shortModel, 1000, { left: 184, top: 0, width: 200, height: shortModel.height }, { locationIndex: shortLoc, actualBars: true });
+      assert.strictEqual(past4.criticalVisible, 0, 'A-01②: scrollLeft=184 离开 4px 绘宽右缘时判不可见');
+      const plan1px = GanttGraphMod.paths(shortActive, shortModel, 1000, { left: 181, top: 0, width: 200, height: shortModel.height }, { locationIndex: shortLoc, actualBars: false });
+      assert.strictEqual(plan1px.criticalVisible, 0, 'A-01②: 对照 actualBars:false（1px 绘宽）在 scrollLeft=181 判不可见');
+      // 右边界回移验证：rawX=99.5, rawWidth=0.25, width=100 -> paintLeft=96, paintWidth=4 -> [96, 100)
+      const edgePrepared = ActualGanttModel.prepare({
+        items: [
+          {
+            task: {
+              ...mkTask(tEdge, 20, '09', '10', m1r, o1r), batch_id: 'B-EDGE',
+              start: at('09:59:24'), end: at('09:59:42'), duration_seconds: 18,
+            },
+            execution: { execution_state: 'unreported', confirmed_finish: null, known_completed_quantity: 0, remaining_quantity: 10, completion_basis: null, data_gaps: [], reports: [] },
+            deviation: { complete: false, finish_deviation_minutes: null, finish_late: false, unclosed: false },
+          },
+        ],
+        resources: [{ ref: m1r, label: 'M1', business_code: 'M1' }, { ref: o1r, label: 'O1', business_code: 'O1' }],
+        axis_span: { start: at('08:00:00'), end: at('10:00:00') },
+      }, at('10:00:00'));
+      const edgeModel = ActualGanttModel.layoutPrepared(ActualGanttModel.selectPrepared(ActualGanttModel.groupPrepared(edgePrepared, 'machine'), { query: '', late: 'all', feedback: 'all', onlySelected: false, selected: null }), {});
+      const edgeGraph = GanttGraphMod.create({
+        state: 'available',
+        nodes: [{ ...mkPlannedNode(tEdge, 20, '09', '10', m1r, o1r), batch_id: 'B-EDGE', start: at('09:59:24'), end: at('09:59:42'), reservation: { start: at('09:59:24'), end: at('09:59:42'), machine_ref: m1r, operator_ref: o1r, retention_reason: 'none' } }],
+        critical_task_refs: [tEdge],
+        critical_edges: [],
+      });
+      const edgeLoc = GanttGraphMod.locationIndex(ActualGanttModel.graphLocations(edgeModel, edgeGraph));
+      const edgeActive = GanttGraphMod.selection(edgeGraph, { enabled: true });
+      // 7200s 映射到 100px：09:59:24 = 7164s -> rawX = 99.5, 18s -> rawWidth = 0.25 -> paintLeft = 96, paintWidth = 4 -> [96, 100)
+      assert.strictEqual(GanttGraphMod.paths(edgeActive, edgeModel, 100, { left: 90, top: 0, width: 7, height: edgeModel.height }, { locationIndex: edgeLoc, actualBars: true }).criticalVisible, 1, 'A-01②: 右边界回移至 [96,100) 在视口 [90,97) 内可见');
+      assert.strictEqual(GanttGraphMod.paths(edgeActive, edgeModel, 100, { left: 90, top: 0, width: 6, height: edgeModel.height }, { locationIndex: edgeLoc, actualBars: true }).criticalVisible, 0, 'A-01②: 右边界回移至 [96,100) 在视口 [90,96) 外不可见');
     }
 
     // MAJOR 5: 多段外协 execution_seed（无 segments，按冻结 entry_report_ref / exit_report_ref 定位入/出边）及报工作废时省略；
@@ -3621,11 +3724,18 @@ async function stage54bR2ShardCContracts(h, assert) {
     await pMount.settle();
     const pCanvas = () => h.walk(pMount.tree).find(n => n.type === 'canvas' && n.props['data-plan-dense-row']);
     assert(pCanvas(), '71 条计划工序渲染为 PlanGanttCanvas.DenseRow');
-    // 先按 ArrowRight 让游标落在第 1 条（P0）
+    assert.strictEqual(pCanvas().props['data-active-bar'], undefined, '未聚焦且未选中时不伪造初始游标');
+    // 连按三次 ArrowRight：从 -1 落到第 1 条（P0）再步进至第 3 条（P2），再点第 2 条（P1）验证鼠标点击覆盖游标
     pCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
     await pMount.settle();
     assert.equal(planActivations.length, 0, 'PlanGantt 密集画布方向键只移游标不触发选中');
-    assert.equal(pCanvas().props['data-active-bar'], SegmentLaneModel.barKey(planData.tasks[0].task_ref, null), '游标指向第 1 条');
+    assert.equal(pCanvas().props['data-active-bar'], SegmentLaneModel.barKey(planData.tasks[0].task_ref, null), '首次 ArrowRight 落到首条 P0');
+    pCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    await pMount.settle();
+    assert.equal(pCanvas().props['data-active-bar'], SegmentLaneModel.barKey(planData.tasks[1].task_ref, null), '再按 ArrowRight 步进至 P1');
+    pCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    await pMount.settle();
+    assert.equal(pCanvas().props['data-active-bar'], SegmentLaneModel.barKey(planData.tasks[2].task_ref, null), '再按 ArrowRight 步进至 P2');
     // 计算第 2 条（P1，486~491 min，在 [480, 960] 480 分钟轴上的像素中点）
     const pWidth = pCanvas().props.style.width;
     const p2X = ((6 + 2.5) / 480) * pWidth;
@@ -3636,8 +3746,58 @@ async function stage54bR2ShardCContracts(h, assert) {
     assert.equal(pCanvas().props['data-active-bar'], SegmentLaneModel.barKey(planData.tasks[1].task_ref, null), '鼠标点击同步更新 PlanGantt 键盘游标至第 2 条');
     pCanvas().props.onKeyDown({ key: 'Enter', preventDefault() {} });
     await pMount.settle();
-    assert.equal(planActivations.at(-1), planData.tasks[1].task_ref, '鼠标点第 2 条后按 Enter 激活第 2 条而非旧游标第 1 条');
+    assert.equal(planActivations.at(-1), planData.tasks[1].task_ref, '鼠标点第 2 条后按 Enter 激活第 2 条而非旧游标第 3 条');
     pMount.unmount();
+
+    // A6(PlanGanttCanvas): 放大并横向滚动越过前段条后（无选中、无先验游标），键盘焦点与 ArrowRight 从视口首条步进到下一条，不跳回 0
+    {
+      const denseSpecs = Array.from({ length: 160 }, (_, i) => ['D' + i, clock(480 + i * 3), clock(480 + i * 3 + 2)]);
+      const densePlanData = h.fixture(denseSpecs);
+      densePlanData.plan_span = { start: clock(480), end: clock(960) };
+      Object.assign(densePlanData.time_scope, { range_start: clock(480), range_end: clock(960) });
+      const densePlanPrepared = h.prepare(PlanGanttModel, densePlanData), densePlanGraph = GanttGraph.create(densePlanData.gantt_graph);
+      const denseTasks = densePlanData.tasks;
+      const scrolledActs = [];
+      function PlanScrolledHost() {
+        const [selected, setSelected] = React.useState(null);
+        return React.createElement(PlanGantt, {
+          data: densePlanData, prepared: densePlanPrepared, graph: densePlanGraph, asOf: clock(600), query: '', selected, mode: 'machine',
+          onModeChange() {}, baselineSlice: h.slice(), graphSlice: h.slice(), onQuery() {},
+          onSelect: (task, before = false, locate = false, segIndex = null) => {
+            scrolledActs.push(task.task_ref);
+            setSelected({ task, before, segIndex, ...(locate ? { locate: true } : {}) });
+          },
+        });
+      }
+      const sMount = h.mount(PlanScrolledHost, {});
+      await sMount.settle();
+      // 放大 2 倍并向右滚动，使视口内仍有 ~80 条保持密集画布且视口首条落在下标 > 0 的条上
+      const sBoard = h.walk(sMount.tree).find(n => n.props && n.props['data-plan-scroll']);
+      h.walk(sMount.tree).find(n => n.type === 'button' && n.props['aria-label'] === '放大时间轴').props.onClick({ currentTarget: {}, preventDefault() {} });
+      await sMount.settle();
+      const sCanvas = () => h.walk(sMount.tree).find(n => n.type === 'canvas' && n.props['data-plan-dense-row']);
+      assert(sCanvas(), 'A6(Plan): 2x 缩放下 160 条仍保持密集画布');
+      sBoard.dom.scrollLeft = 200;
+      sBoard.props.onScroll();
+      await new Promise(resolve => h.runtime.setTimeout(resolve, 10));
+      await sMount.settle();
+      assert.strictEqual(sCanvas().props['data-active-bar'], undefined, 'A6(Plan): 未聚焦时不伪造游标');
+      sCanvas().props.onFocus({ currentTarget: { matches: s => s === ':focus-visible' } });
+      await sMount.settle();
+      const firstVisibleKey = sCanvas().props['data-active-bar'];
+      const firstVisibleIdx = denseTasks.findIndex(t => SegmentLaneModel.barKey(t.task_ref, null) === firstVisibleKey);
+      assert(firstVisibleIdx > 0, `A6(Plan): 横滚聚焦后视口首条下标应 > 0，实际=${firstVisibleIdx}`);
+      sCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+      await sMount.settle();
+      const afterArrowKey = sCanvas().props['data-active-bar'];
+      const afterArrowIdx = denseTasks.findIndex(t => SegmentLaneModel.barKey(t.task_ref, null) === afterArrowKey);
+      assert.equal(afterArrowIdx, firstVisibleIdx + 1,
+        `A6(Plan): 横向滚动后 ArrowRight 从视口首条(${firstVisibleIdx})步进到下一条(${firstVisibleIdx + 1})，实际=${afterArrowIdx}`);
+      sCanvas().props.onKeyDown({ key: 'Enter', preventDefault() {} });
+      await sMount.settle();
+      assert.equal(scrolledActs.at(-1), denseTasks[firstVisibleIdx + 1].task_ref, 'A6(Plan): Enter 激活步进后的目标条');
+      sMount.unmount();
+    }
 
     // 3b) RunCandidateGantt 泳道画布
     const rcM = h.reference(1601), rcB = h.reference(1602);
@@ -3669,10 +3829,17 @@ async function stage54bR2ShardCContracts(h, assert) {
     const rcMount = h.mount(CandidateCursorHost, {});
     await rcMount.settle();
     const rcCanvas = () => h.walk(rcMount.tree).find(n => n.type === 'canvas' && n.props['data-candidate-lane']);
+    assert.strictEqual(rcCanvas().props['data-active-bar'], undefined, '候选画布未聚焦且未选中时不伪造初始游标');
     rcCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
     await rcMount.settle();
     assert.equal(rcActivations.length, 0, 'RunCandidateGantt 方向键只移游标不触发选中');
-    assert.equal(rcCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[0].row_ref, null, false), '候选画布游标指向第 1 条');
+    assert.equal(rcCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[0].row_ref, null, false), '候选画布首次 ArrowRight 落到第 1 条');
+    rcCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    await rcMount.settle();
+    assert.equal(rcCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[1].row_ref, null, false), '候选画布 ArrowRight 步进至第 2 条');
+    rcCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    await rcMount.settle();
+    assert.equal(rcCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[2].row_ref, null, false), '候选画布再按 ArrowRight 步进至第 3 条');
     const rcW = rcCanvas().props.style.width;
     rcCanvas().dom.getBoundingClientRect = () => ({ left: 0, top: 0, width: rcW, height: 54 });
     // 第 2 条位于 [540, 590]，在 [480, 660] 180 分钟轴上约 0.47 处
@@ -3684,6 +3851,117 @@ async function stage54bR2ShardCContracts(h, assert) {
     await rcMount.settle();
     assert.equal(rcActivations.at(-1), rcTasks[1].row_ref, '候选画布鼠标点第 2 条后按 Enter 激活第 2 条');
     rcMount.unmount();
+
+    // A6(RunCandidateGantt): 放大并横向滚动越过第 1 条后，视口首条为第 2 条（index 1），按 ArrowRight 步进至第 3 条（index 2）而非跳回 0
+    {
+      const rcScrollActs = [];
+      function CandidateScrolledHost() {
+        const [selected, setSelected] = React.useState(null);
+        return React.createElement(RunCandidateGantt, {
+          data: rcData, prepared: rcPrepared, canCompare: false, changedOps: new Set(), baseline: emptyBaseline, changedOnly: false, onChangedOnlyChange() {}, query: '', onQuery() {}, selected, selectedSegment: null, baselineSelected: null, locateRequest: null, onConsumeLocate() {},
+          onSelect: task => { if (task) rcScrollActs.push(task.row_ref); setSelected(task); }, onBaselineSelect() {}, expanded: false, onToggleExpanded() {}, subject: '候选',
+        });
+      }
+      const rsMount = h.mount(CandidateScrolledHost, {});
+      await rsMount.settle();
+      const zoomInBtn = () => h.walk(rsMount.tree).find(n => n.type === 'button' && n.props['aria-label'] === '放大候选时间轴');
+      zoomInBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+      await rsMount.settle();
+      zoomInBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+      await rsMount.settle();
+      const rsScroll = () => h.walk(rsMount.tree).find(n => n.props && n.props['data-candidate-gantt-scroll']);
+      // C-01: 4x 缩放下按实际轨宽计算合法 scrollLeft，滚动越过第 1 条（[480,530]）落入第 2 条（[540,590]）起点之前
+      const rsCanvas = () => h.walk(rsMount.tree).find(n => n.type === 'canvas' && n.props['data-candidate-lane']);
+      const rsBarSpace = () => h.walk(rsMount.tree).find(n => n.props && n.props.className === 'rc-bar-space');
+      const viewportW = rsCanvas().props.style.width;
+      const trackW = rsBarSpace().props.style.width;
+      assert.equal(trackW, viewportW * 4, 'C-01: 两次缩放后实际轨宽为 4x 视口宽');
+      const targetScrollLeft = Math.round(trackW * (55 / 180));
+      assert(targetScrollLeft > 0 && targetScrollLeft <= trackW - viewportW, 'C-01: 计算的 scrollLeft 落在合法轨道滚动范围内');
+      rsScroll().dom.scrollLeft = targetScrollLeft;
+      rsScroll().props.onScroll({ currentTarget: rsScroll().dom });
+      await rsMount.settle();
+      assert.strictEqual(rsCanvas().props['data-active-bar'], undefined, 'A6(Candidate): 未聚焦时不伪造游标');
+      rsCanvas().props.onFocus({ currentTarget: { matches: s => s === ':focus-visible' } });
+      await rsMount.settle();
+      assert.equal(rsCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[1].row_ref, null, false), 'A6(Candidate): 横滚聚焦后有效游标落于视口首条（第 2 条）');
+      rsCanvas().props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+      await rsMount.settle();
+      assert.equal(rsCanvas().props['data-active-bar'], SegmentLaneModel.barKey(rcTasks[2].row_ref, null, false), 'A6(Candidate): 横滚后 ArrowRight 从第 2 条步进至第 3 条而非跳回 0');
+      rsCanvas().props.onKeyDown({ key: 'Enter', preventDefault() {} });
+      await rsMount.settle();
+      assert.equal(rcScrollActs.at(-1), rcTasks[2].row_ref, 'A6(Candidate): Enter 激活第 3 条');
+      rsMount.unmount();
+    }
+
+    // A-03: 候选甘特空白视口（该泳道当前视口内无可见条，聚焦后游标落回首条）按 Home / ArrowLeft 必须滚回首条而非同索引早退
+    {
+      const blankM1 = h.reference(1651), blankM2 = h.reference(1652), blankB = h.reference(1653);
+      const blankTasks = [
+        {
+          row_ref: h.reference(1660), operation_ref: h.reference(1670), batch_ref: blankB, batch_label: 'B-BLANK', part_label: 'P1',
+          sequence: 10, process_label: '首条工序', piece_id: null, source: 'internal', status: 'scheduled',
+          start: clock(480), end: clock(510), machine: { ref: blankM1, label: 'M1' }, operator: null, supplier: null,
+          occupied_segments: [], occupied_machine_refs: [blankM1], occupied_operator_refs: [], retention_reason: 'none',
+          quantity: 5, batch_quantity: 5, data_gaps: [], execution_at_generation: {}, reason: null,
+        },
+        {
+          row_ref: h.reference(1661), operation_ref: h.reference(1671), batch_ref: blankB, batch_label: 'B-BLANK', part_label: 'P1',
+          sequence: 20, process_label: '次条工序', piece_id: null, source: 'internal', status: 'scheduled',
+          start: clock(510), end: clock(540), machine: { ref: blankM1, label: 'M1' }, operator: null, supplier: null,
+          occupied_segments: [], occupied_machine_refs: [blankM1], occupied_operator_refs: [], retention_reason: 'none',
+          quantity: 5, batch_quantity: 5, data_gaps: [], execution_at_generation: {}, reason: null,
+        },
+        {
+          row_ref: h.reference(1662), operation_ref: h.reference(1672), batch_ref: blankB, batch_label: 'B-BLANK', part_label: 'P1',
+          sequence: 30, process_label: '远端工序', piece_id: null, source: 'internal', status: 'scheduled',
+          start: clock(900), end: clock(960), machine: { ref: blankM2, label: 'M2' }, operator: null, supplier: null,
+          occupied_segments: [], occupied_machine_refs: [blankM2], occupied_operator_refs: [], retention_reason: 'none',
+          quantity: 5, batch_quantity: 5, data_gaps: [], execution_at_generation: {}, reason: null,
+        },
+      ];
+      const blankData = {
+        ...rcData,
+        tasks: blankTasks,
+        task_span: { start: clock(480), end: clock(960) },
+        time_scope: { range_start: clock(480), range_end: clock(960), time_basis: 'factory_local' },
+      };
+      const blankPrepared = h.prepare(RunCandidateModel, blankData);
+      for (const key of ['Home', 'ArrowLeft']) {
+        function BlankHost() {
+          const [selected, setSelected] = React.useState(null);
+          return React.createElement(RunCandidateGantt, {
+            data: blankData, prepared: blankPrepared, canCompare: false, changedOps: new Set(), baseline: emptyBaseline, changedOnly: false, onChangedOnlyChange() {}, query: '', onQuery() {}, selected, selectedSegment: null, baselineSelected: null, locateRequest: null, onConsumeLocate() {},
+            onSelect: setSelected, onBaselineSelect() {}, expanded: false, onToggleExpanded() {}, subject: '候选',
+          });
+        }
+        const bMount = h.mount(BlankHost, {});
+        await bMount.settle();
+        const zoomBtn = () => h.walk(bMount.tree).find(n => n.type === 'button' && n.props['aria-label'] === '放大候选时间轴');
+        zoomBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+        await bMount.settle();
+        zoomBtn().props.onClick({ currentTarget: {}, preventDefault() {} });
+        await bMount.settle();
+        const bScroll = () => h.walk(bMount.tree).find(n => n.props && n.props['data-candidate-gantt-scroll']);
+        const bM1Canvas = () => h.walk(bMount.tree).find(n => n.type === 'canvas' && n.props['data-candidate-lane'] && String(n.props['data-candidate-lane-key']).includes(blankM1));
+        const bBarSpace = () => h.walk(bMount.tree).find(n => n.props && n.props.className === 'rc-bar-space');
+        const vpW = bM1Canvas().props.style.width, trkW = bBarSpace().props.style.width;
+        assert.equal(trkW, vpW * 4, `A-03(${key}): 4x 缩放轨宽确认`);
+        const blankLeft = trkW - vpW;
+        bScroll().dom.scrollLeft = blankLeft;
+        bScroll().props.onScroll({ currentTarget: bScroll().dom });
+        await bMount.settle();
+        assert.strictEqual(bM1Canvas().props['data-active-bar'], undefined, `A-03(${key}): 未聚焦且未选中时 M1 泳道不伪造游标`);
+        bM1Canvas().props.onFocus({ currentTarget: { matches: s => s === ':focus-visible' } });
+        await bMount.settle();
+        assert.equal(bM1Canvas().props['data-active-bar'], SegmentLaneModel.barKey(blankTasks[0].row_ref, null, false), `A-03(${key}): 空白视口聚焦后 M1 泳道游标落回首条`);
+        bM1Canvas().props.onKeyDown({ key, preventDefault() {} });
+        await bMount.settle();
+        assert(bScroll().dom.scrollLeft < blankLeft / 4, `A-03(${key}): 空白视口按 ${key} 滚回首条（scrollLeft=${bScroll().dom.scrollLeft}, 原=${blankLeft}）`);
+        assert.equal(bM1Canvas().props['data-active-bar'], SegmentLaneModel.barKey(blankTasks[0].row_ref, null, false), `A-03(${key}): 滚回后游标指向首条`);
+        bMount.unmount();
+      }
+    }
 
     // 3c) ActualGanttCanvas 密集行（51 条报工 > 50 启用 Canvas）：鼠标点第 2 条同步父游标 + 极短报工绘制宽度 >= 4px
     const actM = h.reference(1701), actT = h.reference(1702), actPlan = h.reference(1703);
@@ -3730,7 +4008,7 @@ async function stage54bR2ShardCContracts(h, assert) {
       assert(aCanvas(), '51 次报工启用 ActualGanttCanvas.DenseRow');
       // 核验极短 1 分钟报工在密集 Canvas 上绘制宽 >= 4px
       const drawnRects = [];
-      let selectedReports = 0;
+      let strokeRects = [];
       const origGetCtx = aCanvas().dom.getContext;
       aCanvas().dom.clientWidth = aCanvas().props.style.width;
       aCanvas().dom.clientHeight = 88;
@@ -3738,13 +4016,13 @@ async function stage54bR2ShardCContracts(h, assert) {
         const ctx2d = origGetCtx.call(aCanvas().dom, type);
         return {
           ...ctx2d,
-          save() {}, restore() {}, clearRect() { selectedReports = 0; }, setTransform() {}, setLineDash() {},
-          strokeRect(x, y, w, h) { if (this.lineWidth === 2 && h === 36) selectedReports++; },
+          save() {}, restore() {}, clearRect() { strokeRects = []; }, setTransform() {}, setLineDash() {},
+          strokeRect(x, y, w, h) { strokeRects.push({ x, y, w, h, lineWidth: this.lineWidth }); },
           fillRect(x, y, w, h) { drawnRects.push({ x, y, w, h }); },
         };
       };
       // 触发重绘：先方向键聚焦到 plan / R0，并等待 requestAnimationFrame 绘制帧完成
-      aCanvas().props.onFocus();
+      aCanvas().props.onFocus({ currentTarget: { matches: s => s === ':focus-visible' } });
       aCanvas().props.onKeyDown({ key: 'Home', preventDefault() {}, stopPropagation() {} });
       await aMount.settle();
       await new Promise(resolve => h.runtime.setTimeout(resolve, 10));
@@ -3774,7 +4052,14 @@ async function stage54bR2ShardCContracts(h, assert) {
       const repSelectAfterArrow = h.walk(aMount.tree).find(n => n.type === 'select' && n.props['aria-label'] === '选择报工详情');
       assert.equal(repSelectAfterArrow && repSelectAfterArrow.props.value, shortReports[1].report_ref, '实际甘特方向键不改变已选报工');
       await new Promise(resolve => h.runtime.setTimeout(resolve, 10));
-      assert.equal(selectedReports, 1, '选择一次报工只高亮对应色块，不连带同工序的其他报工');
+      const selectedStrokes = strokeRects.filter(r => r.lineWidth === 2 && r.h === 36);
+      const focusStrokes = strokeRects.filter(r => r.lineWidth === 2 && r.y === 12 && r.h === 42);
+      const r1ExpectedBox = ActualGanttWindow.markBox({ kind: 'actual', start: Date.UTC(2026, 9, 12, 12, 0, 0), end: Date.UTC(2026, 9, 12, 12, 20, 0) }, { start: axisStart, end: axisEnd }, trackWidth, aBoard.dom.scrollLeft);
+      const r2ExpectedBox = ActualGanttWindow.markBox({ kind: 'actual', start: Date.UTC(2026, 9, 12, 16, 0, 0), end: Date.UTC(2026, 9, 12, 16, 20, 0) }, { start: axisStart, end: axisEnd }, trackWidth, aBoard.dom.scrollLeft);
+      assert.equal(selectedStrokes.length, 1, '选择一次报工只高亮对应色块，不连带同工序的其他报工');
+      assert(Math.abs(selectedStrokes[0].x - (r1ExpectedBox.paintLeft - aBoard.dom.scrollLeft + 1)) < 1, '选中高亮框精确落在 R1 绘制坐标');
+      assert.equal(focusStrokes.length, 1, '键盘焦点框仅绘制一处');
+      assert(Math.abs(focusStrokes[0].x - (r2ExpectedBox.hitLeft - 2)) < 1, '键盘焦点框精确落在 R2 命中坐标');
       aMount.unmount();
     } finally {
       SessionQuery.useQuery = origUseQuery;

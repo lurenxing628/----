@@ -7611,7 +7611,7 @@
     const seg = segIndex === null ? null : task.occupied_segments[segIndex];
     const resource3 = (kind2) => barLabel({ task, seg }, kind2);
     return [
-      task.batch_id + " · " + task.sequence + " " + task.process_label,
+      (critical ? "关键工序 · " : "") + task.batch_id + " · " + task.sequence + " " + task.process_label,
       pieceLabel2(task),
       "本工序目标量：" + quantityLabel(task.quantity) + " · 计划来源整批量：" + quantityLabel(task.batch_quantity),
       task.quantity_reason ? quantityReasons[task.quantity_reason] : null,
@@ -7619,7 +7619,6 @@
       seg ? SegmentLaneModel_default.segmentOrdinal(segIndex, task.occupied_segments.length, seg) + timeLabel(seg.start) + " 至 " + timeLabel(seg.end) : timeLabel(task.start) + " 至 " + timeLabel(task.end),
       seg ? "整道工序：" + timeLabel(task.start) + " 至 " + timeLabel(task.end) : null,
       executorText(task, resource3("machine") + " / " + resource3("operator")),
-      critical ? "关键工序" : null,
       conflict ? "资源时间冲突（安排重叠）" : null
     ].filter(Boolean).join("\n");
   }
@@ -7744,7 +7743,7 @@
     const step2 = PlanGanttModel_default.tickStep(start, end, width);
     if (left === 0 && (!ticks5.length || ticks5[0].x > 75)) ticks5.unshift({ at: start, x: 0, label: PlanGanttModel_default.wire(start) });
     return { bands, ticks: ticks5.map((tick3) => {
-      const label3 = step2 >= DAY * 28 ? tick3.label.slice(0, 7) : step2 >= DAY ? tick3.label.slice(5, 10) : step2 < 6e4 ? tick3.label.slice(11, 19) : tick3.label.slice(11, 16);
+      const label3 = unit === "year" ? tick3.label.slice(0, 7) : unit === "month" ? tick3.label.slice(5, 10) : tick3.label.slice(11, step2 < 6e4 ? 19 : 16);
       const showLabel = tick3.x >= left && tick3.x + label3.length * 8 + 12 <= Math.min(width, left + viewport);
       return { ...tick3, label: label3, showLabel };
     }) };
@@ -8087,10 +8086,11 @@
     }
     if (lines && lines.primary) {
       const textX = Math.max(0, x) + 4, room = Math.min(viewport, x + width) - textX - 4;
+      const dotReserve = width >= 28 && x + width - 8 < viewport ? 10 : 0;
       ctx.font = font;
       ctx.fillStyle = textColor;
-      ctx.fillText(fitText(ctx, lines.primary, room), textX, y + (lines.secondary ? 16 : height / 2 + 4));
-      if (lines.secondary) ctx.fillText(fitText(ctx, lines.secondary, room), textX, y + 31);
+      ctx.fillText(fitText(ctx, lines.primary, Math.max(0, room - (retained && lines.secondary ? dotReserve : 0))), textX, y + (lines.secondary ? 16 : height / 2 + 4));
+      if (lines.secondary) ctx.fillText(fitText(ctx, lines.secondary, Math.max(0, room - (onTime ? dotReserve : 0))), textX, y + 31);
     }
     if (width >= 28 && (onTime || retained)) {
       ctx.fillStyle = statusColor;
@@ -22269,7 +22269,7 @@
     }
     return { locations: points, rows: rows2 };
   }
-  function paths(active3, model, width, viewport, { locationIndex: prepared, withInset = false }) {
+  function paths(active3, model, width, viewport, { locationIndex: prepared, withInset = false, actualBars = false }) {
     if (viewport.width <= 0 || viewport.height <= 0) return { paths: [], criticalVisible: 0, relatedVisible: 0, focused: !!active3.target };
     const points = prepared.locations, visible2 = /* @__PURE__ */ new Set(), visibleBoxes = /* @__PURE__ */ new Set(), span = model.end > model.start ? model.end - model.start : 1, scale = width / span;
     const x = (value6) => (value6 - model.start) * scale;
@@ -22281,10 +22281,14 @@
       if (prepared.rows[mid].lastBottom <= viewport.top) low = mid + 1;
       else high = mid;
     }
+    const isSpanVisible = actualBars ? (start, end) => {
+      const { paintLeft, paintWidth } = SegmentLaneModel_default.barHitBox((start - model.start) * scale, (end - start) * scale, width);
+      return paintLeft + paintWidth > leftPx && paintLeft < rightPx;
+    } : (start, end) => isBarPaintedInViewport(start, end, leftPx, rightPx, model.start, scale, withInset);
+    const inViewport = (box) => (box.start === box.end ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad : isSpanVisible(box.start, box.end)) && box.markBottom > viewport.top && box.markTop < viewport.top + viewport.height;
     for (let row = low; row < prepared.rows.length && prepared.rows[row].top < viewport.top + viewport.height; row++) {
       for (const { ref, box } of prepared.rows[row].entries) {
-        const inTime = box.start === box.end ? box.start >= rangeStart - pointPad && box.start < rangeEnd + pointPad : isBarPaintedInViewport(box.start, box.end, leftPx, rightPx, model.start, scale, withInset);
-        if (inTime && box.markBottom > viewport.top && box.markTop < viewport.top + viewport.height) {
+        if (inViewport(box)) {
           visibleBoxes.add(box);
           if (!visible2.has(ref)) {
             visible2.add(ref);
@@ -22316,6 +22320,7 @@
       }
       return whole2;
     };
+    const boxVisible = (box) => box && (visibleBoxes.has(box) || Array.isArray(box.backingBoxes) && inViewport(box) && box.backingBoxes.some((b) => visibleBoxes.has(b)));
     const adjacency = active3.adjacency, drawnEdges = [];
     for (const ref of visible2) {
       const fromPoint = points.get(ref);
@@ -22323,7 +22328,9 @@
         const { edge } = record, to = edge.to_task_ref;
         if (!visible2.has(to)) continue;
         const from = edgeOut(fromPoint, edge), toBox = edgeIn(points.get(to), edge);
-        if (visibleBoxes.has(from) && visibleBoxes.has(toBox)) drawnEdges.push({ from, to: toBox, edge, order: record.order });
+        if (boxVisible(from) && boxVisible(toBox)) {
+          drawnEdges.push({ from, to: toBox, edge, order: record.order });
+        }
       }
     }
     drawnEdges.sort((a, b) => a.order - b.order);
@@ -22374,7 +22381,6 @@
     const label3 = group.pieceId === null ? "共同工序" : "分件 " + group.pieceId;
     const children = (!collapsible || open) && /* @__PURE__ */ react_default.createElement("ul", { className: "gantt-route-list" }, group.nodes.map((node) => {
       const outside = !loadedRefs.has(node.task_ref), parents = previous2.get(node.task_ref);
-      const related = target5.piece_id === null || node.piece_id === null || node.piece_id === target5.piece_id;
       const start = WorkbenchFormat_default.dateTime(node.start), end = WorkbenchFormat_default.dateTime(node.end), sameDay = start.slice(0, 10) === end.slice(0, 10);
       return /* @__PURE__ */ react_default.createElement(
         "li",
@@ -22382,8 +22388,6 @@
           key: node.task_ref,
           className: "gantt-route-node",
           "data-gantt-route-node": node.task_ref,
-          "data-selected": node.task_ref === target5.task_ref || void 0,
-          "data-related": related || void 0,
           "data-outside": outside || void 0
         },
         /* @__PURE__ */ react_default.createElement(
@@ -22985,6 +22989,7 @@
     const picked = (item) => item.task.task_ref === selectedRef && !!row.before === !!selectedBefore && SegmentLaneModel_default.barPicked(selectedSegment, item);
     const cursorIndex = cursorBarKey ? row.items.findIndex((item) => SegmentLaneModel_default.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey) : row.items.findIndex(picked);
     const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
+    const stepFrom = cursorIndex >= 0 ? cursorIndex : cursorItem ? row.items.indexOf(cursorItem) : -1;
     GanttPresentation_default.useCanvasPaint(ref, (ctx, w, _h, colors) => {
       let focusBox;
       for (const item of items) {
@@ -23063,14 +23068,14 @@
         onMouseLeave: () => onPointer(null, 0, 0, false),
         onClick: (event) => at(event, true),
         onKeyDown: (event) => {
-          setFocused(true);
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             const item = cursorItem || row.items[0];
-            onSelect(item.task, row.before, item.segIndex);
+            if (item) onSelect(item.task, row.before, item.segIndex);
             return;
           }
-          onStep(event, cursorIndex);
+          setFocused(true);
+          onStep(event, stepFrom);
         }
       }
     );
@@ -23668,7 +23673,6 @@
       const next = GanttPresentation_default.stepIndex(event.key, index, row.items.length);
       if (next !== void 0) {
         event.preventDefault();
-        if (next === index) return;
         setHover(null);
         moveFocusTo(row, row.items[next]);
         return;
@@ -23953,6 +23957,7 @@
     const selectedIndex = row.items.findIndex((item) => RunCandidateModel_default.picks(pick2, item, baseline2));
     const cursorIndex = cursorBarKey ? row.items.findIndex((item) => itemKey(item) === cursorBarKey) : selectedIndex;
     const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
+    const stepFrom = cursorIndex >= 0 ? cursorIndex : cursorItem ? row.items.indexOf(cursorItem) : -1;
     P.useCanvasPaint(ref, (ctx, w, h, colors) => {
       const paintScale = (printing ? w : width) / (model.end - model.start);
       let focusBox;
@@ -24063,13 +24068,14 @@
           else if (found.length > 1) onOverlap({ x: event.clientX, y: event.clientY, options: found.map(option), trigger: event.currentTarget, choose: (item) => choose(item, true) });
         },
         onKeyDown: (event) => {
-          setFocused(true);
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
-            if (!busy) choose(cursorItem || row.items[0], true);
+            const item = cursorItem || row.items[0];
+            if (!busy && item) choose(item, true);
             return;
           }
-          onStep(event, row, cursorIndex);
+          setFocused(true);
+          onStep(event, row, stepFrom);
         }
       }
     );
@@ -24229,7 +24235,6 @@
       const next = GanttPresentation_default.stepIndex(event.key, index, row.items.length);
       if (next !== void 0) {
         event.preventDefault();
-        if (next === index) return;
         setHover(null);
         moveFocusTo(row, row.items[next]);
         return;
@@ -35214,7 +35219,7 @@
   }
   function graphLocations(model, graph) {
     const graphNodes = graph.nodes, hasGraph = graphNodes.size > 0;
-    const result = /* @__PURE__ */ new Map(), reportBoxes = /* @__PURE__ */ new Map(), planBoxes = /* @__PURE__ */ new Map();
+    const result = /* @__PURE__ */ new Map(), reportBoxes = /* @__PURE__ */ new Map(), planBoxes = /* @__PURE__ */ new Map(), rowBoxes = /* @__PURE__ */ new Map();
     for (const row of model.rows) {
       if (row.kind !== "actual") continue;
       const ref = row.item.task.task_ref, anchors = model.taskIndex.get(ref).anchors;
@@ -35238,6 +35243,11 @@
         if (mark.key === anchors.entry) point.in = box;
         if (mark.key === anchors.exit) point.out = box;
         if (!hasGraph) continue;
+        let byRow = rowBoxes.get(ref);
+        if (!byRow) rowBoxes.set(ref, byRow = /* @__PURE__ */ new Map());
+        let list4 = byRow.get(row);
+        if (!list4) byRow.set(row, list4 = []);
+        list4.push(box);
         if (mark.key === "plan") {
           planBoxes.set(ref, { mark, box, row });
         } else {
@@ -35272,7 +35282,7 @@
                 box = found.box;
               } else {
                 box = GanttGraph_default.anchorPoint(found.row, part2.startMs, part2.endMs, found.row.top + 14, 38);
-                point.boxes.push(box);
+                box.backingBoxes = [found.box];
               }
             }
           } else {
@@ -35281,8 +35291,11 @@
               if (planned && planned.row === targetRow && planned.mark.start === part2.startMs && planned.mark.end === part2.endMs) {
                 box = planned.box;
               } else {
-                box = GanttGraph_default.anchorPoint(targetRow, part2.startMs, part2.endMs, targetRow.top + 74, 7);
-                point.boxes.push(box);
+                const backing = planned && planned.row === targetRow ? [planned.box] : rowBoxes.get(ref)?.get(targetRow) || [];
+                if (backing.length) {
+                  box = GanttGraph_default.anchorPoint(targetRow, part2.startMs, part2.endMs, targetRow.top + 74, 7);
+                  box.backingBoxes = backing;
+                }
               }
             }
           }
@@ -35523,16 +35536,15 @@
     return /* @__PURE__ */ react_default.createElement("div", { className: "gb-toolbar fg-toolbar" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-main" }, /* @__PURE__ */ react_default.createElement("div", { className: "seg", role: "group", "aria-label": "甘特视图" }, Object.entries(ActualGanttModel_default.views).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("button", { type: "button", key: key3, className: "seg-btn" + (view2.mode === key3 ? " on" : ""), "aria-pressed": view2.mode === key3, onClick: () => patch({ mode: key3, collapsed: view2.collapsed.external === void 0 ? {} : { external: view2.collapsed.external } }) }, label3))), /* @__PURE__ */ react_default.createElement("label", { className: "fg-search" }, /* @__PURE__ */ react_default.createElement(WorkbenchIcon, { name: "search" }), /* @__PURE__ */ react_default.createElement("input", { type: "search", "aria-label": "搜索现场甘特", placeholder: "批次 / 工序 / 设备 / 人员 / 外协供应商", maxLength: 200, value: view2.query, onChange: (e) => patch({ query: e.target.value }) })), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "data-actual-count": true }, model.groups.length, " 组 · ", model.items.length, " / ", data.task_count, " 道工序"), /* @__PURE__ */ react_default.createElement("label", { className: "fg-late-filter" }, WorkbenchTerms_default.overdue, /* @__PURE__ */ react_default.createElement("select", { "aria-label": WorkbenchTerms_default.overdue + "筛选", value: view2.late, onChange: (e) => patch({ late: e.target.value }) }, Object.entries(ActualGanttModel_default.lateLabels).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: key3, value: key3 }, label3, " (", counts[key3], ")")))), /* @__PURE__ */ react_default.createElement("label", { className: "fg-feedback-filter" }, "报工状态", /* @__PURE__ */ react_default.createElement("select", { "aria-label": "报工状态筛选", value: view2.feedback, onChange: (e) => patch({ feedback: e.target.value }) }, Object.entries(ActualGanttModel_default.feedbackLabels).map(([key3, label3]) => /* @__PURE__ */ react_default.createElement("option", { key: key3, value: key3 }, label3, " (", feedbackCounts[key3], ")")))), /* @__PURE__ */ react_default.createElement(Button, { transfer: "export", busy, disabled: !exportReady || !model.items.length, onClick: onExport }, "导出")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-legend" }, /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-plan" }), "原计划"), /* @__PURE__ */ react_default.createElement("span", { className: "fg-lg" }, /* @__PURE__ */ react_default.createElement("i", { className: "fg-sw-act" }), "实际报工")), /* @__PURE__ */ react_default.createElement("div", { className: "fg-toolbar-chart-actions" }, /* @__PURE__ */ react_default.createElement(Button, { className: "fg-icon-button", icon: allCollapsed ? "unfold-vertical" : "fold-vertical", "aria-label": allCollapsed ? "全部展开" : "全部折叠", disabled: !model.groups.length, onClick: () => patch({ collapsed: { ...view2.collapsed, ...Object.fromEntries(model.groups.map((g) => [g.id, !allCollapsed])) } }) }), /* @__PURE__ */ react_default.createElement("label", { className: "fg-chain-toggle" }, /* @__PURE__ */ react_default.createElement("input", { type: "checkbox", checked: view2.onlySelected, disabled: !view2.selected && !view2.onlySelected, onChange: (e) => patch({ onlySelected: e.target.checked }) }), "只看选中"), /* @__PURE__ */ react_default.createElement(Button, { icon: view2.details ? "panel-right-close" : "panel-right-open", "aria-expanded": view2.details, "aria-controls": "actual-gantt-detail", onClick: () => patch({ details: !view2.details }) }, view2.details ? "收起详情" : "详情"), /* @__PURE__ */ react_default.createElement(TimelineZoom, { zoom, max: 1024, onZoom, onFit, className: "fg-icon-button" }), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted", "aria-label": "时间轴刻度", "data-tick-step": step2 }, "刻度 ", ActualGanttModel_default.tickLabel(step2)), onFocusRecent && /* @__PURE__ */ react_default.createElement(Button, { className: "fg-icon-button", icon: "clock-3", "aria-label": focusTarget ? focusTarget.label : "定位最近报工", title: focusTarget ? focusTarget.label : "定位最近报工", disabled: !focusTarget || !focusTarget.available, onClick: onFocusRecent }), /* @__PURE__ */ react_default.createElement(Button, { className: "fg-icon-button", icon: "search", "aria-label": "定位选中工序", disabled: !canLocateSelected, onClick: onLocate }))));
   }
   var edgeLabels = { process: "工艺先后", machine: "设备接续", operator: "人员接续" };
-  function chainTime(value6) {
-    const time4 = ActualGanttModel_default.time(value6);
-    return time4.includes(".") ? time4.replace(/0+$/, "") : time4;
+  function formatChainTime(exact2) {
+    return exact2.endsWith(":00") ? exact2.slice(0, -3) : exact2.replace(/(\.\d*?[1-9])0+$/, "$1");
   }
-  function chainRange(start, end) {
-    const first = chainTime(start), last = chainTime(end);
+  function chainRange(start, end, range) {
+    const first = formatChainTime(range.startExact), last = formatChainTime(range.endExact);
     const sameDay = first.slice(0, 10) === last.slice(0, 10);
     return /* @__PURE__ */ react_default.createElement("small", { className: "fg-chain-range" }, /* @__PURE__ */ react_default.createElement("time", { dateTime: start }, first), /* @__PURE__ */ react_default.createElement("time", { dateTime: end }, sameDay ? "→ " + last.slice(11) : "至 " + last));
   }
-  function Chain({ index, model, selected, report, criticalVisible, onLocate }) {
+  function Chain({ index, model, selected, report, criticalVisible, disabled = false, onLocate }) {
     const { graph, nodes: nodes2 } = index, locateRef = react_default.useRef(onLocate);
     locateRef.current = onLocate;
     const sequence = react_default.useMemo(() => {
@@ -35564,6 +35576,7 @@
         const part2 = hasSeg ? parts2[segIndex] : parts2.length === 1 ? parts2[0] : null;
         const segText = hasSeg && part2 ? prefix2 + "第 " + (segIndex + 1) + " / " + parts2.length + " 段" + (part2.kind === "planned" ? "计划" : "实占") : null;
         const start = part2 ? part2.start : node.start, end = part2 ? part2.end : node.end;
+        const range = WorkbenchFormat_default.rangeParts(start, end);
         const current2 = ref === selected && (!hasSeg || part2?.report_ref === report);
         return /* @__PURE__ */ react_default.createElement(
           Button,
@@ -35571,17 +35584,18 @@
             key: role || "single",
             className: "fg-chain-node",
             icon: "search",
+            disabled,
             "data-chain-node": ref,
             "data-chain-segment": segIndex !== null ? segIndex : void 0,
             "data-chain-segment-role": role || void 0,
             "aria-current": current2 ? "step" : void 0,
-            title: ActualGanttModel_default.taskLabel(node) + (segText ? " · " + segText : "") + " · " + ActualGanttModel_default.time(start) + " 至 " + ActualGanttModel_default.time(end),
+            title: ActualGanttModel_default.taskLabel(node) + (segText ? " · " + segText : "") + " · " + range.title,
             onClick: () => locateRef.current(ref, segIndex)
           },
-          /* @__PURE__ */ react_default.createElement("span", { className: "fg-chain-node-label" }, /* @__PURE__ */ react_default.createElement("strong", null, node.batch_id, " · ", ActualGanttModel_default.pieceLabel(node)), /* @__PURE__ */ react_default.createElement("small", null, node.sequence, " ", node.process_label), segText && /* @__PURE__ */ react_default.createElement("small", null, segText), chainRange(start, end), !model.shownRefs.has(ref) && /* @__PURE__ */ react_default.createElement("small", null, "筛选范围外"))
+          /* @__PURE__ */ react_default.createElement("span", { className: "fg-chain-node-label" }, /* @__PURE__ */ react_default.createElement("strong", null, node.batch_id, " · ", ActualGanttModel_default.pieceLabel(node)), /* @__PURE__ */ react_default.createElement("small", null, node.sequence, " ", node.process_label), segText && /* @__PURE__ */ react_default.createElement("small", null, segText), chainRange(start, end, range), !model.shownRefs.has(ref) && /* @__PURE__ */ react_default.createElement("small", null, "筛选范围外"))
         );
       }));
-    }), [sequence, nodes2, model.shownRefs, selected, report]);
+    }), [sequence, nodes2, model.shownRefs, selected, report, disabled]);
     const shownCount = react_default.useMemo(() => graph.critical_task_refs.reduce((count8, ref) => count8 + (model.shownRefs.has(ref) ? 1 : 0), 0), [graph.critical_task_refs, model.shownRefs]);
     return /* @__PURE__ */ react_default.createElement("div", { className: "fg-chain-strip", "aria-label": "所选计划关键链" }, /* @__PURE__ */ react_default.createElement("div", { className: "fg-chain-flow", role: "group", "aria-label": "关键链工序" }, steps), /* @__PURE__ */ react_default.createElement("span", { className: "fg-muted" }, "筛选范围内 ", shownCount, " / ", graph.critical_task_refs.length, " 道关键工序 · 画面可见 ", criticalVisible, " 道"));
   }
@@ -35654,7 +35668,7 @@
   // frontend/workbench/app/ActualGanttCanvas.jsx
   function DenseRow2({ row, marks, visibleMarks: visibleMarks2, model, width, viewport, left, printing = false, cursorMarkKey = null, markSelected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
     const ref = react_default.useRef(null);
-    const pointerFocus = react_default.useRef(false), [focused, setFocused] = react_default.useState(false);
+    const [focused, setFocused] = react_default.useState(false);
     const activeIndex = Math.max(0, cursorMarkKey ? marks.findIndex((mark) => mark.key === cursorMarkKey) : marks.findIndex((mark) => markSelected(row, mark)));
     const active3 = marks[activeIndex], critical = graphActive.critical.has(row.item.task.task_ref);
     GanttPresentation_default.useCanvasPaint(ref, (ctx, w, h, colors) => {
@@ -35745,17 +35759,11 @@
         "aria-pressed": markSelected(row, active3),
         style: { left, width: viewport },
         "aria-label": label3,
-        onMouseDown: () => {
-          setFocused(false);
-          pointerFocus.current = true;
-        },
-        onMouseUp: () => {
-          pointerFocus.current = false;
-        },
-        onFocus: () => {
-          setFocused(!pointerFocus.current);
-          if (!pointerFocus.current) reveal(active3);
-          pointerFocus.current = false;
+        onMouseDown: () => setFocused(false),
+        onFocus: (e) => {
+          const visible2 = e.currentTarget.matches(":focus-visible");
+          setFocused(visible2);
+          if (visible2) reveal(active3);
         },
         onBlur: () => {
           setFocused(false);
@@ -36168,7 +36176,7 @@
     modelRef.current = model;
     const stats = react_default.useMemo(() => data ? ActualGanttModel_default.metrics(data) : null, [data]);
     const taskIndex = prepared && prepared.taskIndex;
-    const focusTarget = react_default.useMemo(() => model ? ActualGanttWindow_default.recentFocus(model) : { available: false, label: "定位最近报工" }, [model]);
+    const focusTarget = react_default.useMemo(() => result && model ? ActualGanttWindow_default.recentFocus(model) : { available: false, label: "定位最近报工" }, [result, model]);
     const snapshotPosition = model ? ActualGanttWindow_default.capture(position3, viewport, model, zoom) : null;
     function pageContext2(targetPlanRef = scope14.plan_ref) {
       const { plan_ref: _entryPlan, ...viewScope } = scope14;
@@ -36219,6 +36227,7 @@
     const dense = Boolean(data && data.task_count >= 1e3);
     function applyFocusTarget(target5) {
       if (!model) return;
+      setLocateNotice("");
       const groupIds = model.groups.map((g) => g.id);
       const needExpand = Boolean(target5.groupId && SegmentLaneModel_default.isGroupCollapsed(target5.groupId, {
         mode: view2.mode,
@@ -36400,7 +36409,6 @@
       if (next !== void 0) {
         event.preventDefault();
         event.stopPropagation();
-        if (next === markIndex) return;
         setHover(null);
         moveFocusTo(row, row.marks[next]);
         return;
@@ -36641,7 +36649,7 @@
       height: printing ? model.height : position3.height - 52,
       left: renderLeft,
       width: renderViewport
-    }, { locationIndex: locationIndex2 }) : null, [active3, model, renderWidth, printing, position3.top, position3.left, position3.height, renderLeft, renderViewport, locationIndex2]);
+    }, { locationIndex: locationIndex2, actualBars: true }) : null, [active3, model, renderWidth, printing, position3.top, position3.left, position3.height, renderLeft, renderViewport, locationIndex2]);
     const printRowPaths = react_default.useMemo(() => {
       if (!printing || !model || !geometry || !model.rows.length) return null;
       const buckets = GanttGraphLayer_default.bucketPaths(geometry.paths, model.rows.map((row) => ({ top: row.top, bottom: row.top + row.height })));
@@ -36798,12 +36806,13 @@
         title: "当前范围没有匹配的工序。",
         action: view2.query || view2.late !== "all" || view2.feedback !== "all" || view2.onlySelected ? /* @__PURE__ */ react_default.createElement(Button, { onClick: () => edit({ query: "", late: "all", feedback: "all", onlySelected: false }) }, "清除筛选") : void 0
       }
-    ))), /* @__PURE__ */ react_default.createElement("div", { className: "fg-foot" }, /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.start))), /* @__PURE__ */ react_default.createElement("input", { type: "range", "aria-label": "时间轴水平位置", min: 0, max: Math.max(0, width - viewport), value: Math.min(position3.left, width - viewport), step: "any", onChange: (e) => pan(Number(e.target.value)), disabled: zoom === 1 }), /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.end)))))), view2.details && /* @__PURE__ */ react_default.createElement("aside", { ref: detailsPanel, className: "wb-gantt-detail-panel fg-detail-panel", id: "actual-gantt-detail", "aria-label": "工序详情" }, /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h3", null, "工序详情"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: collapseDetails })), /* @__PURE__ */ react_default.createElement("div", { ref: detailBody, className: "wb-gantt-detail-body", "data-wb-scroll-key": "actual-gantt-detail" }, selected ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "执行与完工偏差"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body fg-detail-facts" }, selectedLines, /* @__PURE__ */ react_default.createElement("label", { className: "fg-report-selector" }, "逐次报工 ", /* @__PURE__ */ react_default.createElement("select", { "aria-label": "选择报工详情", value: view2.report === null ? "" : view2.report, onChange: (e) => patch({ report: e.target.value === "" ? null : e.target.value }) }, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "整道工序"), reportOptions)), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", disabled: !report || !report.actual_start, onClick: () => locate3() }, "定位本次报工"), gapReportButtons, report && /* @__PURE__ */ react_default.createElement("p", null, "登记：", ActualGanttModel_default.time(report.recorded_at), " · 历史版本 ", report.revision_count, " 条"), /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "到现场记录核对或补齐"))), /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "完整工艺路线"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body" }, /* @__PURE__ */ react_default.createElement(
+    ))), /* @__PURE__ */ react_default.createElement("div", { className: "fg-foot" }, /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.start))), /* @__PURE__ */ react_default.createElement("input", { type: "range", "aria-label": "时间轴水平位置", min: 0, max: Math.max(0, width - viewport), value: Math.min(position3.left, width - viewport), step: "any", onChange: (e) => pan(Number(e.target.value)), disabled: zoom === 1 }), /* @__PURE__ */ react_default.createElement("span", null, ActualGanttModel_default.time(ActualGanttModel_default.wire(model.end)))))), view2.details && /* @__PURE__ */ react_default.createElement("aside", { ref: detailsPanel, className: "wb-gantt-detail-panel fg-detail-panel", id: "actual-gantt-detail", "aria-label": "工序详情" }, /* @__PURE__ */ react_default.createElement("header", { className: "wb-gantt-detail-header" }, /* @__PURE__ */ react_default.createElement("h3", null, "工序详情"), /* @__PURE__ */ react_default.createElement(Button, { icon: "x", "aria-label": "收起工序详情", onClick: collapseDetails })), /* @__PURE__ */ react_default.createElement("div", { ref: detailBody, className: "wb-gantt-detail-body", "data-wb-scroll-key": "actual-gantt-detail" }, selected ? /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "执行与完工偏差"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body fg-detail-facts" }, selectedLines, /* @__PURE__ */ react_default.createElement("label", { className: "fg-report-selector" }, "逐次报工 ", /* @__PURE__ */ react_default.createElement("select", { "aria-label": "选择报工详情", value: view2.report === null ? "" : view2.report, onChange: (e) => patch({ report: e.target.value === "" ? null : e.target.value }) }, /* @__PURE__ */ react_default.createElement("option", { value: "" }, "整道工序"), reportOptions)), /* @__PURE__ */ react_default.createElement(Button, { icon: "search", disabled: !result || !report || !report.actual_start, onClick: () => locate3() }, "定位本次报工"), gapReportButtons, report && /* @__PURE__ */ react_default.createElement("p", null, "登记：", ActualGanttModel_default.time(report.recorded_at), " · 历史版本 ", report.revision_count, " 条"), /* @__PURE__ */ react_default.createElement(Button, { icon: "arrow-right", onClick: openField }, "到现场记录核对或补齐"))), /* @__PURE__ */ react_default.createElement("details", { className: "wb-gantt-detail-section", open: true }, /* @__PURE__ */ react_default.createElement("summary", null, "完整工艺路线"), /* @__PURE__ */ react_default.createElement("div", { className: "wb-gantt-detail-section-body" }, /* @__PURE__ */ react_default.createElement(
       GanttRouteList_default,
       {
         index: graph,
         targetRef: selected.task.task_ref,
         loadedRefs: model.taskIndex,
+        disabled: !result,
         onSelect: (ref) => {
           locate3(ref);
         }
@@ -36816,6 +36825,7 @@
         selected: view2.selected,
         report: view2.report,
         criticalVisible: geometry.criticalVisible,
+        disabled: !result,
         onLocate: (ref, segIndex) => locate3(ref, segIndex, { critical: true })
       }
     )))) : /* @__PURE__ */ react_default.createElement("p", { className: "fg-muted" }, "点击工序查看详情与完整工艺路线。"))))), hover && model && /* @__PURE__ */ react_default.createElement("div", { className: "fg-tip", role: "tooltip", style: { left: Math.max(8, Math.min(hover.x + 12, window.innerWidth - 368)), top: Math.max(8, Math.min(hover.y + 12, window.innerHeight - 360)) } }, hoverTip), pick2 && /* @__PURE__ */ react_default.createElement(GanttPresentationUI_default.PickList, { pick: pick2, onClose: () => setPick(null), onChoose: ({ row, mark }) => {
