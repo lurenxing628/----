@@ -1660,7 +1660,7 @@ def test_overdue_catalog_workspace_isolates_cached_diagnosis_from_caller_mutatio
 
 def test_analytics_caches_50000_valid_reports_and_rejects_50001(ledger_case, monkeypatch):
     """50,000 条合法报工（501 批 × 每批 100 件 × 真实有效设备人员 × 连续不重叠时段，经 append_many 分块写入）
-    串行翻第 1/2/5,000 页全部 200 且 100% 复用 K=2 快照槽（project_report_facts 仅 1 次，窄补读 [10, 10, 10]）；
+    串行翻第 1/2/5,000 页全部 200 且 100% 复用共享快照槽（project_report_facts 仅 1 次，窄补读 [10, 10, 10]）；
     追加第 50,001 条合法报工后新请求返回 413 query_too_large。"""
     from datetime import timedelta
 

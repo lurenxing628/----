@@ -1415,7 +1415,7 @@ def test_narrow_resource_days_matches_full_metrics_across_segments_concurrency_a
 
 def test_stale_ticket_queued_behind_busy_slot_rejects_without_recomputing_chassis(dashboard_case, monkeypatch):
     """读槽占满排队期间来源修订推进：持旧票请求 /dashboard 与 /dashboard/analysis 在槽内零重查底盘、
-    零污染 K=2 快照槽直接报 409；同波合法无票请求正常成功且 _inflight 归零。"""
+    零污染共享快照槽直接报 409；同波合法无票请求正常成功且 _inflight 归零。"""
     import threading
     import time
 

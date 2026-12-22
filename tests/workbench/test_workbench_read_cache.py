@@ -216,7 +216,7 @@ def test_lru_three_tier_budgets_and_oversized_singleflight_share_without_lru_ins
     assert default_cache._max_bytes == DEFAULT_MAX_BYTES == 64 * 1024 * 1024
     assert default_cache._max_entry_bytes == DEFAULT_MAX_ENTRY_BYTES == 24 * 1024 * 1024
     assert default_cache._max_entries == DEFAULT_MAX_ENTRIES == 2048
-    assert default_cache._max_snapshot_slots == DEFAULT_MAX_SNAPSHOT_SLOTS == 2
+    assert default_cache._max_snapshot_slots == DEFAULT_MAX_SNAPSHOT_SLOTS == 8
 
     unit_probe = WorkbenchReadCache()
     assert (
@@ -2772,9 +2772,8 @@ def test_structured_snapshot_k2_eviction_shared_run_defaults_and_inflight_peak_r
     class _Snap:
         tag: str
 
-    cache = WorkbenchReadCache()
+    cache = WorkbenchReadCache(max_snapshot_slots=2)
     budget = ReadBudget(2)
-    assert cache._max_snapshot_slots == 2
 
     def put_snap(key: Any, tag: str, *, version_key: Any = None, run_defaults: Any = None) -> _Snap:
         return cache.get_or_compute(
@@ -3163,16 +3162,10 @@ def test_official_version_delivery_bytes_shared_across_plan_export_dashboard_ove
         assert ag1.get_json()["data"]["gantt_graph"] == ag2.get_json()["data"]["gantt_graph"]
 
 
-def test_mixed_working_set_k2_snapshot_slots_eviction_and_gc(plan_api, monkeypatch):
-    """混合工作集 K=2 快照槽淘汰与 GC 回收回归：
-    1) 看板双槽（DashboardPlanChassis + DashboardBoard）连续翻页 0 重建；
-    2) 切到工时校准 + 复盘报表后旧看板快照自动从 K=2 槽淘汰并被 GC 回收。"""
-    import gc
-    import weakref
-
+@pytest.fixture
+def mixed_read_app(plan_api):
     from flask import Blueprint
 
-    from core.services.workbench.dashboard import chassis as dash_chassis_mod
     from tests.workbench.plan_read_support import add_tasks
     from web.routes.workbench import calibration as calibration_route
     from web.routes.workbench import dashboard as dashboard_route
@@ -3181,16 +3174,53 @@ def test_mixed_working_set_k2_snapshot_slots_eviction_and_gc(plan_api, monkeypat
     with plan_api.db() as conn:
         add_tasks(conn, 2, start="2026-09-10T08:00:00", end="2026-09-10T10:00:00")
 
-    bp = Blueprint("mixed_k2_working_set_test", __name__)
+    bp = Blueprint("mixed_working_set_test", __name__)
     dashboard_route.register_dashboard_routes(bp)
     calibration_route.register_calibration_routes(bp)
     reports_route.register_report_routes(bp)
     plan_api.app.register_blueprint(bp)
     plan_api.app.extensions.setdefault("aps.ensure_request_db", lambda: None)
 
-    cache = get_read_cache(plan_api.app)
-    cache.clear()
-    client = plan_api.app.test_client()
+    return plan_api.app
+
+
+def test_default_slots_reuse_calibration_and_analytics_after_dashboard_refreshes(mixed_read_app):
+    from web.runtime_host import install_wall_clock
+
+    now = datetime(2026, 12, 22, 8)
+    install_wall_clock(mixed_read_app, lambda: now)
+    client = mixed_read_app.test_client()
+    cache = get_read_cache(mixed_read_app)
+    paths = ("/api/workbench/v1/calibration", "/api/workbench/v1/analytics")
+    for path in paths:
+        assert client.get(path).status_code == 200
+    saved = {key: item.payload for key, item in cache._snapshots.items()}
+    assert {key[0] for key in saved} == {"calibration_evaluated", "report_analytics_facts"}
+
+    for _ in range(5):
+        now += timedelta(seconds=5)
+        response = client.get("/api/workbench/v1/dashboard")
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["meta"]["as_of"] == now.isoformat()
+
+    for path in paths:
+        assert client.get(path).status_code == 200
+    for key, payload in saved.items():
+        assert cache._snapshots[key].payload is payload
+
+
+def test_mixed_working_set_k2_snapshot_slots_eviction_and_gc(mixed_read_app, monkeypatch):
+    """两个槽位下看板翻页复用，切换校准和复盘后旧看板可回收。"""
+    import gc
+    import weakref
+
+    from core.services.workbench.dashboard import chassis as dash_chassis_mod
+    from web.read_cache import _CACHE_EXTENSION
+    from web.routes.workbench import dashboard as dashboard_route
+
+    cache = WorkbenchReadCache(max_snapshot_slots=2)
+    mixed_read_app.extensions[_CACHE_EXTENSION] = cache
+    client = mixed_read_app.test_client()
 
     chassis_builds: List[int] = []
     board_builds: List[int] = []

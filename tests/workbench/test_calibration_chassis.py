@@ -138,7 +138,7 @@ def _seed_10k_templates_20k_samples(db_path):
 
 
 def test_calibration_10k_templates_20k_samples_chassis_compact_and_paginates_once(tmp_path, monkeypatch):
-    """10,000 模板 × 20,000 样本上限下底盘不含 samples_by_ref/cells_by_ref 且驻留全局 K=2 快照槽，
+    """10,000 模板 × 20,000 样本上限下底盘不含 samples_by_ref/cells_by_ref 且驻留全局快照槽，
     连续翻页/列筛选/筛选框只评估 1 次，且普通列表零构造 TableCell。"""
     db_path = tmp_path / "calib-10k-20k.sqlite"
     conn = _seed_10k_templates_20k_samples(db_path)
@@ -175,7 +175,7 @@ def test_calibration_10k_templates_20k_samples_chassis_compact_and_paginates_onc
         assert len(eval_calls) == 1
         assert cell_columns == []
 
-        # 核验底盘结构与常驻快照槽：无 samples_by_ref、无 cells_by_ref、驻留在全局 K=2 快照槽中。
+        # 核验底盘结构与常驻快照槽：无 samples_by_ref、无 cells_by_ref、驻留在全局快照槽中。
         cache = get_read_cache(app)
         cached_entries = list(cache._snapshots.values())
         assert len(cached_entries) == 1
