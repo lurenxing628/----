@@ -30,8 +30,9 @@ function OperationOverview({ row }) {
   const [expanded, setExpanded] = React.useState(false);
   const read = useQuery(signal => APSBatchAPI.detail(row.ref, signal), [row], { enabled: expanded && row.relationships.operation_count > 0 });
   const gaps = row.relationships.gap_count;
+  const label = gaps ? '工序概况 · 待补 ' + gaps + ' 道' : undefined;
   return <details onToggle={event => setExpanded(event.currentTarget.open)} aria-busy={expanded && read.loading}>
-    <summary aria-label={gaps ? '工序概况 · 待补 ' + gaps + ' 道' : undefined}>{gaps ? '待补 ' + gaps + ' 道' : '工序概况'}</summary>
+    <summary aria-label={label} title={label}>{gaps ? '待补 ' + gaps : '工序概况'}</summary>
     {expanded && (row.relationships.operation_count === 0 ? '尚未生成工序' : <>
       {read.loading && <p role="status">正在读取工序…</p>}<ErrorBox error={read.error} />
       {read.error && <Button onClick={read.reload}>重新读取工序</Button>}

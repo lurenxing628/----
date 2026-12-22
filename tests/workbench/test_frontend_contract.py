@@ -45,7 +45,7 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
           check_combined: false,
         });
 
-        function createHarness(initialHref = 'http://127.0.0.1:8080/workbench?view=batches') {
+        function createHarness(initialHref = 'http://127.0.0.1:8080/workbench?view=batches', instanceLabel = '') {
           let cursor = 0, rootTree = null, replaceError = null;
           const slots = [], effects = [], layoutEffects = [], listeners = new Map(), docListeners = new Map();
           const boot = {
@@ -54,7 +54,7 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
             entry_url: '/workbench',
             trial_url: '/workbench/trial',
             help_url: '/docs/manual',
-            instance_label: '本机实例',
+            instance_label: instanceLabel,
             messages: [],
             titles: { dashboard: '值班台', batches: '批次管理', system: '系统管理' },
             enabled_views: ['dashboard', 'batches', 'system'],
@@ -248,6 +248,10 @@ def test_scroll_and_context_save_errors_keep_workspace_and_dirty_guard_mounted()
         // 1. Save / pagehide / rememberPage and onRestore replaceState error keeps workspace and dirty guard mounted.
         const h = createHarness();
         let tree = h.render();
+        const instance = n => n.props && n.props.className === 'wb-instance-label';
+        assert(!h.find(tree, instance), '正式数据的顶栏不显示默认标签，也不留空占位');
+        const sample = createHarness(undefined, '复杂样例 · 独立数据');
+        assert.equal(sample.find(sample.render(), instance).props.title, '复杂样例 · 独立数据');
         assert.equal(h.stats().workspaceMounts, 1);
         assert.equal(h.stats().dirty, true);
 

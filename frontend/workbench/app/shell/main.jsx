@@ -98,7 +98,7 @@ function WorkbenchShell({ page, theme, navigate, switchTab, openHelp, messages, 
     </div>)}</nav></aside>
     <div className="main-content" ref={content}><header className="top-header"><h2 className="top-title">{WorkbenchNavigation.title(boot, page)}</h2>
       <WorkbenchCaption.Caption /><div className="header-controls">
-        <span className="wb-instance-label" title={boot.instance_label}>{boot.instance_label}</span>
+        {boot.instance_label && <span className="wb-instance-label" title={boot.instance_label}>{boot.instance_label}</span>}
         <a className="hdr-pill wb-help-link" href={WorkbenchNavigation.helpUrl(boot, page)} onClick={event => {
           if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
           event.preventDefault(); openHelp();

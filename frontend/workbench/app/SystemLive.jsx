@@ -51,7 +51,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
   };
   const diagnosticName = '页面诊断.json';
   const exportDiagnostic = () => {
-    try { APSWorkbenchTransport.downloadJSON(diagnosticName, { instance: boot.instance_label,
+    try { APSWorkbenchTransport.downloadJSON(diagnosticName, { instance: boot.instance_label || '本机数据',
       page_check: local, system: read.result }); setNotice({ text: WorkbenchTerms.download_started(diagnosticName) }); }
     catch (problem) { setNotice({ error: problem }); }
   };
@@ -62,7 +62,7 @@ function SystemLive({ boot, theme, initialContext, onNavigate }) {
       <Button icon="refresh-cw" aria-label="重新检查" disabled={loading || readSuspended} onClick={() => { refresh(); setNotice(null); }} />
       <Button transfer="export" disabled={read.result === null} onClick={exportDiagnostic}>导出页面诊断</Button>
     </div></header>
-    <div className="sm-source-bar"><span className="sm-source-note">{boot.instance_label + (payload ? ' · ' + WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(payload.meta.as_of)) : ' · 尚未完成读取')}</span></div>
+    <div className="sm-source-bar"><span className="sm-source-note">{payload ? WorkbenchTerms.data_as_of(WorkbenchFormat.dateTime(payload.meta.as_of)) : '尚未完成读取'}</span></div>
     <MetricStrip columns={4} className="sm-metrics"><Metric label="当前页面检查" value={ready + ' / ' + local.checks.length} helper="仅页面依赖与资源" />
       <Metric label="本机数据读取" value={readSuspended ? '读取已暂停' : loading ? '读取中' : error ? '读取失败' : payload ? '已连接' : '未读取'} helper={readSuspended ? readState.reason : '来自本机数据'} tone={error ? 'danger' : undefined} />
       <Metric label="数据库状态" value={data ? stateLabel(data.database.state) : '未读取'} helper="尚未执行完整性检查" tone={data && data.database.state === 'error' ? 'danger' : undefined} />

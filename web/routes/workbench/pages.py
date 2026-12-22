@@ -81,7 +81,7 @@ def _host(view: str):
         "navigation_rules": NAVIGATION_RULES,
         "help_url": url_for("scheduler.config_manual_page"),
         "overview_url": url_for("workbench.system_overview"),
-        "instance_label": current_app.config.get("WORKBENCH_INSTANCE_LABEL", "本机数据"),
+        "instance_label": current_app.config.get("WORKBENCH_INSTANCE_LABEL", ""),
     }
     response = current_app.make_response(render_template("workbench/index.html", assets=manifest, boot=config))
     response.headers["Cache-Control"] = "no-store"

@@ -4442,6 +4442,29 @@ async function main() {
   hoverHooks.flush();
   assert.equal(hoverReportNoReads - readsBeforeHover, 0, 'Hovering with 1,000 reports and details open performs 0 extra report_no reads');
   assert.strictEqual(find(hoverTree, 'select', props => props['aria-label'] === '选择报工详情').children[1], reportSelectBefore.children[1]);
+  // 工艺路线和关键链共用定位逻辑。同一计划换范围、刷新或改选报工后，旧定位结论均失效。
+  const outsideNotice = () => find(hoverTree, 'p', p => p.role === 'status' && p.children.join('').includes('这道工序不在当前'));
+  const outside = async () => {
+    find(hoverTree, 'gantt-route-list').onSelect('e'.repeat(48));
+    hoverTree = await renderHoverActual();
+    assert(outsideNotice(), '点击未读入的工序确实产生了范围提示');
+  };
+  await outside();
+  find(hoverTree, ActualControls.Range).onApply({ plan_ref: actualPlan, plan_finish_date_from: '2026-10-12' });
+  hoverTree = await renderHoverActual();
+  assert(find(hoverTree, 'error').error && outsideNotice(), '无效范围没有改变当前读取结果');
+  find(hoverTree, ActualControls.Range).onApply({ plan_ref: actualPlan });
+  hoverTree = await renderHoverActual();
+  assert.equal(find(hoverTree, 'error').error, null);
+  assert.equal(outsideNotice(), null, '同一计划清除来源范围即撤下旧提示');
+  await outside();
+  find(hoverTree, 'button', p => p['aria-label'] === '刷新实际甘特').onClick();
+  hoverTree = await renderHoverActual();
+  assert.equal(outsideNotice(), null, '同一计划刷新后撤下旧提示');
+  await outside();
+  find(hoverTree, 'select', p => p['aria-label'] === '选择报工详情').onChange({ target: { value: hoverReports[1].report_ref } });
+  hoverTree = await renderHoverActual();
+  assert.equal(outsideNotice(), null, '改选报工后撤下旧提示');
   hoverHooks.unmount();
   }
 

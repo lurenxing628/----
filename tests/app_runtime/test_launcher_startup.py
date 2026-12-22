@@ -845,6 +845,9 @@ def test_app_create_app_smoke(db_env, monkeypatch) -> None:
     assert root.status_code == 302 and root.headers["Location"] == "/workbench"
     boot = boot_payload(client.get(root.headers["Location"]))
     assert boot["view"] == "dashboard" and "dashboard" in boot["enabled_views"]
+    assert boot["instance_label"] == ""
+    monkeypatch.setitem(app.config, "WORKBENCH_INSTANCE_LABEL", "复杂样例 · 独立数据")
+    assert boot_payload(client.get(root.headers["Location"]))["instance_label"] == "复杂样例 · 独立数据"
 
     r2 = client.get("/excel-demo/")
     assert r2.status_code == 404

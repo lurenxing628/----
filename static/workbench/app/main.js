@@ -10943,7 +10943,7 @@
     const exportDiagnostic = () => {
       try {
         transport_default.downloadJSON(diagnosticName, {
-          instance: boot2.instance_label,
+          instance: boot2.instance_label || "本机数据",
           page_check: local,
           system: read19.result
         });
@@ -10957,7 +10957,7 @@
     return /* @__PURE__ */ react_default.createElement("div", { className: "sm-workbench", "data-source": "current", "data-live": "true" }, /* @__PURE__ */ react_default.createElement("header", { className: "sm-header" }, /* @__PURE__ */ react_default.createElement("div", null, /* @__PURE__ */ react_default.createElement("h2", { className: "wb-page-title" }, "系统管理"), /* @__PURE__ */ react_default.createElement("p", { className: "wb-page-context" }, "本机备份恢复、日志与自动维护")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-actions" }, /* @__PURE__ */ react_default.createElement(Button2, { icon: "refresh-cw", "aria-label": "重新检查", disabled: loading || readSuspended, onClick: () => {
       refresh2();
       setNotice(null);
-    } }), /* @__PURE__ */ react_default.createElement(Button2, { transfer: "export", disabled: read19.result === null, onClick: exportDiagnostic }, "导出页面诊断"))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-source-bar" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-source-note" }, boot2.instance_label + (payload ? " · " + WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(payload.meta.as_of)) : " · 尚未完成读取"))), /* @__PURE__ */ react_default.createElement(MetricStrip, { columns: 4, className: "sm-metrics" }, /* @__PURE__ */ react_default.createElement(Metric, { label: "当前页面检查", value: ready2 + " / " + local.checks.length, helper: "仅页面依赖与资源" }), /* @__PURE__ */ react_default.createElement(Metric, { label: "本机数据读取", value: readSuspended ? "读取已暂停" : loading ? "读取中" : error2 ? "读取失败" : payload ? "已连接" : "未读取", helper: readSuspended ? readState2.reason : "来自本机数据", tone: error2 ? "danger" : void 0 }), /* @__PURE__ */ react_default.createElement(Metric, { label: "数据库状态", value: data ? stateLabel2(data.database.state) : "未读取", helper: "尚未执行完整性检查", tone: data && data.database.state === "error" ? "danger" : void 0 }), /* @__PURE__ */ react_default.createElement(Metric, { label: "备份校验", value: "未校验", helper: data && data.backups.count != null ? data.backups.count + " 个备份文件" : "尚未校验" })), notice && (notice.error ? /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: notice.error, fallback: EXPORT_FAILED }) : /* @__PURE__ */ react_default.createElement("p", { className: "sm-notice", role: "status" }, notice.text)), error2 && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: error2, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button2, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
+    } }), /* @__PURE__ */ react_default.createElement(Button2, { transfer: "export", disabled: read19.result === null, onClick: exportDiagnostic }, "导出页面诊断"))), /* @__PURE__ */ react_default.createElement("div", { className: "sm-source-bar" }, /* @__PURE__ */ react_default.createElement("span", { className: "sm-source-note" }, payload ? WorkbenchTerms_default.data_as_of(WorkbenchFormat_default.dateTime(payload.meta.as_of)) : "尚未完成读取")), /* @__PURE__ */ react_default.createElement(MetricStrip, { columns: 4, className: "sm-metrics" }, /* @__PURE__ */ react_default.createElement(Metric, { label: "当前页面检查", value: ready2 + " / " + local.checks.length, helper: "仅页面依赖与资源" }), /* @__PURE__ */ react_default.createElement(Metric, { label: "本机数据读取", value: readSuspended ? "读取已暂停" : loading ? "读取中" : error2 ? "读取失败" : payload ? "已连接" : "未读取", helper: readSuspended ? readState2.reason : "来自本机数据", tone: error2 ? "danger" : void 0 }), /* @__PURE__ */ react_default.createElement(Metric, { label: "数据库状态", value: data ? stateLabel2(data.database.state) : "未读取", helper: "尚未执行完整性检查", tone: data && data.database.state === "error" ? "danger" : void 0 }), /* @__PURE__ */ react_default.createElement(Metric, { label: "备份校验", value: "未校验", helper: data && data.backups.count != null ? data.backups.count + " 个备份文件" : "尚未校验" })), notice && (notice.error ? /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: notice.error, fallback: EXPORT_FAILED }) : /* @__PURE__ */ react_default.createElement("p", { className: "sm-notice", role: "status" }, notice.text)), error2 && /* @__PURE__ */ react_default.createElement("div", { className: "sm-notice sm-tone-danger", role: "alert" }, /* @__PURE__ */ react_default.createElement(WorkbenchError, { error: error2, fallback: READ_FAILED }), /* @__PURE__ */ react_default.createElement(Button2, { onClick: refresh2 }, "重试")), /* @__PURE__ */ react_default.createElement("div", { className: "sm-tabs", role: "tablist", "aria-label": "系统管理页签" }, tabs3.map(([key3, label3], index) => /* @__PURE__ */ react_default.createElement(
       "button",
       {
         type: "button",
@@ -19567,7 +19567,8 @@
     const [expanded, setExpanded] = react_default.useState(false);
     const read19 = useQuery((signal) => BatchAPI_default.detail(row.ref, signal), [row], { enabled: expanded && row.relationships.operation_count > 0 });
     const gaps = row.relationships.gap_count;
-    return /* @__PURE__ */ react_default.createElement("details", { onToggle: (event) => setExpanded(event.currentTarget.open), "aria-busy": expanded && read19.loading }, /* @__PURE__ */ react_default.createElement("summary", { "aria-label": gaps ? "工序概况 · 待补 " + gaps + " 道" : void 0 }, gaps ? "待补 " + gaps + " 道" : "工序概况"), expanded && (row.relationships.operation_count === 0 ? "尚未生成工序" : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, read19.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取工序…"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read19.error }), read19.error && /* @__PURE__ */ react_default.createElement(Button, { onClick: read19.reload }, "重新读取工序"), read19.result && (read19.result.data.operations.length ? read19.result.data.operations.map((op) => /* @__PURE__ */ react_default.createElement("div", { key: op.business_code }, op.sequence, " · ", op.label, op.issues.length ? " · 待补齐" : "")) : "尚未生成工序"))));
+    const label3 = gaps ? "工序概况 · 待补 " + gaps + " 道" : void 0;
+    return /* @__PURE__ */ react_default.createElement("details", { onToggle: (event) => setExpanded(event.currentTarget.open), "aria-busy": expanded && read19.loading }, /* @__PURE__ */ react_default.createElement("summary", { "aria-label": label3, title: label3 }, gaps ? "待补 " + gaps : "工序概况"), expanded && (row.relationships.operation_count === 0 ? "尚未生成工序" : /* @__PURE__ */ react_default.createElement(react_default.Fragment, null, read19.loading && /* @__PURE__ */ react_default.createElement("p", { role: "status" }, "正在读取工序…"), /* @__PURE__ */ react_default.createElement(ErrorBox, { error: read19.error }), read19.error && /* @__PURE__ */ react_default.createElement(Button, { onClick: read19.reload }, "重新读取工序"), read19.result && (read19.result.data.operations.length ? read19.result.data.operations.map((op) => /* @__PURE__ */ react_default.createElement("div", { key: op.business_code }, op.sequence, " · ", op.label, op.issues.length ? " · 待补齐" : "")) : "尚未生成工序"))));
   }
   function BatchTable({ rows: rows2, scope: scope14, selected, setSelected, onOpen, onDelete, onPin, onSort, onFilter, onClear, onRetry, error: error2, loading, disabled }) {
     const id = react_default.useId();
@@ -36121,7 +36122,6 @@
           defaultWindowApplied.current = false;
           pending2.current = null;
           setRestore(null);
-          setLocateNotice("");
           setNavigationNotice(null);
           setView((previous2) => ({
             ...previous2,
@@ -36373,6 +36373,9 @@
     react_default.useEffect(() => {
       setCursor(null);
     }, [view2.mode, view2.query, view2.late, view2.feedback, view2.onlySelected, data]);
+    react_default.useLayoutEffect(() => {
+      setLocateNotice("");
+    }, [result, visible2, view2.selected, view2.report]);
     react_default.useEffect(() => {
       setNavigationNotice(null);
     }, [scope14, view2.selected, view2.query]);
@@ -36437,7 +36440,7 @@
       if (!focusTarget || !focusTarget.available) return;
       applyFocusTarget(focusTarget);
     }
-    const canLocateSelected = Boolean(view2.selected && taskIndex && taskIndex.has(view2.selected));
+    const canLocateSelected = Boolean(result && view2.selected && taskIndex.has(view2.selected));
     function zoomKeys(event) {
       if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.altKey && !(event.target && event.target.closest && event.target.closest("input,textarea,select,[role=dialog]")) && (event.key === "l" || event.key === "L") && canLocateSelected) {
         event.preventDefault();
@@ -36457,7 +36460,7 @@
       }
     }
     function locate3(taskRef = view2.selected, segIndex = null, { critical = false } = {}) {
-      if (!model) return;
+      if (!result) return;
       if (!taskIndex.has(taskRef)) {
         setLocateNotice("这道工序不在当前日期、资源或批次范围内，请调整范围后定位。");
         return;
@@ -36547,7 +36550,6 @@
       defaultWindowApplied.current = false;
       pending2.current = null;
       setRestore(null);
-      setLocateNotice("");
       setNavigationNotice(null);
       setRangeError(null);
       exported.clear();
@@ -40813,7 +40815,7 @@
       },
       /* @__PURE__ */ react_default.createElement(ResourceControls_default.Icon, { name: item.icon, className: "nav-ico" }),
       /* @__PURE__ */ react_default.createElement("span", { className: "nav-label" }, item.label)
-    )))))), /* @__PURE__ */ react_default.createElement("div", { className: "main-content", ref: content }, /* @__PURE__ */ react_default.createElement("header", { className: "top-header" }, /* @__PURE__ */ react_default.createElement("h2", { className: "top-title" }, WorkbenchNavigation_default.title(boot, page)), /* @__PURE__ */ react_default.createElement(WorkbenchCaption_default.Caption, null), /* @__PURE__ */ react_default.createElement("div", { className: "header-controls" }, /* @__PURE__ */ react_default.createElement("span", { className: "wb-instance-label", title: boot.instance_label }, boot.instance_label), /* @__PURE__ */ react_default.createElement("a", { className: "hdr-pill wb-help-link", href: WorkbenchNavigation_default.helpUrl(boot, page), onClick: (event) => {
+    )))))), /* @__PURE__ */ react_default.createElement("div", { className: "main-content", ref: content }, /* @__PURE__ */ react_default.createElement("header", { className: "top-header" }, /* @__PURE__ */ react_default.createElement("h2", { className: "top-title" }, WorkbenchNavigation_default.title(boot, page)), /* @__PURE__ */ react_default.createElement(WorkbenchCaption_default.Caption, null), /* @__PURE__ */ react_default.createElement("div", { className: "header-controls" }, boot.instance_label && /* @__PURE__ */ react_default.createElement("span", { className: "wb-instance-label", title: boot.instance_label }, boot.instance_label), /* @__PURE__ */ react_default.createElement("a", { className: "hdr-pill wb-help-link", href: WorkbenchNavigation_default.helpUrl(boot, page), onClick: (event) => {
       if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
       openHelp();

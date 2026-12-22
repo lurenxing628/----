@@ -562,6 +562,16 @@ async function main() {
 
   const requests = [], reader = { 'GET /api/workbench/v1/entities/batch/*': call => {
     const answer = deferred(); requests.push({ path: call.path, signal: call.signal, ...answer }); return answer.promise; } };
+  for (const gaps of [0, 1, 11, 14]) {
+    const row = overview(reader, { ...summary, relationships: { ...summary.relationships, operation_count: 14, gap_count: gaps } });
+    const caption = find(row.render(), 'summary');
+    assert.equal(text(caption), gaps ? '待补 ' + gaps : '工序概况');
+    if (gaps) {
+      assert.equal(caption.props['aria-label'], '工序概况 · 待补 ' + gaps + ' 道');
+      assert.equal(caption.props.title, caption.props['aria-label']);
+    }
+    row.h.unmount();
+  }
   const ui = overview(reader);
   ui.render(); ui.flush(); await turns(); assert.equal(requests.length, 0, 'Collapsed rows do not request details');
   ui.toggle(true); ui.flush(); await turns(); assert.match(text(ui.render()), /正在读取工序/);

@@ -160,7 +160,6 @@ function Content({ onNavigate, initialContext }) {
         defaultWindowApplied.current = false;
         pending.current = null;
         setRestore(null);
-        setLocateNotice('');
         setNavigationNotice(null);
         setView(previous => ({
           ...previous,
@@ -378,6 +377,8 @@ function Content({ onNavigate, initialContext }) {
   }, [cursor, position, model, dense, printing]);
   React.useEffect(() => { setHover(null); setChainTarget(null); setPick(null); }, [view, position.top, position.left]);
   React.useEffect(() => { setCursor(null); }, [view.mode, view.query, view.late, view.feedback, view.onlySelected, data]);
+  // 定位失败只对本次读取、当前筛选和选中项有效。换范围或刷新时保留的旧图不能产生新提示。
+  React.useLayoutEffect(() => { setLocateNotice(''); }, [result, visible, view.selected, view.report]);
   // 计划甘特的确认提示连同跳转目标在点击时算定；范围（换范围、刷新）、选中工序或搜索词一变，旧提示就作废。
   React.useEffect(() => { setNavigationNotice(null); }, [scope, view.selected, view.query]);
   function moveFocusTo(row, mark) {
@@ -438,7 +439,7 @@ function Content({ onNavigate, initialContext }) {
     if (!focusTarget || !focusTarget.available) return;
     applyFocusTarget(focusTarget);
   }
-  const canLocateSelected = Boolean(view.selected && taskIndex && taskIndex.has(view.selected));
+  const canLocateSelected = Boolean(result && view.selected && taskIndex.has(view.selected));
   function zoomKeys(event) {
     if (!event.defaultPrevented && !event.ctrlKey && !event.metaKey && !event.altKey
       && !(event.target && event.target.closest && event.target.closest('input,textarea,select,[role=dialog]'))
@@ -452,7 +453,7 @@ function Content({ onNavigate, initialContext }) {
   }
   function pan(left) { if (board.current) { board.current.scrollLeft = Math.max(0, left); measure(); } }
   function locate(taskRef = view.selected, segIndex = null, { critical = false } = {}) {
-    if (!model) return;
+    if (!result) return;
     if (!taskIndex.has(taskRef)) {
       setLocateNotice('这道工序不在当前日期、资源或批次范围内，请调整范围后定位。'); return;
     }
@@ -533,7 +534,7 @@ function Content({ onNavigate, initialContext }) {
     closeExport();
     if (pageLocate.locateBoard) pageLocate.consumeLocateBoard();
     initialJump.current = false; defaultWindowApplied.current = false; pending.current = null; setRestore(null);
-    setLocateNotice(''); setNavigationNotice(null); setRangeError(null); exported.clear();
+    setNavigationNotice(null); setRangeError(null); exported.clear();
     setView(previous => ({
       ...previous,
       selected: null,
