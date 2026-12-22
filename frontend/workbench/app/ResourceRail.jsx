@@ -88,7 +88,7 @@ function CalendarSummary({ value, error, loading, node, disabled, onNode }) {
           <span className="rail-day-value"><MetricValue pending={loading}>{effective ? rest ? effective.rest_reason === 'priorities_disabled' ? '禁排' : '休息' : amount(effective.effective_hours) : '未知'}</MetricValue></span>
         </span>;
       })}</span>
-      <span className="rail-calendar-source"><MetricValue pending={loading}>{source} · 标准班次 {standardText} / 日</MetricValue></span>
+      <span className="rail-calendar-source"><MetricValue pending={loading}>{source} · <span className="rail-calendar-shift">标准班次 {standardText} / 日</span></MetricValue></span>
     </span>
   </button>;
 }

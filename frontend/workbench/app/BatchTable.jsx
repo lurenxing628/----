@@ -36,7 +36,10 @@ function OperationOverview({ row }) {
     {expanded && (row.relationships.operation_count === 0 ? '尚未生成工序' : <>
       {read.loading && <p role="status">正在读取工序…</p>}<ErrorBox error={read.error} />
       {read.error && <Button onClick={read.reload}>重新读取工序</Button>}
-      {read.result && (read.result.data.operations.length ? read.result.data.operations.map(op => <div key={op.business_code}>{op.sequence} · {op.label}{op.issues.length ? ' · 待补齐' : ''}</div>) : '尚未生成工序')}
+      {read.result && (read.result.data.operations.length ?
+        <div className="batch-operation-list" role="group" aria-label="工序明细" tabIndex={0}>
+          {read.result.data.operations.map(op => <div key={op.business_code}>{op.sequence} · {op.label}{op.issues.length ? ' · 待补齐' : ''}</div>)}
+        </div> : '尚未生成工序')}
     </>)}
   </details>;
 }

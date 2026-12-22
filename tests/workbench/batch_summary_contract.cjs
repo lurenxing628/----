@@ -577,7 +577,12 @@ async function main() {
   ui.toggle(true); ui.flush(); await turns(); assert.match(text(ui.render()), /正在读取工序/);
   assert.equal(requests.length, 1); assert.equal(requests[0].path, '/api/workbench/v1/entities/batch/' + batchRef);
   assert.equal(requests[0].signal.aborted, false);
-  requests[0].resolve(envelope(clone(full))); await turns(); assert.match(text(ui.render()), /10 · 车削/);
+  requests[0].resolve(envelope(clone(full))); await turns();
+  const expanded = ui.render();
+  const operations = find(expanded, 'div', p => p.role === 'group' && p['aria-label'] === '工序明细');
+  assert.equal(operations.props.tabIndex, 0, '键盘可以单独进入工序明细并滚动');
+  assert.match(text(operations), /10 · 车削/);
+  assert.ok(find(expanded, 'summary') && !find(operations, 'summary'), '标题应在滚动明细之外');
   ui.toggle(false); ui.flush(); ui.toggle(true); ui.flush(); await turns();
   assert.equal(requests.length, 1, 'Reopening the same successful row reuses its detail');
   ui.setRow(clone(summary));

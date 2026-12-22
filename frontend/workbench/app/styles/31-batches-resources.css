@@ -11,8 +11,9 @@ body.aps-workbench .wb-surface-body:has(> .batch-workspace) { padding:0; }
   .batch-workspace > :not(.batch-table-frame) { flex:none; }
   body.aps-workbench .batch-workspace > .batch-table-frame { flex:0 1 auto; min-height:180px; max-height:none; }
   body.aps-workbench .batch-workspace > .batch-table-frame:has(tbody > tr:only-child) { min-height:0; }
-  .batch-table-frame td details[open] { max-height:128px; overflow:auto; padding-inline-end:var(--space-1); }
-  .batch-table-frame td details[open] summary { position:sticky; top:0; background:var(--ui-surface-muted); }
+  /* 只滚动明细，避免系统滚动条挤占标题宽度。 */
+  .batch-table-frame td details[open] > summary { width:100%; background:var(--ui-surface-muted); }
+  .batch-table-frame .batch-operation-list { max-height:100px; overflow:auto; padding-inline-end:var(--space-1); }
 }
 .batch-workspace .toolbar { flex-wrap:wrap; gap:var(--space-2); }
 .batch-workspace .batch-list-controls, body.aps-workbench .batch-workspace > .wb-pager, .batch-workspace .toolbar.batch-selection {
@@ -280,6 +281,7 @@ body.aps-workbench .resource-workspace :is(.content,.process-workspace) > .wb-pa
 .plana.resource-workspace .rail-calendar-facts,
 .plana.resource-workspace .rail-calendar-source,
 .plana.resource-workspace .rail-calendar-unit { font-size:var(--font-size-2); line-height:18px; color:var(--ui-info-muted); }
+.plana.resource-workspace .rail-calendar-shift { display:inline-block; }
 .plana.resource-workspace .hb-cal-strip { grid-template-columns:repeat(7,minmax(0,1fr)); gap:4px; margin:0; }
 .plana.resource-workspace .hb-seg { min-width:0; padding:4px 0; gap:4px; background:var(--ui-primary-soft); border-radius:var(--wb-radius-control); }
 .plana.resource-workspace .hb-sl { font-weight:400; color:var(--ui-info-muted); }
@@ -299,6 +301,19 @@ body.aps-workbench .resource-workspace :is(.content,.process-workspace) > .wb-pa
 .plana.resource-workspace .rail-detail-content { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; padding:8px 0; color:var(--ui-text); overflow-wrap:anywhere; }
 .plana.resource-workspace .rail-detail-content p { margin:4px 0; }
 @container resource-rail (min-width:937px) {
+  /* 两条链共用标签列，行高与左侧工艺、物料平分。标签换行不会单独挤低一组按钮。 */
+  .plana.resource-workspace .hb-ops .hb-bbody {
+    display:grid; position:relative; flex:1 1 auto;
+    grid-template-columns:max-content minmax(0,1fr); grid-template-rows:repeat(2,1fr);
+  }
+  .plana.resource-workspace .hb-ops .hb-bbody::after { content:""; position:absolute; inset:50% 0 auto; border-top:1px solid var(--wb-hairline); }
+  .plana.resource-workspace .hb-ops .hb-lane { display:contents; }
+  .plana.resource-workspace .hb-ops .hb-lane-head { display:grid; grid-template-columns:auto 1fr; align-content:center; }
+  .plana.resource-workspace .hb-ops .hb-lane-meas { grid-column:1 / -1; justify-self:start; padding-inline:3px; }
+  .plana.resource-workspace .hb-ops .rail-resource-links { align-content:stretch; align-items:stretch; grid-template-columns:minmax(0,1fr) 20px minmax(0,1.1fr); }
+  .plana.resource-workspace .rail-branch-source { display:grid; }
+  .plana.resource-workspace .rail-branch-targets { grid-auto-rows:1fr; }
+  .plana.resource-workspace .hb-ops .hb-tile { align-content:center; }
   .plana.resource-workspace .hb-hub > .hb-cal-block { padding-inline-start:var(--space-4); }
   .plana.resource-workspace .hb-hub > .hb-cal-block:not(:hover,[aria-pressed=true]) { border-inline-start-color:var(--wb-rule); }
 }
@@ -307,7 +322,7 @@ body.aps-workbench .resource-workspace :is(.content,.process-workspace) > .wb-pa
   .plana.resource-workspace .hb-flowarr { min-height:18px; }
   .plana.resource-workspace .hb-flowarr svg { transform:rotate(90deg); }
   .plana.resource-workspace .rail-input .hb-bbody { grid-template-columns:repeat(2,minmax(0,1fr)); grid-template-rows:auto; align-items:stretch; }
-  .plana.resource-workspace .hb-cal-block { grid-template-columns:minmax(250px,.85fr) minmax(0,1.7fr); align-content:start; align-items:center; gap:16px; }
+  .plana.resource-workspace .hb-cal-block { grid-template-columns:minmax(300px,.85fr) minmax(0,1.7fr); align-content:start; align-items:center; gap:16px; }
   .plana.resource-workspace .rail-detail-content { grid-template-columns:minmax(0,1fr); gap:8px; }
 }
 @container resource-rail (max-width:586px) {
