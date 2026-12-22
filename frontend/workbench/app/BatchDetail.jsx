@@ -8,6 +8,16 @@ import WorkbenchTerms from './WorkbenchTerms.js';
 
 // 外协天数保持原精度；浏览态自制工时统一走 WorkbenchFormat.hoursWithTitle。
 const ENTERED_DAYS = { exact: true };
+const OPERATION_COLUMNS = [
+  { key: 'business_code', label: '工序编码', width: 158, className: 'wb-col-key' },
+  { key: 'sequence', label: '工序', width: 72 },
+  { key: 'op_type', label: '工种', width: 124 },
+  { key: 'source', label: '归属', width: 78 },
+  { key: 'resources', label: '资源补充', width: 330 },
+  { key: 'execution_state', label: '执行状态', width: 98 },
+  { key: 'actions', label: '操作', width: 130, className: 'wb-col-actions' },
+];
+const OPERATION_TABLE_WIDTH = OPERATION_COLUMNS.reduce((sum, col) => sum + col.width, 0);
 function operationResourceCell(op) {
   if (op.source !== 'internal') {
     const days = op.external_group && op.external_group.merge_mode === 'merged'
@@ -51,9 +61,9 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
       <Button icon="copy" disabled={disabled} reasonDisplay="tooltip" reason={reason('split_confirm')} onClick={onSplit}>拆批</Button>
       <Button icon="rotate-ccw" disabled={disabled} reasonDisplay="tooltip" reason={reason('unsplit_confirm')} onClick={onUnsplit}>撤销拆批</Button>
       <Button icon="trash-2" className="btn danger" aria-label="删除批次" disabled={disabled} reasonDisplay="tooltip" reason={deleteReason} onClick={() => onDelete(entity)}>删除批次</Button></div></div>
-      <dl className="batch-facts-grid"><div className="batch-fact-wide"><dt>图号 / 零件</dt><dd>{entity.relationships.part_no} · {entity.label}</dd></div><div><dt>计划号</dt><dd>{B.label('plan_code', entity.plan_code)}</dd></div>
+      <dl className="batch-facts-grid"><div className="batch-fact-wide" data-fact-row-start><dt>图号 / 零件</dt><dd>{entity.relationships.part_no} · {entity.label}</dd></div><div><dt>计划号</dt><dd>{B.label('plan_code', entity.plan_code)}</dd></div>
         <div><dt>数量</dt><dd>{WorkbenchFormat.number(entity.fields.quantity, { digits: 0 })}</dd></div>
-        <div><dt>批次状态</dt><dd>{B.label('status', entity.status)}</dd></div><div><dt>工序进度</dt><dd>已完成 {entity.relationships.completed_count} / {entity.operations.length} 道</dd></div>
+        <div><dt>批次状态</dt><dd>{B.label('status', entity.status)}</dd></div><div data-fact-row-start><dt>工序进度</dt><dd>已完成 {entity.relationships.completed_count} / {entity.operations.length} 道</dd></div>
         <div className="batch-fact-wide"><dt>当前计划</dt><dd>{B.membership(entity.plan_membership)}{entity.pinned && <span className="pill warn" data-batch-pinned={entity.ref}>已钉死</span>}</dd></div>
         <div className="batch-fact-full"><dt>拆批关系</dt><dd>{lineageView(entity.split_lineage, onOpenBatch, disabled)}</dd></div></dl>
       {operationReason ? <div className="batch-restriction" role="status"><p>{operationReason}</p><details><summary>查看关联情况</summary>
@@ -74,13 +84,13 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
     <section className="batch-band batch-operations"><div className="batch-totals"><h3>批次工序</h3><div className="batch-readiness" role="group" aria-label="工序概况"><span>工序总数：{entity.operations.length}</span>
       <span>自制：{entity.operations.filter(op => op.source === 'internal').length}</span><span>外协：{entity.operations.filter(op => op.source === 'external').length}</span>
       <span>已完工：{entity.relationships.completed_count}</span><span>待补齐：{entity.relationships.gap_count}</span></div></div>
-      <div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 990 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
-      {['工序编码', '工序', '工种', '归属', '资源补充', '执行状态', '操作'].map((name, index) => <th key={name} scope="col" className={index === 0 ? 'wb-col-key' : index === 6 ? 'wb-col-actions' : undefined} style={{ width: [158, 72, 124, 78, 330, 98, 130][index] }}>{name}</th>)}</tr></thead><tbody>
-      {entity.operations.map(op => <tr key={op.business_code}><td className="wb-col-key">{op.business_code}</td><td>{op.sequence}</td><td>{op.label}</td><td>{WorkbenchTerms.operation_sources[op.source]}</td>
-        <td>{operationResourceCell(op)}<Issues issues={op.issues} /></td>
-        <td>{WorkbenchTerms.execution_states[op.execution_state]}</td>
-        <td className="wb-col-actions"><Button icon="square-pen" aria-label="补充资料" reasonDisplay="tooltip" onClick={() => onOperation(op.ref)} disabled={disabled} reason={operationReason}>补充资料</Button></td></tr>)}
-      {!entity.operations.length && <tr><td colSpan={7}><EmptyState kind="empty" title="尚未生成工序" /></td></tr>}
+      <div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: OPERATION_TABLE_WIDTH }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
+      {OPERATION_COLUMNS.map(col => <th key={col.key} data-column={col.key} scope="col" className={col.className} style={{ width: col.width }}>{col.label}</th>)}</tr></thead><tbody>
+      {entity.operations.map(op => <tr key={op.business_code}><td data-column="business_code" className="wb-col-key">{op.business_code}</td><td data-column="sequence">{op.sequence}</td><td data-column="op_type">{op.label}</td><td data-column="source">{WorkbenchTerms.operation_sources[op.source]}</td>
+        <td data-column="resources">{operationResourceCell(op)}<Issues issues={op.issues} /></td>
+        <td data-column="execution_state">{WorkbenchTerms.execution_states[op.execution_state]}</td>
+        <td data-column="actions" className="wb-col-actions"><Button icon="square-pen" aria-label="补充资料" reasonDisplay="tooltip" onClick={() => onOperation(op.ref)} disabled={disabled} reason={operationReason}>补充资料</Button></td></tr>)}
+      {!entity.operations.length && <tr><td colSpan={OPERATION_COLUMNS.length}><EmptyState kind="empty" title="尚未生成工序" /></td></tr>}
     </tbody></table></div></section>
   </div>;
 }

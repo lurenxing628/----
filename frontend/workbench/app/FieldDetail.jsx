@@ -300,13 +300,16 @@ function FieldDetail({ taskRef, scope, returnContext, snapshot, parentError, com
   if (statusBox && !keepVoidEditor) return statusBox;
   return <section ref={detail} className="field-detail" aria-label={task ? '逐次报工 ' + task.batch_id : '逐次报工'} aria-busy={reading}>
     {statusBox || <>
-      <div className="field-detail-heading"><h3 className="field-detail-title">{task.batch_id} · {task.operation_label} · {C.pieceLabel(task)}</h3><State value={p.execution_state} />{p.open_pause && <span className="field-note" data-field-pause-status>暂停让机中（{C.date(p.open_pause.paused_at)} · {p.open_pause.reason}）</span>}{!p.open_pause && p.finish_estimate && <span className="field-note" data-field-eta-status>预计完工：{C.date(p.finish_estimate)}</span>}{p.closed_out_maintenance && <span className="field-note" data-field-closed-out-maintenance>{task.processing_hours_applicable === false ? '已结案 · 仅可维护备注' : '已结案 · 仅可补齐空备注或更正工时与备注'}</span>}<span className="field-note">计划应做 {C.quantity(task.quantity)} 件 · 批次 {C.quantity(task.batch_quantity)} 件{task.quantity_reason ? ' · ' + C.quantityReasons[task.quantity_reason] : ''}</span>{ArrangementExecutor.isExternal(task.source) && <span className="field-note">{ArrangementExecutor.supplierText(task.planned_supplier_label)}</span>}
-        <Button icon="clock-3" aria-expanded={timeline} onClick={() => setTimeline(value => !value)}>作业时间线</Button>
-        <Button icon="plus" disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || progressLocked || reading} reason={p.execution_state === 'complete' ? '工序已完工，请补齐原记录或做更正。' : C.blocked(p.write_context, 'create')} onClick={() => onEdit({ taskRef, action: 'create' })}>新增本次报工</Button>
-        {/* 跳现场实际甘特直接按单任务（plan_ref + task_ref）下推定位，不带现场按排程行筛的条件，
-          也避免整版报工超限时打不开目标任务；现场原筛选完整留在 return_to 里，返回时照原样恢复。 */}
-        <Button icon="chart-gantt" disabled={command.busy || !!editor || progressLocked || reading} onClick={() => onNavigate('fieldgantt', { plan_ref: task.plan_ref, task_ref: taskRef,
-          operation_ref: task.operation_ref, scope: { plan_ref: task.plan_ref, task_ref: taskRef }, return_to: { view: 'field', context: returnContext } }, { locateBoard: true })}>现场实际甘特</Button></div>
+      <div className="field-detail-heading"><h3 className="field-detail-title">{task.batch_id} · {task.operation_label} · {C.pieceLabel(task)}</h3><State value={p.execution_state} />
+        <div className="field-detail-actions">
+          <Button icon="clock-3" aria-expanded={timeline} onClick={() => setTimeline(value => !value)}>作业时间线</Button>
+          <Button icon="plus" disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || progressLocked || reading} reason={p.execution_state === 'complete' ? '工序已完工，请补齐原记录或做更正。' : C.blocked(p.write_context, 'create')} onClick={() => onEdit({ taskRef, action: 'create' })}>新增本次报工</Button>
+          {/* 跳现场实际甘特直接按单任务（plan_ref + task_ref）下推定位，不带现场按排程行筛的条件，
+            也避免整版报工超限时打不开目标任务；现场原筛选完整留在 return_to 里，返回时照原样恢复。 */}
+          <Button icon="chart-gantt" disabled={command.busy || !!editor || progressLocked || reading} onClick={() => onNavigate('fieldgantt', { plan_ref: task.plan_ref, task_ref: taskRef,
+            operation_ref: task.operation_ref, scope: { plan_ref: task.plan_ref, task_ref: taskRef }, return_to: { view: 'field', context: returnContext } }, { locateBoard: true })}>现场实际甘特</Button>
+        </div>
+        {p.open_pause && <span className="field-note" data-field-pause-status>暂停让机中（{C.date(p.open_pause.paused_at)} · {p.open_pause.reason}）</span>}{!p.open_pause && p.finish_estimate && <span className="field-note" data-field-eta-status>预计完工：{C.date(p.finish_estimate)}</span>}{p.closed_out_maintenance && <span className="field-note" data-field-closed-out-maintenance>{task.processing_hours_applicable === false ? '已结案 · 仅可维护备注' : '已结案 · 仅可补齐空备注或更正工时与备注'}</span>}<span className="field-note">计划应做 {C.quantity(task.quantity)} 件 · 批次 {C.quantity(task.batch_quantity)} 件{task.quantity_reason ? ' · ' + C.quantityReasons[task.quantity_reason] : ''}</span>{ArrangementExecutor.isExternal(task.source) && <span className="field-note">{ArrangementExecutor.supplierText(task.planned_supplier_label)}</span>}</div>
       {isCurrentOfficial && task.source !== 'external' && (['started', 'partial'].includes(p.execution_state) || Boolean(p.open_pause)) && <ProgressPanel task={task} p={p} progress={progress} disabled={command.busy || !!editor || !!nextDraft || taskOutOfScope || reading} />}
       {timeline && <Timeline task={task} />}
       <Issues issues={p.data_gaps} />

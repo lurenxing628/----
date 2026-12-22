@@ -12532,7 +12532,7 @@ def test_unified_shell_scroll_ownership_and_detail_viewport_visibility():
     shell, controls, shared = _style_rules("10-shell.css"), _style_rules("20-controls.css"), _style_rules("22-shared-controls.css")
     inline = _style_rules("index-inline.css")
     # 1. 全视口单一壳层滚动坐标系（精确匹配 @media screen，不允许收窄到 max-height 条件）：
-    #    顶栏在滚动区外、.page-content 为唯一页面滚动容器且建定位包含块、根节点 data-wb-scroll-lock 控制滚锁，矮屏填满链与打印解除保留。
+    #    顶栏在滚动区外、.page-content 为唯一页面滚动容器且建定位包含块、根节点 data-wb-scroll-lock 控制滚锁，打印解除保留；旧 .wb-fill-viewport 已彻底退役。
     inline_header = _style_rule(inline, ".top-header")
     assert "position" not in inline_header.decls and inline_header.decls["flex"] == ("none", False)
     screen_main = _exact_media_rule(shell, "body.aps-workbench .main-content", "@media screen")
@@ -12547,10 +12547,8 @@ def test_unified_shell_scroll_ownership_and_detail_viewport_visibility():
     for lock_sel in ('html[data-wb-scroll-lock="true"]', 'html[data-wb-scroll-lock="true"] body',
                      'html[data-wb-scroll-lock="true"] body.aps-workbench .page-content'):
         assert _exact_media_rule(shell, lock_sel, "@media screen").decls["overflow"] == ("hidden", False)
-    short_page = _exact_media_rule(shell, "body.aps-workbench .page-content:has(.wb-fill-viewport)", "@media screen and (max-height: 820px)")
-    assert (short_page.decls["display"], short_page.decls["flex-direction"], short_page.decls["padding-top"], short_page.decls["padding-bottom"]) == (
-        ("flex", False), ("column", False), ("12px", False), ("12px", False)
-    )
+    for name in ("10-shell.css", "20-controls.css", "21-table-frame.css"):
+        assert not any("wb-fill-viewport" in sel for rule in _style_rules(name) for sel in rule.selectors), name
     assert not any("scrollbar-gutter" in rule.decls for rule in shared)
     print_main = _exact_media_rule(controls, "body.aps-workbench .main-content", "@media print")
     print_page = _exact_media_rule(controls, "body.aps-workbench .page-content", "@media print")

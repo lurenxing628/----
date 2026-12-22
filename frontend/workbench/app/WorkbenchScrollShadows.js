@@ -32,6 +32,16 @@ function releaseOf(frame, keys, actions) {
   return room >= MIN_READABLE_MIDDLE ? 'right' : 'both';
 }
 
+// 中间业务列当前可读宽（已按 data-sticky-release 扣减仍贴边的固定列宽）对应的横滚步长：保留少量重叠，绝不超过中间可见宽。
+function scrollStep(frame) {
+  const release = frame.hasAttribute('data-sticky-actions') ? frame.getAttribute(RELEASE) : 'both';
+  const stickyLeft = release === 'both' ? 0 : widthOf(Array.from(frame.querySelectorAll(KEY_HEADS)));
+  const stickyRight = release === 'right' || release === 'both' ? 0 : widthOf(Array.from(frame.querySelectorAll(ACTION_HEADS)));
+  const middle = Math.max(0, frame.clientWidth - stickyLeft - stickyRight);
+  if (middle <= 0) return 0;
+  return Math.min(middle, Math.max(40, Math.floor(middle * 0.85)));
+}
+
 function setRelease(frame, value) {
   if (value === null) frame.removeAttribute(RELEASE);
   else if (frame.getAttribute(RELEASE) !== value) frame.setAttribute(RELEASE, value);
@@ -112,6 +122,6 @@ function attach(container) {
   return () => { mutations.disconnect(); Array.from(registered.keys()).forEach(unregister); resize.disconnect(); };
 }
 
-const WorkbenchScrollShadows = Object.freeze({ attach });
-export { attach, WorkbenchScrollShadows };
+const WorkbenchScrollShadows = Object.freeze({ attach, scrollStep });
+export { attach, scrollStep, WorkbenchScrollShadows };
 export default WorkbenchScrollShadows;

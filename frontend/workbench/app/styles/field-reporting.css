@@ -347,19 +347,7 @@ html[data-theme="light"] #aps-reporting .r-inline-form > .r-extra,
 html[data-theme="light"] #aps-reporting .r-inline-form > .r-form-footer,
 html[data-theme="light"] #aps-reporting .r-editor-head,
 html[data-theme="light"] #aps-reporting .r-editor-foot {background:var(--ui-surface-soft);}
-.field-shell .brand-word,.field-shell .nav-group-title {letter-spacing:0;}
-@media (max-width:900px) {
- .field-shell .sidebar {width:56px;}
- .field-shell .sidebar-header {padding:0;justify-content:center;}
- .field-shell .brand-word,.field-shell .nav-group-title,.field-shell .nav-label {display:none;}
- .field-shell .sidebar-nav {padding:10px 5px;}
- .field-shell .nav-item {padding:0;justify-content:center;min-height:40px;}
- .field-shell .page-content {padding:18px;}
- .field-shell .top-header {padding:0 18px;gap:10px;}
-}
 @media (max-width:600px) {
- .field-shell .page-content {padding:14px 10px;}
- .field-shell .top-header {padding:0 10px;}
  #aps-reporting .r-editor-layer,#aps-reporting[data-editor="import"] .r-editor-layer {padding:8px;}
  #aps-reporting .r-editor {max-height:calc(100vh - 16px);}
  #aps-reporting .r-template-row {align-items:flex-start;flex-wrap:wrap;}

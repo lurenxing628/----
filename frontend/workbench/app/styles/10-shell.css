@@ -74,9 +74,11 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
 @media screen and (max-width: 900px) {
   body.aps-workbench .operations-shell { --sidebar-width: 56px; }
   body.aps-workbench .operations-shell .sidebar-header,
-  body.aps-workbench .operations-shell .nav-group-title { display: none; }
+  body.aps-workbench .operations-shell .brand-word,
+  body.aps-workbench .operations-shell .nav-group-title,
+  body.aps-workbench .operations-shell .nav-label { display: none; }
   body.aps-workbench .operations-shell .sidebar-nav { padding: 10px 5px; }
-  body.aps-workbench .operations-shell .sidebar-nav .nav-item { height: 40px; min-height: 40px; padding: 0; }
+  body.aps-workbench .operations-shell .sidebar-nav .nav-item { height: 40px; min-height: 40px; padding: 0; justify-content: center; }
   body.aps-workbench .operations-shell .page-content { padding: 18px; }
   body.aps-workbench .operations-shell .top-header { height: auto; flex-wrap: wrap; padding: 10px 18px; gap: var(--space-2); }
   body.aps-workbench .operations-shell .top-title { flex: 1 1 auto; line-height: 1.4; }
@@ -95,12 +97,4 @@ body.aps-workbench .wb-skip-link:is(:focus, :focus-visible) {
   html[data-wb-scroll-lock="true"],
   html[data-wb-scroll-lock="true"] body,
   html[data-wb-scroll-lock="true"] body.aps-workbench .page-content { overflow: hidden; }
-}
-/* 矮屏填满链（阈值与 --wb-short-screen-max 同步）：收紧上下内距并把 .page-content 到 .wb-fill-viewport 的祖先链设为弹性列，让表格框以 180px 为底吃满剩余高度（见 21-table-frame.css）。 */
-@media screen and (max-height: 820px) {
-  body.aps-workbench .page-content:has(.wb-fill-viewport) { display: flex; flex-direction: column; padding-top: 12px; padding-bottom: 12px; }
-  body.aps-workbench .page-content :has(.wb-fill-viewport),
-  body.aps-workbench .page-content .wb-fill-viewport { flex: 1 0 auto; display: flex; flex-direction: column; }
-  body.aps-workbench .page-content :has(.wb-fill-viewport) > :not(:has(.wb-fill-viewport), .wb-fill-viewport),
-  body.aps-workbench .wb-fill-viewport > * { flex: none; }
 }

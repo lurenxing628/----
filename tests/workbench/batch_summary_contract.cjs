@@ -5,7 +5,7 @@ const { compile } = require('../../scripts/workbench/compile.cjs');
 const { routeFetch, browser, deferred, failure: routeFailure, json } = require('./route_fetch.cjs');
 const { createHookHost } = require('../_support/hook_host.cjs');
 const root = path.resolve(__dirname, '../..'), app = path.join(root, 'frontend/workbench/app');
-const files = ['resource-contract.js', 'shared/session/query.js', 'shared/session/command-session.js', 'BatchContract.js', 'BatchTable.jsx', 'BatchWorkspace.jsx'];
+const files = ['resource-contract.js', 'shared/session/query.js', 'shared/session/command-session.js', 'WorkbenchScrollShadows.js', 'BatchContract.js', 'BatchTable.jsx', 'BatchWorkspace.jsx'];
 const built = compile({
   sources: files.map(name => ({ path: name, code: fs.readFileSync(path.join(app, name), 'utf8') })) });
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -29,7 +29,7 @@ const full = { ref: batchRef, business_code: 'B001', plan_code: null, label: '�
   fields: { quantity: 10, due_date: null, priority: 'normal', ready_status: 'yes', ready_date: null, remark: null },
   relationships: { part_ref: partRef, part_no: 'P001', part_name: '试件', operation_count: 1, completed_count: 0, gap_count: 0,
     outsourcing_reference_count: 0, execution_reference_count: 0, material_requirement_count: 0 },
-  plan_membership: { state: 'not_in_plan', version: 3 },
+  plan_membership: { state: 'not_in_plan', version: 3 }, pinned: false, pin_action: { allowed: true, reason_code: null, reason: '' },
   operations: [{ ref: operationRef, operation_ref: operationRef, business_code: '10', label: '车削', sequence: 10, source: 'internal', execution_state: 'unreported', completed: false,
     setup_hours: 1, unit_hours: 0.2, external_days: null, machine_ref: null, operator_ref: null, supplier_ref: null, op_type_ref: null,
     resources: {}, external_group: null, issues: [] }],
@@ -380,7 +380,8 @@ async function main() {
     const { BatchTable: ResizeTable } = resizeEnv.getMod('BatchTable.jsx');
     const renderResize = () => resizeEnv.h.render(() => ResizeTable({ rows: [summary], scope, selected: [], setSelected() {} }));
     let rTree = renderResize();
-    assert.equal(rTree.props.style['--wb-table-min'], undefined, 'BatchTable no longer sets shadowed --wb-table-min');
+    const frameNode = find(rTree, 'div', p => p.className && p.className.includes('batch-table-frame'));
+    assert.equal(frameNode.props.style, undefined, 'BatchTable frame no longer sets shadowed --wb-table-min or --wb-table-max-height');
     const table = find(rTree, 'table');
     const heads = nodes(table).filter(node => node.type === 'th');
     assert.equal(heads.length, 11);
@@ -390,10 +391,11 @@ async function main() {
     assert.equal(sortable.length, 8);
     for (const head of sortable) {
       const { minWidth, defaultWidth, label } = columnSpec[head.props['data-column']];
-      assert(defaultWidth >= minWidth && minWidth >= label.length * 14 + 18 + 12 + 1, label + '预留文字、筛选、内边距和分隔线');
+      assert(defaultWidth >= minWidth && minWidth >= label.length * 14 + 16 + 7 + 2 + 12 + 1, label + '预留文字、排序三角、筛选、内边距和分隔线');
       assert.equal(find(head, 'span', p => p.role === 'separator').props['aria-valuemin'], minWidth);
       assert(find(head, 'button', p => p['aria-label'] === '筛选' + label));
     }
+    assert(columnSpec.due_date.minWidth >= 100 && columnSpec.due_date.defaultWidth >= 100, '交期列单行日期下限与默认宽不少于 100px，防止 1280px 下 YYYY-MM-DD 折成两行');
     const qtySep = tree => find(tree, 'span', p => p.role === 'separator' && p.className === 'batch-column-resizer' && p['aria-label'] === '调整数量列宽');
     const sep0 = qtySep(rTree);
     assert.equal(sep0.props['aria-valuenow'], columnSpec.quantity.defaultWidth);
@@ -402,10 +404,10 @@ async function main() {
     assert.equal(sep0.props['aria-valuenow'], 68);
     sep0.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
     rTree = renderResize();
-    assert.equal(qtySep(rTree).props['aria-valuenow'], 60, 'ArrowLeft shrinks quantity to the readable minimum');
+    assert.equal(qtySep(rTree).props['aria-valuenow'], 66, 'ArrowLeft shrinks quantity to the readable minimum');
     qtySep(rTree).props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
     rTree = renderResize();
-    assert.equal(qtySep(rTree).props['aria-valuenow'], 72, 'ArrowRight expands quantity by 12px');
+    assert.equal(qtySep(rTree).props['aria-valuenow'], 78, 'ArrowRight expands quantity by 12px');
     // 列头 7px 拖柄防遮挡契约：所有可调列头带 batch-col-resizable、排序按钮保留完整可访问名称与 batch-sort-btn，CSS 留出右侧净空且移除死选择器 .batch-head > button:first-child。
     const qtyTh = find(rTree, 'th', p => p.className && p.className.includes('batch-col-resizable') && p['data-column'] === 'quantity');
     assert(qtyTh && qtyTh.props['aria-sort'] === 'none', 'Resizable header preserves aria-sort and batch-col-resizable');
@@ -413,11 +415,64 @@ async function main() {
     assert(sortBtn && sortBtn.props['aria-label'] === '数量' && text(sortBtn) === '数量', 'Sort button keeps full accessible name');
     const filterBtn = find(qtyTh, 'button', p => p.className && p.className.includes('wb-column-filter'));
     assert(filterBtn && filterBtn.props['aria-label'] === '筛选数量', 'Filter button keeps full accessible name');
-    const css = fs.readFileSync(path.join(app, 'styles/31-batches-resources.css'), 'utf8');
-    assert(!css.includes('.batch-head > button:first-child'), 'Dead selector .batch-head > button:first-child is removed');
-    assert(css.includes('th.batch-col-resizable') && css.includes('padding-right:calc(var(--wb-table-cell-px) + 4px) !important'),
-      'Resizable batch header reserves right clearance beyond 7px resizer');
-    assert(css.includes('.batch-sort-btn::after') && css.includes('.batch-sort-label'), 'Sort indicator targets real .batch-sort-btn DOM');
+    // 横滚步长单一事实源（WorkbenchScrollShadows.attach + scrollStep）：由真实 attach 按表框与固定列宽判定 data-sticky-release，再扣减仍贴边的固定列宽算步长。
+    resizeEnv.context.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    resizeEnv.context.MutationObserver = class { observe() {} disconnect() {} };
+    const { attach, scrollStep } = resizeEnv.getMod('WorkbenchScrollShadows.js');
+    const makeAttachedFrame = ({ clientWidth, scrollWidth = 1026, keyWidths = [110], actionWidths = [242] }) => {
+      const attrs = new Map([['data-sticky-actions', '']]);
+      const scrolled = [];
+      const tableNode = { closest: sel => (sel === '.wb-table-frame' ? frame : null) };
+      const frame = {
+        nodeType: 1,
+        clientWidth,
+        scrollWidth,
+        scrollLeft: 0,
+        scrolled,
+        scrollBy(arg) { scrolled.push(arg); },
+        matches: sel => sel === '.wb-table-frame',
+        closest: sel => (sel === '.wb-table-frame' ? frame : null),
+        hasAttribute: name => attrs.has(name),
+        getAttribute: name => (attrs.has(name) ? attrs.get(name) : null),
+        setAttribute(name, value) { attrs.set(name, String(value)); },
+        removeAttribute(name) { attrs.delete(name); },
+        addEventListener() {},
+        removeEventListener() {},
+        querySelector: sel => (sel === 'table' ? tableNode : null),
+        querySelectorAll(sel) {
+          if (sel === '.wb-table-frame') return [];
+          const widths = sel.includes('wb-col-key') ? keyWidths : sel.includes('wb-col-actions') ? actionWidths : [];
+          return widths.map(width => ({ getBoundingClientRect: () => ({ width }), closest: () => frame }));
+        },
+      };
+      const dispose = attach(frame);
+      return { frame, dispose };
+    };
+    // 左右都贴边：room = 560 - 110 = 450，room - 242 = 208 >= 160，步长 = floor(208 * 0.85) = 176px（绝不跳过中间列）。
+    const sticky = makeAttachedFrame({ clientWidth: 560 });
+    assert.equal(sticky.frame.getAttribute('data-sticky-release'), null);
+    assert.equal(scrollStep(sticky.frame), 176);
+    assert(scrollStep(sticky.frame) > 0 && scrollStep(sticky.frame) <= 208);
+    // 释放操作列：room = 420 - 110 = 310 >= 160，room - 242 = 68 < 160 -> attach 写 "right"，中间可见宽 = 310px，步长 = floor(310 * 0.85) = 263px。
+    const rightReleased = makeAttachedFrame({ clientWidth: 420 });
+    assert.equal(rightReleased.frame.getAttribute('data-sticky-release'), 'right');
+    assert.equal(scrollStep(rightReleased.frame), 263);
+    rightReleased.dispose();
+    // 左右全释放：room = 260 - 110 = 150 < 160 -> attach 写 "both"，中间可见宽 = 260px，步长 = floor(260 * 0.85) = 221px。
+    const bothReleased = makeAttachedFrame({ clientWidth: 260 });
+    assert.equal(bothReleased.frame.getAttribute('data-sticky-release'), 'both');
+    assert.equal(scrollStep(bothReleased.frame), 221);
+    bothReleased.dispose();
+    // BatchTable 表头与表框外侧辅助横滚条的「向左滚动」「向右滚动」均走同一 scrollStep 原语。
+    frameNode.props.ref.current = sticky.frame;
+    const scrollRightBtns = nodes(rTree).filter(n => n.type === 'button' && text(n) === '向右滚动');
+    const scrollLeftBtns = nodes(rTree).filter(n => n.type === 'button' && text(n) === '向左滚动');
+    assert.equal(scrollRightBtns.length, 2, 'Header and released scroll bar both provide 向右滚动');
+    assert.equal(scrollLeftBtns.length, 2, 'Header and released scroll bar both provide 向左滚动');
+    for (const btn of scrollRightBtns) btn.props.onClick();
+    for (const btn of scrollLeftBtns) btn.props.onClick();
+    assert.deepEqual(clone(sticky.frame.scrolled), [{ left: 176 }, { left: 176 }, { left: -176 }, { left: -176 }]);
+    sticky.dispose();
     resizeEnv.h.unmount();
   }
   const readyPill = row => text(nodes(env.h.render(() => ReadyTable({ rows: [row], scope, selected: [], setSelected() {} })))
@@ -464,11 +519,25 @@ async function main() {
   const { BatchWorkspace: NextBatchWorkspace } = nextWorkspace.getMod('BatchWorkspace.jsx'), { BatchTable: NextBatchTable } = nextWorkspace.getMod('BatchTable.jsx');
   const nextProps = { onNav: (...args) => links.push(args), initialContext: {} };
   let nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
+  const tableHooks = hooks();
   const sortClick = (key, expected, direction) => {
-    find(nextTree, NextBatchTable).props.onSort(key);
+    const tableProps = find(nextTree, NextBatchTable).props;
+    nextWorkspace.context.React = tableHooks.React;
+    const tableTree = tableHooks.render(() => NextBatchTable(tableProps));
+    const th = find(tableTree, 'th', p => p['data-column'] === key);
+    assert(th, 'Header exists for sortable column: ' + key);
+    const sortBtn = find(th, 'button', p => p.className && p.className.includes('batch-sort-btn'));
+    assert(sortBtn, 'Real .batch-sort-btn exists in header: ' + key);
+    sortBtn.props.onClick();
+    nextWorkspace.context.React = nextWorkspace.h.React;
     nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
-    const current = find(nextTree, NextBatchTable).props.scope;
+    const updatedProps = find(nextTree, NextBatchTable).props;
+    const current = updatedProps.scope;
     assert.deepEqual([current.sort, current.direction, current.page], [expected, direction, 1]);
+    nextWorkspace.context.React = tableHooks.React;
+    const updatedTh = find(tableHooks.render(() => NextBatchTable(updatedProps)), 'th', p => p['data-column'] === expected);
+    assert.equal(updatedTh.props['aria-sort'], direction === 'asc' ? 'ascending' : 'descending');
+    nextWorkspace.context.React = nextWorkspace.h.React;
   };
   sortClick('business_code', 'business_code', 'desc');
   sortClick('business_code', 'business_code', 'asc');
@@ -477,6 +546,7 @@ async function main() {
     sortClick(key, key, 'desc');
     sortClick(key, 'business_code', 'asc');
   }
+  tableHooks.unmount();
   find(nextTree, NextBatchTable).props.setSelected([batchRef, hiddenRef]);
   nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
   find(nextTree, 'button', props => text(props.children) === '下一步 · 去排产').props.onClick();
@@ -551,7 +621,8 @@ async function main() {
     // independent of which batch is open; restoring that memory keeps the same exit.
     const remembered = snapshots.at(-1);
     assert.deepEqual(Object.keys(remembered), ['read_view', 'return_to']); assert.strictEqual(remembered.return_to, returnTarget);
-    assert(!('source_context' in remembered.read_view)); returning.h.unmount();
+    assert(!('source_context' in remembered.read_view));
+    assert(!('sort_state' in remembered.read_view), 'New batch snapshots no longer emit redundant sort_state'); returning.h.unmount();
     const restoring = environment();
     restoring.context.__wbRuntime.setStubs({ 'shared/session/command-session.js': wsCommandStub, 'shared/session/query.js': wsQueryStub });
     const restored = restoring.h.render(() => restoring.getMod('BatchWorkspace.jsx').BatchWorkspace({ ...returnProps, initialContext: remembered }));

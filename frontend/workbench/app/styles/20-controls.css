@@ -544,14 +544,6 @@ body.aps-workbench .wb-select-tools .wb-select-typed { flex: none; margin: 0; fo
 .plan-legend > svg.wb-gantt-status-dot { background: transparent; border-radius: 0; width: 6px; height: 6px; flex: none; }
 .plan-legend > svg.wb-gantt-status-dot circle { fill: var(--wb-gantt-success-edge); }
 
-/* 矮屏应用式布局：填满视口的工作区把指标条压成一行紧凑数字，把高度留给表格。 */
-@media (max-height: 820px) {
-  /* override: workbench-ui.css .wb-metric min-height/padding/align-items/justify-content; short screens put label and number on one line so the table keeps the height. */
-  body.aps-workbench .wb-fill-viewport .statline .wb-metric { min-height: 0 !important; padding: 5px 12px !important; flex-direction: row; align-items: baseline !important; justify-content: space-between !important; }
-  /* override: plana.css .stat .sv font-size; compact metric numbers on short screens. */
-  body.aps-workbench .wb-fill-viewport .statline .wb-metric-value { font-size: var(--font-size-4) !important; line-height: 22px !important; }
-}
-
 /* override: workbench-ui.css .wb-metric min-height/padding/align-items/justify-content; summaries put label and number on one line so the table keeps the height. */
 body.aps-workbench :is(.resource-workspace .content .statline,.master-overview .mo-metrics) .wb-metric { min-height: 0 !important; padding: 5px 12px !important; flex-direction: row; align-items: baseline !important; justify-content: space-between !important; }
 /* override: plana.css .stat .sv font-size; compact metric numbers on summaries. */
@@ -625,12 +617,11 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     /* override: 上面合同给按钮的 display:inline-flex !important; 打印时这些元素整体不出现。 */
     display: none !important;
   }
-  /* 主内容占满页宽；壳层与矮屏填满链（10-shell.css）不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
+  /* 主内容占满页宽；壳层不再按视口定高、内滚或走弹性列；工作区标题从视觉隐藏恢复成打印页的标题。 */
   body.aps-workbench .app-container { display: block; min-height: 0; }
   body.aps-workbench .main-content { display: block; max-width: 100%; height: auto; max-height: none; overflow: visible; }
-  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content, body.aps-workbench .page-content:has(.wb-fill-viewport) { display: block; height: auto; max-height: none; padding: 0; overflow: visible; scrollbar-gutter: auto; }
+  body.aps-workbench .page-content, body.aps-workbench .operations-shell .page-content { display: block; height: auto; max-height: none; padding: 0; overflow: visible; scrollbar-gutter: auto; }
   body.aps-workbench #wb-view-panel { padding: 0; border: 0; box-shadow: none; background: transparent; }
-  body.aps-workbench .page-content :has(.wb-fill-viewport), body.aps-workbench .page-content .wb-fill-viewport { display: block; }
   body.aps-workbench .main-content .page-content .wb-page-title { position: static; width: auto; height: auto; margin: 0 0 var(--space-3); padding: 0; overflow: visible; clip: auto; white-space: normal; }
   /* Chrome 109 会把跨页 grid item 的后续 fragment 错移到纸边；候选主区打印时降为普通块流。 */
   body.aps-workbench .run-candidate-workspace .rc-main { display: block; }

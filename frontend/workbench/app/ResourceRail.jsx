@@ -64,7 +64,7 @@ function CalendarSummary({ value, error, loading, node, disabled, onNode }) {
   const days = value ? value.days : weekdays.map((label, index) => ({ weekday: index, date: label, status: 'unavailable' }));
   const source = stats ? stats.configured_days === 0 ? '本周全部按默认规则' : '单独设置 ' + integer(stats.configured_days) + ' 天 · 按默认 ' + integer(stats.default_days) + ' 天' : '来源暂无数据';
   const differentPriorities = stats && (stats.normal_effective_hours !== stats.effective_hours || stats.urgent_effective_hours !== stats.effective_hours);
-  return <button type="button" className={'hb-block hero hb-cal-block' + (node === 'calendar' ? ' on' : '')} aria-label="工作日历 · 全局"
+  return <button type="button" className="hb-block hero hb-cal-block" aria-label="工作日历 · 全局"
     style={{ font: 'inherit', color: 'inherit', textAlign: 'left' }} disabled={disabled} aria-pressed={node === 'calendar'} onClick={() => onNode('calendar')}>
     <span className="rail-calendar-summary">
       <span className="rail-calendar-heading">
@@ -116,7 +116,7 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
   const tile = (key, tone) => {
     const text = countText(key);
     const lines = itemLines(items, key), issues = key === 'process' && items ? items.process.issues.map(issue => issue.message) : [];
-    return <button type="button" className={'hb-tile ' + tone + (node === key ? ' on' : '')} key={key} disabled={disabled}
+    return <button type="button" className={'hb-tile ' + tone} key={key} disabled={disabled}
       data-rail-node={key} title={[C.nodes[key].label, ...lines, ...issues, readError].filter(Boolean).join('；')}
       aria-pressed={node === key} onClick={() => onNode(key)}>
       <span className={'hb-tico ' + tone}><Icon name={C.nodes[key].icon} /></span><span className="hb-tbody">
@@ -132,7 +132,7 @@ function ResourceRail({ node, counts, onNode, onNavigate, disabled }) {
       <span className={'rail-branch-link' + (keys.length > 2 ? ' fork' : '')} aria-hidden="true"><Icon name="arrow-right" /></span>
       <div className="rail-branch-targets">{keys.slice(1).map(key => tile(key, tone))}</div>
     </div></div>;
-  const chip = key => <button type="button" key={key} className={node === key ? 'on' : ''} data-rail-node={key} aria-pressed={node === key}
+  const chip = key => <button type="button" key={key} data-rail-node={key} aria-pressed={node === key}
     disabled={disabled} title={[C.nodes[key].label, itemLines(items, key).join(' / ')].filter(Boolean).join('；')} onClick={() => onNode(key)}>
     <Icon name={C.nodes[key].icon} /><span>{C.nodes[key].label}</span>{key !== 'calendar' && <b><MetricValue pending={summary.loading}>{countText(key)}</MetricValue></b>}</button>;
   return <section className={'rail' + (compact ? ' rail-collapsed' : '')} data-collapsed={compact ? 'true' : 'false'} aria-label="产能链" aria-busy={!!summary.loading}>

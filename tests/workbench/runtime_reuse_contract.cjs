@@ -252,11 +252,13 @@ async function main() {
   WorkbenchNavigation.admit(ruleBoot, 'gantt', { run_ref: 'a'.repeat(48), candidate_ref: 'b'.repeat(48), return_to: { view: 'analysis', context: comparisonPage } });
   WorkbenchNavigation.admit(ruleBoot, 'batches', { focus: 'gaps', batchIds: ['B1'], return_to: { view: 'run' } });
   WorkbenchNavigation.admit(ruleBoot, 'review', { return_to: { view: 'calib', context: { scope: {}, table: {}, selected: null } } });
+  WorkbenchNavigation.admit(ruleBoot, 'reports', { topic: 'records', selected: 'a'.repeat(48), selectedReport: 'b'.repeat(48) });
   assert.equal(WorkbenchNavigation.variant(ruleBoot, 'analysis', comparisonPage), 'candidate'); assert.equal(WorkbenchNavigation.variant(ruleBoot, 'analysis', catalogPage), 'history');
   assert.equal(WorkbenchNavigation.variant(ruleBoot, 'gantt', {}), 'plan'); assert.equal(WorkbenchNavigation.variant(ruleBoot, 'run', {}), 'preflight');
   for (const [view, context] of [['gantt', { plan_ref: 'd'.repeat(48), return_decision_context: comparisonPage }], ['analysis', { ...comparisonPage, return_recommendation_context: comparisonPage }],
     ['analysis', { run_ref: 'a'.repeat(48), return_history_context: { page: 2 } }], ['trial', { scenario_ref: 'c'.repeat(48), return_decision_history_context: { query: {} } }],
     ['review', { returnTo: { view: 'calib', context: {} } }], ['batches', { read_view: { scope: {}, source_context: { return_to: { view: 'run' } } }, focus: 'gaps' }],
+    ['reports', { topic: 'records', selectedReport: 'b'.repeat(48) }], ['review', { selectedReport: 'b'.repeat(48) }],
     ['gantt', { plan_ref: 'd'.repeat(48), return_to: { view: 'analysis', context: { ...comparisonPage, return_decision_history_context: {} } } }],
     ['gantt', { plan_ref: 'd'.repeat(48), return_to: { view: 'missing' } }], ['gantt', { plan_ref: 'd'.repeat(48), return_to: { view: 'run', context: [] } }],
     ['gantt', { plan_ref: 'd'.repeat(48), selected_task_side: 'before' }], ['gantt', { plan_ref: 'd'.repeat(48), selected_batch_ref: 'e'.repeat(48), selected_task_ref: 'f'.repeat(48) }],
@@ -458,6 +460,11 @@ async function main() {
     locate().unlockSidebar(); publish(pinned); flushSave();
     assert.deepEqual(sidebarPages().field.context, pinned, 'R10 用户在页内主动固定的版本（plan_pinned）解锁后随侧栏记忆保留');
     assert.equal(Array.isArray(sidebarPages().field.scroll.containers['page-content']), true, 'R10 快照没剔掉键时滚动位置随侧栏记忆记下');
+    // 报表侧栏记忆投影保留 selectedReport（并剥除一次性 return_to）。
+    const reportOpRef = '1'.repeat(48), reportRef = '2'.repeat(48);
+    await shell().navigate('reports'); appNode = renderApp();
+    publish({ topic: 'records', selected: reportOpRef, selectedReport: reportRef, return_to: { view: 'field' } }); flushSave();
+    assert.deepEqual(sidebarPages().reports.context, { topic: 'records', selected: reportOpRef, selectedReport: reportRef }, 'R10 报表侧栏记忆保留 selectedReport 并剥除 return_to');
     await shell().navigate('gantt', { plan_ref: planB }); appNode = renderApp();
     await shell().navigate('field'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), pinned);
@@ -547,12 +554,17 @@ async function main() {
     await shell().navigate('analysis'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), { plan_ref: planA, plan_pinned: true, query: 'q' }, '离开后点左侧「计划中心」回来，在计划甘特固定的版本与搜索完整保留');
     assert.deepEqual(plain(history.state.workbench.scroll), { containers: {} }, '换了页签不套用甘特页签记下的滚动位置');
-    for (const projection_tab of ['load', 'calendar']) {
+    for (const projection_tab of ['load', 'calendar', 'risk']) {
       const version = { plan_ref: planA, plan_pinned: true, query: 'q' };
       publish({ ...version, projection_tab, projection_page: 1 }); flushSave();
       await shell().switchTab('delay'); appNode = renderApp();
       assert.deepEqual(plain(history.state.workbench.context), { ...version, projection_tab: 'risk', projection_page: 0 },
-        '主动点交付风险从风险清单首页开始，保留所选版本与查询');
+        '主动点交付风险从风险清单首页开始，保留所选版本与查询：' + projection_tab);
+    }
+    {
+      const keyBefore = history.state.workbench.key;
+      await shell().switchTab('delay'); appNode = renderApp();
+      assert.equal(history.state.workbench.key, keyBefore, '已在风险清单首页时再点交付风险不重复推历史');
     }
     publish({ follow_latest: true }); flushSave();
     assert.deepEqual(sidebarPages().analysis.context, { follow_latest: true }, '交付风险页签跟随最新正式计划同样写共用槽位');
@@ -4392,7 +4404,24 @@ async function main() {
       reports: hoverReports
     }
   };
-  actualStubs['ActualGanttAPI.js'].load = async input => ({
+  const outsideTaskRef = 'e'.repeat(48), outsideOpRef = 'f'.repeat(48);
+  const hoverGraph = {
+    state: 'available',
+    reason: null,
+    scope: 'full_plan',
+    nodes: [
+      { task_ref: selectedRef, operation_ref: navigationTask.operation_ref, batch_id: navigationTask.batch_id, piece_id: navigationTask.piece_id,
+        sequence: navigationTask.sequence, process_label: navigationTask.process_label, start: navigationTask.start, end: navigationTask.end,
+        predecessor_operation_refs: [], segments: [], reservation: null },
+      { task_ref: outsideTaskRef, operation_ref: outsideOpRef, batch_id: navigationTask.batch_id, piece_id: navigationTask.piece_id,
+        sequence: 20, process_label: '精加工', start: '2026-10-12T10:00:00', end: '2026-10-12T12:00:00',
+        predecessor_operation_refs: [navigationTask.operation_ref], segments: [], reservation: null },
+    ],
+    critical_task_refs: [selectedRef, outsideTaskRef],
+    critical_edges: [{ from_task_ref: selectedRef, to_task_ref: outsideTaskRef, edge_type: 'process' }],
+  };
+  let pendingHoverLoad = null;
+  const hoverPayload = input => ({
     meta: { as_of: '2026-10-12T12:00:00', snapshot_ref: 'hover-1000-snapshot' },
     data: {
       scope: input,
@@ -4402,11 +4431,21 @@ async function main() {
       task_count: 1,
       axis_span: { start: navigationTask.start, end: '2026-10-12T16:00:00' },
       execution_summary: { complete: 0, reported: 1, pending: 0, average_finish_deviation_minutes: null },
-      gantt_graph: { state: 'unavailable', reason: '无', scope: 'full_plan', nodes: [], critical_task_refs: [], critical_edges: [] }
+      gantt_graph: hoverGraph
     }
   });
+  actualStubs['ActualGanttAPI.js'].load = async input => {
+    if (pendingHoverLoad) {
+      const wait = pendingHoverLoad;
+      pendingHoverLoad = null;
+      await wait.promise;
+    }
+    return hoverPayload(input);
+  };
   Object.assign(actualWindow, { innerWidth: 1280, innerHeight: 800 });
-  stub(actualContext, { 'GanttRouteList.jsx': 'gantt-route-list' });
+  load(actualContext, 'GanttPresentation.js');
+  load(actualContext, 'GanttGraph.js');
+  const RealRouteList = load(actualContext, 'GanttRouteList.jsx').default;
   ActualWorkspace = load(actualContext, 'ActualGanttWorkspace.jsx');
   const hoverProps = {
     initialContext: { plan_ref: actualPlan, task_ref: selectedRef, scope: { plan_finish_date_from: '2026-10-12', plan_finish_date_to: '2026-10-13' } },
@@ -4422,6 +4461,20 @@ async function main() {
     }
     return tree;
   };
+  const expandChild = (childHooks, node, path = 'root') => {
+    if (Array.isArray(node)) return node.map((item, idx) => expandChild(childHooks, item, path + '.' + idx));
+    if (!node || typeof node !== 'object') return node;
+    if (typeof node.type === 'function') {
+      actualContext.React = childHooks.React;
+      const rendered = childHooks.render(() => node.type(node.props), path);
+      childHooks.flush();
+      actualContext.React = hoverHooks.React;
+      return expandChild(childHooks, rendered, path + '>');
+    }
+    return { ...node, props: { ...node.props, children: expandChild(childHooks, node.props && node.props.children, path) } };
+  };
+  const renderChild = (childHooks, Component, props) => expandChild(childHooks, { type: Component, props });
+  const routeHooks = hooks(), chainHooks = hooks();
   let hoverTree = await renderHoverActual();
   find(hoverTree, ActualControls.Toolbar).patch({ details: true });
   hoverTree = await renderHoverActual();
@@ -4442,12 +4495,20 @@ async function main() {
   hoverHooks.flush();
   assert.equal(hoverReportNoReads - readsBeforeHover, 0, 'Hovering with 1,000 reports and details open performs 0 extra report_no reads');
   assert.strictEqual(find(hoverTree, 'select', props => props['aria-label'] === '选择报工详情').children[1], reportSelectBefore.children[1]);
-  // 工艺路线和关键链共用定位逻辑。同一计划换范围、刷新或改选报工后，旧定位结论均失效。
+  // 真实多工序可用工艺图：通过渲染后的 GanttRouteList 真实点击范围外工序触发提示；同一计划换范围、刷新、改选报工或 focusRecent() 成功均清除旧提示。
   const outsideNotice = () => find(hoverTree, 'p', p => p.role === 'status' && p.children.join('').includes('这道工序不在当前'));
+  const renderRouteList = () => {
+    const routeProps = find(hoverTree, RealRouteList);
+    assert(routeProps, 'Details panel renders real GanttRouteList');
+    return { props: routeProps, tree: renderChild(routeHooks, RealRouteList, routeProps) };
+  };
   const outside = async () => {
-    find(hoverTree, 'gantt-route-list').onSelect('e'.repeat(48));
+    const routeTree = renderRouteList().tree;
+    const outsideBtn = find(routeTree, 'button', p => p['aria-label'] === '定位工序 分件 27 · 20 精加工');
+    assert(outsideBtn && !outsideBtn.disabled, 'Real GanttRouteList renders enabled button for out-of-scope operation');
+    outsideBtn.onClick();
     hoverTree = await renderHoverActual();
-    assert(outsideNotice(), '点击未读入的工序确实产生了范围提示');
+    assert(outsideNotice(), '点击真实工艺路线里的范围外工序按钮产生了范围提示');
   };
   await outside();
   find(hoverTree, ActualControls.Range).onApply({ plan_ref: actualPlan, plan_finish_date_from: '2026-10-12' });
@@ -4465,7 +4526,70 @@ async function main() {
   find(hoverTree, 'select', p => p['aria-label'] === '选择报工详情').onChange({ target: { value: hoverReports[1].report_ref } });
   hoverTree = await renderHoverActual();
   assert.equal(outsideNotice(), null, '改选报工后撤下旧提示');
-  hoverHooks.unmount();
+  // focusRecent() 成功定位时清除旧定位提示。
+  await outside();
+  find(hoverTree, ActualControls.Toolbar).onFocusRecent();
+  hoverTree = await renderHoverActual();
+  assert.equal(outsideNotice(), null, 'focusRecent() 成功定位后清除旧定位提示');
+  // 刷新在途（!result）时 5 个主动定位入口（含工具栏「定位最近报工」）全部禁用，刷新完成后自动恢复可点（Safety + Liveness）。
+  const chainDetails = find(hoverTree, 'details', p => p.children && p.children[0] && p.children[0].props.children.join('') === '计划关键链');
+  assert(chainDetails, 'Available critical graph renders 计划关键链 details section');
+  chainDetails.onToggle({ currentTarget: { open: true } });
+  hoverTree = await renderHoverActual();
+  const locateReportBtn = () => find(hoverTree, 'button', p => Array.isArray(p.children) && p.children.join('') === '定位本次报工');
+  const renderChain = () => {
+    const chainProps = find(hoverTree, ActualControls.Chain);
+    assert(chainProps, 'Expanded 计划关键链 renders Chain');
+    return { props: chainProps, tree: renderChild(chainHooks, ActualControls.Chain, chainProps) };
+  };
+  const chainButtons = chainTree => {
+    const all = [];
+    const walk = node => {
+      if (!node || typeof node !== 'object') return;
+      if (node.type === 'button' && node.props && node.props.className === 'fg-chain-node') all.push(node.props);
+      for (const child of (node.props && node.props.children ? node.props.children : []).flat(Infinity)) walk(child);
+    };
+    walk(chainTree);
+    return all;
+  };
+  assert.equal(find(hoverTree, ActualControls.Toolbar).canLocateSelected, true);
+  assert.equal(find(hoverTree, ActualControls.Toolbar).focusTarget.available, true, '有当前结果时工具栏「定位最近报工」可用');
+  assert.equal(locateReportBtn().disabled, false, '有当前结果和报工时「定位本次报工」可点');
+  assert.equal(renderRouteList().props.disabled, false, '有当前结果时 GanttRouteList 可点');
+  {
+    const beforeChain = renderChain(), btns = chainButtons(beforeChain.tree);
+    assert(btns.length >= 2 && btns.every(b => !b.disabled), '有当前结果时关键链节点全部可点');
+  }
+  let releaseRefresh;
+  pendingHoverLoad = { promise: new Promise(resolve => { releaseRefresh = resolve; }) };
+  find(hoverTree, 'button', p => p['aria-label'] === '刷新实际甘特').onClick();
+  hoverTree = await renderHoverActual();
+  assert.equal(find(hoverTree, ActualControls.Toolbar).canLocateSelected, false, '刷新在途（!result）工具栏定位选中工序不可点');
+  assert.equal(find(hoverTree, ActualControls.Toolbar).focusTarget.available, false, '刷新在途（!result）工具栏「定位最近报工」禁用');
+  assert.equal(locateReportBtn().disabled, true, '刷新在途（!result）详情「定位本次报工」禁用');
+  {
+    const duringRoute = renderRouteList();
+    assert.equal(duringRoute.props.disabled, true, '刷新在途（!result）GanttRouteList 传入 disabled=true');
+    const outsideBtn = find(duringRoute.tree, 'button', p => p['aria-label'] === '定位工序 分件 27 · 20 精加工');
+    assert.equal(outsideBtn.disabled, true, '刷新在途（!result）工艺路线按钮禁用');
+  }
+  {
+    const duringChain = renderChain(), btns = chainButtons(duringChain.tree);
+    assert.equal(duringChain.props.disabled, true, '刷新在途（!result）Chain 传入 disabled=true');
+    assert(btns.length >= 2 && btns.every(b => b.disabled === true), '刷新在途（!result）所有 .fg-chain-node 按钮禁用');
+  }
+  releaseRefresh();
+  hoverTree = await renderHoverActual();
+  assert.equal(find(hoverTree, ActualControls.Toolbar).canLocateSelected, true, '刷新完成后工具栏定位恢复可点');
+  assert.equal(find(hoverTree, ActualControls.Toolbar).focusTarget.available, true, '刷新完成后工具栏「定位最近报工」恢复可用');
+  assert.equal(locateReportBtn().disabled, false, '刷新完成后「定位本次报工」恢复可点');
+  assert.equal(renderRouteList().props.disabled, false, '刷新完成后 GanttRouteList 恢复可点');
+  {
+    const afterChain = renderChain(), btns = chainButtons(afterChain.tree);
+    assert.equal(afterChain.props.disabled, false, '刷新完成后 Chain 恢复可点');
+    assert(btns.length >= 2 && btns.every(b => !b.disabled), '刷新完成后所有 .fg-chain-node 恢复可点');
+  }
+  routeHooks.unmount(); chainHooks.unmount(); hoverHooks.unmount();
   }
 
   // R19's actual parent retains overview facts while print/fit unmount the child.

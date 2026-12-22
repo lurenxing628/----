@@ -168,8 +168,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   const blocked = !!initial.error || command.busy || busy || pinKey.unconfirmed || !!dialog;
   const rememberedScope = memoryScope(effectiveScope);
   // 本页可恢复的位置：页面记忆和详情「去排产」带去的返回信封是同一份。
-  const sort = scope.sort === defaults.sort && scope.direction === defaults.direction ? null : { key: scope.sort, direction: scope.direction };
-  const place = { read_view: { scope: rememberedScope, selected_refs: selected, entity_ref: opened, sort_state: sort },
+  const place = { read_view: { scope: rememberedScope, selected_refs: selected, entity_ref: opened },
     ...(initial.returnTarget ? { return_to: initial.returnTarget } : {}) };
   WorkbenchPageContext.useSnapshot(place,
     !!data && command.phase === 'idle' && !busy && !pinKey.unconfirmed && !dialog
@@ -411,7 +410,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   const visibleNotice = notice && noticeApplies(notice, opened) ? notice : null;
   const pendingPin = pinKey.unconfirmed ? pinKey.frozen() : null;
   const columnFilterCount = Object.keys(scope.column_filters).length;
-  return <div className="plana batch-workspace wb-fill-viewport" data-batch-workspace>
+  return <div className="plana batch-workspace" data-batch-workspace>
     <ErrorBox error={initial.error || error} />
     {pendingPin && !pinning && <div className="field-note" role="status" data-batch-pin-pending>
       <span>上次「{pendingPin.meta.code} {pendingPin.meta.pinned ? '钉死' : '解除钉死'}」提交结果尚未确认，请按上次提交重试核对。</span>

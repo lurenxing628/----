@@ -10,8 +10,6 @@
   --wb-hairline: var(--ui-hairline);
   --wb-heading-bg: var(--ui-heading-bg);
   --wb-field-line: var(--ui-field-line);
-  /* 矮屏阈值：视口高 ≤ 此值时收紧上下内距并启用表格填满视口链；@media 不能引用变量，10-shell / 20-controls / 21-table-frame / 32-process-trial 里的 820px 要与此同步。 */
-  --wb-short-screen-max: 820px;
   --wb-sticky-top: 0px;
   --wb-sidebar-item-h: 32px;
   --wb-sidebar-group-h: 22px;
@@ -83,6 +81,4 @@ html[data-theme="dark"] {
   --wb-primary-button-text: var(--ui-bg);
   --wb-primary-button-hover-bg: var(--ui-primary-hover);
   --wb-modal-backdrop-dim: brightness(.5);
-  /* 两种主题都使用独立的表头层次，选中列仍用业务色。 */
-  --ui-table-head-bg: var(--wb-heading-bg);
 }

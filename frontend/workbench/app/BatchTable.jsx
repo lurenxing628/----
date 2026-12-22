@@ -4,6 +4,7 @@ import APSBatchAPI from './BatchAPI.js';
 import { useQuery } from './shared/session/query.js';
 import { Button, Modal, ErrorBox, EmptyState } from './ResourceControls.jsx';
 import WorkbenchFormat from './WorkbenchFormat.js';
+import WorkbenchScrollShadows from './WorkbenchScrollShadows.js';
 
 // “齐套显示”列（单元格与列筛选值）显示的是有效齐套，其余列按字段原值显示。
 const FIXED_WIDTHS = { selection: 30, actions: 242 };
@@ -38,7 +39,7 @@ function OperationOverview({ row }) {
       {read.error && <Button onClick={read.reload}>重新读取工序</Button>}
       {read.result && (read.result.data.operations.length ?
         <div className="batch-operation-list" role="group" aria-label="工序明细" tabIndex={0}>
-          {read.result.data.operations.map(op => <div key={op.business_code}>{op.sequence} · {op.label}{op.issues.length ? ' · 待补齐' : ''}</div>)}
+          {read.result.data.operations.map(op => <div key={op.business_code}>{op.sequence} · {op.label}{op.issues.length ? <> · <span className="batch-op-gap">待补齐</span></> : ''}</div>)}
         </div> : '尚未生成工序')}
     </>)}
   </details>;
@@ -58,7 +59,16 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
   const filtered = !!(scope.query || scope.status || scope.ready_status || scope.focus || scope.batch_ids || Object.keys(scope.column_filters).length);
   const selectionWidth = FIXED_WIDTHS.selection, actionsWidth = FIXED_WIDTHS.actions;
   const totalWidth = Object.values(widths).reduce((sum, width) => sum + width, selectionWidth + actionsWidth);
-  return <div ref={frame} className="wb-table-frame batch-table-frame" data-sticky-head data-sticky-actions style={{ '--wb-table-max-height': 'calc(100vh - 320px)' }}><table className="tbl wb-table" style={{ width: totalWidth, minWidth: '100%' }} aria-label="批次列表" aria-busy={loading}>
+  const scrollByStep = direction => {
+    const node = frame.current;
+    if (!node) return;
+    const step = WorkbenchScrollShadows.scrollStep(node);
+    if (step > 0) node.scrollBy({ left: direction * step });
+  };
+  return <><div className="batch-scroll-bar batch-scroll-actions" role="group" aria-label="批次表横向滚动">
+    <Button className="linkbtn" icon="arrow-left" onClick={() => scrollByStep(-1)}>向左滚动</Button>
+    <Button className="linkbtn" icon="arrow-right" onClick={() => scrollByStep(1)}>向右滚动</Button>
+  </div><div ref={frame} className="wb-table-frame batch-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ width: totalWidth, minWidth: '100%' }} aria-label="批次列表" aria-busy={loading}>
     <caption className="wb-visually-hidden">批次列表；批次号与操作列固定，可在表内横向和纵向滚动。</caption>
     <thead><tr><th scope="col" style={{ width: selectionWidth }}><input id={id + '-select-all'} ref={checkbox} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !rows.length} onChange={event => setSelected(event.target.checked ? Array.from(new Set(selected.concat(rows.map(row => row.ref)))) : selected.filter(ref => !visibleSet.has(ref)))} /></th>
       {B.columns.map(({ key, label: name, minWidth, maxWidth }) => {
@@ -73,9 +83,9 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
           onPointerMove={event => { if (drag.current && drag.current.key === key) resize(key, drag.current.width + event.clientX - drag.current.x); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} />
       </th>;
       })}<th scope="col" className="wb-col-actions" aria-label="操作" style={{ width: actionsWidth }}><div className="batch-scroll-actions">
-        <Button className="linkbtn" icon="arrow-left" onClick={() => frame.current.scrollBy({ left: -actionsWidth })}>向左滚动</Button>
+        <Button className="linkbtn" icon="arrow-left" onClick={() => scrollByStep(-1)}>向左滚动</Button>
         操作
-        <Button className="linkbtn" icon="arrow-right" onClick={() => frame.current.scrollBy({ left: actionsWidth })}>向右滚动</Button>
+        <Button className="linkbtn" icon="arrow-right" onClick={() => scrollByStep(1)}>向右滚动</Button>
       </div></th></tr></thead>
     <tbody>{rows.map(row => <tr key={row.ref} data-selected={selectedSet.has(row.ref)}><td><input id={id + '-row-' + row.ref} type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td className="wb-col-key"><Button className="linkbtn" onClick={() => onOpen(row.ref)} disabled={disabled}>{row.business_code}</Button>{row.pinned && <span className="pill warn" data-batch-pinned={row.ref}>已钉死</span>}</td><td>{cellLabel('plan_code', row.plan_code)}</td><td><strong>{row.relationships.part_no}</strong><div className="muted">{row.label}</div></td>
@@ -88,7 +98,7 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
       <td className="wb-col-actions"><div className="batch-head"><Button icon="square-pen" onClick={() => onOpen(row.ref)} disabled={disabled}>查看/编辑</Button>{onPin && <Button icon="lock" data-batch-pin-action={row.ref} aria-label={(row.pinned ? '解除钉死批次 ' : '钉死批次 ') + row.business_code} onClick={() => onPin(row)} disabled={disabled} reasonDisplay="tooltip" reason={row.pin_action.reason}>{row.pinned ? '解除钉死' : '钉死'}</Button>}<Button icon="trash-2" className="btn danger" aria-label={'删除批次 ' + row.business_code} onClick={() => onDelete(row)} disabled={disabled} reasonDisplay="tooltip" reason={B.reason(row.write_context, 'delete')}>删除</Button></div></td>
     </tr>)}{!rows.length && <tr><td colSpan={B.columns.length + 2}><EmptyState kind={loading ? 'loading' : error ? 'error' : filtered ? 'filtered' : 'empty'} error={error}
       title={loading ? '正在读取批次…' : error || filtered ? undefined : '暂无批次'} action={error ? <Button onClick={onRetry}>刷新</Button> : filtered ? <Button onClick={onClear}>清除筛选</Button> : undefined} /></td></tr>}</tbody>
-  </table></div>;
+  </table></div></>;
 }
 BatchTable.ColumnFilter = ColumnFilter;
 
