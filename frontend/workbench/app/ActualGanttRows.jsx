@@ -25,8 +25,8 @@ function emptyReports(row, mode) {
 function Bar({ mark, row, visibleMarks, model, width, printing, selected, active, onSelect, onHover, onOverlap, onFocusMark, onStep, canvasPainted }) {
   const box = ActualGanttWindow.markBox(mark, model, width), { x, size } = box;
   const kind = { actual: 'act', plan: 'plan' }[mark.kind];
-  const title = M.markTitle(mark, row.item, model.labels);
   const critical = active.critical.has(row.item.task.task_ref), related = active.related.has(row.item.task.task_ref);
+  const title = M.markTitle(mark, row.item, model.labels, critical);
   const emphasis = { 'data-gantt-critical': critical || undefined, 'data-gantt-related': related || undefined,
     'data-gantt-muted': active.target && !critical && !related || undefined };
   const focusKey = row.key + '::' + mark.key;
@@ -38,13 +38,13 @@ function Bar({ mark, row, visibleMarks, model, width, printing, selected, active
     if (!event) { onHover(null); return; }
     const rect = event.currentTarget.getBoundingClientRect();
     if (event.type === 'focus') {
-      onHover({ item: row.item, report: mark.report, title: M.markTitle(mark, row.item, model.labels), x: rect.right, y: rect.top });
+      onHover({ item: row.item, report: mark.report, title, x: rect.right, y: rect.top });
       return;
     }
     const hits = atPointer(event);
     if (!hits.length) { onHover(null); return; }
     if (hits.length === 1) {
-      onHover({ item: row.item, report: hits[0].report, title: M.markTitle(hits[0], row.item, model.labels), x: rect.right, y: rect.top });
+      onHover({ item: row.item, report: hits[0].report, title: M.markTitle(hits[0], row.item, model.labels, critical), x: rect.right, y: rect.top });
       return;
     }
     onHover({ item: row.item, report: null, row, marks: hits, x: event.clientX, y: event.clientY });
@@ -127,7 +127,7 @@ function Rows({ model, view, width, viewport, left, top, height, labelWidth, den
     const timing = row.kind !== 'remaining' ? M.deadlines(item) : null, deviation = row.kind !== 'remaining' ? M.finishDeviation(item) : '';
     return <div key={row.key} className={'fg-virtual-row' + (view.selected === t.task_ref ? ' is-selected' : '')} data-task-row={t.task_ref} data-kind={row.kind}
       data-gantt-critical={active.critical.has(t.task_ref) || undefined} style={style}>
-      <div className="fg-frozen"><button type="button" className="fg-task-select" title={row.executor === undefined ? M.taskLabel(t) : M.taskLabel(t) + '\n' + row.executor} onClick={() => onSelect(item, row.reports[0])}
+      <div className="fg-frozen"><button type="button" className="fg-task-select" aria-label={active.critical.has(t.task_ref) ? '关键工序 · ' + M.taskLabel(t) : undefined} title={row.executor === undefined ? M.taskLabel(t) : M.taskLabel(t) + '\n' + row.executor} onClick={() => onSelect(item, row.reports[0])}
         onMouseEnter={() => onChainTarget([t.task_ref])} onMouseLeave={() => onChainTarget(null)} onFocus={() => onChainTarget([t.task_ref])} onBlur={() => onChainTarget(null)}>{M.taskLabel(t)}</button>
         <span className="fg-row-caption" title={'计划应做 ' + M.number(t.quantity) + ' 件 · 批次 ' + M.number(t.batch_quantity) + ' 件'}>{row.kind === 'remaining' ? '执行剩余 ' + M.number(e.remaining_quantity) + ' 件' : M.states[e.execution_state] + ' · 已知 ' + M.number(e.known_completed_quantity) + ' / 计划 ' + M.number(t.quantity)}</span>
         {reportCaption && <span className="fg-row-caption" title={emptyText || missingStart ? reportCaption : undefined}>{reportCaption}</span>}

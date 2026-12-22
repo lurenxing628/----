@@ -91,7 +91,7 @@ function readContext(context) {
   const sort = view && view.sort_state !== undefined ? view.sort_state : null;
   if (sort !== null && (!object(sort) || Object.keys(sort).some(key => !['key', 'direction'].includes(key))
       || sort.key !== scope.sort || sort.direction !== scope.direction)) throw failure('批次排序状态与范围不一致。');
-  return { scope, selected, opened, sort, returnTarget: context.return_to === undefined ? null : context.return_to,
+  return { scope, selected, opened, returnTarget: context.return_to === undefined ? null : context.return_to,
     createPart: context.create_part_ref === undefined ? null : context.create_part_ref };
 }
 const noticeApplies = (notice, opened) => !opened || !notice.batchRef || notice.batchRef === opened;
@@ -115,7 +115,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   const pinKey = S.useIntentKey('batch-pin'), pinRunning = React.useRef(false);
   const busy = previewSession.loading || selecting || pinning;
   WorkbenchGuards.useDirtyGuard({ dirty: pinning || pinKey.unconfirmed, message: '上次批次钉死操作结果尚未确认，离开前请先重试核对或放弃本次重试。' });
-  const [sort, setSort] = React.useState(initial.sort), [bulk, setBulk] = React.useState(emptyBulk);
+  const [bulk, setBulk] = React.useState(emptyBulk);
   // 工序更新草稿（syncDraft）与最近一次已提交并收到响应的输入（submittedSync）统一由宿主持有：
   // 仅在当前预检请求的 onCommit 发布回包并剪枝失效键，未剪枝时保留原引用以保证 syncDraft === submittedSync。
   const [syncDraft, setSyncDraft] = React.useState(EMPTY_SYNC_DRAFT);
@@ -168,6 +168,7 @@ function BatchWorkspace({ initialContext, onNav }) {
   const blocked = !!initial.error || command.busy || busy || pinKey.unconfirmed || !!dialog;
   const rememberedScope = memoryScope(effectiveScope);
   // 本页可恢复的位置：页面记忆和详情「去排产」带去的返回信封是同一份。
+  const sort = scope.sort === defaults.sort && scope.direction === defaults.direction ? null : { key: scope.sort, direction: scope.direction };
   const place = { read_view: { scope: rememberedScope, selected_refs: selected, entity_ref: opened, sort_state: sort },
     ...(initial.returnTarget ? { return_to: initial.returnTarget } : {}) };
   WorkbenchPageContext.useSnapshot(place,
@@ -334,8 +335,9 @@ function BatchWorkspace({ initialContext, onNav }) {
     } catch (error) { setError(error); } finally { setSelecting(false); }
   }
   function sortBy(key) {
-    const next = !sort || sort.key !== key ? { key, direction: 'asc' } : sort.direction === 'asc' ? { key, direction: 'desc' } : null;
-    setSort(next); filter(next ? { sort: next.key, direction: next.direction } : { sort: 'business_code', direction: 'asc' });
+    if (scope.sort !== key) filter({ sort: key, direction: 'asc' });
+    else if (scope.direction === 'asc') filter({ direction: 'desc' });
+    else filter({ sort: defaults.sort, direction: defaults.direction });
   }
   // 没有返回入口时是从侧栏直接进来的，按钮是去下一步而不是返回。
   const returnTarget = initial.returnTarget;

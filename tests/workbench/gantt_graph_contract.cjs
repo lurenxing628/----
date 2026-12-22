@@ -19,6 +19,13 @@ const RunCandidateModel = getMod('RunCandidateModel.js');
 const RunBaselineModel = getMod('RunBaselineModel.js');
 const GanttPresentation = getMod('GanttPresentation.js');
 const PointGanttModel = getMod('PointGanttModel.js');
+{
+  const edges = [];
+  const ctx = { save() {}, restore() {}, setLineDash() {}, beginPath() {}, moveTo() {}, lineTo() {}, closePath() {}, fill() {},
+    stroke() { edges.push([this.strokeStyle, this.lineWidth]); } };
+  PointGanttModel.paint(ctx, 14, 14, 'white', 'blue', true, 2, 'gold');
+  assert.deepEqual(edges, [['gold', 4], ['blue', 2]], '选中关键零工时点时仍留出金色外沿');
+}
 const ActualGanttModel = getMod('ActualGanttModel.js');
 // 执行主体唯一出口：外协由冻结的外协供应商承接、本厂设备人员位置写“不适用”，自制原样透传调用方给的设备人员文字；与后端 plan_labels.py 同字。
 // 输入按生产组合：外协不占本厂设备人员（调用方给的设备、人员搜索词为空，位置文字已经是“不适用”），自制不带外协供应商（写入边界保证）。
@@ -729,6 +736,16 @@ const microAxis = P.axis({ start: microStart, end: microEnd, width: 640 });
 assert(microAxis.bands.length > 0 && microAxis.bands.every(band => Number.isFinite(band.x) && Number.isFinite(band.width)), 'Short positive spans keep finite shared-axis coordinates');
 assert.deepEqual(Array.from(axis.bands, band => band.label), ['10-12 周一', '10-13 周二']);
 assert.equal(axis.bands[1].x, 480, 'Midnight remains sixteen real hours after the range start');
+const dayMs = 86400000;
+const daily = P.axis({ start, end: start + dayMs * 24, width: 24 * 62 });
+assert.equal(daily.bands[1].label, '10-13');
+assert.equal(daily.bands[1].title, '10-13 周二');
+assert.equal(daily.bands.at(-1).label, '', '零碎末格不露出半个日期');
+assert(daily.ticks.some(t => t.showLabel), '缩写后仍显示中间刻度');
+const partialAxis = P.axis({ start, end, width: 840, left: 465, viewport: 180 });
+assert.equal(partialAxis.bands[0].label, '');
+assert.equal(partialAxis.bands[1].x, 480);
+assert(partialAxis.ticks.filter(t => t.showLabel).every(t => t.x >= 465 && t.x < 645));
 assert(axis.ticks.every(tick => /^\d{2}:\d{2}$/.test(tick.label)), 'Normal zoom omits seconds');
 assert(P.axis({ start, end: start + 10000, width: 840 }).ticks.every(tick => /^\d{2}:\d{2}:\d{2}$/.test(tick.label)), 'Second-level zoom retains seconds');
 assert.equal(P.taskLines({ sequence: 20, process: '车削', batch: 'B1', piece: '分件 A', resource: 'M1' }, 'machine', 50).primary, '车削');
@@ -1898,14 +1915,15 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
 
     // ActualGanttControls.Chain preserves all 4 edge reasons across re-entered task A, displays segment labels, and passes (ref, segIndex) to onLocate.
     const locatedCalls = [];
-    const chainTree = h.render(ActualGanttControls.Chain, { index: segIndex, model: segModel, onLocate: (ref, segIndex) => locatedCalls.push([ref, segIndex]) });
+    const chainTree = h.render(ActualGanttControls.Chain, { index: segIndex, model: segModel, criticalVisible: segPaths.criticalVisible, selected: tA, report: h.reference(991), onLocate: (ref, segIndex) => locatedCalls.push([ref, segIndex]) });
     const chainNodes = h.walk(chainTree).filter(node => node.props['data-chain-node']);
     const chainReasons = h.walk(chainTree).filter(node => node.props['data-chain-edge-reason']);
     assert.deepEqual(chainNodes.map(n => n.props['data-chain-node']), [tA, tB, tC, tA, tD], 'A1: Chain lists all 5 ordered step nodes including revisited segmented task');
     assert.deepEqual(chainNodes.map(n => n.props['data-chain-segment']), [0, undefined, undefined, 1, undefined], 'A1: Chain annotates segment steps on multi-segment execution_seed');
     assert(h.text(chainNodes[0]).includes('第 1 / 2 段实占') && h.text(chainNodes[3]).includes('第 2 / 2 段实占'), 'A1: Chain displays segment ordinal text');
     assert.strictEqual(chainReasons.length, 4, 'A1: Chain shows all 4 edge reasons');
-    assert(h.text(chainTree).includes('当前显示 4 / 4 道关键工序'), 'A1: Chain footer counts unique critical_task_refs');
+    assert(h.text(chainTree).includes('筛选范围内 4 / 4 道关键工序 · 画面可见 4 道'), '关键链按工序去重，不重复计入返工段');
+    assert.deepEqual(chainNodes.filter(n => n.props['aria-current'] === 'step').map(n => n.props['data-chain-segment']), [1], '只选中相应报工段');
     chainNodes.forEach(node => node.props.onClick({ currentTarget: {} }));
     assert.deepEqual(locatedCalls, [[tA, 0], [tB, null], [tC, null], [tA, 1], [tD, null]], 'MINOR 6: Chain click forwards (taskRef, segIndex) to onLocate');
 
@@ -1925,7 +1943,7 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
         critical_edges: [{ from_task_ref: tailRef, to_task_ref: nextRef, edge_type: 'machine', from_segment: 1 }],
       });
       const tailLocated = [];
-      const tailChainTree = h.render(ActualGanttControls.Chain, { index: tailGraph, model: { shownRefs: new Set([tailRef, nextRef]) }, onLocate: (r, s) => tailLocated.push([r, s]) });
+      const tailChainTree = h.render(ActualGanttControls.Chain, { index: tailGraph, criticalVisible: 2, model: { shownRefs: new Set([tailRef, nextRef]) }, onLocate: (r, s) => tailLocated.push([r, s]) });
       const tailNodes = h.walk(tailChainTree).filter(node => node.props['data-chain-node']);
       assert.equal(tailNodes.length, 2);
       assert(h.text(tailNodes[0]).includes('第 2 / 2 段计划') && h.text(tailNodes[0]).includes('13:00') && h.text(tailNodes[0]).includes('15:00'));
@@ -2096,9 +2114,16 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
 
     // 0-edge single-node chain falls back to critical_task_refs.
     const singleIndex = GanttGraphMod.create({ state: 'available', nodes: [segGraph.nodes[0]], critical_task_refs: [tA], critical_edges: [] });
-    const singleTree = h.render(ActualGanttControls.Chain, { index: singleIndex, model: segModel, onLocate: () => {} });
+    const singleTree = h.render(ActualGanttControls.Chain, { index: singleIndex, model: segModel, criticalVisible: 0, onLocate: () => {} });
     assert.deepEqual(h.walk(singleTree).filter(node => node.props['data-chain-node']).map(n => n.props['data-chain-node']), [tA], 'A1: 0-edge chain falls back to critical_task_refs');
     assert.strictEqual(h.walk(singleTree).filter(node => node.props['data-chain-edge-reason']).length, 0);
+    assert(h.text(singleTree).includes('筛选范围内 1 / 1 道关键工序 · 画面可见 0 道'), '折叠或滚出画面后筛选范围不变，画面可见数归零');
+    const crossDay = { ...segGraph.nodes[1], reservation: { ...segGraph.nodes[1].reservation,
+      start: '2026-12-31T23:59:59.400000', end: '2027-01-01T00:00:00.000001' } };
+    const crossIndex = GanttGraphMod.create({ state: 'available', nodes: [crossDay], critical_task_refs: [tB], critical_edges: [] });
+    const crossTree = h.render(ActualGanttControls.Chain, { index: crossIndex, model: segModel, criticalVisible: 1, onLocate() {} });
+    assert.deepEqual(h.walk(crossTree).filter(n => n.type === 'time').map(h.text),
+      ['2026-12-31 23:59:59.4', '至 2027-01-01 00:00:00.000001'], '跨年保留日期与非零小数精度，只省略尾随零');
 
     // GanttGraphLayer.Lines uses segment-aware path keys to avoid React duplicate key collisions on repeated (from, to, edge_type).
     const dupGeom = {
@@ -2134,7 +2159,7 @@ async function outOfScopeFocusPrintAndOccupancy(h, assert) {
     });
     const dualClicks = [];
     const dualTree = h.render(ActualGanttControls.Chain, {
-      index: dualGraph, model: segModel, onLocate: (taskRef, segIdx) => dualClicks.push([taskRef, segIdx]),
+      index: dualGraph, model: segModel, criticalVisible: 3, onLocate: (taskRef, segIdx) => dualClicks.push([taskRef, segIdx]),
     });
     const dualStepEl = h.walk(dualTree).find(n => n.props.className === 'fg-chain-step' && h.walk(n).some(c => c.props['data-chain-node'] === tB));
     const inBtn = h.walk(dualStepEl).find(n => n.type === 'button' && n.props['data-chain-segment-role'] === 'in');

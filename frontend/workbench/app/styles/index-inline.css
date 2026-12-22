@@ -90,7 +90,7 @@
   .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
   .seg { display: inline-flex; gap: 2px; padding: 2px; border-radius: var(--wb-radius-control); background: var(--ui-surface-soft); }
   .seg-btn { min-width: 48px; height: 26px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--wb-radius-control); background: transparent; color: var(--ui-text); font-size: var(--font-size-1); font-weight: 700; font-family: inherit; cursor: pointer; }
-  .seg-btn.on { background: var(--ui-primary); border-color: var(--ui-primary); color: var(--ui-text-inverse); }
+  .seg-btn.on { background: var(--ui-choice-bg); border-color: var(--ui-choice-border); color: var(--ui-choice-text); }
   .gantt { border: 1px solid var(--ui-border); border-radius: var(--wb-radius-surface); overflow: hidden; background: var(--ui-card-bg); }
   .gantt-head { display: grid; grid-template-columns: 160px minmax(0,1fr); background: var(--ui-surface-muted); border-bottom: 1px solid var(--ui-border); }
   .gantt-corner { padding: 10px 12px; font-size: var(--font-size-1); font-weight: 600; color: var(--ui-muted); }

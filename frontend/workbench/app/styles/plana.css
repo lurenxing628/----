@@ -192,7 +192,7 @@ html[data-theme="dark"] .plana {
 
 .plana .lane.int .lane-meas { background: var(--kit-int-fill); color: var(--ui-info-text); }
 
-.plana .lane.ext .lane-meas { background: var(--kit-ext-fill); color: var(--ui-warning-text); }
+.plana .lane.ext .lane-meas { background: var(--kit-ext-fill); color: var(--ui-warning-muted); }
 
 .plana .lane-nodes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 
@@ -204,7 +204,7 @@ html[data-theme="dark"] .plana {
 
 .plana .snode.int .sico { background: var(--kit-int-fill); color: var(--ui-primary); }
 
-.plana .snode.ext .sico { background: var(--kit-ext-fill); color: var(--ui-warning-text); }
+.plana .snode.ext .sico { background: var(--kit-ext-fill); color: var(--ui-warning-muted); }
 
 .plana .snode .sbody { display: flex; flex-direction: column; gap: 3px; min-width: 0; margin-top: 11px; }
 
@@ -690,10 +690,6 @@ html[data-theme="dark"] .plana {
 .plana .tbl th small, .plana .tbl td small { display: inline-block; font-weight: 500; font-size: var(--font-size-1); letter-spacing: .01em; color: var(--ui-muted); margin-left: 6px; }
 .plana .tbl thead th.wt-col small { color: var(--ui-info-muted); }
 .plana .tbl td.wt-col .wt-cell { justify-content: flex-end; }
-/* ---- compact density for the operation tables ---- */
-.plana .tbl.op-tbl th { padding-top: 8px; padding-bottom: 8px; }
-.plana .tbl.op-tbl td { padding-top: 6px; padding-bottom: 6px; }
-.plana .tbl.op-tbl .wt-in { height: 36px; }
 .plana .wt-cell { display: flex; align-items: center; gap: 8px; }
 .plana .prov { flex: none; font-size: var(--font-size-1); font-weight: 600; padding: 2px 8px; border-radius: var(--wb-radius-control); cursor: default; }
 .plana .chip.cal { background: var(--ui-success-bg); border-color: var(--ui-success-border); color: var(--ui-success-text); }
@@ -836,7 +832,7 @@ html[data-theme="dark"] .plana {
 .plana .hb-tico svg { width: 20px; height: 20px; }
 .plana .hb-tile.io  .hb-tico { background: var(--ui-surface-soft); color: var(--ui-muted); }
 .plana .hb-tile.int .hb-tico { background: var(--kit-int-fill); color: var(--ui-primary); }
-.plana .hb-tile.ext .hb-tico { background: var(--kit-ext-fill); color: var(--ui-warning-text); }
+.plana .hb-tile.ext .hb-tico { background: var(--kit-ext-fill); color: var(--ui-warning-muted); }
 .plana .hb-tbody { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .plana .hb-tname { font-size: var(--font-size-3); font-weight: 700; letter-spacing: -.01em; white-space: nowrap; }
 .plana .hb-tmeta { font-size: var(--font-size-1); color: var(--ui-muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -850,7 +846,7 @@ html[data-theme="dark"] .plana {
 .plana .hb-lane-name { font-size: var(--font-size-2); font-weight: 700; letter-spacing: -.01em; }
 .plana .hb-lane-meas { font-size: var(--font-size-1); font-weight: 700; padding: 2px 8px; border-radius: var(--wb-radius-control); white-space: nowrap; }
 .plana .hb-lane.intl .hb-lane-meas { background: var(--kit-int-fill); color: var(--ui-info-text); }
-.plana .hb-lane.extl .hb-lane-meas { background: var(--kit-ext-fill); color: var(--ui-warning-text); }
+.plana .hb-lane.extl .hb-lane-meas { background: var(--kit-ext-fill); color: var(--ui-warning-muted); }
 .plana .hb-lane-count { margin-left: auto; font-size: var(--font-size-1); font-weight: 700; color: var(--ui-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .plana .hb-lane-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(100px, 1fr)); gap: 10px; }
 .plana .hb-lane + .hb-lane { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--ui-border); }

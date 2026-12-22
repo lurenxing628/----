@@ -374,28 +374,40 @@ async function main() {
   // “齐套显示”列显示有效齐套：后端按物料记录算不出时 display_ready_status 是 null（字段原值仍是 yes），单元格与列筛选值都读作“待核对”。
   const { BatchTable: ReadyTable } = env.getMod('BatchTable.jsx');
   const { columnSpec } = env.getMod('BatchContract.js');
-  // 列宽单一规格：quantity 默认 68px、下限 56px，按左键应缩小到 56px 而不是反向跳到 80px，且不再输出被覆盖的无用 --wb-table-min。
+  // 1280 桌面实测表框 1045px，给原生竖滚动条留出 17px。标题行保留筛选和列宽拖柄。
   {
     const resizeEnv = environment();
     const { BatchTable: ResizeTable } = resizeEnv.getMod('BatchTable.jsx');
     const renderResize = () => resizeEnv.h.render(() => ResizeTable({ rows: [summary], scope, selected: [], setSelected() {} }));
     let rTree = renderResize();
     assert.equal(rTree.props.style['--wb-table-min'], undefined, 'BatchTable no longer sets shadowed --wb-table-min');
+    const table = find(rTree, 'table');
+    const heads = nodes(table).filter(node => node.type === 'th');
+    assert.equal(heads.length, 11);
+    assert.equal(table.props.style.width, heads.reduce((total, head) => total + head.props.style.width, 0));
+    assert(table.props.style.width <= 1045 - 17);
+    const sortable = heads.filter(head => find(head, 'button', p => p.className.includes('batch-sort-btn')));
+    assert.equal(sortable.length, 8);
+    for (const head of sortable) {
+      const { minWidth, defaultWidth, label } = columnSpec[head.props['data-column']];
+      assert(defaultWidth >= minWidth && minWidth >= label.length * 14 + 18 + 12 + 1, label + '预留文字、筛选、内边距和分隔线');
+      assert.equal(find(head, 'span', p => p.role === 'separator').props['aria-valuemin'], minWidth);
+      assert(find(head, 'button', p => p['aria-label'] === '筛选' + label));
+    }
     const qtySep = tree => find(tree, 'span', p => p.role === 'separator' && p.className === 'batch-column-resizer' && p['aria-label'] === '调整数量列宽');
     const sep0 = qtySep(rTree);
     assert.equal(sep0.props['aria-valuenow'], columnSpec.quantity.defaultWidth);
     assert.equal(sep0.props['aria-valuemin'], columnSpec.quantity.minWidth);
     assert.equal(sep0.props['aria-valuemax'], columnSpec.quantity.maxWidth);
     assert.equal(sep0.props['aria-valuenow'], 68);
-    assert.equal(sep0.props['aria-valuemin'], 56);
     sep0.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
     rTree = renderResize();
-    assert.equal(qtySep(rTree).props['aria-valuenow'], 56, 'ArrowLeft shrinks quantity column from 68px to minWidth 56px');
+    assert.equal(qtySep(rTree).props['aria-valuenow'], 60, 'ArrowLeft shrinks quantity to the readable minimum');
     qtySep(rTree).props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
     rTree = renderResize();
-    assert.equal(qtySep(rTree).props['aria-valuenow'], 68, 'ArrowRight expands quantity column back to 68px');
+    assert.equal(qtySep(rTree).props['aria-valuenow'], 72, 'ArrowRight expands quantity by 12px');
     // 列头 7px 拖柄防遮挡契约：所有可调列头带 batch-col-resizable、排序按钮保留完整可访问名称与 batch-sort-btn，CSS 留出右侧净空且移除死选择器 .batch-head > button:first-child。
-    const qtyTh = find(rTree, 'th', p => p.className && p.className.includes('batch-col-resizable') && p.style && p.style.width === 68);
+    const qtyTh = find(rTree, 'th', p => p.className && p.className.includes('batch-col-resizable') && p['data-column'] === 'quantity');
     assert(qtyTh && qtyTh.props['aria-sort'] === 'none', 'Resizable header preserves aria-sort and batch-col-resizable');
     const sortBtn = find(qtyTh, 'button', p => p.className && p.className.includes('batch-sort-btn'));
     assert(sortBtn && sortBtn.props['aria-label'] === '数量' && text(sortBtn) === '数量', 'Sort button keeps full accessible name');
@@ -452,6 +464,19 @@ async function main() {
   const { BatchWorkspace: NextBatchWorkspace } = nextWorkspace.getMod('BatchWorkspace.jsx'), { BatchTable: NextBatchTable } = nextWorkspace.getMod('BatchTable.jsx');
   const nextProps = { onNav: (...args) => links.push(args), initialContext: {} };
   let nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
+  const sortClick = (key, expected, direction) => {
+    find(nextTree, NextBatchTable).props.onSort(key);
+    nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
+    const current = find(nextTree, NextBatchTable).props.scope;
+    assert.deepEqual([current.sort, current.direction, current.page], [expected, direction, 1]);
+  };
+  sortClick('business_code', 'business_code', 'desc');
+  sortClick('business_code', 'business_code', 'asc');
+  for (const key of ['plan_code', 'part_no', 'quantity', 'due_date', 'priority', 'ready_status', 'status']) {
+    sortClick(key, key, 'asc');
+    sortClick(key, key, 'desc');
+    sortClick(key, 'business_code', 'asc');
+  }
   find(nextTree, NextBatchTable).props.setSelected([batchRef, hiddenRef]);
   nextTree = nextWorkspace.h.render(() => NextBatchWorkspace(nextProps));
   find(nextTree, 'button', props => text(props.children) === '下一步 · 去排产').props.onClick();

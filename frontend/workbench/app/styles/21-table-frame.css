@@ -78,6 +78,11 @@ body.aps-workbench .wb-table-frame[data-sticky-actions] > table.wb-table > tbody
 body.aps-workbench .wb-table-frame[data-sticky-actions] > table.wb-table > tbody > tr:is([aria-selected="true"],[aria-current="true"],[data-selected="true"],.selected,.is-selected) > :is(.wb-col-key,.wb-col-actions) {
   background: var(--ui-info-bg);
 }
+/* 行内焦点离开后保留选中标记。固定列沿用同一个阴影变量，滚动阴影仍能叠加。 */
+body.aps-workbench .wb-table-frame tbody tr:is([aria-selected="true"],[aria-current="true"],[data-selected="true"],.selected,.is-selected):not(:focus-within) > td:first-child {
+  --wb-row-focus-shadow: inset 2px 0 0 var(--ui-choice-icon);
+  box-shadow: var(--wb-row-focus-shadow);
+}
 body.aps-workbench .wb-table-frame tbody tr:focus-within {
   outline: none;
 }

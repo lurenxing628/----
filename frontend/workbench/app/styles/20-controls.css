@@ -7,6 +7,10 @@ body.aps-workbench {
   --wb-control-focus: var(--ui-primary);
   --wb-control-edge-hover: var(--ui-info-muted);
 }
+/* 甘特的蓝色选中线和键盘焦点需要同时可见，画布也使用正文色绘制焦点。 */
+body.aps-workbench :is(.plan-gantt,.fg-live,.rc-gantt,.tt-gantt,.dy-timeline,.wb-gantt-detail-panel,.wb-point,.gantt-route-select) {
+  --wb-control-focus: var(--ui-text);
+}
 body.aps-workbench :is(button,input,select,textarea,summary) {
   box-sizing: border-box;
   -webkit-appearance: none;
@@ -599,6 +603,8 @@ body.aps-workbench .rw-detail-pager .wb-pager button.btn { min-height: var(--wb-
     --ui-bg: Canvas; --ui-card-bg: Canvas; --ui-surface: Canvas; --ui-surface-muted: Canvas; --ui-surface-soft: Canvas; --ui-surface-raised: Canvas;
     --ui-text: CanvasText; --ui-muted: CanvasText; --ui-text-strong: CanvasText; --ui-text-subtle: CanvasText; --ui-text-inverse: CanvasText;
     --ui-primary: CanvasText; --ui-primary-hover: CanvasText; --ui-primary-soft: ButtonFace;
+    --ui-choice-bg: Canvas; --ui-choice-border: CanvasText; --ui-choice-text: CanvasText; --ui-choice-icon: CanvasText;
+    --ui-field-line: GrayText; --ui-rule: GrayText; --ui-hairline: GrayText; --ui-heading-bg: Canvas;
     --ui-neutral-bg: Canvas; --ui-neutral-border: GrayText; --ui-neutral-text: CanvasText; --ui-neutral-muted: CanvasText;
     --ui-info-bg: Canvas; --ui-info-border: GrayText; --ui-info-text: CanvasText; --ui-info-muted: CanvasText;
     --ui-success-bg: Canvas; --ui-success-border: GrayText; --ui-success-text: CanvasText; --ui-success-muted: CanvasText;

@@ -30,7 +30,7 @@ const context = {
   },
 };
 vm.createContext(context);
-const files = ['shared/session/async-action.js', 'ResourceControls.jsx', 'ReportEvidence.jsx', 'ArrangementExecutor.js', 'ReportTable.jsx', 'ReportControls.jsx', 'CalibrationControls.jsx', 'DashboardPanels.jsx', 'ReportAPI.js', 'ReportDetail.jsx', 'ReportWorkspace.jsx', 'ReportCatalog.jsx', 'ReviewCharts.jsx'];
+const files = ['shared/session/async-action.js', 'ResourceControls.jsx', 'ReportEvidence.jsx', 'ArrangementExecutor.js', 'ReportTable.jsx', 'ReportControls.jsx', 'CalibrationControls.jsx', 'DashboardPanels.jsx', 'ReportAPI.js', 'ReportDetail.jsx', 'ReportWorkspace.jsx', 'ReportCatalog.jsx', 'ReviewChartViews.jsx', 'ReviewCharts.jsx'];
 const built = compile({
   sources: files.map(file => ({ path: file, code: fs.readFileSync(path.join(base, file), 'utf8') })), check_combined: true });
 for (const output of built.outputs) {
@@ -242,7 +242,7 @@ readState = {
       plan: { plan_ref: 'a'.repeat(48), display_name: '正式计划', is_current_official: true, version: 1 },
       scope: { source: 'production' }, topic: 'delivery',
       summary: { production_reports: 1, completion_rate: 1, on_time_rate: 1, confirmed_due: 1, due: 1, due_on_time: 1, late_open: 0, median_finish_minutes: 0, finish_sample: 1 },
-      choices: {}, items: [],
+      choices: {}, rows: [],
       page: { number: 1, size: 20, pages: 2, total: 25, sort: [{ field: 'planned_end', direction: 'asc' }] },
       data_gaps: ['缺口一'], exports: { url: '/api/export' }
     }
@@ -366,6 +366,24 @@ assert.equal(JSON.stringify(plainGanttContext.scope), JSON.stringify({ plan_ref:
   assert.equal(reloadedDetail.props.busy, false);
   readState = { ...loadedState, result: { ...loadedState.result, data: { ...loadedState.result.data, scope: reportFilter } } };
   readState.shown = readState.result;
+}
+// 同一工序两条逐次报工，打开哪一条就只标哪一条，关闭详情后清除。
+{
+  const rows = [0, 1].map(index => ({ ...closedOutRow, projection_index: index, report_ref: String(index + 1).repeat(48), report_no: 'R' + index }));
+  readState = settledQuery({ ...loadedState.result, data: { ...loadedState.result.data, topic: 'records', rows } });
+  const render = () => nodes(renderReportWorkspace({ initialContext: {}, onNav }));
+  const reportRows = tree => {
+    const table = tree.find(node => node.type === T.Table);
+    const grid = T.Table(table.props);
+    return nodes(T.Grid(grid.props)).filter(node => node.type === 'tr' && node.props.key !== undefined);
+  };
+  const buttons = tree => nodes(reportRows(tree)).filter(node => node.type === ReportControls.Button);
+  buttons(render())[1].props.onClick();
+  const opened = render();
+  assert.deepEqual(reportRows(opened).map(row => !!row.props['data-selected']), [false, true]);
+  assert.deepEqual(buttons(opened).map(button => button.props['aria-expanded']), [false, true]);
+  opened.find(node => node.props.onOpenOperation).props.onClose();
+  assert.deepEqual(reportRows(render()).map(row => !!row.props['data-selected']), [false, false]);
 }
 // 两处导出共用的读树工具：导出按钮、状态提示文字、错误框里的错误；turns 让已结束的导出跑完它的后续。
 controlMocks.ErrorBox = function ErrorBox() { return null; };
@@ -880,7 +898,7 @@ function followOfficialPlanContract() {
         plan: { plan_ref: planRef, display_name: '正式计划 v' + version, is_current_official: true, version },
         scope: { kind: 'execution_analysis', source: 'production', plan_ref: planRef, batch_ref: null, ...extraScope }, topic: 'delivery',
         summary: { production_reports: 1, completion_rate: 1, on_time_rate: 1, confirmed_due: 1, due: 1, due_on_time: 1, late_open: 0, median_finish_minutes: 0, finish_sample: 1 },
-        choices: {}, items: [],
+        choices: {}, rows: [],
         page: { number: 1, size: 20, pages: 1, total: 1, sort: [{ field: 'planned_end', direction: 'asc' }] },
         data_gaps: [], exports: { url: '/api/workbench/v1/analytics/export' }
       }
@@ -1002,7 +1020,6 @@ function followOfficialPlanContract() {
 async function reportTableFourCallersContract() {
   // R3 MINOR 11: 真实调用方（ReportWorkspace / ReportCatalog 四类 / ReportDetail / ReviewCharts）均显式传非空表格标题，无 undefined。
   assert.equal(await ReportAPI.detail('a'.repeat(48), { snapshot_ref: 'same-snapshot' }), narrowDetail, 'ReportAPI 经公开 detail 入口校验窄详单');
-  context.__wbRuntime.setStub('ReviewChartViews.jsx', { DistributionChart: () => null, TrendChart: () => null, resourceColumns: () => [] });
   context.__wbRuntime.setStub('ReviewCharts.jsx', undefined);
   vm.runInContext(built.outputs.find(o => o.path === 'ReviewCharts.jsx').code, context, { filename: path.join(base, 'ReviewCharts.jsx') });
   const { ResourceHours } = context.__wbRuntime.getModule('ReviewCharts.jsx');
@@ -1238,6 +1255,7 @@ async function drilldownScopeCleanHoursAndCalibrationContract() {
   const savedNumber = workbenchFormatStub.number, savedHours = workbenchFormatStub.hours;
   workbenchFormatStub.number = realFmt.number;
   workbenchFormatStub.hours = realFmt.hours;
+  workbenchFormatStub.hoursWithTitle = realFmt.hoursWithTitle;
   try {
     const { Table, Metrics } = T;
     const cleanSummary = {
@@ -1311,7 +1329,16 @@ async function drilldownScopeCleanHoursAndCalibrationContract() {
     }));
     const m2Row = resTree.find(n => n.props && n.props['data-resource-ref'] === m2Ref);
     assert(!visibleText(m2Row).includes('已知小计') && !visibleText(m2Row).includes('待补 0'), '柱图完整工时清爽单值');
-    assert(visibleText(m2Row).includes('0.0625 小时'), '柱图精确展示 0.0625 小时而非 0.063 小时');
+    const resourceValue = row => nodes(row).find(n => n.props.className === 'er-resource-value');
+    assert.equal(visibleText(resourceValue(m2Row)), '0.063 小时');
+    assert.equal(resourceValue(m2Row).props.title, '0.0625 小时');
+    const machineGrid = T.Table(resTree.find(n => n.type === T.Table).props);
+    cursor = 0; states.length = 0;
+    const resourceRows = nodes(T.Grid(machineGrid.props)).filter(node => node.type === 'tr' && node.props.key !== undefined);
+    assert.deepEqual(resourceRows.map(row => !!row.props['data-selected']), [true, false]);
+    const hourValues = nodes(resourceRows[0]).filter(n => n.type === 'span' && n.props.title === '0.0625');
+    assert.deepEqual(hourValues.map(visibleText), ['0.063', '0.063'], '表头已有单位，工时和小计都保留原值提示');
+    assert.equal(nodes(resourceRows[1]).find(n => n.props.key === 'effective_processing_hours').children[0].props.title, '未知');
     const m3Row = resTree.find(n => n.props && n.props['data-resource-ref'] === '3'.repeat(48));
     assert(visibleText(m3Row).includes('已知小计 2 小时') && visibleText(m3Row).includes('待补 1 条'));
     // 点击已激活柱条取消该维钻取（传 null），点击未激活柱条选中该维
@@ -1329,7 +1356,8 @@ async function drilldownScopeCleanHoursAndCalibrationContract() {
       view: { kind: 'operator', page: 1 }, onChange() {}, onSelect: patch => opPatches.push(patch), loading: false,
     }));
     const o2Row = opTree.find(n => n.props && n.props['data-resource-ref'] === o2Ref);
-    assert(visibleText(o2Row).includes('0.000278 小时'), '柱图 1 秒正工时不显示为 0');
+    assert.equal(visibleText(resourceValue(o2Row)), '不到 0.001 小时');
+    assert.equal(resourceValue(o2Row).props.title, '0.000278 小时');
     nodes(o2Row).find(n => n.props && n.props.className === 'er-resource-bar').props.onClick();
     assert.equal(JSON.stringify(opPatches), JSON.stringify([{ actual_operator_ref: o2Ref }]));
 
@@ -1439,6 +1467,7 @@ async function drilldownScopeCleanHoursAndCalibrationContract() {
   } finally {
     workbenchFormatStub.number = savedNumber;
     workbenchFormatStub.hours = savedHours;
+    delete workbenchFormatStub.hoursWithTitle;
   }
 
   // 4. 校准前端：状态白名单含 collecting/has_samples，exportReason 读 page.total，列表与详情消费单源资格（不猜测 status / suggested_unit_hours === null）

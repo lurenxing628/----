@@ -547,7 +547,13 @@ async function main() {
     await shell().navigate('analysis'); appNode = renderApp();
     assert.deepEqual(plain(history.state.workbench.context), { plan_ref: planA, plan_pinned: true, query: 'q' }, '离开后点左侧「计划中心」回来，在计划甘特固定的版本与搜索完整保留');
     assert.deepEqual(plain(history.state.workbench.scroll), { containers: {} }, '换了页签不套用甘特页签记下的滚动位置');
-    await shell().navigate('delay', { plan_ref: planA, plan_pinned: true, query: 'q' }); appNode = renderApp();
+    for (const projection_tab of ['load', 'calendar']) {
+      const version = { plan_ref: planA, plan_pinned: true, query: 'q' };
+      publish({ ...version, projection_tab, projection_page: 1 }); flushSave();
+      await shell().switchTab('delay'); appNode = renderApp();
+      assert.deepEqual(plain(history.state.workbench.context), { ...version, projection_tab: 'risk', projection_page: 0 },
+        '主动点交付风险从风险清单首页开始，保留所选版本与查询');
+    }
     publish({ follow_latest: true }); flushSave();
     assert.deepEqual(sidebarPages().analysis.context, { follow_latest: true }, '交付风险页签跟随最新正式计划同样写共用槽位');
     assert(!('delay' in sidebarPages()), '交付风险不另占侧栏槽位');

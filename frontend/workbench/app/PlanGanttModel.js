@@ -371,7 +371,7 @@ function ticks(start, end, width, left, visibleWidth) {
   return result;
 }
 // segIndex 为 null 是整道工序；给出分段序号时写这一段的角色、起止与资源，并附整道起止（与 RunCandidateModel.title 同一口径）。
-function taskTitle(task, segIndex, conflict) {
+function taskTitle(task, segIndex, conflict, critical = false) {
   const seg = segIndex === null ? null : task.occupied_segments[segIndex];
   const resource = kind => barLabel({ task, seg }, kind);
   return [task.batch_id + ' · ' + task.sequence + ' ' + task.process_label, pieceLabel(task),
@@ -381,7 +381,7 @@ function taskTitle(task, segIndex, conflict) {
     seg ? SegmentLaneModel.segmentOrdinal(segIndex, task.occupied_segments.length, seg) + timeLabel(seg.start) + ' 至 ' + timeLabel(seg.end) : timeLabel(task.start) + ' 至 ' + timeLabel(task.end),
     seg ? '整道工序：' + timeLabel(task.start) + ' 至 ' + timeLabel(task.end) : null,
     executorText(task, resource('machine') + ' / ' + resource('operator')),
-    conflict ? '资源时间冲突（安排重叠）' : null].filter(Boolean).join('\n');
+    critical ? '关键工序' : null, conflict ? '资源时间冲突（安排重叠）' : null].filter(Boolean).join('\n');
 }
 // 选中的一条（selected = { task, before, segIndex }）在 mode 维度、显式日期窗内有没有甘特条，与搜索和“只看变化”无关
 // （与泳道同一套条与段身份：SegmentLaneModel.bars 入窗，barPicked 判断这一条是否代表所选的段），区分“被筛选藏起”和“本就在日期窗外”。

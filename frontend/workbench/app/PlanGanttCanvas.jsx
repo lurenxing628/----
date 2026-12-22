@@ -15,21 +15,22 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
   const cursorIndex = cursorBarKey
     ? row.items.findIndex(item => SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline) === cursorBarKey)
     : row.items.findIndex(picked);
-  const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : null;
+  const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
   V.useCanvasPaint(ref, (ctx, w, _h, colors) => {
+    let focusBox;
     for (const item of items) {
       const deliveryRow = row.before ? null : deliveryRisks.get(item.task.batch_id);
       const tone = row.before ? 'plan' : M.tone(deliveryRow);
       const chosen = picked(item);
-      const isCursor = focused && item === (cursorItem || row.items[0]);
+      const isCursor = focused && item === cursorItem;
       const related = !row.before && active.related.has(item.task.task_ref), critical = !row.before && active.critical.has(item.task.task_ref);
       const edge = chosen ? colors.selected : related || critical ? colors.gold : colors[tone].edge;
       const lineWidth = chosen || critical ? 2 : related ? 1.5 : 1;
       if (row.point) {
         const x = (item.start - model.start) * scale - left, cy = row.before ? 13 : 27;
         ctx.save(); if (active.target && !row.before && !related && !critical) ctx.globalAlpha = .66;
-        G.paint(ctx, x, cy, colors[tone].fill, edge, chosen || isCursor, lineWidth);
-        if (isCursor) V.paintFocus(ctx, colors.text, x - 7, cy - 7, 14, 14);
+        G.paint(ctx, x, cy, colors[tone].fill, edge, chosen, lineWidth, critical ? colors.gold : null);
+        if (isCursor) focusBox = [x - 9, cy - 9, 18, 18];
         ctx.restore();
         continue;
       }
@@ -43,17 +44,19 @@ function DenseRow({ row, items, model, width, viewport, left, selectedRef, selec
         textColor: colors[tone].ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !row.before && !!active.target && !related && !critical,
         onTime: !row.before && deliveryRow && deliveryRow.risk === 'on_time', statusColor: colors.success.edge });
-      if (isCursor) V.paintFocus(ctx, colors.text, paintX, body.y, painted, body.height);
+      if (isCursor) focusBox = [paintX, body.y, painted, body.height];
     }
+    if (focusBox) V.paintFocus(ctx, colors.text, ...focusBox);
   }, V.palette, [items, selectedRef, selectedBefore, selectedSegment, cursorBarKey, focused, active, width, left, viewport, deliveryRisks]);
   const at = (event, click) => { const box = ref.current.getBoundingClientRect(); onPointer(event, event.clientX - box.left + left, event.clientY - box.top, click); };
   const activeBarKey = cursorItem ? SegmentLaneModel.barKey(cursorItem.task.task_ref, cursorItem.segIndex, cursorItem.baseline) : undefined;
-  return <canvas ref={ref} className="plan-row-canvas" data-plan-dense-row={row.key} data-active-bar={activeBarKey} data-point-row={row.point || undefined} role="button" tabIndex={0}
-    style={{ left, width: viewport }} aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排') + (cursorItem ? '\n' + (cursorItem.baseline ? '原安排\n' : '') + M.taskTitle(cursorItem.task, cursorItem.segIndex, !cursorItem.baseline && M.hasConflict(model, cursorItem.task.task_ref, cursorItem.segIndex)) : '')}
-    onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+  return <canvas ref={ref} className="plan-row-canvas" data-plan-dense-row={row.key} data-active-bar={activeBarKey} data-point-row={row.point || undefined} role="button" tabIndex={0} aria-pressed={cursorItem ? picked(cursorItem) : undefined}
+    style={{ left, width: viewport }} aria-label={row.label + '，' + row.taskCount + ' 道' + (row.before ? '原安排' : '安排') + (cursorItem ? '\n' + (cursorItem.baseline ? '原安排\n' : '') + M.taskTitle(cursorItem.task, cursorItem.segIndex, !cursorItem.baseline && M.hasConflict(model, cursorItem.task.task_ref, cursorItem.segIndex), !cursorItem.baseline && active.critical.has(cursorItem.task.task_ref)) : '')}
+    onMouseDown={() => setFocused(false)} onFocus={e => setFocused(e.currentTarget.matches(':focus-visible'))} onBlur={() => setFocused(false)}
     onMouseMove={event => at(event, false)} onMouseLeave={() => onPointer(null, 0, 0, false)} onClick={event => at(event, true)}
     onKeyDown={event => {
-      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); const item = row.items[Math.max(0, cursorIndex)]; onSelect(item.task, row.before, item.segIndex); return; }
+      setFocused(true);
+      if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); const item = cursorItem || row.items[0]; onSelect(item.task, row.before, item.segIndex); return; }
       onStep(event, cursorIndex);
     }} />;
 }

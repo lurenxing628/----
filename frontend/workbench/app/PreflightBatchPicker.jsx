@@ -147,9 +147,9 @@ function PreflightBatchPicker({ selected, onChange, disabled, startDate, knownCo
     {!hasVisiblePage ? pendingTitle && <EmptyState kind="loading" title={pendingTitle} />
       : !visible.length && <EmptyState kind="filtered" title="当前筛选没有可选批次" hint="调整关键词或齐套筛选后再试。" action={<Button disabled={busy} onClick={() => { setQuery(''); rescope(baseScope(day)); }}>清除筛选</Button>} />}
     {hasVisiblePage && <div className="pf-picker-list wb-table-frame" role="region" aria-label="可选排产批次列表" tabIndex={0} aria-busy={loading || selecting}>{visible.map(row => {
-      const chassis = chassisSet.has(row.ref);
-      return <label className="pf-picker-row" key={row.ref} data-pf-chassis={chassis || undefined}>
-      <input type="checkbox" aria-label={'选择 ' + row.business_code} checked={chassis || chosen.has(row.ref)} disabled={busy || chassis} onChange={() => toggle(row.ref)} />
+      const chassis = chassisSet.has(row.ref), checked = chassis || chosen.has(row.ref);
+      return <label className="pf-picker-row" key={row.ref} data-selected={checked} data-pf-chassis={chassis || undefined}>
+      <input type="checkbox" aria-label={'选择 ' + row.business_code} checked={checked} disabled={busy || chassis} onChange={() => toggle(row.ref)} />
       <span className="pf-picker-code"><strong>{row.business_code}</strong>{chassis && <span className="pill ok" data-pf-chassis-badge>在用计划 · 自动带入</span>}{row.pinned && <span className="pill warn" data-pf-pinned-badge>已钉死</span>}</span>
       <span className="pf-picker-part">{row.relationships.part_no} · {row.label}</span><span className="pf-picker-ops">{row.relationships.operation_count} 道工序</span>
       <DueDate value={row.fields.due_date} /><span className="pf-picker-priority">优先级：{APSBatchContract.label('priority', row.fields.priority)}</span>

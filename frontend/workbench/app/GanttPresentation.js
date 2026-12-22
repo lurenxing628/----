@@ -17,13 +17,28 @@ function axis({ start, end, width, left = 0, viewport = width }) {
     const next = unit === 'day' ? at + DAY : unit === 'month' ? Date.UTC(y, m + 1, 1) : Date.UTC(y + 1, 0, 1);
     const label = unit === 'day' ? wire.slice(crossYear ? 0 : 5, 10) + ' ' + weekdays[d.getUTCDay()] : unit === 'month' ? y + '年' + (m + 1) + '月' : y + '年';
     const begin = Math.max(start, low, at), finish = Math.min(end, high, next);
-    bands.push({ at, x: (begin - start) * scale, width: (finish - begin) * scale, label });
+    // 两端的日期可能只露出一小部分。缩短文字，不改变日期分界或刻度坐标。
+    const space = (finish - begin) * scale;
+    let text = label;
+    if (unit === 'day' && space < (crossYear ? 122 : 86)) {
+      text = crossYear && space >= 86 ? wire.slice(0, 10)
+        : space >= 46 ? wire.slice(5, 10) : space >= 36 ? d.getUTCDate() + '日' : '';
+    } else if (unit === 'month' && space < 80) {
+      text = space >= 62 ? wire.slice(0, 7) : space >= 36 ? (m + 1) + '月' : '';
+    } else if (unit === 'year' && space < 54) text = space >= 40 ? String(y) : '';
+    bands.push({ at, x: (begin - start) * scale, width: space, label: text, title: label });
     at = next;
   }
   const ticks = PlanGanttModel.ticks(start, end, width, left, viewport);
   const step = PlanGanttModel.tickStep(start, end, width);
   if (left === 0 && (!ticks.length || ticks[0].x > 75)) ticks.unshift({ at: start, x: 0, label: PlanGanttModel.wire(start) });
-  return { bands, ticks: ticks.map(tick => ({ ...tick, label: step >= DAY * 28 ? tick.label.slice(0, 7) : step >= DAY ? tick.label.slice(5, 10) : step < 60000 ? tick.label.slice(11, 19) : tick.label.slice(11, 16) })) };
+  return { bands, ticks: ticks.map(tick => {
+    const label = step >= DAY * 28 ? tick.label.slice(0, 7) : step >= DAY ? tick.label.slice(5, 10)
+      : step < 60000 ? tick.label.slice(11, 19) : tick.label.slice(11, 16);
+    // 保留边缘网格线，只有能完整放下的刻度才印文字。
+    const showLabel = tick.x >= left && tick.x + label.length * 8 + 12 <= Math.min(width, left + viewport);
+    return { ...tick, label, showLabel };
+  }) };
 }
 // 条内资源文字取泳道之外的维度：设备视图写人员，人员视图写设备，批次视图写设备 / 人员。label(kind) 给出该维资源名。
 const laneResourceKinds = { machine: ['operator'], operator: ['machine'], batch: ['machine', 'operator'] };

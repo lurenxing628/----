@@ -20,6 +20,9 @@ import GanttGraphLayer from './GanttGraphLayer.jsx';
 import { SEARCH_MAX_LENGTH } from './shared/contract/kit.js';
 
 const ZOOM_MAX = 128;
+function chartTitle(active, task, segIndex) {
+  return (active.critical.has(task.row_ref) ? '关键工序 · ' : '') + M.title(task, segIndex);
+}
 // 零工时点逐个绘标记；方向键与 Home/End 移动真实 DOM 焦点（不自动选中或展开抽屉），Enter/空格或点击打开详情抽屉。
 // busy 时屏上是读取进行中保留的旧结果：标记照常可聚焦、步进，不再选中。
 function PointLane({ row, items, model, risks, width, left, viewport, printing, pick, active, busy, onSelect, onHover, onFocusBar, onStep }) {
@@ -27,12 +30,13 @@ function PointLane({ row, items, model, risks, width, left, viewport, printing, 
   return <div data-candidate-point-lane style={{ position: 'absolute', left, width: viewport, height: row.height, overflow: 'hidden' }}>
     {items.map(item => {
       const barKey = SegmentLaneModel.barKey(item.task.row_ref, null, false);
-      return <PointGantt.Marker key={item.task.row_ref} task={item.task} title={M.title(item.task)}
+      const title = chartTitle(active, item.task, null);
+      return <PointGantt.Marker key={item.task.row_ref} task={item.task} title={title}
         data-candidate-point-bar={barKey} onFocus={() => onFocusBar(row.key, barKey)} onKeyDown={event => onStep(event, row, row.items.indexOf(item))}
         data-gantt-critical={active.critical.has(item.task.row_ref) || undefined} data-gantt-related={active.related.has(item.task.row_ref) || undefined} data-gantt-muted={!!active.target && !active.related.has(item.task.row_ref) && !active.critical.has(item.task.row_ref) || undefined}
         x={printing ? (item.start - model.start) / (model.end - model.start) * 100 + '%' : (item.start - model.start) * scale - left} top={15}
         tone={risks.get(item.task.batch_ref) === 'overdue' ? 'critical' : ''} selected={M.picks(pick, item, false)} aria-disabled={busy || undefined}
-        onSelect={busy ? undefined : () => { onFocusBar(row.key, barKey); onSelect(item.task, null, true); }} onHover={event => onHover(event ? { taskRef: item.task.row_ref, text: M.title(item.task), x: event.clientX, y: event.clientY } : null)} />;
+        onSelect={busy ? undefined : () => { onFocusBar(row.key, barKey); onSelect(item.task, null, true); }} onHover={event => onHover(event ? { taskRef: item.task.row_ref, text: title, x: event.clientX, y: event.clientY } : null)} />;
     })}
   </div>;
 }
@@ -47,16 +51,17 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
   const itemKey = item => SegmentLaneModel.barKey((baseline ? item.segment : item.task).row_ref, item.segIndex, baseline);
   const selectedIndex = row.items.findIndex(item => M.picks(pick, item, baseline));
   const cursorIndex = cursorBarKey ? row.items.findIndex(item => itemKey(item) === cursorBarKey) : selectedIndex;
-  const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : null;
+  const cursorItem = cursorIndex >= 0 ? row.items[cursorIndex] : focused ? items[0] || row.items[0] : null;
   P.useCanvasPaint(ref, (ctx, w, h, colors) => {
     const paintScale = (printing ? w : width) / (model.end - model.start);
+    let focusBox;
     for (const item of items) {
       const chosen = M.picks(pick, item, baseline);
-      const isCursor = focused && item === (cursorItem || row.items[0]);
+      const isCursor = !printing && focused && item === cursorItem;
       if (baseline && row.baselinePoint) {
         const x = (item.start - model.start) * paintScale - left;
         PointGanttModel.paint(ctx, x, 15, colors.plan.fill, chosen ? colors.selected : colors.plan.edge, chosen);
-        if (isCursor) P.paintFocus(ctx, colors.text, x - 7, 8, 14, 14);
+        if (isCursor) focusBox = [x - 9, 6, 18, 18];
         continue;
       }
       const geom = P.barGeometry(item.start, item.end, model.start, paintScale, false);
@@ -64,7 +69,7 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
       if (baseline) {
         P.paintBar(ctx, { x, y: body.y, width: geom.width, height: body.height, fill: 'transparent', edge: chosen ? colors.selected : colors.plan.edge,
           lineWidth: chosen ? 2 : 1, dashed: true, viewport: w });
-        if (isCursor) P.paintFocus(ctx, colors.text, x, body.y, geom.width, body.height);
+        if (isCursor) focusBox = [x, body.y, geom.width, body.height];
         continue;
       }
       const external = ArrangementExecutor.isExternal(item.task.source), risk = risks.get(item.task.batch_ref);
@@ -80,8 +85,9 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
         textColor: colorsForTask.ink, font: colors.font, lines, viewport: w,
         critical, criticalColor: colors.gold, muted: !!active.target && !related && !critical,
         onTime: risk === 'on_time', retained: WorkbenchTerms.is_retained(item.task), statusColor: colors.success.edge });
-      if (isCursor) P.paintFocus(ctx, colors.text, x, body.y, geom.width, body.height);
+      if (isCursor) focusBox = [x, body.y, geom.width, body.height];
     }
+    if (focusBox) P.paintFocus(ctx, colors.text, ...focusBox);
   }, P.palette, [items, model.start, model.end, mode, risks, width, left, viewport, printing, pick, cursorBarKey, focused, active], printing);
   function hits(event) {
     const box = ref.current.getBoundingClientRect();
@@ -94,7 +100,7 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
     if (baseline) onBaselineSelect(item, openDetails);
     else onSelect(item.task, item.segIndex, openDetails);
   };
-  const describe = (item, segIndex = item.segIndex) => baseline ? B.title(item, segIndex) : M.title(item.task, segIndex);
+  const describe = (item, segIndex = item.segIndex) => baseline ? B.title(item, segIndex) : chartTitle(active, item.task, segIndex);
   const option = item => baseline
     ? P.pickOption(SegmentLaneModel.barKey(item.segment.row_ref, item.segIndex, true), item, '原安排 · ' + item.comparison.batch_label + ' · ' + M.number(item.comparison.sequence) + ' ' + item.comparison.process_label, item.segment)
     : P.pickOption(SegmentLaneModel.barKey(item.task.row_ref, item.segIndex), item, item.task.batch_label + ' · ' + M.number(item.task.sequence) + ' ' + item.task.process_label, item.task);
@@ -102,9 +108,9 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
     ? (cursorItem.segIndex === null && pick && M.picks(pick, cursorItem, baseline) ? pick.segIndex : cursorItem.segIndex)
     : null;
   // 批次视图整道一条：读屏说明写出投影到这一条上的所选实占段；有键盘游标时写出游标条。
-  return <canvas ref={ref} data-candidate-lane={baseline ? undefined : true} data-baseline-lane={baseline ? true : undefined} data-candidate-lane-key={row.key} data-active-bar={cursorItem ? itemKey(cursorItem) : undefined} data-item-count={row.items.length} role="button" tabIndex={0} aria-disabled={busy || undefined} aria-label={row.label + '，' + M.laneLabel(row, reference) + '，' + row.taskCount + ' 道安排' + (cursorItem ? '\n' + describe(cursorItem, describedSeg) : '')}
+  return <canvas ref={ref} data-candidate-lane={baseline ? undefined : true} data-baseline-lane={baseline ? true : undefined} data-candidate-lane-key={row.key} data-active-bar={cursorItem ? itemKey(cursorItem) : undefined} data-item-count={row.items.length} role="button" tabIndex={0} aria-pressed={cursorItem ? M.picks(pick, cursorItem, baseline) : undefined} aria-disabled={busy || undefined} aria-label={row.label + '，' + M.laneLabel(row, reference) + '，' + row.taskCount + ' 道安排' + (cursorItem ? '\n' + describe(cursorItem, describedSeg) : '')}
     style={{ position: 'absolute', left, width: viewport, height: row.height }}
-    onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
+    onMouseDown={() => setFocused(false)} onFocus={e => setFocused(e.currentTarget.matches(':focus-visible'))} onBlur={() => setFocused(false)}
     onMouseMove={event => {
       const found = hits(event);
       onHover(!found.length ? null : found.length === 1 ? { taskRef: baseline ? null : found[0].task.row_ref, text: describe(found[0]), x: event.clientX, y: event.clientY }
@@ -117,9 +123,10 @@ function Lane({ row, items, model, mode, risks, width, left, viewport, printing,
       else if (found.length > 1) onOverlap({ x: event.clientX, y: event.clientY, options: found.map(option), trigger: event.currentTarget, choose: item => choose(item, true) });
     }}
     onKeyDown={event => {
+      setFocused(true);
       if (event.key === 'Enter' || event.key === ' ') {
         event.preventDefault();
-        if (!busy) choose(row.items[Math.max(0, cursorIndex)], true);
+        if (!busy) choose(cursorItem || row.items[0], true);
         return;
       }
       onStep(event, row, cursorIndex);

@@ -43,7 +43,7 @@ function admitDetailView(detail) {
 function Workspace({ mode = 'reports', initialContext, initialScope, initialState, initialResourceView, initialDetailView, onNav }) {
   const [scope, setScope] = React.useState(initialScope);
   const [state, setState] = React.useState(initialState);
-  const [revision, refresh] = React.useReducer(value => value + 1, 0), [selected, setSelected] = React.useState(initialContext.selected === undefined ? null : initialContext.selected),
+  const [revision, refresh] = React.useReducer(value => value + 1, 0), [{ selected, selectedReport }, setSelection] = React.useState({ selected: initialContext.selected ?? null }),
     [format, setFormat] = React.useState('csv'),
     [catalog, setCatalog] = React.useState(!!initialContext.catalogOpen), [chartsOpen, setChartsOpen] = React.useState(!!initialContext.chartsOpen);
   // 导出归属绑查询身份：范围（每次提交都换新对象）、专题与刷新次数，任一项换了就放弃在途导出并撤下提示；
@@ -84,6 +84,8 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
   // response / data 是当前读取身份的结果：翻页、排序、换专题、导出、钻取、行详情、资源工时筛选与翻页都只消费它，
   // 读取进行中或还没有结果（locked）时一律禁用。view 只给静态画面显示用。
   const response = request.result, data = response && response.data, shown = request.shown, view = shown && shown.data;
+  // 同一道工序可以有多条报工。详情按工序查询，当前行按报工编号区分。
+  const selectedRow = selected && view && view.rows.find(row => row.operation_ref === selected && (!selectedReport || row.report_ref === selectedReport));
   const locked = request.loading || !response;
   // 其他报表绑主表最近一次落定的读取（所读范围与快照票），不跟专题保留值走：只切专题、翻页、排序或原地刷新的读取期间
   // 沿用上一次落定的那次，目录不卸载、画面原地不动，只随 parentBusy 锁住动作；读取失败或换范围（changeScope）时放弃。
@@ -113,9 +115,9 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
   }
   WorkbenchPageContext.useSnapshot(data ? pageContext() : null, !!data);
   React.useEffect(() => { if (data) setLastChoices(data.choices); }, [response]);
-  const changeScope = next => { unlockSidebar(); setScope(next); setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); setSelected(null); setCatalog(false); setCatalogRead(null); };
-  const changePage = patch => { unlockSidebar(); setState(old => ({ ...old, ...patch, snapshot_ref: response.meta.snapshot_ref })); setSelected(null); };
-  const selectOperation = ref => { unlockSidebar(); setSelected(ref); if (ref !== null) setDetailView({ page: 1, size: 10 }); };
+  const changeScope = next => { unlockSidebar(); setScope(next); setState(old => ({ ...old, page: 1, snapshot_ref: undefined })); setSelection({ selected: null }); setCatalog(false); setCatalogRead(null); };
+  const changePage = patch => { unlockSidebar(); setState(old => ({ ...old, ...patch, snapshot_ref: response.meta.snapshot_ref })); setSelection({ selected: null }); };
+  const selectOperation = (selected, selectedReport) => { unlockSidebar(); setSelection({ selected, selectedReport }); if (selected !== null) setDetailView({ page: 1, size: 10 }); };
   const toggleCharts = open => { unlockSidebar(); setChartsOpen(open); };
   const changeResourceView = next => { unlockSidebar(); setResourceView(next); };
   // 目录开合的 toggle 事件在 open 由渲染设定时（恢复展开、换范围收起）也会触发，只有与当前状态不同的才是用户点开或收起。
@@ -206,7 +208,7 @@ function Workspace({ mode = 'reports', initialContext, initialScope, initialStat
                 <Button transfer="export" busy={exported.busy} disabled={locked || exportStale} reasonDisplay="inline" reason={exportStale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download(format)}>导出范围</Button></>
                 : <Button transfer="export" busy={exported.busy} disabled={locked || exportStale} reasonDisplay="inline" reason={exportStale ? '当前报表数据已更新，请先刷新报表数据后再导出。' : data && !data.page.total ? '当前范围没有可导出的结果。' : ''} onClick={() => download('xlsx')}>导出 XLSX</Button>}</div></div>
           <div className={'rw-result-content' + (selected && shown ? ' wb-detail-layout' : '')}><div className="rw-list-pane">
-            {view && <Table data={view} title={view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]} onDetail={selectOperation} busy={locked} primary />}
+            {view && <Table data={view} title={view.topic === 'records' ? '逐次报工记录' : '当前筛选范围的' + ReportAPI.topicLabels[view.topic]} selectedRow={selectedRow} onDetail={selectOperation} busy={locked} primary />}
             <Page page={view ? view.page : { number: state.page, size: state.size }} onChange={changePage} busy={locked} /></div>
             {selected && shown && <ReportDetail operationRef={selected} input={{ ...ReportAPI.requestScope(view.scope), topic: view.topic, snapshot_ref: shown.meta.snapshot_ref }} busy={locked} onClose={() => selectOperation(null)}
               view={detailView} onView={setDetailView} onOpenOperation={navigateOperation} />}</div>

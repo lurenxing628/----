@@ -71,10 +71,10 @@ function BatchDetail({ read, result, onBack, onEdit, onDelete, onPin, onWithdraw
         <div className="batch-fact-full"><dt>更新条件</dt><dd>{syncReason || '工艺资料齐全，可以预检本次更新。'}</dd></div></dl>
       <Issues issues={template.diagnostics} />
       <div className="batch-template-action"><span className="muted">先查看工序变化和设备、人员指定的清除情况，再确认更新。</span></div></section>
-    <section className="batch-band batch-totals"><h3>工序概况</h3><div className="batch-readiness"><span>工序总数：{entity.operations.length}</span>
+    <section className="batch-band batch-operations"><div className="batch-totals"><h3>批次工序</h3><div className="batch-readiness" role="group" aria-label="工序概况"><span>工序总数：{entity.operations.length}</span>
       <span>自制：{entity.operations.filter(op => op.source === 'internal').length}</span><span>外协：{entity.operations.filter(op => op.source === 'external').length}</span>
-      <span>已完工：{entity.relationships.completed_count}</span><span>待补齐：{entity.relationships.gap_count}</span></div></section>
-    <section className="batch-band batch-operations"><h3>批次工序</h3><div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 990 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
+      <span>已完工：{entity.relationships.completed_count}</span><span>待补齐：{entity.relationships.gap_count}</span></div></div>
+      <div className="wb-table-frame" data-sticky-head data-sticky-actions><table className="tbl wb-table" style={{ minWidth: 990 }} aria-label="批次工序"><caption className="wb-visually-hidden">批次工序</caption><thead><tr>
       {['工序编码', '工序', '工种', '归属', '资源补充', '执行状态', '操作'].map((name, index) => <th key={name} scope="col" className={index === 0 ? 'wb-col-key' : index === 6 ? 'wb-col-actions' : undefined} style={{ width: [158, 72, 124, 78, 330, 98, 130][index] }}>{name}</th>)}</tr></thead><tbody>
       {entity.operations.map(op => <tr key={op.business_code}><td className="wb-col-key">{op.business_code}</td><td>{op.sequence}</td><td>{op.label}</td><td>{WorkbenchTerms.operation_sources[op.source]}</td>
         <td>{operationResourceCell(op)}<Issues issues={op.issues} /></td>

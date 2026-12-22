@@ -49,17 +49,21 @@ body.aps-workbench :is(.batch-workspace,.resource-workspace) table.wb-table :is(
 body.aps-workbench .batch-table-frame :is(th,td):first-child:not([colspan]) { text-align:center; }
 @media (max-width:1399px) {
   .batch-workspace .batch-table-frame :is(td,th) { --wb-table-cell-px:var(--space-1); }
-  .batch-workspace .batch-table-frame .wb-table thead th .batch-head { gap:0; }
   .batch-workspace .batch-table-frame .wb-col-actions .batch-head { gap:2px; }
 }
 .batch-workspace .batch-table-frame [data-column="quantity"] { text-align:right; font-variant-numeric:tabular-nums; }
+.batch-workspace .batch-table-frame td[data-column="quantity"] { --wb-table-cell-px:var(--space-2); }
 .batch-table-frame [data-column="quantity"] .batch-head > .wb-button-host:first-child { justify-content:flex-end; }
 .batch-workspace .batch-table-frame :is([data-column="quantity"],[data-column="progress"],[data-column="priority"]),
 .batch-workspace .batch-operations tr > :is(:nth-child(5),:nth-child(6)) { border-inline-start:1px solid var(--wb-hairline); }
-.batch-table-frame tr[data-selected="true"] > td:first-child { box-shadow:inset 2px 0 var(--ui-choice-border); }
 .batch-workspace .batch-column-resizer::before { content:""; position:absolute; inset:20% 2px; border-right:1px solid var(--wb-rule); }
 .batch-workspace .batch-column-resizer:is(:hover,:focus-visible)::before { border-color:var(--ui-info-text); }
-.batch-workspace .batch-table-frame .pill { white-space:nowrap; }
+.batch-workspace .batch-table-frame .pill { padding-inline:var(--space-1); white-space:nowrap; }
+.batch-table-frame .batch-scroll-actions { display:flex; justify-content:center; align-items:center; gap:var(--space-3); }
+.batch-table-frame .batch-scroll-actions > .wb-button-host { display:none; }
+.batch-table-frame[data-overflow-left] .batch-scroll-actions > :first-child,
+.batch-table-frame[data-overflow-right] .batch-scroll-actions > :last-child { display:inline-flex; }
+body.aps-workbench .batch-scroll-actions button.linkbtn { color:var(--ui-info-text); gap:var(--space-1); }
 
 .plana.batch-workspace .batch-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--space-3) var(--space-4); }
 .plana.batch-workspace .modal-b.form.batch-fields { padding:var(--space-4); }
@@ -70,7 +74,7 @@ body.aps-workbench .batch-table-frame :is(th,td):first-child:not([colspan]) { te
 
 /* 详情以可用宽度决定摘要分列，基础信息与工艺并排时仍为独立操作区。 */
 .batch-workspace [data-batch-detail] { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); container:batch-content / inline-size; }
-.batch-workspace .batch-band { grid-column:1 / -1; min-width:0; padding:var(--space-3) var(--space-4); }
+.batch-workspace .batch-band { grid-column:1 / -1; min-width:0; padding:var(--space-2) var(--space-4); }
 .batch-workspace .batch-band + .batch-band { border-top:1px solid var(--wb-rule); }
 .batch-workspace .batch-band p { margin:var(--space-2) 0; }
 .batch-workspace .batch-section-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:var(--space-2); margin-bottom:10px; }
@@ -97,10 +101,9 @@ body.aps-workbench .batch-table-frame :is(th,td):first-child:not([colspan]) { te
 .batch-workspace .batch-basics .wb-table-frame { max-height:230px; }
 .batch-workspace .batch-basics table { table-layout:auto; }
 .batch-workspace .batch-totals, .batch-workspace .batch-readiness { display:flex; flex-wrap:wrap; align-items:baseline; gap:var(--space-2) var(--space-3); }
-.batch-workspace .batch-totals { padding-block:10px; background:var(--ui-surface-muted); }
+.batch-workspace .batch-totals { padding:var(--space-2) var(--space-4); background:var(--ui-surface-muted); border-bottom:1px solid var(--wb-hairline); }
 .batch-workspace .batch-totals h3 { margin:0; }
 .batch-workspace .batch-operations { padding:0; }
-.batch-workspace .batch-operations h3 { margin:var(--space-2) var(--space-4); }
 .batch-workspace .batch-operations .wb-table-frame { --wb-table-max-height:max(200px,calc(100vh - 170px)); overscroll-behavior:auto; }
 .batch-workspace .batch-operations td .match-note.wb-issues { display:flex; flex-wrap:wrap; margin:var(--space-1) 0 0; gap:0 var(--space-1); padding:0; border:none; background:none; color:var(--ui-warning-text); }
 @container batch-content (min-width:930px) {
@@ -119,23 +122,27 @@ body.aps-workbench .batch-table-frame :is(th,td):first-child:not([colspan]) { te
 .batch-workspace .batch-sync-table td { vertical-align:top; }
 .batch-workspace .batch-sync-resources { margin-top:var(--space-4); padding:var(--space-3); border:1px solid var(--ui-border); border-radius:var(--wb-radius-control); }
 .batch-workspace .batch-actions { display:flex; gap:var(--space-2); flex-wrap:wrap; margin-top:var(--space-4); }
-.batch-workspace .batch-progress { display:flex; gap:var(--space-2); align-items:center; }
-.batch-workspace progress { width:46px; height:6px; appearance:none; -webkit-appearance:none; border:0; border-radius:3px; overflow:hidden; background:var(--ui-border); accent-color:var(--ui-success); }
+.batch-workspace .batch-progress { display:flex; gap:var(--space-1); align-items:center; }
+.batch-workspace .batch-progress span { flex:none; }
+.batch-workspace progress { width:46px; min-width:0; height:6px; appearance:none; -webkit-appearance:none; border:0; border-radius:3px; overflow:hidden; background:var(--ui-border); accent-color:var(--ui-success); }
 .batch-workspace progress::-webkit-progress-bar { background:var(--ui-border); border-radius:3px; }
 .batch-workspace progress::-webkit-progress-value { background:var(--ui-success); border-radius:3px; }
 .batch-workspace progress::-moz-progress-bar { background:var(--ui-success); border-radius:3px; }
 .batch-workspace .batch-head { display:flex; gap:var(--space-1); align-items:center; }
-.batch-workspace .wb-table thead th.batch-col-resizable { box-sizing:border-box; }
-/* override: 20-controls.css table.wb-table thead th padding; reserve clearance for the 7px .batch-column-resizer at 56/72/76px minWidth. */
+.batch-workspace .wb-table thead th.batch-col-resizable { box-sizing:border-box; --wb-table-cell-px:var(--space-1); }
+/* override: 20-controls.css table.wb-table thead th padding; 右侧 8px 容纳 7px 拖柄，筛选按钮另占 18px。 */
 body.aps-workbench .batch-workspace table.wb-table thead th.batch-col-resizable { padding-right:calc(var(--wb-table-cell-px) + 4px) !important; }
-.batch-workspace .wb-table thead th .batch-head { gap:2px; min-width:0; max-width:100%; }
-.batch-workspace .wb-table thead th .batch-head > .wb-button-host:first-child { flex:1 1 auto; min-width:0; max-width:100%; display:inline-flex; }
-.batch-workspace .wb-table thead th .batch-head > .wb-button-host:last-child { flex:0 0 auto; display:inline-flex; }
-.batch-workspace .wb-table thead th .batch-sort-btn { display:inline-flex; align-items:center; gap:2px; max-width:100%; min-width:0; padding:0; }
-.batch-workspace .wb-table thead th .batch-sort-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.batch-workspace .wb-table thead th .batch-head { gap:0; }
+.batch-workspace .wb-table thead th .batch-head > .wb-button-host:first-child { flex:auto; }
+.batch-workspace .wb-table thead th .batch-head > .wb-button-host:last-child { flex:none; }
+.batch-workspace .wb-table thead th .batch-sort-btn { position:relative; padding:0; }
+.batch-workspace .wb-table thead th .batch-sort-label { white-space:nowrap; }
 .batch-workspace .wb-table thead th .wb-column-filter { flex:none; width:18px; min-width:18px; padding:0; justify-content:center; }
-.batch-workspace th[aria-sort="ascending"] .batch-sort-btn::after { content:' ▲'; font-size:var(--font-size-1); flex:none; }
-.batch-workspace th[aria-sort="descending"] .batch-sort-btn::after { content:' ▼'; font-size:var(--font-size-1); flex:none; }
+.batch-workspace th:is([aria-sort="ascending"],[aria-sort="descending"]) .batch-sort-btn::after {
+  content:''; position:absolute; top:-7px; left:50%; margin-left:-5px; border-inline:5px solid transparent;
+}
+.batch-workspace th[aria-sort="ascending"] .batch-sort-btn::after { border-bottom:5px solid var(--ui-info-text); }
+.batch-workspace th[aria-sort="descending"] .batch-sort-btn::after { border-top:5px solid var(--ui-info-text); }
 .batch-workspace .batch-column-resizer { position:absolute; right:0; top:0; bottom:0; width:7px; cursor:col-resize; touch-action:none; }
 .batch-workspace .batch-column-resizer:hover,.batch-workspace .batch-column-resizer:focus { background:var(--ui-border); }
 .batch-workspace .batch-preview { overflow:auto; max-height:40vh; }

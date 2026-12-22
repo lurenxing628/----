@@ -29,8 +29,9 @@ function ColumnFilter({ scope, field, onApply, onClose }) {
 function OperationOverview({ row }) {
   const [expanded, setExpanded] = React.useState(false);
   const read = useQuery(signal => APSBatchAPI.detail(row.ref, signal), [row], { enabled: expanded && row.relationships.operation_count > 0 });
+  const gaps = row.relationships.gap_count;
   return <details onToggle={event => setExpanded(event.currentTarget.open)} aria-busy={expanded && read.loading}>
-    <summary>工序概况{row.relationships.gap_count ? ' · 待补 ' + row.relationships.gap_count : ''}</summary>
+    <summary aria-label={gaps ? '工序概况 · 待补 ' + gaps + ' 道' : undefined}>{gaps ? '待补 ' + gaps + ' 道' : '工序概况'}</summary>
     {expanded && (row.relationships.operation_count === 0 ? '尚未生成工序' : <>
       {read.loading && <p role="status">正在读取工序…</p>}<ErrorBox error={read.error} />
       {read.error && <Button onClick={read.reload}>重新读取工序</Button>}
@@ -40,6 +41,7 @@ function OperationOverview({ row }) {
 }
 function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPin, onSort, onFilter, onClear, onRetry, error, loading, disabled }) {
   const id = React.useId();
+  const frame = React.useRef(null);
   const selectedSet = React.useMemo(() => new Set(selected), [selected]);
   const visibleSet = React.useMemo(() => new Set(rows.map(row => row.ref)), [rows]);
   const checkbox = React.useRef(null), all = rows.length > 0 && rows.every(row => selectedSet.has(row.ref));
@@ -52,7 +54,7 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
   const filtered = !!(scope.query || scope.status || scope.ready_status || scope.focus || scope.batch_ids || Object.keys(scope.column_filters).length);
   const selectionWidth = FIXED_WIDTHS.selection, actionsWidth = FIXED_WIDTHS.actions;
   const totalWidth = Object.values(widths).reduce((sum, width) => sum + width, selectionWidth + actionsWidth);
-  return <div className="wb-table-frame batch-table-frame" data-sticky-head data-sticky-actions style={{ '--wb-table-max-height': 'calc(100vh - 320px)' }}><table className="tbl wb-table" style={{ width: totalWidth, minWidth: '100%' }} aria-label="批次列表" aria-busy={loading}>
+  return <div ref={frame} className="wb-table-frame batch-table-frame" data-sticky-head data-sticky-actions style={{ '--wb-table-max-height': 'calc(100vh - 320px)' }}><table className="tbl wb-table" style={{ width: totalWidth, minWidth: '100%' }} aria-label="批次列表" aria-busy={loading}>
     <caption className="wb-visually-hidden">批次列表；批次号与操作列固定，可在表内横向和纵向滚动。</caption>
     <thead><tr><th scope="col" style={{ width: selectionWidth }}><input id={id + '-select-all'} ref={checkbox} type="checkbox" aria-label="全选当前页" checked={all} disabled={disabled || !rows.length} onChange={event => setSelected(event.target.checked ? Array.from(new Set(selected.concat(rows.map(row => row.ref)))) : selected.filter(ref => !visibleSet.has(ref)))} /></th>
       {B.columns.map(({ key, label: name, minWidth, maxWidth }) => {
@@ -66,7 +68,11 @@ function BatchTable({ rows, scope, selected, setSelected, onOpen, onDelete, onPi
           onPointerDown={event => { if (disabled || event.button !== 0) return; drag.current = { key, x: event.clientX, width: widths[key] }; event.currentTarget.setPointerCapture(event.pointerId); event.preventDefault(); }}
           onPointerMove={event => { if (drag.current && drag.current.key === key) resize(key, drag.current.width + event.clientX - drag.current.x); }} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }} />
       </th>;
-      })}<th scope="col" className="wb-col-actions" style={{ width: actionsWidth }}>操作</th></tr></thead>
+      })}<th scope="col" className="wb-col-actions" aria-label="操作" style={{ width: actionsWidth }}><div className="batch-scroll-actions">
+        <Button className="linkbtn" icon="arrow-left" onClick={() => frame.current.scrollBy({ left: -actionsWidth })}>向左滚动</Button>
+        操作
+        <Button className="linkbtn" icon="arrow-right" onClick={() => frame.current.scrollBy({ left: actionsWidth })}>向右滚动</Button>
+      </div></th></tr></thead>
     <tbody>{rows.map(row => <tr key={row.ref} data-selected={selectedSet.has(row.ref)}><td><input id={id + '-row-' + row.ref} type="checkbox" aria-label={'选择 ' + row.business_code} checked={selectedSet.has(row.ref)} disabled={disabled} onChange={event => setSelected(event.target.checked ? selected.concat(row.ref) : selected.filter(ref => ref !== row.ref))} /></td>
       <td className="wb-col-key"><Button className="linkbtn" onClick={() => onOpen(row.ref)} disabled={disabled}>{row.business_code}</Button>{row.pinned && <span className="pill warn" data-batch-pinned={row.ref}>已钉死</span>}</td><td>{cellLabel('plan_code', row.plan_code)}</td><td><strong>{row.relationships.part_no}</strong><div className="muted">{row.label}</div></td>
       <td data-column="quantity">{WorkbenchFormat.number(row.fields.quantity, { digits: 0 })}</td><td>{cellLabel('due_date', row.fields.due_date)}</td><td data-column="progress"><div className="batch-progress"><progress aria-label={row.business_code + '已完成工序'} value={row.relationships.completed_count} max={row.relationships.operation_count || 1} /><span>{row.relationships.completed_count} / {row.relationships.operation_count}</span></div>

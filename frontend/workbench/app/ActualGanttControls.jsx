@@ -33,11 +33,17 @@ function Toolbar({ view, patch, model, data, zoom, width, onZoom, onFit, onLocat
   </div>;
 }
 const edgeLabels = { process: '工艺先后', machine: '设备接续', operator: '人员接续' };
-function chainRange(start, end) {
-  const first = M.time(start), last = M.time(end);
-  return first.slice(0, 10) === last.slice(0, 10) ? first + ' → ' + last.slice(11) : first + ' 至 ' + last;
+function chainTime(value) {
+  const time = M.time(value);
+  return time.includes('.') ? time.replace(/0+$/, '') : time;
 }
-function Chain({ index, model, selected, report, onLocate }) {
+function chainRange(start, end) {
+  const first = chainTime(start), last = chainTime(end);
+  const sameDay = first.slice(0, 10) === last.slice(0, 10);
+  return <small className="fg-chain-range"><time dateTime={start}>{first}</time>
+    <time dateTime={end}>{sameDay ? '→ ' + last.slice(11) : '至 ' + last}</time></small>;
+}
+function Chain({ index, model, selected, report, criticalVisible, onLocate }) {
   const { graph, nodes } = index, locateRef = React.useRef(onLocate);
   locateRef.current = onLocate;
   const sequence = React.useMemo(() => {
@@ -78,7 +84,8 @@ function Chain({ index, model, selected, report, onLocate }) {
           data-chain-segment-role={role || undefined} aria-current={current ? 'step' : undefined}
           title={M.taskLabel(node) + (segText ? ' · ' + segText : '') + ' · ' + M.time(start) + ' 至 ' + M.time(end)} onClick={() => locateRef.current(ref, segIndex)}>
           <span className="fg-chain-node-label"><strong>{node.batch_id} · {M.pieceLabel(node)}</strong><small>{node.sequence} {node.process_label}</small>
-            <small>{segText ? segText + ' · ' : ''}{chainRange(start, end)}{!model.shownRefs.has(ref) && ' · 当前视图外'}</small></span>
+            {segText && <small>{segText}</small>}{chainRange(start, end)}
+            {!model.shownRefs.has(ref) && <small>筛选范围外</small>}</span>
         </Button>;
       })}
     </div>;
@@ -86,7 +93,7 @@ function Chain({ index, model, selected, report, onLocate }) {
   const shownCount = React.useMemo(() => graph.critical_task_refs.reduce((count, ref) => count + (model.shownRefs.has(ref) ? 1 : 0), 0), [graph.critical_task_refs, model.shownRefs]);
   return <div className="fg-chain-strip" aria-label="所选计划关键链">
     <div className="fg-chain-flow" role="group" aria-label="关键链工序">{steps}</div>
-    <span className="fg-muted">当前显示 {shownCount} / {graph.critical_task_refs.length} 道关键工序 · 与图中的金色标记一致</span>
+    <span className="fg-muted">筛选范围内 {shownCount} / {graph.critical_task_refs.length} 道关键工序 · 画面可见 {criticalVisible} 道</span>
   </div>;
 }
 // 批次范围全程是完整批次号的列表：逐个添加、逐个移除，批次号原样保留（可含逗号、全角逗号和内部空格），不拆分也不去空白。

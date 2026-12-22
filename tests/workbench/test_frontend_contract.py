@@ -7357,10 +7357,13 @@ def test_v52_final_r2_frontend_contracts():
             await sb.turns();
             const rows = () => sb.document.findAll(n => n.tagName === 'TR' && n.attributes['data-record-kind'] === 'backup_file');
             sb.click(rows()[0]);
+            const selectedRows = () => rows().map(row => row.attributes['data-selected'] === 'true');
+            assert.deepEqual(selectedRows(), [true, false]);
             sb.click(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载备份'));
             assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载备份').attributes['aria-busy'], 'true');
             // Switch A -> B -> A: busy must NOT revive on A!
             sb.click(rows()[1]);
+            assert.deepEqual(selectedRows(), [false, true]);
             sb.click(rows()[0]);
             assert.equal(sb.document.find(n => n.tagName === 'BUTTON' && n.textContent === '下载备份').attributes['aria-busy'], undefined, 'M4: switching A->B->A clears aborted transfer busy');
             // Start download again -> hide tab (active=false) -> show tab (active=true): busy must NOT revive!
@@ -9779,6 +9782,7 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
         // R8 OD-3: ResourceTables renders op_type columns directly from explicit 'internal' / 'external' category
         const { ResourceTables } = w.__wbRuntime.getModule('ResourceTables.jsx');
         const intTable = expand(ResourceTables({
+          selected: ['5'.repeat(48)],
           kind: 'op_type', category: 'internal', scope: { query: '', column_filters: {} }, matchingCount: 1,
           entities: [{
             ref: '5'.repeat(48), business_code: 'T-INT', label: '车削',
@@ -9798,6 +9802,11 @@ def test_resource_and_outsourcing_typed_dto_rendering_contracts():
           }],
           onSelect() {}, onOpen() {}, onDelete() {}, onSort() {}, onColumnFilter() {},
         }));
+        for (const [table, checked] of [[intTable, true], [extTable, false]]) {
+          const row = all(table).find(n => n.type === 'tr' && all(n).some(i => i.props['aria-label']?.startsWith('选择 T-')));
+          assert(row);
+          assert.equal(row.props['data-selected'], checked);
+        }
         assert(text(intTable).includes('自制工种列表') && text(intTable).includes('可用设备') && text(intTable).includes('产能备注'));
         assert(text(extTable).includes('外协工种列表') && text(extTable).includes('默认周期规则') && text(extTable).includes('合并设置'));
 
@@ -11499,6 +11508,9 @@ def test_b2w1_process_ui_readiness_highlight_and_supplier_reassign_contract():
             await sb.turns();
             sb.click(mWs.host.find(n => n.tagName === 'BUTTON' && n.textContent === '批量改派供应商'));
             await sb.turns();
+            assert.equal(row1.attributes['data-selected'], 'true');
+            assert.equal(row2.attributes['data-selected'], 'false');
+            assert.equal(row1.findAll(n => n.attributes && 'data-process-pending' in n.attributes).length, 3, '勾选待维护零件后仍保留警示');
 
             const fromSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '原供应商');
             const toSel = sb.document.find(n => n.tagName === 'SELECT' && n.attributes['aria-label'] === '新供应商');

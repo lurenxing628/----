@@ -59,11 +59,11 @@ function Bar({ item, model, width, selectedRef, selectedBefore, selectedSegment,
   const geom = V.barGeometry(item.start, item.end, model.start, scale, true), size = geom.rawWidth, body = item.baseline ? V.barBody.planBaseline : V.barBody.current;
   const deliveryRow = item.baseline ? null : deliveryRisks.get(task.batch_id);
   const conflict = !item.baseline && M.hasConflict(model, task.task_ref, item.segIndex);
-  const title = (item.baseline ? '原安排\n' : '') + M.taskTitle(task, item.segIndex, conflict);
   const lines = V.taskLines({ sequence: task.sequence, process: task.process_label, batch: task.batch_id, piece: M.pieceLabel(task),
     resource: M.executorText(task, V.laneResource(model.mode, kind => M.barLabel(item, kind))) }, model.mode, size);
   const chosen = selectedRef === task.task_ref && !!item.baseline === !!selectedBefore && SegmentLaneModel.barPicked(selectedSegment, item);
   const critical = !item.baseline && active.critical.has(task.task_ref), related = !item.baseline && active.related.has(task.task_ref);
+  const title = (item.baseline ? '原安排\n' : '') + M.taskTitle(task, item.segIndex, conflict, critical);
   if (PointContract.isPoint(task)) return <PointGantt.Marker task={task} data-plan-task={task.task_ref} data-before={item.baseline || undefined}
     data-gantt-critical={critical || undefined} data-gantt-related={related || undefined} data-gantt-muted={!item.baseline && active.target && !related && !critical || undefined}
     title={title} x={geom.rawX} top={item.baseline ? 1 : 15} data-plan-bar={key} onFocus={() => onFocus(key)} onKeyDown={event => onStep(event, item)}
@@ -502,7 +502,7 @@ function PlanGantt({ data, prepared: facts, graph, asOf, selected, onSelect, que
     const hits = row ? hitsAt(row, left - labelWidth + position.left, y - row.top) : [];
     return hits.length ? { x: clientX, y: clientY, items: hits } : null;
   }
-  const describe = item => (item.baseline ? '原安排\n' : '') + M.taskTitle(item.task, item.segIndex, !item.baseline && M.hasConflict(model, item.task.task_ref, item.segIndex));
+  const describe = item => (item.baseline ? '原安排\n' : '') + M.taskTitle(item.task, item.segIndex, !item.baseline && M.hasConflict(model, item.task.task_ref, item.segIndex), !item.baseline && active.critical.has(item.task.task_ref));
   const pickOption = item => V.pickOption(SegmentLaneModel.barKey(item.task.task_ref, item.segIndex, item.baseline), item,
     (item.baseline ? '原安排 · ' : '') + item.task.batch_id + ' · ' + item.task.sequence + ' ' + item.task.process_label, item.task);
   const currentIndex = model.taskOrder.has(selectedRef) ? model.taskOrder.get(selectedRef) : -1;
@@ -577,15 +577,23 @@ function PlanGantt({ data, prepared: facts, graph, asOf, selected, onSelect, que
             // 原安排行的说明带上重叠子行序号；组名只写在组的第一行（row.groupFirst），悬浮提示另在前面写组名。
             const meta = row.before ? '原安排' + (!row.point && row.trackCount > 1 ? ' · 重叠子行 ' + row.subrow + '/' + row.trackCount : '')
               : [row.code, row.groupTaskCount + ' 道工序', row.point ? '零工时节点 · 不占资源' : row.trackCount > 1 ? '重叠子行 ' + row.subrow + '/' + row.trackCount : null].filter(Boolean).join(' · ');
-            const summary = row.occupancy ? '全时段已占 ' + F.hours(row.occupancy.occupied_hours, { digits: 1, trim: true })
-              + (row.occupancy.utilization === null ? '' : ' · 班内占用 ' + F.percent(row.occupancy.utilization, { digits: 0 })) : '';
+            const occupancy = row.occupancy;
+            const hours = occupancy && F.number(occupancy.occupied_hours, { digits: 1, trim: true });
+            const percent = occupancy && occupancy.utilization !== null ? F.percent(occupancy.utilization, { digits: 0 }) : '';
+            const summary = occupancy ? '全时段已占 ' + hours + ' 小时' + (percent ? ' · 班内占用 ' + percent : '') : '';
             if (printing) return <PrintLane key={row.key} row={row} layout={row.printLayout} model={effectiveModel} ticks={ticks} active={active} deliveryRisks={facts.deliveryRisks} geometry={geometry} bandPaths={printBandPaths.get(row.key)} width={width} meta={meta} summary={summary} />;
             return <div key={row.key} className={'plan-lane' + (row.before ? ' baseline' : '')} data-gantt-row-kind={row.before ? 'original' : row.point ? 'point' : row.trackCount > 1 ? 'overlap' : 'current'} data-gantt-subrow={row.subrow} style={{ top: row.top + 52, height: row.height, width: labelWidth + width }}>
               <div className="plan-resource" title={[row.label, meta, summary, !row.before && !row.point && row.trackCount > 1 ? '同一组存在同时进行的安排，已上下分行' : null].filter(Boolean).join(' · ')}>{row.before
                 ? <small className="plan-resource-meta">{row.collapsibleGroup
                   ? <><Button className="linkbtn plan-group-toggle" icon="chevron-down" aria-label={'折叠 ' + row.label} aria-expanded={true} onClick={() => setCollapsed(prev => ({ ...prev, [row.id]: true }))}>{row.label}</Button>{' · ' + meta}</>
                   : (row.groupFirst ? row.label + ' · ' : '') + meta}</small>
-                : <><strong>{row.collapsibleGroup && <Button className="mini plan-group-toggle" icon="chevron-down" aria-label={'折叠 ' + row.label} aria-expanded={true} onClick={() => setCollapsed(prev => ({ ...prev, [row.id]: true }))} />}{row.label}{!row.point && row.trackCount > 1 && <em className="wb-gantt-subrow-badge">{row.subrow}/{row.trackCount}</em>}</strong><small className="plan-resource-meta">{meta}</small>{summary && <small className="plan-resource-summary">{summary}</small>}</>}</div>
+                : <><strong>{row.collapsibleGroup && <Button className="mini plan-group-toggle" icon="chevron-down" aria-label={'折叠 ' + row.label} aria-expanded={true} onClick={() => setCollapsed(prev => ({ ...prev, [row.id]: true }))} />}{row.label}{!row.point && row.trackCount > 1 && <em className="wb-gantt-subrow-badge">{row.subrow}/{row.trackCount}</em>}</strong>
+                  <small className="plan-resource-meta" title={meta}>{occupancy && !row.point
+                    ? <>{row.code && <span className="plan-resource-code">{row.code}</span>}<span>{row.groupTaskCount} 道</span></> : meta}</small>
+                  {occupancy && <small className="plan-resource-summary" aria-label={summary}>
+                    <span>{labelWidth >= 170 && '已占 '}{hours}h</span>
+                    {percent && <b>{labelWidth >= 170 && '班内 '}{percent}</b>}
+                  </small>}</>}</div>
               <div className="plan-track" style={{ width }} {...(row.point || items.length > DENSE_ROW ? {} : trackPointer(row))}>{ticks.map(tick => <i key={tick.at} className="plan-gridline" style={{ left: tick.x }} />)}
                 {items.length > DENSE_ROW ? <DenseRow row={row} items={items} model={effectiveModel} width={width} viewport={renderViewport} left={renderLeft} selectedRef={selectedRef} selectedBefore={selected && selected.before} selectedSegment={selected && selected.segIndex} cursorBarKey={cursor && cursor.rowKey === row.key ? cursor.barKey : null} active={active} deliveryRisks={facts.deliveryRisks}
                   onSelect={(task, beforeTask, segIndex) => { setCursor({ rowKey: row.key, barKey: SegmentLaneModel.barKey(task.task_ref, segIndex, beforeTask) }); select(task, beforeTask, segIndex); }} onStep={(event, index) => stepKey(event, row, index)} onPointer={(event, x, y, click) => pointer(event, row, x, y, click)} /> :

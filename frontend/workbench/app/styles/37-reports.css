@@ -114,8 +114,8 @@ body.aps-workbench .rw-workbench :is(.rw-query,.rw-results) {border-inline:0;bor
       @media(max-width:1000px){.ca-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.ca-facts{grid-template-columns:repeat(2,minmax(0,1fr))}.ca-table{min-width:760px}}
 
 
-        .er-resource-hours .er-resource-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(100px,2fr) minmax(160px,1fr); align-items:center; gap:var(--space-3); padding:var(--space-2) 0; border-bottom:1px solid var(--wb-hairline); }
-        .er-resource-hours .er-resource-row[data-active="true"] { background:var(--ui-info-bg); padding-inline:var(--space-2); border-radius:var(--wb-radius-control); }
+        .er-resource-hours .er-resource-row { display:grid; grid-template-columns:minmax(120px,1fr) minmax(100px,2fr) minmax(160px,1fr); align-items:center; gap:var(--space-3); padding:var(--space-2); border-bottom:1px solid var(--wb-hairline); }
+        .er-resource-hours .er-resource-row[data-active="true"] { background:var(--ui-info-bg); box-shadow:inset 2px 0 var(--ui-choice-icon); }
         .er-resource-hours .er-resource-name { white-space:pre-wrap; overflow-wrap:anywhere; text-align:left; }
         .er-resource-hours .er-resource-bar { width:100%; height:26px; position:relative; background:var(--ui-surface-muted); border:0; padding:0; border-radius:0; }
         .er-resource-hours .er-resource-bar i { position:absolute; top:0; bottom:0; left:0; background:var(--ui-info-text); }

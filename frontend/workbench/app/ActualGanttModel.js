@@ -401,16 +401,18 @@ function describe(item, labels, report) {
     '本次数量：' + (report.completed_quantity === null ? '本条报工未填写完成数量' : number(report.completed_quantity) + ' 件') + ' · 有效工时：' + (!processingHoursApply(item) ? '外协工序不填有效工时' : report.effective_processing_hours === null ? '本条报工未填写有效工时' : hours(report.effective_processing_hours)),
     '实际资源：' + ArrangementExecutor.slot(source, labels.get(report.actual_machine_ref) || '设备未填写') + ' / ' + ArrangementExecutor.slot(source, labels.get(report.actual_operator_ref) || '人员未填写'), '备注：' + (report.remark || '未填写')]);
 }
-function markTitle(mark, item, labels) {
+function markTitle(mark, item, labels, critical = false) {
   let byItem = markTitles.get(labels);
   if (!byItem) markTitles.set(labels, byItem = new WeakMap());
   let byMark = byItem.get(item);
   if (!byMark) byItem.set(item, byMark = new WeakMap());
   let title = byMark.get(mark);
-  if (title !== undefined) return title;
-  const heading = mark.kind === 'plan-point' ? '原计划 · 零工时工序' : mark.kind === 'plan' ? '原计划' : mark.kind === 'point' ? (mark.report.actual_end ? '报工时刻' : '报工开工时刻 · 结束未填写') : '实际报工时段';
-  title = [heading].concat(describe(item, labels, mark.report)).join('\n');
-  byMark.set(mark, title); return title;
+  if (title === undefined) {
+    const heading = mark.kind === 'plan-point' ? '原计划 · 零工时工序' : mark.kind === 'plan' ? '原计划' : mark.kind === 'point' ? (mark.report.actual_end ? '报工时刻' : '报工开工时刻 · 结束未填写') : '实际报工时段';
+    title = [heading].concat(describe(item, labels, mark.report)).join('\n');
+    byMark.set(mark, title);
+  }
+  return critical ? '关键工序 · ' + title : title;
 }
 function metrics(data) {
   const value = data.execution_summary;

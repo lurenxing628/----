@@ -7,11 +7,13 @@ import ActualGanttWindow from './ActualGanttWindow.js';
 function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, printing = false, cursorMarkKey = null, markSelected, graphActive, onSelect, onHover, onOverlap, onFocusMark, onStep, renderMark }) {
   const ref = React.useRef(null);
   const pointerFocus = React.useRef(false), [focused, setFocused] = React.useState(false);
-  const activeIndex = Math.max(0, marks.findIndex(mark => mark.key === cursorMarkKey)), active = marks[activeIndex];
+  const activeIndex = Math.max(0, cursorMarkKey ? marks.findIndex(mark => mark.key === cursorMarkKey) : marks.findIndex(mark => markSelected(row, mark)));
+  const active = marks[activeIndex], critical = graphActive.critical.has(row.item.task.task_ref);
   GanttPresentation.useCanvasPaint(ref, (ctx, w, h, colors) => {
     const paintTrackWidth = printing ? w : width;
     const paintLeftOffset = printing ? 0 : left;
-    const critical = graphActive.critical.has(row.item.task.task_ref), related = graphActive.related.has(row.item.task.task_ref);
+    const related = graphActive.related.has(row.item.task.task_ref);
+    let focusBox;
     for (const mark of visibleMarks) {
       const chosen = markSelected(row, mark);
       const box = ActualGanttWindow.markBox(mark, model, paintTrackWidth, paintLeftOffset);
@@ -23,19 +25,24 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
       ctx.fillStyle = tone.fill;
       ctx.strokeStyle = chosen ? colors.selected : critical || related ? colors.gold : tone.edge;
       ctx.setLineDash([]);
-      if (mark.kind === 'point' || mark.kind === 'plan-point') PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen || critical, chosen || critical ? 2 : related ? 1.5 : 1);
-      else {
+      const point = mark.kind === 'point' || mark.kind === 'plan-point';
+      if (point) {
+        PointGanttModel.paint(ctx, box.x, mark.y + 12, ctx.fillStyle, ctx.strokeStyle, chosen,
+          chosen || critical ? 2 : related ? 1.5 : 1, critical ? colors.gold : null);
+      } else {
         ctx.fillRect(paintX, mark.y, paintW, mark.height);
         ctx.lineWidth = Math.min(chosen ? 2 : related ? 1.5 : 1, paintW);
         ctx.setLineDash(mark.kind === 'plan' ? [3, 2] : []);
         ctx.strokeRect(paintX + ctx.lineWidth / 2, mark.y + ctx.lineWidth / 2, paintW - ctx.lineWidth, mark.height - ctx.lineWidth);
         if (critical && mark.kind === 'actual') { ctx.fillStyle = colors.gold; ctx.fillRect(paintX, mark.y, paintW, 3); }
+        if (critical && mark.kind === 'plan' && chosen) { ctx.fillStyle = colors.gold; ctx.fillRect(paintX, mark.y - 2, paintW, 2); }
       }
       if (!printing && focused && mark.key === active.key) {
-        GanttPresentation.paintFocus(ctx, colors.text, box.hitLeft, mark.y, box.hitWidth, mark.height);
+        focusBox = point ? [box.x - 9, mark.y + 3, 18, 18] : [box.hitLeft, mark.y, box.hitWidth, mark.height];
       }
       ctx.restore();
     }
+    if (focusBox) GanttPresentation.paintFocus(ctx, colors.text, ...focusBox);
   }, GanttPresentation.palette, [row, width, viewport, left, printing, markSelected, graphActive, focused, active.key], printing);
   function reveal(mark) {
     const board = ref.current.closest('[data-actual-scroll]'); if (!board) return;
@@ -47,6 +54,7 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
     else if (canvas.bottom > frame.bottom) board.scrollTop += canvas.bottom - frame.bottom;
   }
   function keyDown(event) {
+    setFocused(true);
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault(); event.stopPropagation(); reveal(active); onSelect(row.item, active.report);
       return;
@@ -57,10 +65,10 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
     const rect = ref.current.getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
     return ActualGanttWindow.hitMarks(visibleMarks, model, width, left, x, y);
   }
-  const label = '第 ' + (activeIndex + 1) + ' / ' + marks.length + ' 个色块；' + M.markTitle(active, row.item, model.labels) + '；方向键切换色块，Home/End 跳到首末，Enter/空格查看详情';
-  return <><canvas ref={ref} className="fg-row-canvas" data-actual-canvas data-actual-canvas-row={row.key} data-active-mark={active.key} role="button" tabIndex={0} style={{ left, width: viewport }} aria-label={label}
-    onMouseDown={() => { pointerFocus.current = true; }} onMouseUp={() => { pointerFocus.current = false; }}
-    onFocus={() => { setFocused(true); if (!pointerFocus.current) reveal(active); pointerFocus.current = false; }} onBlur={() => { setFocused(false); onHover(null); }}
+  const label = '第 ' + (activeIndex + 1) + ' / ' + marks.length + ' 个色块；' + M.markTitle(active, row.item, model.labels, critical) + '；方向键切换色块，Home/End 跳到首末，Enter/空格查看详情';
+  return <><canvas ref={ref} className="fg-row-canvas" data-actual-canvas data-actual-canvas-row={row.key} data-active-mark={active.key} role="button" tabIndex={0} aria-pressed={markSelected(row, active)} style={{ left, width: viewport }} aria-label={label}
+    onMouseDown={() => { setFocused(false); pointerFocus.current = true; }} onMouseUp={() => { pointerFocus.current = false; }}
+    onFocus={() => { setFocused(!pointerFocus.current); if (!pointerFocus.current) reveal(active); pointerFocus.current = false; }} onBlur={() => { setFocused(false); onHover(null); }}
     onClick={e => {
       const hits = hitsAt(e);
       if (hits.length === 1) {
@@ -74,7 +82,7 @@ function DenseRow({ row, marks, visibleMarks, model, width, viewport, left, prin
     onMouseMove={e => {
       const hits = hitsAt(e);
       if (!hits.length) onHover(null);
-      else if (hits.length === 1) onHover({ item: row.item, report: hits[0].report, title: M.markTitle(hits[0], row.item, model.labels), x: e.clientX, y: e.clientY });
+      else if (hits.length === 1) onHover({ item: row.item, report: hits[0].report, title: M.markTitle(hits[0], row.item, model.labels, critical), x: e.clientX, y: e.clientY });
       else onHover({ item: row.item, report: null, row, marks: hits, x: e.clientX, y: e.clientY });
     }} onMouseLeave={() => onHover(null)}
     onKeyDown={keyDown} />

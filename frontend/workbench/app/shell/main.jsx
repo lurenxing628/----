@@ -272,9 +272,13 @@ function WorkbenchShell({ page, theme, navigate, switchTab, openHelp, messages, 
       } catch (error) { setNavigationError(error); }
     };
     const switchTab = target => {
-      if (target === view) return;
-      try { navigate(target, (pageSnapshots.current.get(page.key) || {}).context || context); }
-      catch (error) { setNavigationError(error); }
+      try {
+        const source = pageSnapshots.current.get(page.key)?.context || context;
+        // 只在主动点正式计划的“交付风险”时重定位。后退、刷新和候选方案沿用各自的页面记忆。
+        const openRisk = target === 'delay' && WorkbenchNavigation.variant(boot, target, source) === 'plan';
+        if (target === view && !(openRisk && source.projection_tab && source.projection_tab !== 'risk')) return;
+        return navigate(target, openRisk ? { ...source, projection_tab: 'risk', projection_page: 0 } : source);
+      } catch (error) { setNavigationError(error); }
     };
     const openHelp = async () => {
       const origin = activePage.current;

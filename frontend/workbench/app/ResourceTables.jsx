@@ -84,7 +84,8 @@ function ResourceTables({ kind, category, entities, selected = [], onSelect, onO
       <th scope="col" className="actcol wb-col-actions" data-column="__actions" style={{ width: widths ? widths.__actions : FIXED_WIDTHS.actions }}>操作</th></tr></thead>
     <tbody>{entities.map(entity => {
       const issueCount = entity.issues.reduce((n, issue) => n + (issue.scope !== 'collection' ? 1 : 0), 0);
-      return <tr key={entity.ref}><td className="cbx"><input id={id + '-row-' + entity.ref} type="checkbox" aria-label={'选择 ' + entity.business_code + ' ' + entity.label} checked={selectedSet.has(entity.ref)} disabled={disabled}
+      const checked = selectedSet.has(entity.ref);
+      return <tr key={entity.ref} data-selected={checked}><td className="cbx"><input id={id + '-row-' + entity.ref} type="checkbox" aria-label={'选择 ' + entity.business_code + ' ' + entity.label} checked={checked} disabled={disabled}
       onChange={event => onSelect(event.target.checked ? selected.concat(entity.ref) : selected.filter(ref => ref !== entity.ref))} /></td>
       {cols.map(col => <td key={col.key} className={col.key === 'business_code' ? 'wb-col-key' : col.numeric ? 'r' : ''} style={{ overflowWrap: 'anywhere', whiteSpace: 'normal' }}>{col.render(entity)}
         {col.key === 'label' && issueCount > 0 && <span className="muted" style={{ display: 'block', fontSize: 12 }}>待核对 {issueCount} 项</span>}</td>)}

@@ -4,8 +4,8 @@ import { acquireScrollLock, focusableItems, hasOpenModal } from './ResourceContr
 function Axis({ axis, width, offset = 0, printing = false }) {
   const x = value => printing ? value / width * 100 + '%' : value - offset;
   return <div className="wb-gantt-axis">
-    {axis.bands.map(band => <div className="wb-gantt-axis-band" key={band.at} style={{ left: x(band.x), width: printing ? band.width / width * 100 + '%' : band.width }} title={band.label}>{band.label}</div>)}
-    {axis.ticks.map(tick => <div className="wb-gantt-axis-tick" key={tick.at} style={{ left: x(tick.x) }}>{tick.label}</div>)}
+    {axis.bands.map(band => <div className="wb-gantt-axis-band" key={band.at} style={{ left: x(band.x), width: printing ? band.width / width * 100 + '%' : band.width }} title={band.title}>{band.label}</div>)}
+    {axis.ticks.map(tick => <div className="wb-gantt-axis-tick" key={tick.at} style={{ left: x(tick.x) }}>{tick.showLabel && tick.label}</div>)}
   </div>;
 }
 function ExpandableFrame({ frameRef, className = '', render, ...props }) {

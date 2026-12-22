@@ -237,7 +237,7 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
       <p className="muted">拆分时先缩小原段的工序范围，再新增另一段；解除后各工序恢复原逐序周期，原来未填写的请补齐。未编辑的段及历史记录保留。</p>
       <div className="toolbar"><h3>已有外协段</h3><span className="tb-spacer" /><Button icon="plus" disabled={editLocked} onClick={() => start(null)}>新增外协段</Button></div>
       <div className="wb-table-frame"><table className="tbl wb-table" aria-label="已有外协段"><thead><tr><th scope="col">工序范围</th><th scope="col">供应商</th><th scope="col">周期</th><th scope="col">本次操作</th></tr></thead>
-        <tbody>{entity.external_groups.map(row => <tr key={row.ref}><td>{row.start_sequence} 至 {row.end_sequence}</td><td>{row.supplier_label || '未选'}</td><td>{row.merge_mode === 'merged' ? E.value(row.total_days) + ' 天（整段）' : '逐序设置'}</td><td>
+        <tbody>{entity.external_groups.map(row => <tr key={row.ref} data-selected={current?.ref === row.ref}><td>{row.start_sequence} 至 {row.end_sequence}</td><td>{row.supplier_label || '未选'}</td><td>{row.merge_mode === 'merged' ? E.value(row.total_days) + ' 天（整段）' : '逐序设置'}</td><td>
           <Button disabled={editLocked} onClick={() => start(row)}>{editedRefs.has(row.ref) ? '继续编辑' : '修改范围 / 供应商'}</Button>
           <Button disabled={editLocked} onClick={() => detach(row)}>{removedRefs.has(row.ref) ? '撤销解除' : '解除此段'}</Button>{removedRefs.has(row.ref) && <span role="status">保存时解除</span>}</td></tr>)}
           {!entity.external_groups.length && <tr><td colSpan={4}>尚无外协段，可选择工序新增。</td></tr>}</tbody></table></div>
@@ -253,7 +253,7 @@ function ProcessGroupEditor({ basis, command, guardOwner, disabled, subjectRetir
             const unavailable = row.source !== 'external' || elsewhere || !!occupied;
             // 成员不连续、与别段重叠报在 external_group_ref（勾选框），供应商不合适报在 supplier_ref（归属 / 供应商）。
             // 本地已勾选但已失效的工序保持可取消勾选，避免死锁。
-            return <tr key={row.ref}><td><label><FieldCell path={'operations.' + row.ref + '.external_group_ref'} error={shownError}><input type="checkbox" aria-label={'外协段包含工序 ' + row.sequence} checked={checked} disabled={editLocked || (!checked && unavailable)}
+            return <tr key={row.ref} data-selected={checked}><td><label><FieldCell path={'operations.' + row.ref + '.external_group_ref'} error={shownError}><input type="checkbox" aria-label={'外协段包含工序 ' + row.sequence} checked={checked} disabled={editLocked || (!checked && unavailable)}
               onChange={event => patch({ operation_refs: event.target.checked ? current.operation_refs.concat(row.ref) : current.operation_refs.filter(ref => ref !== row.ref) })} /></FieldCell>{checked && unavailable ? '已失效，请取消勾选' : row.source === 'internal' ? '自制工序' : row.source === null ? '归属未定，请先补归属' : elsewhere ? '已选入另一段' : occupied ? '先编辑或解除原段' : '选择'}</label></td><td>{row.sequence} · {row.label}</td>
               <td><FieldCell path={'operations.' + row.ref + '.supplier_ref'} error={shownError}><span>{P.sourceLabel(row.source)} · {row.source === 'internal' ? '不适用供应商' : row.supplier_label || '未选供应商'}</span></FieldCell></td></tr>; })}</tbody></table></div><E.Pager paging={paging} disabled={blocked || checking} />
         <div className="toolbar"><span>供应商：{current.supplier_label || '未选择'}</span><Button icon="search" disabled={editLocked || !currentMembers.length} onClick={() => { setPicker({ kind: 'supplier', sequence: currentMembers[0].sequence,

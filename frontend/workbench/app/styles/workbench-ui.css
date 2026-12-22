@@ -70,7 +70,6 @@ table.wb-table .d-sub,.plana table.wb-table .pp.todo,.plana table.wb-table .pp.l
 /* Editable quotas and grouped workflow rows retain their original meaning. */
 .plana table.wb-table thead th.wt-col {background:var(--ui-primary-soft)!important;color:var(--ui-info-text)!important;}
 .plana table.wb-table .grp-row td {background:var(--ui-surface-muted)!important;color:var(--ui-info-muted)!important;}
-.plana table.wb-table.op-tbl tbody td {padding-top:6px!important;padding-bottom:6px!important;}
 
 .wb-page-panel {background:transparent!important;border:0!important;border-radius:var(--wb-radius-surface)!important;box-shadow:none!important;overflow:visible!important;}
 .wb-page-panel > div:first-child {padding:0 0 16px!important;background:transparent!important;border:0!important;}

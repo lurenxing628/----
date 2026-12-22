@@ -29,7 +29,7 @@ const reportRowKey = (row, index) => (row.operation_ref || row.resource_ref || r
 const ACTION_WIDTH = 'calc(var(--wb-control-height) + 2 * var(--wb-table-cell-px))';
 const minWidth = column => column.action ? ACTION_WIDTH : 'var(--wb-col-' + column.min + '-min)';
 
-function Grid({ columns, rows, rowKey, caption, label, primary = false, busy = false }) {
+function Grid({ columns, rows, rowKey, selectedRow, caption, label, primary = false, busy = false }) {
   const [widths, setWidths] = React.useState(null);
   const table = React.useRef(null), stopDrag = React.useRef(null);
   React.useEffect(() => () => { if (stopDrag.current) stopDrag.current(); }, []);
@@ -69,7 +69,7 @@ function Grid({ columns, rows, rowKey, caption, label, primary = false, busy = f
       <thead><tr>{columns.map((column, index) => <th key={column.key} scope="col" className={'aps-th' + (fixed(column, index) ? ' ' + fixed(column, index) : '')}
         style={{ ...align(column), width: width(column) }}><span className="aps-th-label">{column.title}</span>
         {!column.action && <span className="aps-th-resize" onMouseDown={event => startResize(event, column)} />}</th>)}</tr></thead>
-      <tbody>{rows.map((row, rowIndex) => <tr key={rowKey(row, rowIndex)}>{columns.map((column, index) => <td key={column.key} className={fixed(column, index)} style={align(column)}>
+      <tbody>{rows.map((row, rowIndex) => <tr key={rowKey(row, rowIndex)} data-selected={row === selectedRow || undefined}>{columns.map((column, index) => <td key={column.key} className={fixed(column, index)} style={align(column)}>
         {column.render ? column.render(row) : row[column.key]}</td>)}</tr>)}</tbody>
     </table>
   </div>;
@@ -83,13 +83,13 @@ function CellText({ value, label }) {
 const stack = (first, second) => <div className="rw-stack"><div><CellText value={first} label="主信息" /></div><div className="rw-muted"><CellText value={second} label="工序信息" /></div></div>;
 function status(row) { return <span className={row.finish_late ? 'rw-danger' : row.late_open ? 'rw-warning' : row.complete ? 'rw-success' : 'rw-muted'}>{row.execution_label}</span>; }
 
-function Table({ data, title, onDetail, onLocate, busy = false, primary = false, empty: emptyState = defaultEmpty }) {
+function Table({ data, title, selectedRow, onDetail, onLocate, busy = false, primary = false, empty: emptyState = defaultEmpty }) {
   const empty = noFeedback(data.summary);
   const actual = value => actualValue(value, empty);
   const actualTime = value => value == null && empty ? actual(value) : time(value);
   const actualAmount = value => value == null ? actual(value) : amount(value);
   let columns;
-  const detail = row => <Button className="rw-icon-button" icon="search" aria-label={'查看工序 ' + row.operation_label} disabled={busy || !row.operation_ref} onClick={() => onDetail(row.operation_ref)} />;
+  const detail = row => <Button className="rw-icon-button" icon="search" aria-label={'查看工序 ' + row.operation_label} aria-expanded={row === selectedRow} disabled={busy || !row.operation_ref} onClick={() => onDetail(row.operation_ref, row.report_ref)} />;
   if (data.topic === 'delivery') columns = [
     { key: 'batch_label', title: '批次 / 工序', min: 'name', render: row => stack(row.batch_label, row.operation_label) },
     { key: 'planned_end', title: '计划开工 / 完工', min: 'time', render: row => stack(time(row.planned_start, '未排'), time(row.planned_end, '未排')) },
@@ -133,7 +133,11 @@ function Table({ data, title, onDetail, onLocate, busy = false, primary = false,
   ];
   else columns = data.columns.filter(column => !column.key.endsWith('_ref')).map(column => ({
     key: column.key, title: column.label, min: numericColumns.has(column.key) ? 'qty' : 'name',
-    render: row => <CellText value={hoursColumns.has(column.key) ? amount(row[column.key]) : text(row[column.key])} label={column.label} />,
+    render: row => {
+      if (!hoursColumns.has(column.key)) return <CellText value={text(row[column.key])} label={column.label} />;
+      const hours = WorkbenchFormat.hoursWithTitle(row[column.key], { unit: false });
+      return <span title={hours.title}>{hours.text}</span>;
+    },
     align: numericColumns.has(column.key) ? 'right' : undefined
   }));
   if (data.topic === 'records' && typeof onLocate === 'function') columns.push({
@@ -143,7 +147,7 @@ function Table({ data, title, onDetail, onLocate, busy = false, primary = false,
   const visible = columns.filter(column => column.key !== 'action' || typeof onDetail === 'function');
   // 主表滚动由壳层按 data-wb-scroll-key 记录与恢复（F5、前进后退、侧栏回到普通态）。
   return data.rows.length ? <Grid columns={visible} caption={title} label={primary ? '报表结果表格' : '报表明细表格'} primary={primary} busy={busy}
-    rows={data.rows} rowKey={reportRowKey} />
+    rows={data.rows} rowKey={reportRowKey} selectedRow={selectedRow} />
     : <EmptyState kind="empty" title={emptyState.title} hint={emptyState.hint} />;
 }
 
