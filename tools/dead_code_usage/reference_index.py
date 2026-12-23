@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Tuple
 
 from .ast_nodes import node_span
 from .binder import Signature
@@ -53,27 +53,34 @@ class ReferenceIndex:
 
 
 def build_reference_index(repo_root: str, records: Dict[str, FunctionRecord], rels: Sequence[str],
-                          roles: CodeRoles) -> ReferenceIndex:
+                          roles: CodeRoles, *, candidates: Optional[FrozenSet[str]] = None) -> ReferenceIndex:
     """rels 是要解析的文件（仓库相对路径，调用方按路径角色给出）；records 是调用图给出的函数身份；
     roles 是证据来源用的代码角色。
 
     分两段求解：先只遍历生产与工具代码到不动点，这时的引用与未解析访问是生产证据（来源取所在文件的角色）；
     再在同一份状态上加入测试代码继续求解，新出现的都记为测试证据。两段都有的按生产证据留一条；
     生产段里有、加入测试后因拓宽不再出现的也留下，生产代码自己就给出了它。
+
+    仅查孤岛时，候选都有非测试、非自身的引用即可下结论。默认仍给出所有引用、绑定与未解析访问。
     """
     program = Program(repo_root, records, rels)
-    solver = Solver(program)
+    solver = Solver(program, candidates)
     solver.solve(Walker, lambda unit: roles.of(unit.rel) != roles.test, roles.of)
-    production_refs, production_unresolved = solver.evidence()
-    solver.solve(Walker, lambda unit: roles.of(unit.rel) == roles.test, lambda rel: roles.test)
-    complete_refs, complete_unresolved = solver.evidence()
-    found: List[Reference] = [*production_refs, *_callback_references(program, roles), *complete_refs]
+    found, sites_found = solver.evidence()
+    found.extend(ref for ref in _callback_references(program, roles) if candidates is None or ref.target in candidates)
+    if candidates is None or not candidates.issubset(
+        ref.target for ref in found if ref.origin != roles.test and ref.source_qual != ref.target
+    ):
+        solver.solve(Walker, lambda unit: roles.of(unit.rel) == roles.test, lambda rel: roles.test)
+        complete_refs, complete_unresolved = solver.evidence()
+        found.extend(complete_refs)
+        sites_found.extend(complete_unresolved)
     # 同一位置、同一种类的引用只留一条（先到的生产证据优先）；同一调用点的不同绑定（如经实例与经类调用同一方法）各留一条。
     grouped: Dict[str, Dict[Tuple, Reference]] = defaultdict(dict)
     for reference in found:
         grouped[reference.target].setdefault(_order(reference), reference)
     unresolved: Dict[str, Dict[Tuple, AttributeSite]] = defaultdict(dict)
-    for site in [*production_unresolved, *complete_unresolved]:
+    for site in sites_found:
         unresolved[site.name].setdefault((site.source_rel, site.line, site.col, site.source_qual), site)
     return ReferenceIndex(
         references={target: tuple(rows[key] for key in sorted(rows)) for target, rows in grouped.items()},

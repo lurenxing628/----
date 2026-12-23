@@ -144,7 +144,7 @@ def with_members(values: Values) -> Values:
 def join(*groups: AbstractSet[Value]) -> Values:
     """合并多组值：结构容器按种类合并元素（元组按长度逐位合并），嵌套超过 MAX_DEPTH 层的内容丢弃，
     字面量位置过多时拓宽为 MANY_SITES。只有一组时原样返回，写入传播状态时由 normalize 收口。"""
-    present = [group for group in groups if group]
+    present = groups if len(groups) <= 1 else [group for group in groups if group]
     if not present:
         return EMPTY
     if len(present) == 1 and isinstance(present[0], frozenset):
@@ -156,7 +156,9 @@ def normalize(values: Values) -> Values:
     return _normalize(values, MAX_DEPTH)
 
 
+@functools.lru_cache(maxsize=1 << 16)
 def _normalize(union: Values, depth: int) -> Values:
+    """同一不可变取值集合和深度反复出现时，复用归一化结果。"""
     structural = []
     sites = []
     for value in union:
@@ -173,9 +175,8 @@ def _normalize(union: Values, depth: int) -> Values:
     return union
 
 
-@functools.lru_cache(maxsize=1 << 16)
 def _merge_structural(values: FrozenSet[Value], depth: int) -> Values:
-    """同种结构容器合成一个；同一组输入反复出现（每次重新遍历都会），结果按输入缓存。"""
+    """同种结构容器合成一个。"""
     if depth <= 0:
         return EMPTY
     seq: List[Values] = []

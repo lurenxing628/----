@@ -141,18 +141,26 @@ def test_daily_gate_selects_the_suites_that_exercise_each_route():
         assert f"tests/workbench/{suite}" in scope.impact_plan.target_paths, source
 
 
-def test_full_quality_gate_waves_keep_heavy_scans_and_single_merged_import_cycles():
-    wave1, wave2 = full_gate.plan_gate_waves(str(REPO_ROOT), allow_dirty_worktree=True)
-    wave1_ids = [spec.check_id for spec in wave1]
-    assert ENTRY_DEAD_CODE_ISLANDS in wave1_ids
-    assert ENTRY_IMPORT_CYCLES_ALL_SCOPES in wave1_ids
-    assert ENTRY_PYRIGHT_GATE_FULL in wave1_ids
-    assert ENTRY_PYRIGHT_TOOLS_FULL in wave1_ids
-    assert ENTRY_SOLVER_GO_GATE in wave1_ids
-    cycle_specs = [spec for spec in wave1 if "import_cycles" in spec.check_id]
-    assert len(cycle_specs) == 1
-    assert "--all-scopes" in cycle_specs[0].args
-    assert wave2 is not None and wave2.check_id == ENTRY_FULL_TEST_DEBT
+def test_full_quality_gate_preserves_all_checks_and_merged_import_cycles():
+    root = str(REPO_ROOT)
+    checks = full_gate.plan_gate_checks(root, allow_dirty_worktree=True)
+    ids = [spec.check_id for spec in checks]
+    assert set(ids) == {
+        "sql_boundary", "private_imports", "dead_path_literals", "over_defense", "read_cache_boundary",
+        ENTRY_DEAD_CODE_ISLANDS, ENTRY_SOLVER_GO_GATE, ENTRY_PYRIGHT_GATE_FULL,
+        ENTRY_PYRIGHT_TOOLS_FULL, ENTRY_IMPORT_CYCLES_ALL_SCOPES, ENTRY_FULL_TEST_DEBT,
+        "ruff_check_full", "py38_syntax_check", "debt_ledger_sync",
+    }
+    assert len(ids) == len(set(ids))
+    assert ids.index(ENTRY_PYRIGHT_GATE_FULL) < ids.index(ENTRY_FULL_TEST_DEBT)
+    cycles = next(spec for spec in checks if spec.check_id == ENTRY_IMPORT_CYCLES_ALL_SCOPES)
+    assert "--all-scopes" in cycles.args
+    tests = next(spec for spec in checks if spec.check_id == ENTRY_FULL_TEST_DEBT)
+    assert "--allow-dirty-worktree-proof" in tests.args
+    assert "--no-xdist" in full_gate._resolve_args(tests, no_xdist=True)
+    assert [s.check_id for s in full_gate.plan_gate_checks(root, skip_pytest=True)] == [
+        name for name in ids if name != ENTRY_FULL_TEST_DEBT
+    ]
 
 
 def test_check_full_test_debt_detects_xfail_and_builds_xdist_command():

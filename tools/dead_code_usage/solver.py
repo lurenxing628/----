@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from heapq import heappop, heappush
-from typing import TYPE_CHECKING, Callable, Dict, Hashable, List, Set, Tuple, Type, Union
+from typing import TYPE_CHECKING, Callable, Dict, FrozenSet, Hashable, List, Optional, Set, Tuple, Type, Union
 
 from .ast_nodes import FUNCTION_NODES
 from .imports import ModuleInfo
@@ -58,7 +58,8 @@ def local_key(qual: str, name: str) -> Key:
 class Solver:
     """单元表在构造时建好（模块在前、函数在后）；lambda 不单独成单元，它在定义处随外层单元一起遍历。"""
 
-    def __init__(self, program: Program) -> None:
+    def __init__(self, program: Program, candidates: Optional[FrozenSet[str]] = None) -> None:
+        self.candidates = candidates
         self.program = program
         self.values: Dict[Key, Values] = {}
         self.readers: Dict[Key, Set[int]] = defaultdict(set)
@@ -71,6 +72,16 @@ class Solver:
         self.refs: Dict[int, List[Reference]] = {}
         self.unresolved: Dict[int, List[AttributeSite]] = {}
         self.pending: Dict[Key, Values] = {}
+        # 只有另一个独立遍历的内嵌函数体可能从传播状态读取外层的局部名。
+        self.closure_owners: Set[str] = set()
+        for function in program.functions.values():
+            if function.kind == LAMBDA:
+                continue
+            scope = function.scope.parent
+            while scope is not None:
+                if isinstance(scope.node, FUNCTION_NODES):
+                    self.closure_owners.add(program.functions[id(scope.node)].qual)
+                scope = scope.parent
         self._seed()
 
     def read(self, key: Key) -> Values:
@@ -78,6 +89,8 @@ class Solver:
         return self.values.get(key, EMPTY)
 
     def write(self, key: Key, values: Values) -> None:
+        if not values:
+            return
         pending = self.pending.get(key)
         self.pending[key] = values if pending is None else pending | values
 

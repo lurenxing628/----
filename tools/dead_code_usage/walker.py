@@ -57,14 +57,13 @@ class Walker:
         self.rel = self.module.rel
         self.frames: List[Frame] = []
         self.refs: List[Reference] = []
+        self.candidates = solver.candidates
         self.unresolved: List[AttributeSite] = []
         self.returns: List[Values] = []
         self.yields: List[Values] = []
-        self.assigned: Dict[str, List[Values]] = defaultdict(list)
+        self.assigned: Optional[Dict[str, List[Values]]] = None
         self.parents: List[ast.AST] = []
         self.statement_base = 0
-
-    # --- 入口 -------------------------------------------------------------------------------------------
 
     def run(self) -> None:
         if isinstance(self.unit, ModuleInfo):
@@ -74,9 +73,9 @@ class Walker:
         function = self.unit
         frame = Frame(function.scope, function.qual, function=function)
         self.frames.append(frame)
-        for name in param_names(function):
-            frame.names[name] = self.solver.read(param_key(function.qual, name))
-            self.assigned[name].append(frame.names[name])
+        frame.names = {name: self.solver.read(param_key(function.qual, name)) for name in param_names(function)}
+        if function.qual in self.solver.closure_owners:
+            self.assigned = defaultdict(list, {name: [values] for name, values in frame.names.items()})
         node = function.node
         assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
         self.body(node.body)
@@ -84,8 +83,9 @@ class Walker:
         if function.is_generator:
             result = join(result, frozenset({SeqT(join(*self.yields))}))
         self.solver.write(return_key(function.qual), result)
-        for name, values in self.assigned.items():
-            self.solver.write(local_key(function.qual, name), join(*values))
+        if self.assigned is not None:
+            for name, values in self.assigned.items():
+                self.solver.write(local_key(function.qual, name), join(*values))
 
     @property
     def frame(self) -> Frame:
@@ -122,8 +122,6 @@ class Walker:
         self.parents.pop()
         return result
 
-    # --- 名字 -------------------------------------------------------------------------------------------
-
     def load_name(self, name: str, node: ast.Name, callee: bool) -> Values:
         scope = self.frame.scope.binding_scope(name)
         if scope is None:
@@ -158,7 +156,7 @@ class Walker:
                 frame.names[name] = values
                 if frame.cls is not None and assignment:
                     self.solver.write(field_key(frame.cls.cid, name), values)
-                if frame is self.frames[0] and frame.function is not None:
+                if frame is self.frames[0] and self.assigned is not None:
                     self.assigned[name].append(values)
                 return
         if scope.kind not in (MODULE, CLASS):
@@ -177,8 +175,6 @@ class Walker:
             if frame.function is not None and frame.function.owner is not None:
                 return frame
         return None
-
-    # --- 属性 -------------------------------------------------------------------------------------------
 
     def attribute_load(self, receivers: Values, name: str, node: ast.AST, callee: bool) -> Values:
         """接收者为空或其中任一个解析不出该属性，这次访问记为未解析（可能另有没解析到的调用）。"""
@@ -204,7 +200,7 @@ class Walker:
                 resolved = False
             else:
                 found.append(values)
-        if not resolved:
+        if not resolved and self.candidates is None:
             self.unresolved.append(self.attribute_site(name, node))
         result = join(*found)
         if not callee:
@@ -301,8 +297,6 @@ class Walker:
         assert isinstance(node, LOCATED)
         return AttributeSite(name, self.rel, node.lineno, node.col_offset, self.frame.source_qual, self.origin)
 
-    # --- 绑定目标 ---------------------------------------------------------------------------------------
-
     def bind(self, target: ast.AST, values: Values) -> None:
         self.parents.append(target)
         if isinstance(target, ast.Name):
@@ -339,9 +333,9 @@ class Walker:
         for target, parts in zip(targets, slots):
             self.bind(target, join(*parts))
 
-    # --- 记录 -------------------------------------------------------------------------------------------
-
     def record(self, kind: str, target: str, node: ast.AST, *, binding: Optional[Binding] = None, detail: str = "") -> None:
+        if self.candidates is not None and target not in self.candidates:
+            return
         line, col, end_line, end_col = node_span(node)
         self.refs.append(Reference(
             target, self.rel, line, col, end_line, end_col, self.frame.source_qual, kind, detail, self.origin, binding,
@@ -364,14 +358,15 @@ class Walker:
             self._record_variable(module.rel, name, kind, node)
 
     def _record_variable(self, rel: str, name: str, kind: str, node: ast.AST) -> None:
+        target = f"{rel}::{name}"
+        if self.candidates is not None and target not in self.candidates:
+            return
         line, col, end_line, end_col = node_span(node)
         context = tuple(reversed(self.parents[self.statement_base:-1]))
         self.refs.append(Reference(
-            f"{rel}::{name}", self.rel, line, col, end_line, end_col, self.frame.source_qual, kind, "", self.origin,
+            target, self.rel, line, col, end_line, end_col, self.frame.source_qual, kind, "", self.origin,
             None, context,
         ))
-
-    # --- 协议与迭代 -------------------------------------------------------------------------------------
 
     def call_member(self, kind: str, function: FunctionInfo, receiver: Value, node: ast.AST,
                     operands: Sequence[Values] = (), detail: str = "") -> Values:
@@ -387,6 +382,8 @@ class Walker:
     def protocol(self, values: Values, chain: Chain, node: ast.AST, operands: Sequence[Values] = ()) -> Values:
         """对值里每个仓库实例按链取第一个有定义的协议成员，以 operands 为位置实参调用它，记证据并返回它的返回值。
         内置容器自己实现的成员对元素再做的协议调用（``CONTAINER_PROTOCOLS``）在这里一并展开。"""
+        if not values:
+            return EMPTY
         found = []
         for value in values:
             if not isinstance(value, Inst):

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import gc
 import glob
 import json
 import os
@@ -245,7 +246,7 @@ def _add_function_reference_edges(edges: List[Dict[str, Any]], qual: str, names:
 
 def _resolve_edges(all_funcs: Dict[str, FuncInfo], name_to_quals: Dict[str, List[str]],
                    file_funcs: Dict[str, List[FuncInfo]], file_imports: Dict[str, Dict[str, str]],
-                   trees: Dict[str, ast.Module]) -> EdgeResult:
+                   trees: Dict[str, ast.Module], *, index_only: bool) -> EdgeResult:
     edges: List[Dict[str, Any]] = []
     dynamic_unresolved: List[Dict[str, Any]] = []
     dataflow_nodes: Dict[str, Dict[str, List[str]]] = {}
@@ -253,18 +254,20 @@ def _resolve_edges(all_funcs: Dict[str, FuncInfo], name_to_quals: Dict[str, List
     for qual, info in sorted(all_funcs.items()):
         if info.get("nested") and isinstance(info["node"], ast.Lambda) and info.get("parent") in all_funcs:
             edges.append(_edge(str(info["parent"]), qual, "lambda_definition", False))
-        bare, attr, dyn, module_attr = _callsites.collect_calls(info["node"])
+        body = info["body"]
+        bare, attr, dyn, module_attr = _callsites.collect_calls(body)
         local_targets = _local_function_targets(file_funcs, info)
         bound_vars = _tresolver.local_bound_names(info, all_funcs) - set(local_targets)
-        references = (_tresolver.collect_value_references(info["node"]) - bare) - bound_vars
-        dataflow = _flow.collect(info["node"])
-        if any(dataflow.values()):
-            dataflow_nodes[qual] = dataflow
-        if dyn:
-            dynamic_unresolved.append({"func": qual, "rel": info["rel"], "line": info["line"], "hints": sorted(dyn)})
+        references = (body.references - bare) - bound_vars
+        if not index_only:
+            dataflow = _flow.collect(body)
+            if any(dataflow.values()):
+                dataflow_nodes[qual] = dataflow
+            if dyn:
+                dynamic_unresolved.append({"func": qual, "rel": info["rel"], "line": info["line"], "hints": sorted(dyn)})
         imports = dict(file_imports.get(info["rel"], {}))
         imports.update(_tresolver.module_top_aliases(trees.get(info["rel"]), imports))
-        imports.update(_findex.function_import_aliases(info["node"], info["rel"]))
+        imports.update(_findex.function_import_aliases(body, info["rel"]))
         _add_bare_edges(edges, qual, bare, local_targets, name_to_quals, imports, all_funcs, bound_vars)
         _add_function_reference_edges(edges, qual, references, local_targets, imports, all_funcs)
         resolved_module_attr = _add_imported_module_attr_edges(edges, qual, module_attr, imports, all_funcs)
@@ -403,23 +406,24 @@ def _summary(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
 
 def _write_outputs(all_funcs: Dict[str, FuncInfo], edges: List[Dict[str, Any]],
                    dynamic_unresolved: List[Dict[str, Any]], dataflow_nodes: Dict[str, Dict[str, List[str]]],
-                   fan_in: Dict[str, int], fan_out: Dict[str, int],
-                   ambiguous_fan_in: Dict[str, int], ambiguous_fan_out: Dict[str, int],
-                   parse_errors: List[str]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+                   parse_errors: List[str], *, index_only: bool) -> None:
+    fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out = _fan_counts(edges)
     edges = sorted(edges, key=_edge_key)
+    _write_json("functions.json", _functions_payload(all_funcs, fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out))
+    _write_json("edges.json", edges)
+    if index_only:
+        return
     dynamic_unresolved = sorted(dynamic_unresolved, key=lambda item: (item["rel"], item["line"], item["func"]))
     graph_metrics = _graph_metrics(all_funcs, edges)
     risk = _flow.risk_rows(dataflow_nodes, all_funcs, fan_in, fan_out)
     high_fan_in = _high_fan_in(all_funcs, fan_in)
     summary = _summary(all_funcs, edges, dynamic_unresolved, dataflow_nodes, risk, high_fan_in, graph_metrics, parse_errors)
-    _write_json("functions.json", _functions_payload(all_funcs, fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out))
-    _write_json("edges.json", edges)
     _write_json("dynamic_unresolved.json", dynamic_unresolved)
     _write_json("dataflow_nodes.json", dataflow_nodes)
     _write_json("risk_dataflow.json", risk)
     _write_json("high_fan_in.json", high_fan_in)
     _write_json("summary.json", summary)
-    return summary, risk
+    _print_summary(summary, risk)
 
 
 def _raise_parse_errors(parse_errors: List[str]) -> None:
@@ -455,6 +459,7 @@ def main(argv: Optional[List[str]] = None) -> None:
         default=os.environ.get("CALLGRAPH_MODE", "light"),
         help="light=默认轻量 AST 类型消解(秒级)；deep=额外融合 SCIP 索引与运行时调用边",
     )
+    parser.add_argument("--index-only", action="store_true", help="只输出函数和调用边，供死代码门禁读取")
     parser.add_argument("--scip-index", default=None, help="deep 模式下指定 index.scip 路径")
     parser.add_argument("--runtime-edges", default=None, help="deep 模式下指定 runtime_edges.json 路径")
     parser.add_argument("--repo-root", default=None, help="指定待扫描仓库根目录（默认当前仓库根）")
@@ -466,7 +471,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     os.makedirs(OUT_DIR, exist_ok=True)
     all_funcs, name_to_quals, file_funcs, file_imports, trees, parse_errors = _index_codebase()
     _raise_parse_errors(parse_errors)
-    edges, dynamic_unresolved, dataflow_nodes = _resolve_edges(all_funcs, name_to_quals, file_funcs, file_imports, trees)
+    edges, dynamic_unresolved, dataflow_nodes = _resolve_edges(
+        all_funcs, name_to_quals, file_funcs, file_imports, trees, index_only=args.index_only,
+    )
     if args.mode == "deep":
         scip_path = args.scip_index or os.path.join(HERE, "..", "latest", "scip", "index.scip")
         rt_path = args.runtime_edges or os.path.join(HERE, "..", "latest", "callgraph_runtime", "runtime_edges.json")
@@ -478,20 +485,10 @@ def main(argv: Optional[List[str]] = None) -> None:
             runtime_edges_path=rt_path,
         )
         print(f"[deep 模式融合] {deep_stats}")
-    fan_in, fan_out, ambiguous_fan_in, ambiguous_fan_out = _fan_counts(edges)
-    summary, risk = _write_outputs(
-        all_funcs,
-        edges,
-        dynamic_unresolved,
-        dataflow_nodes,
-        fan_in,
-        fan_out,
-        ambiguous_fan_in,
-        ambiguous_fan_out,
-        parse_errors,
-    )
-    _print_summary(summary, risk)
+    _write_outputs(all_funcs, edges, dynamic_unresolved, dataflow_nodes, parse_errors, index_only=args.index_only)
 
 
 if __name__ == "__main__":
+    # 短命子进程在输出前一直持有整仓 AST，无需周期性扫描存活节点。
+    gc.disable()
     main()

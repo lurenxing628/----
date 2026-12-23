@@ -410,6 +410,16 @@ def test_architecture_view_marks_non_startup_legacy_swallow_without_rewriting_sc
     assert [entry["fallback_kind"] for entry in scanned] == ["cleanup_best_effort"]
 
 
+def test_check_rejects_new_swallow_outside_registered_files(tmp_path, monkeypatch):
+    ctx = GateContext(str(tmp_path))
+    _stub_startup_samples(monkeypatch, 0)
+    stored = ledger_tools.default_ledger()
+    ledger_tools.save_ledger(ctx.ledger_path, stored)
+    _write(tmp_path, _LEGACY_PATH, "def read_plan():\n    try:\n        load()\n    except Exception:\n        pass\n")
+    facts = _drift_from_both_entries(ctx, stored)
+    assert len(facts) == 1 and "read_plan" in str(facts[0])
+
+
 def test_check_auto_refresh_and_strict_gate_compare_through_one_scope_view(tmp_path, monkeypatch):
     """非启动链遗留吞异常原始扫描归 cleanup_best_effort、台账按 silent_swallow 登记；三处都经同一范围视图比较。"""
     ctx = GateContext(str(tmp_path))

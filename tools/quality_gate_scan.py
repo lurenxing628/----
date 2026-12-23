@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .architecture_scan_cache import scan_files_with_cache
 from .long_gate_paths import GateContext, resolve_repo_root
-from .quality_gate_ledger import load_ledger, silent_entry_key
+from .quality_gate_ledger import load_ledger
 from .quality_gate_operations import architecture_silent_scan_entries, reconcile_silent_entries
 from .quality_gate_scan_primitives import validate_startup_samples
 from .quality_gate_shared import (
@@ -56,9 +56,7 @@ def run_strict_silent_fallback_gate(ctx: GateContext, *, emit_json: bool) -> int
     ledger = load_ledger(ctx.ledger_path)
     scan_entries = architecture_silent_scan_entries(ctx.repo_root, collect_quality_rule_files(ctx.repo_root))
     ledger_entries = ledger["silent_fallback"]["entries"]
-    reconcile_silent_entries(
-        scan_entries, ledger_entries, required_scan_keys={silent_entry_key(entry) for entry in scan_entries},
-    )
+    reconcile_silent_entries(scan_entries, ledger_entries)
     validate_startup_samples([entry for entry in scan_entries if is_startup_scope_path(entry["path"])])
 
     if emit_json:

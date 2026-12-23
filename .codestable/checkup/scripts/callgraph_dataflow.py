@@ -1,7 +1,6 @@
 """调用图敏感值共现与风险数据流分析 leaf helper。纯标准库、Py3.8。"""
 from __future__ import annotations
 
-import ast
 from typing import Any, Dict, List, Set
 
 import callgraph_call_sites as _callsites
@@ -36,16 +35,13 @@ def _call_flow(name: str, writes: Set[str], renders: Set[str], resolves: Set[str
         resolves.add(name)
 
 
-def collect(fnode: ast.AST) -> Dict[str, List[str]]:
+def collect(body: _callsites.RuntimeBody) -> Dict[str, List[str]]:
     sensitive, hardcoded, writes, renders, resolves = set(), set(), set(), set(), set()
-    for node in _callsites.walk_runtime_body(fnode):
-        if isinstance(node, ast.Name):
-            _remember_identifier(node.id, sensitive, hardcoded)
-        elif isinstance(node, ast.Attribute):
-            _remember_identifier(node.attr, sensitive, hardcoded)
-        elif isinstance(node, ast.Call):
-            name, _kind = _callsites.call_name(node.func)
-            _call_flow(name, writes, renders, resolves)
+    for identifier in body.identifiers:
+        _remember_identifier(identifier, sensitive, hardcoded)
+    for node in body.calls:
+        name, _kind = _callsites.call_name(node.func)
+        _call_flow(name, writes, renders, resolves)
     return {
         "src_sensitive": sorted(sensitive),
         "src_hardcoded": sorted(hardcoded),

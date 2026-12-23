@@ -306,7 +306,8 @@ func runPackageTests(copyDir, goBin, rel string, timeout time.Duration) (time.Du
 		bin += ".exe"
 	}
 	var output bytes.Buffer
-	build := goCommand(copyDir, goBin, nil, "test", "-c", "-trimpath", "-o", bin, "./"+rel)
+	// 已按副本并行，单次编译只占一个 Go 执行线程，测试程序仍按原环境运行。临时程序省去 DWARF 调试数据。
+	build := goCommand(copyDir, goBin, []string{"GOMAXPROCS=1"}, "test", "-c", "-trimpath", "-ldflags=-w", "-o", bin, "./"+rel)
 	build.Stdout, build.Stderr = &output, &output
 	var exit *exec.ExitError
 	switch err := build.Run(); {

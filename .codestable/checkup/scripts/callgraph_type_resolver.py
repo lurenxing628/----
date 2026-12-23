@@ -121,8 +121,9 @@ def _is_property_node(fnode: ast.AST) -> bool:
     return False
 
 
-def _node_bound_names(fnode: ast.AST) -> Set[str]:
-    bound: Set[str] = set()
+def _node_bound_names(info: Dict[str, Any]) -> Set[str]:
+    fnode = info["node"]
+    bound: Set[str] = set(info["body"].stores)
     if isinstance(fnode, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
         args = (
             list(getattr(fnode.args, "posonlyargs", []))
@@ -135,11 +136,6 @@ def _node_bound_names(fnode: ast.AST) -> Set[str]:
             bound.add(fnode.args.vararg.arg)
         if fnode.args.kwarg:
             bound.add(fnode.args.kwarg.arg)
-    for sub in _callsites.walk_runtime_body(fnode):
-        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
-            bound.add(sub.id)
-        elif isinstance(sub, ast.ExceptHandler) and isinstance(sub.name, str):
-            bound.add(sub.name)
     return bound
 
 
@@ -148,13 +144,12 @@ def local_bound_names(
     all_funcs: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Set[str]:
     """收集当前函数及外层闭包祖先函数的形参与局部赋值绑定名。"""
-    fnode = info["node"] if isinstance(info, dict) else info
-    bound = _node_bound_names(fnode)
-    if isinstance(info, dict) and all_funcs:
+    bound = _node_bound_names(info)
+    if all_funcs:
         parent_qual = info.get("parent")
         while parent_qual and parent_qual in all_funcs:
             pinfo = all_funcs[parent_qual]
-            bound.update(_node_bound_names(pinfo["node"]))
+            bound.update(_node_bound_names(pinfo))
             parent_qual = pinfo.get("parent")
     return bound
 
@@ -172,26 +167,6 @@ def module_top_aliases(tree: Optional[ast.Module], base_imports: Dict[str, str])
                     if isinstance(tgt, ast.Name):
                         aliases[tgt.id] = f"{mod}.{stmt.value.attr}"
     return aliases
-
-
-def collect_value_references(fnode: ast.AST) -> Set[str]:
-    """收集函数体内作为值传递/返回/装入容器的裸名（补充 call_argument_references）。"""
-    refs = set(_callsites.call_argument_references(fnode))
-    for sub in _callsites.walk_runtime_body(fnode):
-        if isinstance(sub, ast.Return) and isinstance(sub.value, ast.Name):
-            refs.add(sub.value.id)
-        elif isinstance(sub, (ast.Tuple, ast.List, ast.Set)):
-            for elt in sub.elts:
-                if isinstance(elt, ast.Name):
-                    refs.add(elt.id)
-        elif isinstance(sub, ast.Dict):
-            for val in sub.values:
-                if isinstance(val, ast.Name):
-                    refs.add(val.id)
-        elif isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub is not fnode:
-            if sub.decorator_list:
-                refs.add(sub.name)
-    return refs
 
 
 def filter_attr_candidates(
@@ -420,11 +395,10 @@ class TypeResolver:
             elif fnode.returns is None and qual not in self.func_return_class:
                 param_types = self._param_class_map(rel, fnode, None, qual)
                 ret_classes: Set[str] = set()
-                for sub in _callsites.walk_runtime_body(fnode):
-                    if isinstance(sub, ast.Return) and sub.value is not None:
-                        rc = self._expr_class(rel, current_cls, sub.value, param_types)
-                        if rc:
-                            ret_classes.add(rc)
+                for value in info["body"].returns:
+                    rc = self._expr_class(rel, current_cls, value, param_types)
+                    if rc:
+                        ret_classes.add(rc)
                 common = self._common_class(ret_classes)
                 if common:
                     self.func_return_class[qual] = common
@@ -438,7 +412,7 @@ class TypeResolver:
             rel = info["rel"]
             ckey = f"{rel}::{info['cls']}"
             param_types = self._param_class_map(rel, fnode, None, qual)
-            for sub in _callsites.walk_runtime_body(fnode):
+            for sub in info["body"].bindings:
                 if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Attribute):
                     if isinstance(sub.target.value, ast.Name) and sub.target.value.id == "self":
                         self.class_attr_names[ckey].add(sub.target.attr)
@@ -514,14 +488,11 @@ class TypeResolver:
         for _round in range(2):
             collected: Dict[str, Dict[str, Set[str]]] = defaultdict(lambda: defaultdict(set))
             for qual, info in self.all_funcs.items():
-                fnode = info["node"]
                 rel = info["rel"]
                 current_cls = f"{rel}::{info['cls']}" if info.get("cls") else None
                 local_imports = dict(self.file_imports.get(rel, {}))
                 env = self.infer_function_env(info, local_imports, qual)
-                for sub in _callsites.walk_runtime_body(fnode):
-                    if not isinstance(sub, ast.Call):
-                        continue
+                for sub in info["body"].calls:
                     target_qual, is_method = self._resolve_call_target_qual(
                         rel, current_cls, sub, env, local_imports
                     )
@@ -723,7 +694,7 @@ class TypeResolver:
             for k, v in penv.items():
                 env.setdefault(k, v)
             parent_qual = pinfo.get("parent")
-        for sub in _callsites.walk_runtime_body(fnode):
+        for sub in info["body"].bindings:
             if isinstance(sub, ast.AnnAssign) and isinstance(sub.target, ast.Name):
                 ann_name = _unwrap_annotation(sub.annotation)
                 rcls = self._resolve_type_or_builtin(rel, ann_name, local_imports)
@@ -808,26 +779,18 @@ class TypeResolver:
         qual: str,
         rel: str,
         current_cls: Optional[str],
-        fnode: ast.AST,
+        body: _callsites.RuntimeBody,
         env: Dict[str, str],
         local_imports: Dict[str, str],
     ) -> List[Edge]:
         if not self.property_names:
             return []
-        call_funcs: Set[int] = set()
-        prop_reads: Set[Tuple[str, str]] = set()
-        for sub in _callsites.walk_runtime_body(fnode):
-            if isinstance(sub, ast.Call):
-                call_funcs.add(id(sub.func))
-            elif (
-                isinstance(sub, ast.Attribute)
-                and isinstance(sub.ctx, ast.Load)
-                and id(sub) not in call_funcs
-                and sub.attr in self.property_names
-            ):
-                recv = _callsites.receiver_text(sub.value)
-                if recv:
-                    prop_reads.add((recv, sub.attr))
+        call_funcs = {id(call.func) for call in body.calls}
+        prop_reads = {
+            (_callsites.receiver_text(sub.value), sub.attr)
+            for sub in body.attributes
+            if id(sub) not in call_funcs and sub.attr in self.property_names
+        }
         edges: List[Edge] = []
         for recv, prop_name in sorted(prop_reads):
             rcls = self.resolve_receiver_class(recv, rel, current_cls, env, local_imports)
@@ -853,7 +816,7 @@ class TypeResolver:
         current_cls = f"{rel}::{info['cls']}" if info.get("cls") else None
         env = self.infer_function_env(info, local_imports, qual)
         typed_edges: List[Edge] = self._collect_property_reads(
-            qual, rel, current_cls, info["node"], env, local_imports
+            qual, rel, current_cls, info["body"], env, local_imports
         )
         resolved: Set[AttrCall] = set()
         for call in sorted(calls):

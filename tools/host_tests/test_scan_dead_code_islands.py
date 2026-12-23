@@ -1130,6 +1130,43 @@ def _origins(index, name, rel=M):
 T = _p("tests", "test_m.py")
 
 
+def test_scan_follows_last_protocol_use_from_closure_to_test_to_dead(tmp_path):
+    report = _p("core", "report.py")
+    _write(tmp_path, M, """
+        class Rows:
+            def __len__(self):
+                return 0
+    """)
+    _write(tmp_path, report, """
+        from core.m import Rows
+
+        def make_counter():
+            rows = Rows()
+            def count():
+                return len(rows)
+            return count
+
+        counter = make_counter()
+    """)
+    _write(tmp_path, T, """
+        from core.m import Rows
+
+        def test_rows():
+            assert len(Rows()) == 0
+    """)
+    target = f"{M}::Rows.__len__"
+    result = scanner.scan(str(tmp_path))
+    assert result["live_count"] == result["candidate_count"] > 0
+    (tmp_path / report).unlink()
+    assert scanner.scan(str(tmp_path))["entries"] == [
+        {"path": target, "kind": "test_only", "count": 1, "test_refs": [f"{T}:4"]},
+    ]
+    (tmp_path / T).unlink()
+    assert scanner.scan(str(tmp_path))["entries"] == [
+        {"path": target, "kind": "suspect_dead", "count": 1},
+    ]
+
+
 def test_types_only_tests_pass_in_give_test_evidence_even_inside_production_code(tmp_path):
     # 生产 helper 只拿到生产传入的 Rows；Pages 只有测试传进来，它经 helper 形成的协议引用是测试证据。
     files = {

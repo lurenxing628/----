@@ -51,7 +51,7 @@ ENTRY_READ_CACHE_BOUNDARY = "read_cache_boundary"
 ENTRY_SOLVER_GO_GATE = "solver_go_gate"
 ENTRY_FULL_TEST_DEBT = "full_test_debt"
 
-# 日常快档并发运行的 5 个快边界棘轮（不含 140s 的 dead_code_islands 和 30s 的 import_cycles）。
+# 日常快档并发运行的边界棘轮。死代码和循环依赖在全量门禁执行。
 DAILY_FAST_RATCHET_CHECK_IDS: Tuple[str, ...] = (
     ENTRY_SQL_BOUNDARY,
     ENTRY_PRIVATE_IMPORTS,
@@ -543,7 +543,7 @@ def build_quality_gate_check_specs(
     *,
     allow_dirty_worktree: bool = False,
 ) -> List[GateCheckSpec]:
-    """全量发版档的检查规格：并发静态/类型/Go 组 + 全量零 xfail pytest。"""
+    """全量发版档的检查规格：静态、类型、Go 与全量零 xfail pytest 并发执行。"""
     import_cycle_tools = (
         "tools/import_cycle_analysis.py",
         "tools/import_cycle_baseline.py",

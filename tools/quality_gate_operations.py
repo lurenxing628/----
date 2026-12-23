@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .architecture_scan_cache import aggregate_architecture_scan, scan_files_with_cache
 from .quality_gate_entries import (
@@ -25,6 +25,7 @@ from .quality_gate_shared import (
     FILE_SIZE_LIMIT,
     STARTUP_SCOPE_PATTERNS,
     QualityGateError,
+    collect_quality_rule_files,
     collect_startup_scope_files,
     is_startup_scope_path,
     repo_abs,
@@ -391,18 +392,15 @@ def _fixed_silent_drifts(ledger_entries: Sequence[Dict[str, Any]], scan_entries:
 def reconcile_silent_entries(
     scan_entries: Sequence[Dict[str, Any]],
     ledger_entries: Sequence[Dict[str, Any]],
-    *,
-    required_scan_keys: AbstractSet[Tuple[str, str, int]],
 ) -> None:
     """静默回退扫描与治理台账的唯一对账，依次查 fixed 复活、未登记、已消失、处理器内容与分类。
 
-    scan_entries 必须覆盖台账条目所在的全部现存文件；required_scan_keys 是本入口要求必须登记的扫描条目
-    （`quality_gate_scan --strict` 要全部扫描条目，台账 check 只要启动链条目）。
+    启动链全部处理器和其他治理文件的静默吞错共用同一范围视图。
     """
     scan_by_key = {silent_entry_key(entry): entry for entry in scan_entries}
     active_by_key = {silent_entry_key(entry): entry for entry in ledger_entries if entry["status"] != "fixed"}
     drifts = _fixed_silent_drifts(ledger_entries, scan_entries)
-    for key in required_scan_keys - active_by_key.keys():
+    for key in scan_by_key.keys() - active_by_key.keys():
         drifts.append((scan_by_key[key], "missing_in_ledger", f"当前扫描出的静默回退 {scan_by_key[key]['id']} 没有登记在治理台账"))
     for key, stored in active_by_key.items():
         current = scan_by_key.get(key)
@@ -425,12 +423,10 @@ def validate_ledger_against_current_scan(repo_root: str, ledger: Dict[str, Any])
     scripts/sync_debt_ledger.py 的 check 子命令。
     """
     silent_entries = ledger["silent_fallback"]["entries"]
-    scan_paths = collect_startup_scope_files(repo_root) + _existing_ledger_paths(repo_root, silent_entries)
+    scan_paths = collect_quality_rule_files(repo_root) + _existing_ledger_paths(repo_root, silent_entries)
     silent_scan = architecture_silent_scan_entries(repo_root, scan_paths)
     startup_scan_entries = [entry for entry in silent_scan if is_startup_scope_path(entry["path"])]
-    reconcile_silent_entries(
-        silent_scan, silent_entries, required_scan_keys={silent_entry_key(entry) for entry in startup_scan_entries},
-    )
+    reconcile_silent_entries(silent_scan, silent_entries)
 
     oversize_entries = ledger["oversize_allowlist"]
     line_counts = _cached_file_line_counts(repo_root, [entry["path"] for entry in oversize_entries])

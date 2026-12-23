@@ -1514,6 +1514,7 @@ func Run(x int64) int64 {
 func TestStaticRulesReportExactlyTheMarkedPositions(t *testing.T) {
 	for _, tc := range staticCases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			want := wantedHits(t, tc.patch)
 			if len(want) == 0 {
 				t.Fatal("用例没有任何期望标记")
@@ -1941,4 +1942,3 @@ func TestCanaryPassesOnCleanFixture(t *testing.T) {
 		}
 	}
 }
-

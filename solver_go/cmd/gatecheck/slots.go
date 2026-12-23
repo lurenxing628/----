@@ -54,7 +54,7 @@ const (
 // cell 是一个值槽：typ 是它装的值的类型；facts 是它装着的事实，reacts 是挂在它上面的约束。
 type cell struct {
 	typ    types.Type
-	facts  []fact
+	facts  []int
 	reacts []reaction
 }
 
@@ -70,17 +70,14 @@ type fact struct {
 type reaction interface{ on(f *flow, x fact) }
 
 type job struct {
-	r reaction
-	x fact
+	r  reaction
+	id int
 }
 
 // pathStep 是按值子路径的一步：在路径 parent 之后走 step；路径 0 是空路径。
 type pathStep struct{ parent, step int }
 
-type cellFact struct {
-	c int
-	x fact
-}
+type cellFact struct{ cell, id int }
 
 type cellReaction struct {
 	c int
@@ -97,6 +94,8 @@ type flow struct {
 	kids   map[[2]int]int
 	paths  []pathStep
 	pathOf map[pathStep]int
+	facts  []fact
+	factID map[fact]int
 	has    map[cellFact]bool
 	hooked map[cellReaction]bool
 	jobs   []job
@@ -114,7 +113,7 @@ type flow struct {
 
 func newFlow(ps *pass, mark func(*instance)) *flow {
 	return &flow{ps: ps, mark: mark, roots: map[root]int{}, kids: map[[2]int]int{}, paths: []pathStep{{}},
-		pathOf: map[pathStep]int{}, has: map[cellFact]bool{}, hooked: map[cellReaction]bool{}, invOf: map[invKey]int{},
+		pathOf: map[pathStep]int{}, factID: map[fact]int{}, has: map[cellFact]bool{}, hooked: map[cellReaction]bool{}, invOf: map[invKey]int{},
 		deliveryOf: map[deliveryKey]int{}, poolOf: map[poolKey]int{}, allocator: map[int]int{},
 		selections: map[methodKey]selection{}, dispatched: map[methodKey]*instance{}}
 }
@@ -191,14 +190,21 @@ func (f *flow) referent(t types.Type) types.Type {
 
 // add 把事实 x 放进值槽 c，挂在 c 上的每个约束随后各执行一次。
 func (f *flow) add(c int, x fact) {
-	k := cellFact{c, x}
+	// 同一事实穿过多个值槽时，只在本次分析里保存一份完整的类型与调用目标。
+	id, ok := f.factID[x]
+	if !ok {
+		id = len(f.facts)
+		f.facts = append(f.facts, x)
+		f.factID[x] = id
+	}
+	k := cellFact{c, id}
 	if f.has[k] {
 		return
 	}
 	f.has[k] = true
-	f.cells[c].facts = append(f.cells[c].facts, x)
+	f.cells[c].facts = append(f.cells[c].facts, id)
 	for _, r := range f.cells[c].reacts {
-		f.jobs = append(f.jobs, job{r, x})
+		f.jobs = append(f.jobs, job{r, id})
 	}
 }
 
@@ -210,17 +216,17 @@ func (f *flow) react(c int, r reaction) {
 	}
 	f.hooked[k] = true
 	f.cells[c].reacts = append(f.cells[c].reacts, r)
-	for _, x := range f.cells[c].facts {
-		f.jobs = append(f.jobs, job{r, x})
+	for _, id := range f.cells[c].facts {
+		f.jobs = append(f.jobs, job{r, id})
 	}
 }
 
 func (f *flow) drain() {
-	for len(f.jobs) > 0 {
-		j := f.jobs[0]
-		f.jobs = f.jobs[1:]
-		j.r.on(f, j.x)
+	for i := 0; i < len(f.jobs); i++ {
+		j := f.jobs[i]
+		j.r.on(f, f.facts[j.id])
 	}
+	f.jobs = f.jobs[:0]
 }
 
 // cellKind 是值槽的种类：按底层类型区分值槽装的事实与展开方式。

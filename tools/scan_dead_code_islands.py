@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """死代码孤岛棘轮扫描器（dead_code_islands 规则）。
 
-候选：用 .codestable/checkup/scripts/callgraph_extract.py（固定 --mode light，产物写到 OS 临时目录，
+候选：用 .codestable/checkup/scripts/callgraph_extract.py（固定 --mode light --index-only，产物写到 OS 临时目录，
 不碰已提交的 latest/callgraph/）取函数与调用边，去掉测试角色（路径角色见 tools/path_roles.py）的函数
 及其相连的边后，仍没有任何调用边的函数。
 
@@ -9,7 +9,7 @@
 只有测试证据的记 test_only（测试文件里的引用，及测试传入的类型经生产代码形成的引用）；没有任何引用的记 suspect_dead。
 条目 path 是函数限定名、kind 是上面两种之一、count 恒为 1；基线走共用棘轮，只减不增。
 
-quick 模式只用 AST 使用图（tools/dead_code_usage 的公开引用索引），进日常门禁与完整门禁。
+quick 模式只用 AST 使用图（tools/dead_code_usage 的公开引用索引），用于完整门禁。
 precise 模式另加新鲜 SCIP 索引的引用，只出报告、不读写基线；索引缺失、过期或工作区脏时在跑调用图之前
 直接失败，不回退。
 
@@ -20,6 +20,7 @@ precise 模式另加新鲜 SCIP 索引的引用，只出报告、不读写基线
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import os
 import shutil
@@ -61,7 +62,7 @@ def _callgraph(repo_root: str) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str
         env["CHECKUP_CALLGRAPH"] = out_dir
         extractor = os.path.join(resolve_repo_root(), CALLGRAPH_EXTRACT_REL)
         proc = subprocess.run(
-            [sys.executable, extractor, "--mode", "light", "--repo-root", repo_root],
+            [sys.executable, extractor, "--mode", "light", "--index-only", "--repo-root", repo_root],
             cwd=repo_root,
             env=env,
             capture_output=True,
@@ -104,7 +105,9 @@ def scan(repo_root: str, mode: str = "quick", index_path: Optional[str] = None) 
     candidates = _candidates(functions, edges)
     roles = CodeRoles(role_of, TEST)
     scip_evidence = collect_scip_usage(repo_root, scip_docs, records, roles) if scip_docs is not None else {}
-    evidence = collect_ast_usage(repo_root, records, iter_role_files(repo_root, ROLES, (".py",)), roles)
+    evidence = collect_ast_usage(
+        repo_root, records, iter_role_files(repo_root, ROLES, (".py",)), roles, candidates=candidates,
+    )
     for target, items in scip_evidence.items():
         evidence.setdefault(target, []).extend(items)
     entries: List[Dict[str, Any]] = []
@@ -189,4 +192,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # 独立扫描进程持有全仓语法树直到退出，无需在类型传播期间反复回收长寿命对象。
+    gc.disable()
     raise SystemExit(main(sys.argv[1:]))

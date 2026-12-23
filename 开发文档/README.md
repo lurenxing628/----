@@ -29,7 +29,7 @@ python3.8 -m venv .venv
 
 [技术债务治理台账](技术债务治理台账.md)由同步脚本核对，扫描命令见[工具说明](../.codestable/reference/tools.md)和[检查基线](../.codestable/checkup/README.md)。
 
-终验在最终提交的干净工作区执行（并发跑全量静态棘轮、合并循环依赖、`dead_code_islands`、Pyright×2、Go 全量含变异门禁，再以 `pytest -n auto --dist loadscope` 零失败零 `xfail` 跑全量回归）。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
+终验在最终提交的干净工作区执行（全量静态棘轮、循环依赖、`dead_code_islands`、两套 Pyright、含变异的 Go 门禁和 `pytest -n auto --dist loadscope` 共用一个并发队列，主 Pyright 结束后再启动 pytest，回归要求零失败、零 `xfail`）。调试未提交的修改时，把 `--require-clean-worktree` 换成 `--allow-dirty-worktree`，结果只代表当时的工作区。
 
 ```bash
 .venv/bin/python scripts/run_quality_gate.py --require-clean-worktree

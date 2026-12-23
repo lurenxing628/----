@@ -11,7 +11,6 @@ import importlib
 import importlib.util
 from collections import defaultdict
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, cast
 
 from .quality_gate_ledger import complexity_entry_key, silent_entry_key
@@ -30,24 +29,11 @@ from .quality_gate_shared import (
 )
 
 
-@lru_cache(maxsize=512)
-def _ast_tree_for_source(rel_path: str, source: str) -> ast.AST:
-    try:
-        tree = ast.parse(source, filename=rel_path)
-    except SyntaxError as exc:
-        raise QualityGateError(f"无法解析 {rel_path}：{exc}") from exc
-    for node in ast.walk(tree):
-        for child in ast.iter_child_nodes(node):
-            child._ast_parent = node  # type: ignore[attr-defined]
-    return tree
-
-
 @dataclass
 class ScanFile:
     rel_path: str
     source: str
     source_lines: Optional[List[str]] = None
-    tree: Optional[ast.AST] = None
 
 
 class ScanContext:
@@ -76,22 +62,18 @@ class ScanContext:
             scan_file.source_lines = scan_file.source.splitlines()
         return scan_file.source_lines
 
-    def ast_tree(self, path: str) -> ast.AST:
-        scan_file = self.file(path)
-        if scan_file.tree is None:
-            scan_file.tree = _ast_tree_for_source(scan_file.rel_path, scan_file.source)
-        return scan_file.tree
 
-
-def _find_enclosing_symbol(node: ast.AST) -> str:
-    current = node
-    while hasattr(current, "_ast_parent"):
-        current = current._ast_parent  # type: ignore[attr-defined]
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            return current.name
-        if isinstance(current, ast.ClassDef):
-            return current.name
-    return "<module>"
+def _exception_handlers(node: ast.AST, symbol: str = "<module>") -> Iterable[Tuple[str, ast.Try, ast.ExceptHandler]]:
+    """只沿语句寻找处理器，直接传递所属符号，避免给整棵语法树挂反向父指针。"""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        symbol = node.name
+    if isinstance(node, ast.Try):
+        for handler in node.handlers:
+            if _is_exception_handler(handler):
+                yield symbol, node, cast(ast.ExceptHandler, handler)
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, ast.expr):
+            yield from _exception_handlers(child, symbol)
 
 
 def _iter_body_nodes(body: Sequence[ast.stmt]) -> Iterable[ast.AST]:
@@ -440,21 +422,20 @@ def scan_silent_fallback_entries(rel_path: str, *, context: ScanContext) -> List
     except_ordinal 对每个 except Exception 处理器递增，之后才跳过两类非回退处理器：顶层最后一条
     语句是 raise 的（清理或转换后重抛），以及非遗留 silent_swallow；台账永久 id 依赖这一编号。
     """
-    tree = context.ast_tree(rel_path)
+    source = context.read_text(rel_path)
+    try:
+        tree = ast.parse(source, filename=rel_path)
+    except SyntaxError as exc:
+        raise QualityGateError(f"无法解析 {rel_path}：{exc}") from exc
+    if "except" not in source:
+        return []
+    handlers = sorted(_exception_handlers(tree), key=lambda row: (row[0], row[2].lineno))
+    if not handlers:
+        return []
     bindings = _module_name_bindings(tree, rel_path)
-    handlers = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Try):
-            continue
-        for handler in node.handlers:
-            if not _is_exception_handler(handler):
-                continue
-            symbol = _find_enclosing_symbol(handler)
-            handlers.append((symbol, handler.lineno, node, cast(ast.ExceptHandler, handler)))
-    handlers.sort(key=lambda item: (item[0], item[1]))
     ordinal_map = defaultdict(int)
     entries = []
-    for symbol, _line, try_node, handler in handlers:
+    for symbol, try_node, handler in handlers:
         ordinal_map[symbol] += 1
         if isinstance(handler.body[-1], ast.Raise):
             continue

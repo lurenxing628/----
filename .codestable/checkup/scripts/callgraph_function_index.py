@@ -35,22 +35,8 @@ def _function_info(
         "parent": parent,
         "nested": nested,
         "node": node,
+        "body": _callsites.RuntimeBody(node),
     }
-
-
-def _direct_nested_callables(node: ast.AST) -> List[ast.AST]:
-    body = [node.body] if isinstance(node, ast.Lambda) else list(getattr(node, "body", []))
-    stack: List[ast.AST] = list(reversed(body))
-    callables: List[ast.AST] = []
-    while stack:
-        child = stack.pop()
-        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            callables.append(child)
-            continue
-        if isinstance(child, ast.ClassDef):
-            continue
-        stack.extend(reversed(list(ast.iter_child_nodes(child))))
-    return callables
 
 
 def _callable_label(node: ast.AST) -> str:
@@ -59,37 +45,16 @@ def _callable_label(node: ast.AST) -> str:
     return f"<lambda>@{getattr(node, 'lineno', 0)}:{getattr(node, 'col_offset', 0)}"
 
 
-def _nested_functions(
-    rel: str,
-    node: ast.AST,
-    *,
-    parent_scope: str,
-    parent_qual: str,
-    cls: Optional[str],
-) -> List[FuncInfo]:
+def _nested_functions(parent: FuncInfo) -> List[FuncInfo]:
     functions: List[FuncInfo] = []
-    for child in _direct_nested_callables(node):
+    for child in parent["body"].nested:
         label = _callable_label(child)
-        scope = f"{parent_scope}.<locals>.{label}"
         info = _function_info(
-            rel,
-            child,
-            label,
-            cls,
-            scope=scope,
-            parent=parent_qual,
-            nested=True,
+            parent["rel"], child, label, parent["cls"],
+            scope=f"{parent['scope']}.<locals>.{label}", parent=parent["qual"], nested=True,
         )
         functions.append(info)
-        functions.extend(
-            _nested_functions(
-                rel,
-                child,
-                parent_scope=scope,
-                parent_qual=str(info["qual"]),
-                cls=cls,
-            )
-        )
+        functions.extend(_nested_functions(info))
     return functions
 
 
@@ -100,15 +65,7 @@ def _module_functions(tree: ast.Module, rel: str) -> List[FuncInfo]:
             continue
         info = _function_info(rel, node, node.name, None, scope=node.name, parent=None, nested=False)
         functions.append(info)
-        functions.extend(
-            _nested_functions(
-                rel,
-                node,
-                parent_scope=node.name,
-                parent_qual=str(info["qual"]),
-                cls=None,
-            )
-        )
+        functions.extend(_nested_functions(info))
     return functions
 
 
@@ -131,15 +88,7 @@ def _class_functions(tree: ast.Module, rel: str) -> List[FuncInfo]:
                 nested=False,
             )
             functions.append(info)
-            functions.extend(
-                _nested_functions(
-                    rel,
-                    node,
-                    parent_scope=scope,
-                    parent_qual=str(info["qual"]),
-                    cls=class_node.name,
-                )
-            )
+            functions.extend(_nested_functions(info))
     return functions
 
 
@@ -173,10 +122,10 @@ def _import_aliases(tree: ast.Module, rel: str) -> Dict[str, str]:
     return imports
 
 
-def function_import_aliases(fnode: ast.AST, rel: str) -> Dict[str, str]:
+def function_import_aliases(body: _callsites.RuntimeBody, rel: str) -> Dict[str, str]:
     """收集当前 callable 运行体内的 import alias，不吞入嵌套 callable。"""
     imports: Dict[str, str] = {}
-    for node in _callsites.walk_runtime_body(fnode):
+    for node in body.imports:
         _remember_import_aliases(imports, node, rel)
     return imports
 

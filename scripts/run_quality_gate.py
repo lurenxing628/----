@@ -1,11 +1,5 @@
 #!/usr/bin/env python3
-"""Full release quality gate orchestrator.
-
-Wave 1 runs all independent static ratchets, merged import-cycle scan, dead-code-islands scan,
-debt-ledger sync, Pyright (gate + tools), and Go full gate concurrently via ThreadPoolExecutor.
-Wave 2 runs full pytest directly via `tools/check_full_test_debt.py` (`pytest -n auto --dist loadscope`,
-enforcing zero failures and zero xfail/xpass).
-"""
+"""并发运行完整门禁。先提交最慢的检查，pytest 和其他检查共用一个调度队列。"""
 
 from __future__ import annotations
 
@@ -15,7 +9,7 @@ import os
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -26,7 +20,10 @@ if __name__ == "__main__":
 from scripts.workbench.node_runtime import anchor_node_env
 from tools.long_gate_paths import GateContext, resolve_repo_root
 from tools.quality_gate_shared import (
+    ENTRY_DEAD_CODE_ISLANDS,
     ENTRY_FULL_TEST_DEBT,
+    ENTRY_PYRIGHT_GATE_FULL,
+    ENTRY_SOLVER_GO_GATE,
     QUALITY_GATE_SUMMARY_REL,
     GateCheckSpec,
     QualityGateError,
@@ -249,13 +246,13 @@ def _resolve_args(spec: GateCheckSpec, *, no_xdist: bool = False) -> List[str]:
     return args
 
 
-def _run_spec_captured(ctx: GateContext, spec: GateCheckSpec, env: Dict[str, str]) -> StepResult:
+def _run_spec(ctx: GateContext, spec: GateCheckSpec, env: Dict[str, str], no_xdist: bool) -> StepResult:
     started = time.monotonic()
     completed = subprocess.run(
-        _resolve_args(spec),
+        _resolve_args(spec, no_xdist=no_xdist),
         cwd=ctx.repo_root,
         env=env,
-        stdout=subprocess.PIPE,
+        stdout=None if spec.check_id == ENTRY_FULL_TEST_DEBT else subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
         encoding="utf-8",
@@ -271,53 +268,15 @@ def _run_spec_captured(ctx: GateContext, spec: GateCheckSpec, env: Dict[str, str
     )
 
 
-def _run_spec_streaming(
-    ctx: GateContext,
-    spec: GateCheckSpec,
-    env: Dict[str, str],
-    *,
-    no_xdist: bool = False,
-) -> StepResult:
-    started = time.monotonic()
-    process = subprocess.Popen(
-        _resolve_args(spec, no_xdist=no_xdist),
-        cwd=ctx.repo_root,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    captured: List[str] = []
-    assert process.stdout is not None
-    for line in process.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        captured.append(line)
-    process.stdout.close()
-    returncode = int(process.wait())
-    elapsed = time.monotonic() - started
-    return StepResult(
-        check_id=spec.check_id,
-        display=spec.display,
-        returncode=returncode,
-        elapsed_s=round(elapsed, 3),
-        output="".join(captured),
-    )
-
-
-def plan_gate_waves(
-    repo_root: str,
-    *,
-    allow_dirty_worktree: bool = False,
-    skip_pytest: bool = False,
-) -> Tuple[List[GateCheckSpec], Optional[GateCheckSpec]]:
-    """将全量门禁分为 Wave 1（并发静态/类型/Go 组）与 Wave 2（全量 pytest）。"""
-    all_specs = build_quality_gate_check_specs(repo_root, allow_dirty_worktree=allow_dirty_worktree)
-    parallel_specs = [spec for spec in all_specs if spec.check_id != ENTRY_FULL_TEST_DEBT]
-    pytest_spec = None if skip_pytest else next((spec for spec in all_specs if spec.check_id == ENTRY_FULL_TEST_DEBT), None)
-    return parallel_specs, pytest_spec
+def plan_gate_checks(
+    repo_root: str, *, allow_dirty_worktree: bool = False, skip_pytest: bool = False
+) -> List[GateCheckSpec]:
+    specs = build_quality_gate_check_specs(repo_root, allow_dirty_worktree=allow_dirty_worktree)
+    if skip_pytest:
+        specs = [spec for spec in specs if spec.check_id != ENTRY_FULL_TEST_DEBT]
+    # 长任务先占槽，主 Pyright 必须先于 pytest 入队。
+    first = (ENTRY_DEAD_CODE_ISLANDS, ENTRY_SOLVER_GO_GATE, ENTRY_PYRIGHT_GATE_FULL)
+    return sorted(specs, key=lambda spec: spec.check_id not in first)
 
 
 def _write_summary(
@@ -370,7 +329,7 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="allow a dirty worktree for diagnostic runs (does not claim clean proof)",
     )
-    parser.add_argument("--skip-pytest", action="store_true", help="only run Wave 1 (static + pyright + Go gate)")
+    parser.add_argument("--skip-pytest", action="store_true", help="only run static checks, Pyright and Go gate")
     parser.add_argument("--no-xdist", action="store_true", help="disable pytest-xdist for full pytest")
     parser.add_argument("--max-workers", type=int, default=0, help="override ThreadPoolExecutor worker count")
 
@@ -413,83 +372,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     env = _gate_env()
-    parallel_specs, pytest_spec = plan_gate_waves(
-        ctx.repo_root,
-        allow_dirty_worktree=allow_dirty,
-        skip_pytest=bool(args.skip_pytest),
-    )
+    specs = plan_gate_checks(ctx.repo_root, allow_dirty_worktree=allow_dirty, skip_pytest=args.skip_pytest)
+    workers = args.max_workers if args.max_workers > 0 else min(len(specs), max(4, os.cpu_count() or 4))
+    print(f"[quality-gate] running {len(specs)} checks (workers={workers})", flush=True)
+    futures: Dict[str, Future[StepResult]] = {}
 
-    workers = args.max_workers if args.max_workers > 0 else min(len(parallel_specs), max(4, os.cpu_count() or 4))
-    print(
-        f"[quality-gate] Wave 1: running {len(parallel_specs)} checks concurrently (workers={workers})",
-        flush=True,
-    )
-    wave1_started = time.monotonic()
-    wave1_results: Dict[int, StepResult] = {}
+    def run(spec: GateCheckSpec) -> StepResult:
+        # 主类型检查和多进程 pytest 错峰，避免内存峰值叠加。两者都与 Go 和死代码扫描并行。
+        if spec.check_id == ENTRY_FULL_TEST_DEBT:
+            futures[ENTRY_PYRIGHT_GATE_FULL].result()
+        return _run_spec(ctx, spec, env, args.no_xdist)
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_map = {
-            executor.submit(_run_spec_captured, ctx, spec, env): idx
-            for idx, spec in enumerate(parallel_specs)
-        }
-        for future in as_completed(future_map):
-            idx = future_map[future]
+        for spec in specs:
+            futures[spec.check_id] = executor.submit(run, spec)
+        for future in as_completed(futures.values()):
             res = future.result()
-            wave1_results[idx] = res
             tag = "PASS" if res.returncode == 0 else f"FAIL(rc={res.returncode})"
             print(f"  - [{tag}] {res.check_id} ({res.elapsed_s:.2f}s)", flush=True)
+            if res.returncode:
+                print(f"[quality-gate] FAILED: {res.display}\n{res.output}", file=sys.stderr, flush=True)
+            elif res.check_id == ENTRY_SOLVER_GO_GATE:
+                print(res.output, flush=True)
 
-    ordered_results: List[StepResult] = [wave1_results[idx] for idx in range(len(parallel_specs))]
-    wave1_elapsed = time.monotonic() - wave1_started
-    print(f"[quality-gate] Wave 1 finished in {wave1_elapsed:.2f}s", flush=True)
-
-    failed_wave1 = [res for res in ordered_results if res.returncode != 0]
-    if failed_wave1:
-        for res in failed_wave1:
-            print(f"\n[quality-gate] FAILED: {res.check_id} ({res.display})", file=sys.stderr, flush=True)
-            if res.output.strip():
-                sys.stderr.write(res.output)
-                if not res.output.endswith("\n"):
-                    sys.stderr.write("\n")
-                sys.stderr.flush()
-        _write_summary(
-            ctx,
-            head_sha=head_sha,
-            worktree_clean=worktree_clean,
-            status="failed",
-            steps=ordered_results,
-            wall_elapsed_s=time.monotonic() - wall_started,
-        )
-        return failed_wave1[0].returncode
-
-    if pytest_spec is not None:
-        print(f"[quality-gate] Wave 2: {pytest_spec.display}", flush=True)
-        pytest_result = _run_spec_streaming(ctx, pytest_spec, env, no_xdist=bool(args.no_xdist))
-        ordered_results.append(pytest_result)
-        if pytest_result.returncode != 0:
-            _write_summary(
-                ctx,
-                head_sha=head_sha,
-                worktree_clean=worktree_clean,
-                status="failed",
-                steps=ordered_results,
-                wall_elapsed_s=time.monotonic() - wall_started,
-            )
-            print(
-                f"[quality-gate] FAILED: {pytest_result.check_id} rc={pytest_result.returncode}",
-                file=sys.stderr,
-                flush=True,
-            )
-            return pytest_result.returncode
-
+    ordered_results = [future.result() for future in futures.values()]
+    failure = next((res.returncode for res in ordered_results if res.returncode), 0)
     wall_elapsed = time.monotonic() - wall_started
     summary_rel = _write_summary(
         ctx,
         head_sha=head_sha,
         worktree_clean=worktree_clean,
-        status="passed",
+        status="failed" if failure else "passed",
         steps=ordered_results,
         wall_elapsed_s=wall_elapsed,
     )
+    if failure:
+        return failure
     proof_note = "clean-worktree proof" if worktree_clean else "dirty-worktree diagnostic (not clean proof)"
     print(f"[quality-gate] PASSED ({proof_note}) in {wall_elapsed:.2f}s; summary={summary_rel}", flush=True)
     return 0

@@ -98,10 +98,12 @@ def test_compute_exception_is_logged_with_original_ref_and_durable_failure(runti
     assert response.status_code == 202 and wait_runtime_idle(runtime, 15)
     final = client.get(BASE + "/runs/" + ref).get_json()["data"]
     assert final["state"] == "failed"
-    assert ref in caplog.text and "BN explicit compute failure" in caplog.text
     replay = client.post(BASE + "/runs", json=value)
     assert replay.get_json()["replayed"] is True
     assert case.conn.execute("SELECT COUNT(*) FROM WorkbenchRunJobs").fetchone()[0] == 1
+    # 失败先落库，异常日志由外层线程随后写出。
+    assert runtime.shutdown(timeout=15), runtime.status
+    assert ref in caplog.text and "BN explicit compute failure" in caplog.text
 
 
 def test_schedule_lock_wait_skips_connections_and_reads_until_release_or_stop(owned_case, monkeypatch):
