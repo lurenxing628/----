@@ -217,6 +217,9 @@ func sameAcrossProcs(t *testing.T, name string, req wire.SolveRequest) {
 		old := runtime.GOMAXPROCS(n)
 		resp, got := solveRun(t, req)
 		runtime.GOMAXPROCS(old)
+		if !resp.HasSelectedCard {
+			t.Fatalf("%s：GOMAXPROCS=%d 未产出推荐卡：%s", name, n, renderSolve(&resp))
+		}
 		enc := wire.EncodeSolveResponse(resp)
 		if body == nil {
 			body, frames = enc, got

@@ -248,13 +248,15 @@ func fxCapShop() wire.SolveRequest {
 	}
 	seed := fxInternal(0, 10, 1, 1, 0)
 	seed.Role = wire.SolveOpHardSeed
+	point := fxInternal(3, 60, 1, 1, 0)
+	point.PointEligible = true
 	late := fxInternal(4, 70, 1, 1, fxHour)
 	late.HasExecRelease, late.ExecReleaseUs = true, fxAt(fxMonday+5, 8)
 	past := fxInternal(5, 80, 1, 1, fxHour)
 	past.HasExecRelease, past.ExecReleaseUs = true, fxAt(fxMonday+1, 8)
 	req.SolveOps = []wire.SolveOpRow{
 		seed, fxInternal(0, 20, 2, 1, 3*fxHour), fxInternal(1, 30, 1, 1, 2*fxHour), fxExternal(1, 40, 2, fxDay),
-		fxInternal(2, 50, 1, 1, fxHour), fxInternal(3, 60, 1, 1, 0), late, past, fxInternal(6, 90, 1, 1, 5*fxHour+36*fxMinute),
+		fxInternal(2, 50, 1, 1, fxHour), point, late, past, fxInternal(6, 90, 1, 1, 5*fxHour+36*fxMinute),
 		fxInternal(7, 100, 1, 1, 2*fxHour),
 	}
 	req.SolveSeeds = []wire.SolveSeedRow{{OpIdx: 0, Kind: wire.SolveSeedPinned, HasMachine: true, MachineIdx: 0, HasOperator: true,
