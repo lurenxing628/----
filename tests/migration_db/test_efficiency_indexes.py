@@ -125,10 +125,10 @@ def test_history_uses_expression_index_with_mixed_precision_nulls_and_page_ties(
 
     query = next(sql for sql in statements if "FROM (SELECT j.run_ref" in sql)
     plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
-    source = next(index for index, detail in enumerate(plan) if "WorkbenchRunJobs" in detail)
+    expected_index = "idx_wb_run_" + field[:-3] + "_sort"
     subquery = next(index for index, detail in enumerate(plan) if "SCAN SUBQUERY" in detail or "SCAN j" == detail)
-    assert "idx_wb_run_" + field[:-3] + "_sort" in plan[source]
-    assert not any("TEMP B-TREE" in detail for detail in plan[source:subquery])
+    assert any(expected_index in detail for detail in plan[:subquery]), plan
+    assert not any("TEMP B-TREE" in detail for detail in plan[:subquery]), plan
 
 
 def _operations(conn):

@@ -4,11 +4,7 @@
 
 from __future__ import annotations
 
-import importlib
 import json
-import logging
-import os
-import shutil
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +12,6 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
-from core.infrastructure.database import ensure_schema
 from core.models.content import content_text, read_stored_json, unpacked
 from core.models.workbench_command import WorkbenchCommandOutcome, WorkbenchCommandRejected
 from core.services.common.excel_cell_values import ExcelCellDecodeError, code_cell_text
@@ -29,17 +24,19 @@ from data.repositories.schedule_version_archive_repo import (
     ScheduleVersionArchiveRepository,
     encode_version_batches,
 )
-from tests._support.paths import REPO_ROOT
+from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
+from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
+from tests.workbench.wb_web_api_support import seeded_env as seeded_env
 
 API = "/api/workbench/v1"
 OUT = API + "/outsourcing"
-SCHEMA_PATH = REPO_ROOT / "schema.sql"
 STAMP = "2026-09-08 12:00:00"
 
 
-def _seed_template_db(path: Path) -> Tuple[str, str]:
-    ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+@pytest.fixture(scope="module")
+def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str, str]]:
+    path = clone_schema_db(tmp_path_factory.mktemp("seed") / "template.db")
     with closing(open_test_connection(str(path))) as conn:
         conn.execute("BEGIN")
         conn.execute(
@@ -180,46 +177,7 @@ def _seed_template_db(path: Path) -> Tuple[str, str]:
         ext_op_ref = conn.execute("SELECT ref FROM WorkbenchPlanSourceRefs WHERE active=1 AND source_key='81'").fetchone()[0]
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.commit()
-    return plan_ref, ext_op_ref
-
-
-@pytest.fixture(scope="module")
-def _opf_module_env(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Any, Path, Path, str, str]:
-    root = tmp_path_factory.mktemp("wb_suite_b_opf")
-    tpl_db = root / "template.db"
-    live_db = root / "live.db"
-    plan_ref, ext_op_ref = _seed_template_db(tpl_db)
-    shutil.copyfile(str(tpl_db), str(live_db))
-    logs = root / "logs"
-    backups = root / "backups"
-    logs.mkdir()
-    backups.mkdir()
-    env_keys = ("APS_LOG_DIR", "APS_BACKUP_DIR", "APS_ENV", "APS_DB_PATH", "APS_SOLVER_BIN")
-    saved = {k: os.environ.get(k) for k in env_keys}
-    os.environ["APS_LOG_DIR"] = str(logs)
-    os.environ["APS_BACKUP_DIR"] = str(backups)
-    os.environ["APS_ENV"] = "development"
-    os.environ["APS_DB_PATH"] = str(live_db)
-    if Path("/tmp/aps-solver-bench").is_file():
-        os.environ["APS_SOLVER_BIN"] = "/tmp/aps-solver-bench"
-    app = importlib.import_module("app").create_app()
-    yield app.test_client(), tpl_db, live_db, plan_ref, ext_op_ref
-    for k, v in saved.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-
-
-@pytest.fixture
-def env(_opf_module_env: Tuple[Any, Path, Path, str, str]) -> Tuple[Any, Path, str, str]:
-    client, tpl_db, live_db, plan_ref, ext_op_ref = _opf_module_env
-    for suffix in ("-wal", "-shm"):
-        side = Path(str(live_db) + suffix)
-        if side.exists():
-            side.unlink()
-    shutil.copyfile(str(tpl_db), str(live_db))
-    return client, live_db, plan_ref, ext_op_ref
+    return path, (plan_ref, ext_op_ref)
 
 
 def _ref(db_path: Path, kind: str, key: str) -> str:

@@ -7,8 +7,6 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 markers = [
     "required: 保留的业务回归(清单和分组在 tools.test_registry_data 中登记并自动打标)；人用入口 pytest -m required",
-    "serial: 需独占进程态、不进 xdist 并行集的测试(口径同 tools.full_test_debt_shards.classify_nodeid 的 serial 清单)；人用入口 pytest -m serial",
-    "perf: 兼容旧性能类用例标记；旧重型基准和浏览器车道已退役，正式 full gate 全量执行保留的测试，不按此标记排除",
 ]
 
 [tool.coverage.run]

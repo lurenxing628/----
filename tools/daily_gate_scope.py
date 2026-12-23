@@ -2,8 +2,7 @@
 
 - 日常快档只调度 5 个快边界棘轮（`daily_fast_ratchet_specs`），不跑 `scan_dead_code_islands`（140s）
   与 `scan_import_cycles --all-scopes`（30.5s），两项重扫描留在 `scripts/run_quality_gate.py` 全量发版档。
-- 工作台改动按子域拆细（trial / batch / process / material / resource / execution_field /
-  run_decision / dashboard_master_system / frontend），不再改一行工作台就全跑整组 196 个文件。
+- 工作台改动按子域选测，共享内核改动运行工作台整组测试。
 """
 
 from __future__ import annotations
@@ -92,6 +91,7 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
         ),
         (
             "test_wb_suite_b_batches.py",
+            "test_multi_machine_e2e.py",
         ),
     ),
     _SubdomainRule(
@@ -132,6 +132,7 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
         ),
         (
             "test_resource_*.py",
+            "test_multi_machine_e2e.py",
             "test_wb_suite_b_process_resource.py",
             "test_wb_suite_b_material_calendar.py",
         ),
@@ -156,6 +157,8 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
         ),
         (
             "test_execution_*.py",
+            "test_multi_machine_e2e.py",
+            "test_wb_suite_b_plans_gantt.py",
             "test_report_*.py",
             "test_outsourcing_*.py",
             "test_piece_*.py",
@@ -189,6 +192,8 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
         ),
         (
             "test_run_*.py",
+            "test_multi_machine_e2e.py",
+            "test_wb_suite_a_cache_concurrency.py",
             "test_calibration_*.py",
             "test_solve_wire_contract.py",
             "test_version_archive_plan_reads.py",
@@ -216,6 +221,7 @@ _WORKBENCH_SUBDOMAIN_RULES: Tuple[_SubdomainRule, ...] = (
             "test_dashboard_*.py",
             "test_system_*.py",
             "test_wb_suite_b_dashboard.py",
+            "test_wb_suite_b_material_calendar.py",
             "test_wb_suite_a_cache_concurrency.py",
         ),
     ),
@@ -457,7 +463,7 @@ def _is_direct_test_file(path: str) -> bool:
 def _select_workbench_subdomain_targets(
     path: str, workbench_targets: Sequence[str]
 ) -> Optional[Tuple[List[str], List[str]]]:
-    """命中明确工作台子域时，只挑出该子域对应的测试文件，避免整组 196 文件全跑。"""
+    """按命中的工作台子域合并测试目标。"""
     matched_ids: List[str] = []
     matched_targets: List[str] = []
     for rule in _WORKBENCH_SUBDOMAIN_RULES:

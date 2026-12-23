@@ -4,13 +4,6 @@ from __future__ import annotations
 
 from typing import Tuple, TypedDict
 
-QUALITY_GATE_STARTUP_REGRESSION_ARGS = (
-    "tests/app_runtime/test_frontend_offline_static_assets.py",
-    "tests/app_runtime/test_portable_runtime_paths.py",
-    "tests/app_runtime/test_runtime_delivery_contracts.py",
-    "tests/app_runtime/test_runtime_server_binding.py",
-)
-
 _SCHEDULER_TESTS = (
     "tests/gantt/test_gantt_explicit_dependencies.py",
     "tests/schedule/route_view/test_scheduler_plan_identity_evidence_contract.py",
@@ -27,6 +20,7 @@ _WORKBENCH_TESTS = (
     "tests/workbench/test_dashboard_external_handling_atomic.py",
     "tests/workbench/test_execution_ledger_commands.py",
     "tests/workbench/test_facts_kernel_import_allowlist.py",
+    "tests/workbench/test_multi_machine_e2e.py",
     "tests/workbench/test_outsourcing_atomic.py",
     "tests/workbench/test_piece_chain_end_to_end.py",
     "tests/workbench/test_process_file_api_transactions.py",
@@ -57,7 +51,10 @@ _WORKBENCH_TESTS = (
 )
 
 _RUNTIME_TESTS = (
-    *QUALITY_GATE_STARTUP_REGRESSION_ARGS,
+    "tests/app_runtime/test_frontend_offline_static_assets.py",
+    "tests/app_runtime/test_portable_runtime_paths.py",
+    "tests/app_runtime/test_runtime_delivery_contracts.py",
+    "tests/app_runtime/test_runtime_server_binding.py",
     "tests/app_runtime/test_kernel_session_and_solver_go.py",
     "tests/app_runtime/test_solve_host.py",
     "tests/portable_sample/test_sample_switch.py",

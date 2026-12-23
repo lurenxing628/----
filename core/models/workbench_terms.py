@@ -1,7 +1,7 @@
 """导出文件要用、原先只在页面上有的中文叫法：代号 → 页面同一格的词。
 
 词表决策：.codestable/compound/2026-09-13-decision-ui-copy-glossary.md。词以页面为准，键和值照抄注释里写的前端出处，
-一个字不改；标“契约钉住”的表由 tests/workbench/test_frontend_contract.py 的跨语言词表用例逐字比对，前端改词后端没跟会红。
+一个字不改；标“契约钉住”的表由 tests/workbench/test_pure_js_contracts.py 的跨语言词表用例逐字比对，前端改词后端没跟会红。
 后端已有的词表不在这里抄第二份：批次优先级、工序来源、技能级别、是否等见 core/models/enums.py 的 ``*_LABELS``，
 报工状态、完成依据、资料完整性见 core/services/workbench/facts/execution_projection.py。
 页面词表带兜底文案（词表外的码显示“其他状态”之类）的，这里只立表；某一列要不要兜底，由写这一列的导出按取值是否受控决定，

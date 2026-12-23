@@ -10,7 +10,6 @@ from scripts import run_daily_quality_gate as daily_gate
 from scripts import run_quality_gate as full_gate
 from tools import check_full_test_debt as full_debt
 from tools import daily_gate_scope as scope_mod
-from tools import full_test_debt_shards as shards
 from tools import git_hook_checks as hook_checks
 from tools import run_solver_go_gate as go_gate
 from tools.quality_gate_shared import (
@@ -37,7 +36,7 @@ def test_daily_scanner_specs_exclude_slow_dead_code_and_import_cycle_scans():
 def test_daily_gate_scope_narrows_workbench_subdomains_and_skips_docs():
     specs = scope_mod.scanner_specs(str(REPO_ROOT))
 
-    # 1) 文档改动跳过 pytest
+    # 文档改动只跑两个冒烟用例
     doc_scope = scope_mod.plan_daily_gate_scope(
         str(REPO_ROOT),
         scope_mod.ChangedPathSet(["开发文档/README.md"], True, "docs"),
@@ -45,8 +44,10 @@ def test_daily_gate_scope_narrows_workbench_subdomains_and_skips_docs():
     )
     assert doc_scope.impact_plan.target_paths == []
     assert doc_scope.solver_go_gate is False
+    _, smoke = daily_gate.build_pytest_command(doc_scope.impact_plan.target_paths, use_xdist=True)
+    assert "-n" not in smoke and all(node in smoke for node in daily_gate.FOCUSED_PYTEST_NODEIDS)
 
-    # 2) 修改物料子域只跑 material 子域，不拖出全部 196 个 workbench 测试
+    # 物料改动只带相关工作台测试
     material_scope = scope_mod.plan_daily_gate_scope(
         str(REPO_ROOT),
         scope_mod.ChangedPathSet(["core/services/workbench/material/service.py"], True, "material"),
@@ -57,7 +58,7 @@ def test_daily_gate_scope_narrows_workbench_subdomains_and_skips_docs():
     assert 1 <= len(material_scope.impact_plan.target_paths) <= 20
     assert any("material" in path for path in material_scope.impact_plan.target_paths)
 
-    # 3) 修改前端工作台只跑 frontend 子域，不拖出全部后端 workbench 测试
+    # 修改前端工作台只跑 frontend 子域，不拖出全部后端 workbench 测试
     fe_scope = scope_mod.plan_daily_gate_scope(
         str(REPO_ROOT),
         scope_mod.ChangedPathSet(["frontend/workbench/app/shell/main.jsx"], True, "frontend"),
@@ -68,7 +69,7 @@ def test_daily_gate_scope_narrows_workbench_subdomains_and_skips_docs():
     assert 1 <= len(fe_scope.impact_plan.target_paths) <= 15
     assert "tests/workbench/test_pure_js_contracts.py" in fe_scope.impact_plan.target_paths
 
-    # 4) 修改共享 facts 内核回退完整 workbench 组，避免漏测
+    # 修改共享 facts 内核回退完整 workbench 组，避免漏测
     shared_scope = scope_mod.plan_daily_gate_scope(
         str(REPO_ROOT),
         scope_mod.ChangedPathSet(["core/services/workbench/facts/calendar_days.py"], True, "shared"),
@@ -127,18 +128,17 @@ def test_solver_go_gate_daily_and_full_step_plans():
     assert "./..." in full_steps[2][1]
 
 
-def test_serial_classification_does_not_misfire_on_report_or_export_files():
-    assert shards.classify_nodeid("tests/app_runtime/test_runtime_server_binding.py::test_bind") == "serial"
-    assert shards.classify_nodeid("tests/app_runtime/test_runtime_delivery_contracts.py::test_app_create_app_smoke") == "serial"
-    assert shards.classify_nodeid("tests/workbench/test_wb_suite_b_field_execution.py::test_report_file_overwrite") == "parallel"
-    assert shards.classify_nodeid("tests/workbench/test_wb_suite_b_process_resource.py::test_export_file_is_written") == "parallel"
-    assert shards.classify_nodeid("tests/workbench/test_run_runtime.py::test_runtime_state") == "parallel"
-    assert (
-        shards.classify_nodeid(
-            "tests/schedule/route_view/test_scheduler_plan_identity_evidence_contract.py::test_identity"
-        )
-        == "parallel"
-    )
+def test_daily_gate_selects_the_suites_that_exercise_each_route():
+    root = str(REPO_ROOT)
+    for source, suite in (
+        ("web/routes/workbench/actual_gantt.py", "test_wb_suite_b_plans_gantt.py"),
+        ("web/routes/workbench/master_overview.py", "test_wb_suite_b_material_calendar.py"),
+        ("core/services/workbench/master/overview.py", "test_wb_suite_b_material_calendar.py"),
+        ("core/services/workbench/run/solve_selection.py", "test_multi_machine_e2e.py"),
+    ):
+        changed = scope_mod.ChangedPathSet([source], True, source)
+        scope = scope_mod.plan_daily_gate_scope(root, changed, scope_mod.scanner_specs(root))
+        assert f"tests/workbench/{suite}" in scope.impact_plan.target_paths, source
 
 
 def test_full_quality_gate_waves_keep_heavy_scans_and_single_merged_import_cycles():

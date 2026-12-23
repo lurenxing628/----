@@ -107,7 +107,7 @@ def test_workbench_favicons_are_empty_and_need_no_static_files():
 
         def handle_starttag(self, tag, attrs):
             link = dict(attrs)
-            if tag == "link" and "icon" in link.get("rel", "").split():
+            if tag == "link" and "icon" in (link.get("rel") or "").split():
                 self.urls.append(link["href"])
 
     app = Flask(

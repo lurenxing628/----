@@ -373,10 +373,6 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--skip-pytest", action="store_true", help="only run Wave 1 (static + pyright + Go gate)")
     parser.add_argument("--no-xdist", action="store_true", help="disable pytest-xdist for full pytest")
     parser.add_argument("--max-workers", type=int, default=0, help="override ThreadPoolExecutor worker count")
-    # 兼容旧命令行参数，平滑过渡到 Phase B 文档清理。
-    parser.add_argument("--long-gate-cache", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--no-long-gate-cache", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--no-resume", action="store_true", help=argparse.SUPPRESS)
 
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     if parsed.require_clean_worktree and parsed.allow_dirty_worktree:

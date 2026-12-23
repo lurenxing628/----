@@ -3,11 +3,7 @@
 
 from __future__ import annotations
 
-import importlib
 import json
-import logging
-import os
-import shutil
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -15,7 +11,6 @@ from typing import Any, Dict, List, Tuple
 
 import pytest
 
-from core.infrastructure.database import ensure_schema
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import new_ref
 from data.repositories.schedule_version_archive_repo import (
@@ -23,11 +18,12 @@ from data.repositories.schedule_version_archive_repo import (
     ScheduleVersionArchiveRepository,
     encode_version_batches,
 )
-from tests._support.paths import REPO_ROOT
+from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
+from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
+from tests.workbench.wb_web_api_support import seeded_env as seeded_env
 
 API = "/api/workbench/v1"
-SCHEMA_PATH = REPO_ROOT / "schema.sql"
 STAMP = "2026-09-08 12:00:00"
 
 
@@ -123,8 +119,9 @@ def _write_plan_version(
     return plan_ref
 
 
-def _seed_template_db(path: Path) -> Tuple[str, str]:
-    ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+@pytest.fixture(scope="module")
+def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[str, str]]:
+    path = clone_schema_db(tmp_path_factory.mktemp("seed") / "template.db")
     with closing(open_test_connection(str(path))) as conn:
         conn.execute("BEGIN")
         conn.execute(
@@ -189,46 +186,7 @@ def _seed_template_db(path: Path) -> Tuple[str, str]:
         )
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.commit()
-    return p1, p2
-
-
-@pytest.fixture(scope="module")
-def _pg_module_env(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Any, Path, Path, str, str]:
-    root = tmp_path_factory.mktemp("wb_suite_b_plans_gantt")
-    tpl_db = root / "template.db"
-    live_db = root / "live.db"
-    p1, p2 = _seed_template_db(tpl_db)
-    shutil.copyfile(str(tpl_db), str(live_db))
-    logs = root / "logs"
-    backups = root / "backups"
-    logs.mkdir()
-    backups.mkdir()
-    env_keys = ("APS_LOG_DIR", "APS_BACKUP_DIR", "APS_ENV", "APS_DB_PATH", "APS_SOLVER_BIN")
-    saved = {k: os.environ.get(k) for k in env_keys}
-    os.environ["APS_LOG_DIR"] = str(logs)
-    os.environ["APS_BACKUP_DIR"] = str(backups)
-    os.environ["APS_ENV"] = "development"
-    os.environ["APS_DB_PATH"] = str(live_db)
-    if Path("/tmp/aps-solver-bench").is_file():
-        os.environ["APS_SOLVER_BIN"] = "/tmp/aps-solver-bench"
-    app = importlib.import_module("app").create_app()
-    yield app.test_client(), tpl_db, live_db, p1, p2
-    for k, v in saved.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-
-
-@pytest.fixture
-def env(_pg_module_env: Tuple[Any, Path, Path, str, str]) -> Tuple[Any, Path, str, str]:
-    client, tpl_db, live_db, p1, p2 = _pg_module_env
-    for suffix in ("-wal", "-shm"):
-        side = Path(str(live_db) + suffix)
-        if side.exists():
-            side.unlink()
-    shutil.copyfile(str(tpl_db), str(live_db))
-    return client, live_db, p1, p2
+    return path, (p1, p2)
 
 
 def test_official_plan_list_workspace_tasks_gantt_capacity_baseline_export(

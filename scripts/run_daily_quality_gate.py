@@ -5,7 +5,7 @@ This script is intentionally smaller than scripts/run_quality_gate.py:
 - Runs the 7 fast static ratchets concurrently via ThreadPoolExecutor (~10s wall clock).
 - Keeps slow scans (scan_dead_code_islands, scan_import_cycles --all-scopes) in run_quality_gate.py.
 - Uses `tools/run_solver_go_gate.py --mode daily` when Go files change.
-- Uses `pytest -n auto --dist loadscope` when pytest-xdist is installed.
+- Runs the two smoke checks in one process and parallelizes impact tests with pytest-xdist.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ def build_pytest_command(
 
     enable_xdist = _xdist_available() if use_xdist is None else bool(use_xdist)
     command = [sys.executable, "-m", "pytest", "-q", "-rfE"]
-    if enable_xdist and len(pytest_targets) >= 2:
+    if enable_xdist and required_targets and len(pytest_targets) >= 2:
         command.extend(["-n", "auto", "--dist", "loadscope"])
     command.extend(pytest_targets)
     label = "impact and focused pytest" if required_targets else "focused pytest"

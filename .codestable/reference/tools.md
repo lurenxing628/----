@@ -16,7 +16,7 @@
 
 ```bash
 .venv/bin/python scripts/workbench/build.py
-.venv/bin/python -m pytest tests/workbench/test_ui_refinement_node_contracts.py -q
+.venv/bin/python -m pytest tests/workbench/test_pure_js_contracts.py -q
 ```
 
-Node 契约测试通过 `scripts/workbench/compile.cjs` 调用固定版本的 esbuild。改动展示或交互时另用真实浏览器连接本机服务，实际点击并检查页面、控制台、HTTP 5xx 和外网请求。
+Node 直接加载工作台的 JavaScript 模块，核对算法、词表和导出字段。改动展示或交互时另用真实浏览器连接本机服务，实际点击并检查页面、控制台、HTTP 5xx 和外网请求。

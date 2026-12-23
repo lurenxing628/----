@@ -1,17 +1,22 @@
-"""WorkbenchReadCache singleflight 并发安全与失败不缓存契约。"""
+"""WorkbenchReadCache 并发、快照失效、淘汰和停机清理契约。"""
 
 from __future__ import annotations
 
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any, Callable, List, Sequence, Tuple, TypeVar
 
 import pytest
 
+from core.services.workbench.plan.queries import WorkbenchPlanQueryService
+from tests.workbench.wb_catalog_support import ledger_case as ledger_fixture  # noqa: F401
 from web.api_responses import encode_json_bytes
-from web.read_cache import CachedValue, WorkbenchReadCache
+from web.read_cache import CachedValue, WorkbenchReadCache, get_read_cache
+from web.routes.workbench.plan_reads import PLAN_READ_SLOTS
 from web.routes.workbench.read_budget import ReadBudget
+from web.runtime_host import REQUEST_LIFECYCLE_EXTENSION, install_wall_clock
 
 _ResT = TypeVar("_ResT")
 
@@ -158,3 +163,108 @@ def test_singleflight_failure_is_not_cached_and_recovers_on_next_request():
     )
     assert attempts == 2
     assert recovered == b'{"ok":true}'
+
+
+@pytest.fixture
+def db_path(ledger_case):
+    """让共享客户端读到已发布第一版计划的用例库。"""
+    return ledger_case.conn.execute("PRAGMA database_list").fetchone()["file"]
+
+
+@pytest.mark.parametrize("stale_first", [False, True], ids=["fresh-leader", "stale-leader"])
+def test_same_wave_checks_each_snapshot_after_plan_publish(app_client, ledger_case, monkeypatch, stale_first):
+    app = app_client.application
+    cache = get_read_cache(app)
+    path = f"/api/workbench/v1/plans/{ledger_case.plan_ref(1)}/workspace"
+    first = app_client.get(path, buffered=True).get_json()
+    assert first["data"]["plan"]["is_current_official"] is True
+    old_ticket = {"snapshot_ref": first["meta"]["snapshot_ref"]}
+    cache.clear()
+
+    # 两次请求都探到第一版，并且跟随者已经加入同一波，再发布第二版。
+    ready = threading.Event()
+    joined = threading.Event()
+    slot = PLAN_READ_SLOTS.slot
+
+    @contextmanager
+    def publish_before_snapshot():
+        if not ready.is_set():
+            (flight,) = cache._inflight.values()
+            wait = flight.event.wait
+
+            def follower_wait():
+                joined.set()
+                assert wait(5)
+
+            monkeypatch.setattr(flight.event, "wait", follower_wait)
+            ready.set()
+            assert joined.wait(5)
+            ledger_case.plan(2, [ledger_case.op_id])
+        with slot():
+            yield
+
+    monkeypatch.setattr(PLAN_READ_SLOTS, "slot", publish_before_snapshot)
+
+    def read(stale):
+        if stale != stale_first:
+            assert ready.wait(5)
+        return app.test_client().get(path, query_string=old_ticket if stale else {}, buffered=True)
+
+    fresh, stale = _run_daemon_threads([lambda: read(False), lambda: read(True)])
+    assert fresh.status_code == 200
+    assert fresh.get_json()["data"]["plan"]["is_current_official"] is False
+    # 新结果进了缓存，重放旧票也必须拒绝。
+    for rejected in (stale, app_client.get(path, query_string=old_ticket, buffered=True)):
+        assert rejected.status_code == 409
+        assert rejected.get_json()["error"]["code"] == "snapshot_stale"
+
+
+def test_dashboard_rebuilds_after_other_modules_evict_its_snapshots(app_client, monkeypatch):
+    install_wall_clock(app_client.application, lambda: datetime(2026, 9, 12, 12))
+    cache = get_read_cache(app_client.application)
+    monkeypatch.setattr(cache, "_max_snapshot_slots", 2)
+    path = "/api/workbench/v1/dashboard"
+    first = app_client.get(path, buffered=True).get_json()
+    initial = set(cache._snapshots)
+    assert initial
+
+    for module in ("analytics", "calibration"):
+        assert app_client.get(f"/api/workbench/v1/{module}", buffered=True).status_code == 200
+    assert all(cache.get_cached(key) is None for key in initial)
+
+    replay = app_client.get(path, query_string={"snapshot_ref": first["meta"]["snapshot_ref"]}, buffered=True)
+    assert replay.status_code == 200
+    assert replay.get_json()["data"] == first["data"]
+
+
+def test_shutdown_clears_cache_and_blocks_inflight_backfill(app_client, ledger_case, monkeypatch):
+    app = app_client.application
+    cache = get_read_cache(app)
+    gate = app.extensions[REQUEST_LIFECYCLE_EXTENSION]
+    assert cache.put_encoded_bytes("resident", b"old")
+    path = f"/api/workbench/v1/plans/{ledger_case.plan_ref(1)}/workspace"
+    loaded = threading.Event()
+    resume = threading.Event()
+    workspace = WorkbenchPlanQueryService.workspace
+
+    def pause_after_load(*args, **kwargs):
+        result = workspace(*args, **kwargs)
+        loaded.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(WorkbenchPlanQueryService, "workspace", pause_after_load)
+
+    def drain():
+        assert loaded.wait(5)
+        try:
+            drained = gate.shutdown(wait=False)
+            assert cache.get_cached("resident") is None
+            return drained
+        finally:
+            resume.set()
+
+    status, drained = _run_daemon_threads([lambda: app.test_client().get(path, buffered=True).status_code, drain])
+    assert status == 200
+    assert drained is False
+    assert not cache._entries

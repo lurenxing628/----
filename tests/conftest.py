@@ -1,4 +1,4 @@
-"""pytest 共享 fixture 与门禁标注：按 tools.test_registry 的门禁必跑清单自动给对应文件的用例打 `required` marker（人用入口：pytest -m required），按 tools.full_test_debt_shards 给需独占进程态的用例打 `serial` marker；并提供 DB/app 共享 fixture（schema_conn/mem_conn/db_path/db_env/app_client）收口回归测试的建库样板。"""
+"""共享数据库、应用夹具及 pytest -m required 的业务回归标记。"""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from tests._support.schema_template import (
     clone_schema_db,
 )
 from tests._support.sqlite_connection import open_test_connection
-from tools.full_test_debt_shards import classify_nodeid
 from tools.test_registry import iter_required_tests
 
 SCHEMA_PATH = REPO_ROOT / "schema.sql"
@@ -38,10 +37,6 @@ def pytest_collection_modifyitems(items):
         nodeid_path = str(item.nodeid).split("::", 1)[0].replace("\\", "/")
         if nodeid_path in required_paths:
             item.add_marker(pytest.mark.required)
-        # P4：按 full_test_debt_shards 的单一真相源给需独占进程态的用例打 serial，daily 门禁据此
-        # -m "not serial" 走 xdist 并行、-m serial 串行（与上面 required 同一套自动打标机制）。
-        if classify_nodeid(str(item.nodeid)) == "serial":
-            item.add_marker(pytest.mark.serial)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -80,9 +75,10 @@ def _isolate_factory_exit_backup_globals():
     factory_before = sys.modules.get("web.bootstrap.factory")
     manager = factory_before._EXIT_BACKUP_MANAGER if factory_before is not None else None
     yield
-    factory_after = sys.modules.get("web.bootstrap.factory")
-    if factory_after is None:
+    if "web.bootstrap.factory" not in sys.modules:
         return
+    from web.bootstrap import factory as factory_after
+
     atexit.unregister(factory_after._run_exit_backup)
     factory_after._EXIT_BACKUP_REGISTERED = False
     factory_after._EXIT_BACKUP_MANAGER = manager

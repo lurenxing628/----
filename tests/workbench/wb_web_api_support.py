@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -42,6 +43,19 @@ from web.bootstrap.workbench_system_restore import install_workbench_system_rest
 from web.routes.workbench.batches import register_batch_routes
 from web.routes.workbench.system_routes import register_system_maintenance_routes
 from web.runtime_host import install_wall_clock
+
+
+@pytest.fixture(name="db_path")
+def seeded_db_path(tmp_path, seeded_db):
+    """每例先复制模块的业务模板，再让 db_env 和 app_client 初始化该副本。"""
+    template, _ = seeded_db
+    return str(shutil.copyfile(template, tmp_path / "aps_test.db"))
+
+
+@pytest.fixture(name="env")
+def seeded_env(app_client, db_path, seeded_db):
+    _, refs = seeded_db
+    return app_client, Path(db_path), *refs
 
 
 def make_isolated_app(name, *, clock=datetime.now, **config):

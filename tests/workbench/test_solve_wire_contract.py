@@ -22,7 +22,6 @@ import random
 import shutil
 from collections import Counter
 from datetime import date, datetime, timedelta
-from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
@@ -127,9 +126,13 @@ def test_weight_quantizer_preserves_every_pairwise_comparison():
     quantized = {}
     for p, d in cases:
         t, scale = quantized[(p, d)] = quantize_weights(p, d)
+        # 每组权重只通分一次。分母恒正，比较分子即可保留精确符号。
+        pn, pd = p.as_integer_ratio()
+        dn, dd = d.as_integer_ratio()
+        priority, due = pn * dd, dn * pd
         for delta_priority in _PRIORITY_DELTAS:
             for delta_due in _DUE_DELTAS:
-                exact = Fraction(p) * delta_priority + Fraction(d) * delta_due
+                exact = priority * delta_priority + due * delta_due
                 assert _sign(t * delta_priority + scale * delta_due) == _sign(exact), (p, d, delta_priority, delta_due)
     values = {t for t, _scale in quantized.values()}
     assert quantized[(0.4, 0.5)] == (129, 160)

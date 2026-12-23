@@ -7,7 +7,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set
 from tools.path_roles import PRODUCTION, ROOT_FILE_SCOPE_PREFIX, matches_root_file, role_roots
 from tools.test_registry_data import (
     QUALITY_GATE_REQUIRED_TESTS,
-    QUALITY_GATE_STARTUP_REGRESSION_ARGS,
     REQUIRED_REGRESSION_COMMON_SCOPES,
     REQUIRED_REGRESSION_GROUPS,
     RegistryGroup,
@@ -76,12 +75,6 @@ def normalize_test_paths(paths: Sequence[str]) -> List[str]:
 
 def iter_required_tests(required_tests: Sequence[str] = QUALITY_GATE_REQUIRED_TESTS) -> List[str]:
     return normalize_test_paths(required_tests)
-
-
-def iter_startup_regressions(
-    startup_regressions: Sequence[str] = QUALITY_GATE_STARTUP_REGRESSION_ARGS,
-) -> List[str]:
-    return normalize_test_paths(startup_regressions)
 
 
 def required_test_nodeid_matches(nodeid: str, required_tests: Sequence[str] = QUALITY_GATE_REQUIRED_TESTS) -> bool:
@@ -252,14 +245,12 @@ __all__ = [
     "PRODUCTION_SOURCE_EXTENSIONS",
     "PRODUCTION_SOURCE_ROOTS",
     "QUALITY_GATE_REQUIRED_TESTS",
-    "QUALITY_GATE_STARTUP_REGRESSION_ARGS",
     "REQUIRED_REGRESSION_COMMON_SCOPES",
     "REQUIRED_REGRESSION_GROUPS",
     "collect_production_source_files",
     "iter_required_regression_common_scope_policy",
     "iter_required_regression_groups",
     "iter_required_tests",
-    "iter_startup_regressions",
     "normalize_test_paths",
     "required_test_nodeid_matches",
     "scope_matches_path",

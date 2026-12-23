@@ -3,11 +3,7 @@
 
 from __future__ import annotations
 
-import importlib
 import json
-import logging
-import os
-import shutil
 from contextlib import closing
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -17,7 +13,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
-from core.infrastructure.database import ensure_schema
 from core.services.workbench.batch.file_codec import write_batch_file
 from core.shared.local_datetime import datetime_to_us
 from core.shared.refs import new_ref
@@ -28,11 +23,12 @@ from data.repositories.schedule_version_archive_repo import (
 )
 from data.repositories.workbench_plan_identity_repo import WorkbenchPlanIdentityRepository
 from data.repositories.workbench_template_lineage_repo import WorkbenchTemplateLineageRepository
-from tests._support.paths import REPO_ROOT
+from tests._support.schema_template import clone_schema_db
 from tests._support.sqlite_connection import open_test_connection
+from tests.workbench.wb_web_api_support import seeded_db_path as seeded_db_path
+from tests.workbench.wb_web_api_support import seeded_env as seeded_env
 
 BASE = "/api/workbench/v1/entities/batch"
-SCHEMA_PATH = REPO_ROOT / "schema.sql"
 STAMP = "2026-09-01 08:00:00"
 TODAY = date.today().isoformat()
 
@@ -89,8 +85,9 @@ def _insert_schedule_head_and_row(conn: Any, version: int, op_id: int, start_iso
     return plan_ref
 
 
-def _seed_template_db(path: Path) -> None:
-    ensure_schema(str(path), logging.getLogger(__name__), schema_path=str(SCHEMA_PATH))
+@pytest.fixture(scope="module")
+def seeded_db(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Path, Tuple[()]]:
+    path = clone_schema_db(tmp_path_factory.mktemp("seed") / "template.db")
     with closing(open_test_connection(str(path))) as conn:
         conn.execute("BEGIN")
         conn.execute(
@@ -165,42 +162,7 @@ def _seed_template_db(path: Path) -> None:
         _insert_schedule_head_and_row(conn, 7, 32, "2026-10-09T08:00:00", "2026-10-09T10:00:00")
         assert not conn.execute("PRAGMA foreign_key_check").fetchall()
         conn.commit()
-
-
-@pytest.fixture(scope="module")
-def _batch_module_env(tmp_path_factory: pytest.TempPathFactory) -> Tuple[Any, Path, Path]:
-    root = tmp_path_factory.mktemp("wb_suite_b_batches")
-    tpl_db = root / "template.db"
-    live_db = root / "live.db"
-    _seed_template_db(tpl_db)
-    shutil.copyfile(str(tpl_db), str(live_db))
-    logs = root / "logs"
-    backups = root / "backups"
-    logs.mkdir()
-    backups.mkdir()
-    saved = {k: os.environ.get(k) for k in ("APS_LOG_DIR", "APS_BACKUP_DIR", "APS_ENV", "APS_DB_PATH")}
-    os.environ["APS_LOG_DIR"] = str(logs)
-    os.environ["APS_BACKUP_DIR"] = str(backups)
-    os.environ["APS_ENV"] = "development"
-    os.environ["APS_DB_PATH"] = str(live_db)
-    app = importlib.import_module("app").create_app()
-    yield app.test_client(), tpl_db, live_db
-    for k, v in saved.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
-
-
-@pytest.fixture
-def env(_batch_module_env: Tuple[Any, Path, Path]) -> Tuple[Any, Path]:
-    client, tpl_db, live_db = _batch_module_env
-    for suffix in ("-wal", "-shm"):
-        side = Path(str(live_db) + suffix)
-        if side.exists():
-            side.unlink()
-    shutil.copyfile(str(tpl_db), str(live_db))
-    return client, live_db
+    return path, ()
 
 
 def _ref(db_path: Path, kind: str, key: str) -> str:

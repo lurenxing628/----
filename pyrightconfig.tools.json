@@ -8,7 +8,6 @@
     "tools/git_hook_checks.py",
     "tools/daily_gate_scope.py",
     "tools/check_full_test_debt.py",
-    "tools/full_test_debt_shards.py",
     "tools/architecture_scan_cache.py",
     "tools/long_gate_fingerprint.py",
     "tools/long_gate_paths.py",

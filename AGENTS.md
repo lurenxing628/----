@@ -35,14 +35,14 @@
 
 - **测试宁缺毋滥 · 严杀 `vacuously true` · 真 Bug 转随机属性**：砍除重度 Mock 双簧、锁内部 SQL 条数与伪局部故障单测；循环/过滤断言必先证有效命中非空（零读边界挂真实连接配同探针正对照）；主力采用 **① 合法域属性测试/原生 `Fuzz*`（修真业务 Bug 必提炼为随机属性不变量） ② 真服务+真 Go+真浏览器 CDP 与标准化探针 CLI ③ 差分与可读 Expect 黄金表 ④ 状态机确定性模拟**；存疑测试做单点变异核验。无分发要求不产 SHA256 清单。
 - **两档真服务 / 真浏览器 CDP 硬规矩**（业务链路见 `开发文档/用户视角业务流程地图.md`）：
-  1. **日常业务档**：跑对应真实 Flask + Go `aps-solver` 链路与定向测试（含 `tests/workbench/test_ui_refinement_node_contracts.py`，见 `.codestable/reference/tools.md`）；**凡涉前端界面、交互或展示契约，必连真实浏览器 CDP 像真用户一样点击核验画面、零 console/page 报错、零 HTTP 5xx 与零外网请求**，禁拿静态构建或 Node `vm.Context` 冒充。
+  1. **日常业务档**：跑对应真实 Flask + Go `aps-solver` 链路与定向测试（含 `tests/workbench/test_pure_js_contracts.py`，见 `.codestable/reference/tools.md`）；**凡涉前端界面、交互或展示契约，必连真实浏览器 CDP 像真用户一样点击核验画面、零 console/page 报错、零 HTTP 5xx 与零外网请求**，禁拿静态构建或 Node `vm.Context` 冒充。
   2. **阶段封板与终验档**：仓外 `/tmp` 跑穿 `tools.verify_dynamic_site_e2e`（93 批 858 工序 A→B→C 全账本对账）+ 真浏览器核心工作台闭环 + Go 门禁/Fuzz + `开发文档/README.md` 完整门禁。仅干净工作区与最终 HEAD 证据齐全才称 `clean-worktree proof`，脏工作区用 `--allow-dirty-worktree` 如实说明边界。
 - 规则与脚本改动须行为实证；收尾说明结果、范围、验证与剩余问题，满足即结束。
 
 | 核心规矩 | 执刑门禁 / 自动化检查入口（统一以 `.venv/bin/python` 运行） |
 | :--- | :--- |
 | Go 准入隔离、零反射、枚举穷举、无洗地注释、变异全杀、Win7 PE ABI | `python -m tools.run_solver_go_gate`（`cmd/wiregen` + `cmd/gatecheck` `T1～T5, L1～L3, C1～C3, -mutate, PE<=6.1`） |
-| Go 全核心包准入合法域随机撞击与硬不变量 | `python -m tools.run_solver_go_fuzz`（`solver_go/internal/*` 9 包 14 目标原生 `Fuzz*` 种子回归与 `--fuzztime` 撞击） |
+| Go 全核心包准入合法域随机撞击与硬不变量 | `python -m tools.run_solver_go_fuzz`（`solver_go/internal/*` 9 包 15 目标原生 `Fuzz*` 种子回归与 `--fuzztime` 撞击） |
 | 禁开脱注释词表、禁无依据屏蔽/待办指令、禁测试高危空跑与过度防御 | `python -m tools.scan_over_defense --fail-on-new`（`OD-C2`、`OD-C1`、`OD-TV1` 零基线四段处方式报错 + 棘轮） |
 | 超长、高复杂度、静默吞错治理与台账零漂移 | `python -m tools.quality_gate_scan --strict`、`python scripts/sync_debt_ledger.py check`（`[SF-DRIFT]` 处方式报错） |
 | 服务层零裸 SQL / 仓储层零业务裁决 | `python -m tools.scan_sql_boundary --rule all --fail-on-new` |
@@ -51,7 +51,7 @@
 | 零引用死代码孤岛与纯测试续命符号单向棘轮 | `python -m tools.scan_dead_code_islands --mode quick --fail-on-new` |
 | 生产/含测试双档零新增导入环 + 事实层零受禁排产模块导入 | `python -m tools.scan_import_cycles --all-scopes --fail-on-new-cycle`、`python -m pytest tests/workbench/test_facts_kernel_import_allowlist.py` |
 | Python 3.8 语法兼容、Windows Py3.8 类型契约与代码规范 | `python -m tools.scan_py38plus_syntax --fail-on-hit`、`python -m pyright -p pyrightconfig.gate.json`、`python -m pyright -p pyrightconfig.tools.json`、`python -m ruff check` |
-| 中文文案词表与前后端/导出跨语言契约一致 | `python -m tools.scan_ui_copy`、`python -m pytest tests/workbench/test_frontend_contract.py tests/workbench/test_ui_refinement_node_contracts.py` |
+| 中文文案词表与前后端/导出跨语言契约一致 | `python -m tools.scan_ui_copy`、`python -m pytest tests/workbench/test_pure_js_contracts.py` |
 | 五分厂 858 工序 A→B→C 三阶段动态现场与全账本对账 | `python -m tools.verify_dynamic_site_e2e`（仓外 `/tmp` 运行，对照 `开发文档/用户视角业务流程地图.md`） |
 | 日常快门禁 / 全量零失败零 `xfail` 终局门禁 | `python scripts/run_daily_quality_gate.py`、`python scripts/run_quality_gate.py`（含 `tools/check_full_test_debt.py`） |
 

@@ -19,7 +19,7 @@ python3.8 -m venv .venv
 
 ## 质量治理入口
 
-日常按变更与细粒度工作台子域选测，并发执行快棘轮与 `pytest-xdist`；产品回归在 `tests/`，分组见 `tools/test_registry_data.py`，工具与扫描器自测在 `tools/host_tests/`。
+日常门禁先并发执行快速静态检查，再按改动选测。只跑应用启动和离线资源两项冒烟时使用单进程，有业务回归时用 `pytest-xdist`。产品回归在 `tests/`，分组见 `tools/test_registry_data.py`。全量门禁还执行 `tools/host_tests/test_gate_entrypoints.py`，核对选测和命令入口。
 
 ```bash
 .venv/bin/python scripts/run_daily_quality_gate.py
@@ -35,5 +35,7 @@ python3.8 -m venv .venv
 .venv/bin/python scripts/run_quality_gate.py --require-clean-worktree
 .venv/bin/python tools/run_solver_go_gate.py --mode full
 ```
+
+五分厂业务回归需要本机的 `tools/wufenchang_demo/` 和对应黄金快照。缺数据时 pytest 会跳过相关项，`typings/` 下的声明只用于类型检查。
 
 完整业务验收还要跑动态现场对账（`tools/verify_dynamic_site_e2e.py`）、Go 模糊测试（`tools/run_solver_go_fuzz.py`），以及真实浏览器工作台 CDP 冒烟（`.venv/bin/python -m tools.verify_ui_cdp_smoke`）。记录实际运行的项目和失败项，结果位置见[运行记录](../evidence/README.md)。

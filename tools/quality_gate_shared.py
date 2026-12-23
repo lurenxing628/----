@@ -65,7 +65,9 @@ BOUNDARY_RATCHET_CHECK_IDS: Tuple[str, ...] = (
     ENTRY_DEAD_CODE_ISLANDS,
 )
 
-FORMAL_FULL_TEST_PYTEST_ARGS = ["tests", "-q", "--tb=short", "-ra", "-p", "no:cacheprovider"]
+FORMAL_FULL_TEST_PYTEST_ARGS = [
+    "tests", "tools/host_tests/test_gate_entrypoints.py", "-q", "--tb=short", "-ra", "-p", "no:cacheprovider",
+]
 QUALITY_GATE_PYRIGHT_GATE_CONFIG = "pyrightconfig.gate.json"
 QUALITY_GATE_PYRIGHT_TOOLS_CONFIG = "pyrightconfig.tools.json"
 
