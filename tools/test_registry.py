@@ -77,15 +77,6 @@ def iter_required_tests(required_tests: Sequence[str] = QUALITY_GATE_REQUIRED_TE
     return normalize_test_paths(required_tests)
 
 
-def required_test_nodeid_matches(nodeid: str, required_tests: Sequence[str] = QUALITY_GATE_REQUIRED_TESTS) -> bool:
-    normalized_nodeid = str(nodeid or "").strip().replace("\\", "/")
-    node_path = normalized_nodeid.split("::", 1)[0]
-    return any(
-        node_path == required_path or normalized_nodeid.startswith(required_path + "::")
-        for required_path in iter_required_tests(required_tests)
-    )
-
-
 def iter_required_regression_groups(
     groups: Optional[Sequence[RegistryGroup]] = None,
 ) -> List[Dict[str, Any]]:
@@ -252,7 +243,6 @@ __all__ = [
     "iter_required_regression_groups",
     "iter_required_tests",
     "normalize_test_paths",
-    "required_test_nodeid_matches",
     "scope_matches_path",
     "validate_required_regression_group_coverage",
     "validate_test_registry",

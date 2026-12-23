@@ -25,6 +25,12 @@ from tools.quality_gate_shared import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def test_regression_groups_cover_product_sources_and_required_tests():
+    from tools.test_registry import validate_test_registry
+
+    validate_test_registry(str(REPO_ROOT))
+
+
 def test_daily_scanner_specs_exclude_slow_dead_code_and_import_cycle_scans():
     specs = scope_mod.scanner_specs(str(REPO_ROOT))
     ids = tuple(spec.check_id for spec in specs)

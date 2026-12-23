@@ -44,14 +44,6 @@ class RuntimeProbeState(str, Enum):
     ABSENT = "absent"
 
 
-_PROBE_PRIORITY = {
-    RuntimeProbeState.ABSENT: 0,
-    RuntimeProbeState.STALE: 1,
-    RuntimeProbeState.UNKNOWN: 2,
-    RuntimeProbeState.ACTIVE: 3,
-}
-
-
 @dataclass(frozen=True)
 class StepResult:
     check_id: str
@@ -116,21 +108,6 @@ def _pid_signal(payload: Optional[Dict[str, Any]]) -> Tuple[RuntimeProbeState, O
     if pid_match is True:
         return RuntimeProbeState.ACTIVE, pid, True, exe_path
     return RuntimeProbeState.UNKNOWN, pid, None, exe_path
-
-
-def _effective_pid_signal(
-    contract: Optional[Dict[str, Any]],
-    lock: Optional[Dict[str, Any]],
-) -> Tuple[RuntimeProbeState, Optional[int], Optional[bool], str]:
-    contract_sig = _pid_signal(contract)
-    if lock is None:
-        return contract_sig
-    if contract is None:
-        return _pid_signal(lock)
-    if (lock["pid"], str(lock.get("exe_path") or "").strip()) == (contract_sig[1], contract_sig[3]):
-        return contract_sig
-    lock_sig = _pid_signal(lock)
-    return lock_sig if _PROBE_PRIORITY[lock_sig[0]] > _PROBE_PRIORITY[contract_sig[0]] else contract_sig
 
 
 def _health_signal(contract: Optional[Dict[str, Any]]) -> Tuple[RuntimeProbeState, Optional[str], Optional[int]]:

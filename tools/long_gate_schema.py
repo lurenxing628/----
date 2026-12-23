@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import base64
 import json
 import math
-import os
-from typing import Any, Dict, List, Sequence
-
-from tools.long_gate_paths import real_repo_root
+from typing import Any, List
 
 
 def canonical_content(payload: Any) -> str:
@@ -75,24 +71,3 @@ def content_equal(left: Any, right: Any) -> bool:
     _validate_json_value(left)
     _validate_json_value(right)
     return _validated_content_equal(left, right)
-
-
-def _path_version_row(repo_root: str, rel_path: str) -> Dict[str, Any]:
-    root = real_repo_root(repo_root)
-    normalized = str(rel_path or "").replace("\\", "/")
-    abs_path = (
-        os.path.abspath(normalized)
-        if os.path.isabs(normalized)
-        else os.path.join(root, normalized.replace("/", os.sep))
-    )
-    if not os.path.exists(abs_path):
-        return {"path": normalized, "exists": False, "kind": "missing"}
-    if os.path.isfile(abs_path):
-        with open(abs_path, "rb") as handle:
-            encoded = base64.b64encode(handle.read()).decode("ascii")
-        return {"path": normalized, "exists": True, "kind": "file", "content_base64": encoded}
-    return {"path": normalized, "exists": True, "kind": "directory" if os.path.isdir(abs_path) else "other"}
-
-
-def version_rows_for_paths(repo_root: str, rel_paths: Sequence[str]) -> List[Dict[str, Any]]:
-    return [_path_version_row(repo_root, str(path)) for path in list(rel_paths or [])]

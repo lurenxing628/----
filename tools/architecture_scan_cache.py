@@ -1,81 +1,12 @@
-"""架构扫描门面（P2 已塌缩磁盘缓存层）。
-
-历史上本模块在 evidence/QualityGate/architecture_scan_cache.json 维护按文件
-sha256 的扫描结果磁盘缓存（含 ~250 行缓存校验/合并机器）。实测全新扫描仅
-~3s（577 文件），缓存带来的陈旧/投毒/校验复杂度远大于收益，P2 治理将其
-塌缩为「每次直扫」：
-
-- 公共 API（scan_files_with_cache / aggregate_architecture_scan /
-  architecture_scan_cache_metadata）按给定路径直扫或聚合；
-- 不再读写磁盘缓存文件；每次 scan_files_with_cache 新建一个扫描快照，跨次调用保持新鲜。
-- 入参必须是规范的仓库相对路径（由 repo_rel 产出），本模块不改写路径身份。
-- architecture_scan_cache_metadata 仍被 long_gate_fingerprint 使用，
-  保存源码与实际版本或行为原文。
-"""
+"""一次扫描共享文件快照，按调用方需要收集台账事实。"""
 
 from __future__ import annotations
 
-import importlib
-import importlib.metadata
-import sys
-from typing import Any, Dict, List, Mapping, Sequence, cast
+from typing import Any, Dict, List, Mapping, Sequence
 
-from .long_gate_schema import version_rows_for_paths
 from .quality_gate_ledger import entry_sort_key
 from .quality_gate_scan_primitives import ScanContext, complexity_scan_map, scan_silent_fallback_entries
 from .quality_gate_shared import COMPLEXITY_THRESHOLD, FILE_SIZE_LIMIT
-
-ARCHITECTURE_SCAN_SCANNER_VERSION_PATHS = (
-    "tools/quality_gate_scan_primitives.py",
-    "tools/quality_gate_scan.py",
-    "tools/architecture_scan_cache.py",
-    "tools/quality_gate_operations.py",
-    "tools/quality_gate_shared.py",
-    "tools/quality_gate_ledger.py",
-)
-
-
-def _radon_behavior_marker() -> Dict[str, Any]:
-    try:
-        version = importlib.metadata.version("radon")
-    except importlib.metadata.PackageNotFoundError:
-        version = ""
-    except Exception:
-        version = ""
-    if version:
-        return {"kind": "version", "version": version}
-
-    try:
-        radon_complexity = importlib.import_module("radon.complexity")
-        cc_visit = getattr(radon_complexity, "cc_visit", None)
-        if not callable(cc_visit):
-            raise RuntimeError("radon.complexity.cc_visit unavailable")
-        rows = []
-        blocks = cast(
-            Sequence[Any],
-            cc_visit("def sample(value):\n    if value:\n        return 1\n    return 0\n"),
-        )
-        for block in blocks:
-            rows.append(
-                {
-                    "name": str(getattr(block, "name", "") or ""),
-                    "complexity": int(getattr(block, "complexity", 0) or 0),
-                    "lineno": int(getattr(block, "lineno", 0) or 0),
-                    "letter": str(getattr(block, "letter", "") or ""),
-                }
-            )
-        return {"kind": "behavior", "rows": rows}
-    except Exception as exc:
-        payload = {"type": exc.__class__.__name__, "message": str(exc)}
-        return {"kind": "unavailable", "error": payload}
-
-
-def architecture_scan_cache_metadata(repo_root: str) -> Dict[str, Any]:
-    return {
-        "scanner_version_content": version_rows_for_paths(repo_root, ARCHITECTURE_SCAN_SCANNER_VERSION_PATHS),
-        "python_version": sys.version.splitlines()[0].strip(),
-        "radon_version_or_behavior": _radon_behavior_marker(),
-    }
 
 
 def scan_files_with_cache(repo_root: str, paths: Sequence[str], fact_kinds: Sequence[str]) -> List[Dict[str, Any]]:
@@ -128,6 +59,5 @@ def aggregate_architecture_scan(
 
 __all__ = [
     "aggregate_architecture_scan",
-    "architecture_scan_cache_metadata",
     "scan_files_with_cache",
 ]

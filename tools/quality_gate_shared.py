@@ -186,10 +186,6 @@ def resolve_powershell_executable(
     return None
 
 
-def powershell_runtime_available(env: Optional[Mapping[str, str]] = None) -> bool:
-    return resolve_powershell_executable(env) is not None
-
-
 class QualityGateError(RuntimeError):
     pass
 
