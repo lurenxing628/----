@@ -336,24 +336,19 @@ def test_comment_rules_hit_real_comments_only(tmp_path):
 
 
 def test_format_directives_use_comment_tokens_across_roles(tmp_path):
-    sources = {
-        "core/sample.py": "s = '# fmt: skip'  # fmt:skip",
-        "tests/test_sample.py": "s = 1  # noqa: F401\ns = 2  # fmt: off",
-        "typings/sample.pyi": "value: int  # fmt: skip",
-        "tools/sample.py": "s = 1  # yapf: disable",
-        "frontend/workbench/app/Sample.jsx": "const t = <b>biome-ignore format</b>\n// biome-ignore format: x",
-    }
-    for path, source in sources.items():
+    cases = [
+        ("core", "sample.py", "s = '# fmt: skip'  # fmt:skip", 1),
+        ("tests", "test_sample.py", "s = 1  # noqa: F401\ns = 2  # fmt: off", 2),
+        ("typings", "sample.pyi", "value: int  # fmt: skip", 1),
+        ("tools", "sample.py", "s = 1  # yapf: disable", 1),
+        ("frontend/workbench/app", "Sample.jsx", "const t = <b>biome-ignore format</b>\n// biome-ignore format: x", 2),
+    ]
+    expected = []
+    for folder, name, source, line in cases:
+        path = _p(folder, name)
         _write(tmp_path, path, source)
-    assert _hits(scanner.scan(str(tmp_path)), "suppression_or_todo_comment") == sorted(
-        [
-            ("core/sample.py", 1),
-            ("tests/test_sample.py", 2),
-            ("tools/sample.py", 1),
-            ("typings/sample.pyi", 1),
-            ("frontend/workbench/app/Sample.jsx", 2),
-        ]
-    )
+        expected.append((path, line))
+    assert _hits(scanner.scan(str(tmp_path)), "suppression_or_todo_comment") == sorted(expected)
 
 
 def test_js_comment_lexer_skips_strings_templates_and_regex_literals():

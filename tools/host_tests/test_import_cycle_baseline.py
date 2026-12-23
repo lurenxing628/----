@@ -55,16 +55,16 @@ def test_scan_scope_follows_path_roles_and_host_tests_count_only_with_tests(tmp_
 
 
 def test_module_review_distinguishes_test_only_and_type_imports(tmp_path: Path) -> None:
-    _write_module(tmp_path, "core.old", "VALUE = 1")
-    _write_module(tmp_path, "core.example", "VALUE = 2")
+    old = _write_module(tmp_path, "core.old", "VALUE = 1")
+    example = _write_module(tmp_path, "core.example", "VALUE = 2")
     _write_module(tmp_path, "core.types", "class Row: pass")
     _write_module(
         tmp_path, "app", "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from core.types import Row"
     )
     _write_module(tmp_path, "tests.check", "import core.example")
     result = scan(WITH_TESTS_SCOPE_ROLES, repo_root=str(tmp_path))
-    assert result["test_only_import"] == ["core/example.py"]
-    assert result["no_incoming_import"] == ["core/old.py"]
+    assert result["test_only_import"] == [example.relative_to(tmp_path).as_posix()]
+    assert result["no_incoming_import"] == [old.relative_to(tmp_path).as_posix()]
 
 
 def _counting_parse(monkeypatch: pytest.MonkeyPatch) -> list:
