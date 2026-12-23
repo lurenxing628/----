@@ -12,7 +12,6 @@ import pytest
 from core.models.duration import HOUR_US
 from core.models.workbench_command import WorkbenchCommandRejected
 from core.models.workbench_dashboard import DashboardAnalysisQuery
-from core.models.workbench_run_baseline import RunCandidateBaselineScope
 from core.services.workbench.dashboard.analysis import read_dashboard_analysis
 from core.services.workbench.dashboard.service import WorkbenchDashboardService
 from core.services.workbench.execution.field_report_files_codec import decode_reports
@@ -20,7 +19,6 @@ from core.services.workbench.facts.candidate_read_source import read_candidate_s
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.decision_baseline import read_decision_baseline
 from core.services.workbench.facts.production_capture import ProductionFactsCapture
-from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.decision import load_run_decision
 from core.services.workbench.run.decision_source import admit_decision_query
 from core.services.workbench.run.decision_workspace import load_reference_workspace
@@ -33,9 +31,9 @@ from tests.workbench.wb_catalog_support import NOW, LedgerCase, current_database
 from tests.workbench.wb_ledger_support import FIELD_BASE, FieldAPI
 from tests.workbench.wb_ledger_support import make_plan_read_api as make_api
 from tests.workbench.wb_run_support import CANDIDATE_ADOPT_INTENT as INTENT
+from tests.workbench.wb_run_support import SCHEDULING_BASE, candidate_api, compute, read_view
 from tests.workbench.wb_run_support import candidate_adopt_service as candidate_adoption_service
 from tests.workbench.wb_run_support import candidate_case as _candidate_case  # noqa: F401
-from tests.workbench.wb_run_support import compute, read_view
 from tests.workbench.wb_trial_support import read_draft, trial_adoption_service, trial_service, written_scenario
 from tests.workbench.wb_trial_support import trial_case as trial_case  # noqa: F401
 from tests.workbench.wb_trial_support import trial_changed as changed
@@ -275,9 +273,9 @@ def test_decision_official_side_reads_v1_archive_after_b1_rebuilt_and_redated(ca
     tasks = {row["operation_ref"]: row for row in baseline["tasks"]}
     assert (tasks[b1_op_ref]["batch_ref"], tasks[b1_op_ref]["due_date"]) == (b1_ref, "2026-09-20")
 
-    comparison, _ = WorkbenchRunCandidateBaselineQueryService(case.conn).baseline(
-        RunCandidateBaselineScope(cand_ref), bind_snapshot=_NOOP_BIND, continuation=False
-    )
+    response = candidate_api(case).get(f"{SCHEDULING_BASE}/candidates/{cand_ref}/baseline")
+    assert response.status_code == 200, response.get_json()
+    comparison = response.get_json()["data"]
     by_op = {row["operation_ref"]: row for row in comparison["comparisons"]}
     assert by_op[b1_op_ref]["status"] == "baseline_only"
     assert by_op[b1_op_ref]["batch_ref"] == b1_ref

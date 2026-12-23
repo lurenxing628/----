@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional, Tuple
 
 from flask import current_app, g, request, send_file
 
+from core.models.workbench_run_baseline import RunCandidateBaselineScope
 from core.models.workbench_run_candidate import (
     MAX_RESPONSE_BYTES,
     RunCandidateCatalogScope,
@@ -17,6 +18,7 @@ from core.services.workbench.facts.candidate_read_source import CandidateReadSou
 from core.services.workbench.facts.candidate_store import CandidateStore
 from core.services.workbench.facts.run_input_readonly import candidate_read_snapshot
 from core.services.workbench.run.candidate_analysis import read_candidate_analysis
+from core.services.workbench.run.candidate_baseline import WorkbenchRunCandidateBaselineQueryService
 from core.services.workbench.run.candidate_export import write_run_candidate_export
 from core.services.workbench.run.candidate_history import read_candidate_history
 from core.services.workbench.run.candidates import (
@@ -56,8 +58,8 @@ def _integer(name, default: str):
     return int(value)
 
 
-def _scope(candidate_ref):
-    return RunCandidateReadScope(candidate_ref, request.args.get("range_start"), request.args.get("range_end"),
+def _scope(candidate_ref, scope_type=RunCandidateReadScope):
+    return scope_type(candidate_ref, request.args.get("range_start"), request.args.get("range_end"),
                                  request.args.get("batch_ref"), request.args.get("sort", "sequence"), request.args.get("order", "asc"))
 
 
@@ -159,6 +161,19 @@ def run_candidate_workspace(candidate_ref):
 
 
 @api_endpoint
+def run_candidate_baseline(candidate_ref):
+    single_value_arguments(WORKSPACE_ARGS, message=ARGUMENTS_REJECTED)
+    scope = _scope(candidate_ref, RunCandidateBaselineScope)
+    token = request.args.get("snapshot_ref")
+    return candidate_response(
+        token,
+        lambda snap: WorkbenchRunCandidateBaselineQueryService(g.db).baseline(
+            scope, bind_snapshot=snap.bind, continuation=token is not None
+        ),
+    )
+
+
+@api_endpoint
 def run_candidate_identity(candidate_ref):
     single_value_arguments(("snapshot_ref",), message=ARGUMENTS_REJECTED)
     token = request.args.get("snapshot_ref")
@@ -211,6 +226,7 @@ def register_run_candidate_routes(bp):
     base = "/api/workbench/v1/scheduling/candidates/<candidate_ref>"
     bp.add_url_rule(base, endpoint="run_candidate_detail", view_func=run_candidate_workspace, methods=["GET"])
     bp.add_url_rule(base + "/workspace", view_func=run_candidate_workspace, methods=["GET"])
+    bp.add_url_rule(base + "/baseline", view_func=run_candidate_baseline, methods=["GET"])
     bp.add_url_rule(base + "/identity", view_func=run_candidate_identity, methods=["GET"])
     bp.add_url_rule(base + "/export", view_func=run_candidate_export, methods=["GET"])
     bp.add_url_rule(base + "/analysis", view_func=run_candidate_analysis, methods=["GET"])

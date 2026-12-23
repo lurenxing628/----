@@ -30,7 +30,6 @@ from .resource_relations import register_resource_relation_routes
 from .resource_table_queries import register_resource_table_routes
 from .resources import register_resource_routes
 from .run_candidate_adoption import register_run_candidate_adoption_routes
-from .run_candidate_baseline import register_run_candidate_baseline_routes
 from .run_candidates import register_run_candidate_routes
 from .run_history import register_run_history_routes
 from .scheduling_jobs import register_scheduling_job_routes
@@ -63,7 +62,6 @@ register_preflight_routes(bp)
 register_scheduling_job_routes(bp)
 register_run_candidate_routes(bp)
 register_run_candidate_adoption_routes(bp)
-register_run_candidate_baseline_routes(bp)
 register_run_history_routes(bp)
 register_decision_history_routes(bp)
 register_report_routes(bp)
