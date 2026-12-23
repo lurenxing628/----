@@ -1,4 +1,4 @@
-"""Shared constants, ledger primitives, PowerShell resolver, and gate check specifications."""
+"""Shared constants, ledger primitives, and gate check specifications."""
 
 from __future__ import annotations
 
@@ -6,10 +6,9 @@ import glob
 import json
 import os
 import re
-import shutil
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 from tools import (
     scan_dead_path_literals,
@@ -153,43 +152,6 @@ SILENT_FALLBACK_EXTERNAL_IO_CALLS = frozenset(
 )
 SILENT_FALLBACK_PURE_VALUE_CALLS = frozenset({"int", "isinstance", "len", "str"})
 SILENT_FALLBACK_PURE_VALUE_METHODS = frozenset({"strip"})
-
-
-class PowerShellRuntimeError(RuntimeError):
-    """APS_TEST_POWERSHELL 指向了缺失或不可执行的 PowerShell。"""
-
-    def __init__(self, message: str, *, configured_powershell: str) -> None:
-        super().__init__(message)
-        self.configured_powershell = configured_powershell
-
-
-def resolve_powershell_executable(
-    env: Optional[Mapping[str, str]] = None,
-    *,
-    candidates: Sequence[str] = ("powershell", "pwsh"),
-    allow_configured: bool = True,
-) -> Optional[str]:
-    """统一 PowerShell 可执行文件解析原语：支持显式 env['PATH'] 与 APS_TEST_POWERSHELL。"""
-    mapping = os.environ if env is None else env
-    path = "" if env is not None and "PATH" not in env else mapping.get("PATH")
-    configured = mapping.get("APS_TEST_POWERSHELL") if allow_configured else None
-    if configured:
-        resolved = shutil.which(configured, path=path)
-        if resolved:
-            return os.path.realpath(resolved)
-        if os.path.sep in configured or (os.path.altsep and os.path.altsep in configured):
-            candidate = os.path.realpath(configured)
-            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate
-        raise PowerShellRuntimeError(
-            f"APS_TEST_POWERSHELL is not executable: {configured}",
-            configured_powershell=str(configured),
-        )
-    for name in candidates:
-        resolved = shutil.which(name, path=path)
-        if resolved:
-            return os.path.realpath(resolved)
-    return None
 
 
 class QualityGateError(RuntimeError):

@@ -8,17 +8,16 @@ from __future__ import annotations
 
 import csv
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from tools.quality_gate_shared import resolve_powershell_executable
-
 REPO = Path(__file__).resolve().parents[2]
 SELECTOR = REPO / "packaging/win7/Start.ps1"
 HARNESS = Path(__file__).with_name("switch_harness.ps1")
-POWERSHELL = resolve_powershell_executable(candidates=("pwsh.exe", "pwsh"), allow_configured=False)
+POWERSHELL = shutil.which("pwsh.exe") or shutil.which("pwsh")
 
 pytestmark = pytest.mark.skipif(not POWERSHELL, reason="Host PowerShell 7 is unavailable")
 
