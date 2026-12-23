@@ -73,7 +73,7 @@ from tools.import_cycle_baseline import (
     write_baseline,
 )
 from tools.long_gate_paths import resolve_repo_root
-from tools.path_roles import PRODUCTION, ROLES, TOOL, iter_role_files, role_roots
+from tools.path_roles import PRODUCTION, ROLES, TEST, TOOL, iter_role_files, role_of, role_roots
 
 PRODUCTION_SCOPE_ROLES = (PRODUCTION, TOOL)
 WITH_TESTS_SCOPE_ROLES = ROLES
@@ -323,7 +323,21 @@ def scan(
     rt_file_sccs = _graph.tarjan(_adj(rt_file))
     explicit_rt_file_sccs = _graph.tarjan(_adj(explicit_rt_file))
 
+    # 只报告线索。类型导入和已解析的动态导入也算，外部入口无法由导入图判死。
+    imported = set()
+    used_by_tests = set()
+    tests = {f.module for f in index.files if role_of(f.rel_path) == TEST}
+    for edges in edges_file.values():
+        for source, target in edges:
+            (used_by_tests if source in tests else imported).add(target)
+    candidates = {
+        f.module: f.rel_path for f in index.files
+        if f.directory != "." and not f.rel_path.endswith(("/__init__.py", "/__main__.py"))
+        and role_of(f.rel_path) == PRODUCTION and f.module not in imported
+    }
     return {
+        "no_incoming_import": sorted(path for mod, path in candidates.items() if mod not in used_by_tests),
+        "test_only_import": sorted(path for mod, path in candidates.items() if mod in used_by_tests),
         "module_count": len(index.files),
         "scan_roots": list(role_roots(roles)),
         "file_cycle_semantics": FILE_CYCLE_SEMANTICS,

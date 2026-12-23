@@ -456,6 +456,9 @@ def render_text(result: dict) -> str:
     lines: List[str] = []
     append = lines.append
     edge_counts = result["edge_counts"]
+    for key, label in (("no_incoming_import", "本范围无导入方"), ("test_only_import", "仅测试导入")):
+        for path in result[key]:
+            append(f"[import-cycles] 审查线索（{label}） {path}")
     append("=" * 70)
     append(f"[import-cycles] 模块文件数:{result['module_count']} | 解析失败:{len(result['parse_errors'])}")
     append(
