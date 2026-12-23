@@ -13,9 +13,23 @@ python3.8 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python tools/install_git_hooks.py
 .venv/bin/python scripts/workbench/vendor_react.py --install-esbuild
+npm install --prefix scripts/workbench --no-package-lock --ignore-scripts
 ```
 
 工作台构建和契约测试需要 Node。用 `APS_GO_WIN7_BIN` 指向兼容 Win7 的 Go 1.27，默认位置为 `~/.local/go-legacy-win7/bin/go`。已有本机可执行的求解器时，可用 `APS_SOLVER_BIN` 指定。测试数据库和 `APS_LOG_DIR` 放在仓库外的临时目录。
+
+## 源码排版
+
+[治理方案与实施取舍](ADR/0011-防代码污染与过度工程化治理.md)记录了各项检查的适用范围。开发主机使用 Ruff 0.15.22、项目 Go 同目录的 gofmt 和 Biome 2.3.14。提交检查只读，改动前端源码后按生产脚本重建并一起提交静态产物。以下写入命令按语言选用，Go 只传改过的手写文件。
+
+```bash
+.venv/bin/python -m ruff format
+"$(dirname "$APS_GO_WIN7_BIN")/gofmt" -w solver_go/internal/search/ops_profiles.go
+node scripts/workbench/node_modules/@biomejs/biome/bin/biome format --write frontend/workbench/app
+.venv/bin/python scripts/workbench/build.py
+```
+
+用 `.venv/bin/python tools/git_hook_checks.py check-format` 只读核查全仓。用 `.venv/bin/python -m tools.scan_import_cycles --include-tests` 查看无人导入及仅测试导入的模块线索。工序协议生成文件由 wiregen 管理。
 
 ## 质量治理入口
 
