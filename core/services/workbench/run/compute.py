@@ -86,6 +86,9 @@ def _computation(business, outcome: SolveOutcome) -> CandidateRunComputation:
         by_index[index] = card_candidate(
             card, card.plan, key=f"business_{sequence + 1}" if card.role is None else card.role, sequence=sequence,
             representatives=representatives(index, outcome.directions), business=business,
+            reused=None if card.reused_from is None else next(
+                c for c in by_index.values() if c.strategy_role == card.reused_from
+            ),
             card_business=inputs.of(fills), operation_efforts=result_efforts.for_fills(fills),
         )
     winners = {direction.objective: None if direction.winner_card_index is None

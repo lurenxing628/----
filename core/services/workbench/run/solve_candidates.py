@@ -10,7 +10,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from core.models.duration import HOUR_US
 from core.models.enums import ObjectiveScope, SortStrategy, YesNo
 from core.models.objective import OBJECTIVE_SPECS, score_display_values
-from core.models.schedule_arrangement import ValidatedScheduleRow, arrangement_row, build_validated_schedule_payload
+from core.models.schedule_arrangement import (
+    ValidatedSchedulePayload,
+    ValidatedScheduleRow,
+    arrangement_row,
+    build_validated_schedule_payload,
+)
 from core.models.scheduler_public_errors import (
     FIXED_SUCCESSOR_DEADLINE_EXCEEDED,
     SCHEDULE_WINDOW_EXCEEDED,
@@ -152,12 +157,20 @@ def _used_params(plan: SolvePlan, config) -> Dict[str, Any]:
 
 
 def card_candidate(card: SolveCard, plan: SolvePlan, *, key: str, sequence: int, representatives: Sequence[str],
-                   business, card_business, operation_efforts: Tuple[OperationEffort, ...]) -> ComputedCandidate:
+                   business, card_business, operation_efforts: Tuple[OperationEffort, ...],
+                   reused: Optional[ComputedCandidate]) -> ComputedCandidate:
     """有效卡 ``card``（安排 ``plan``）在本卡业务准备 ``card_business`` 上发布成的候选；``representatives`` 是它赢下的
     方向（目标序），``operation_efforts`` 是本卡的工时账（``ResultEfforts.for_fills``）。"""
     config = business.config
     primary, targets = config.objective, OBJECTIVE_SPECS[config.objective].target_objectives
-    payload, seed_sources = _payload(plan, card_business)
+    if reused is None:
+        payload, seed_sources = _payload(plan, card_business)
+        results = [{"op_id": row.op_id, "seed_source": seed_sources.get(row.op_id)} for row in payload.schedule_rows]
+    else:
+        # 内核明确复用源卡的安排。行已冻结，每张卡仍独立持有可变容器和种子来源记录。
+        source = reused.payload
+        payload = ValidatedSchedulePayload(source.schedule_rows.copy(), source.scheduled_op_ids.copy())
+        results = [row.copy() for row in reused.artifact["results"]]
     scheduled = payload.scheduled_op_ids
     details = failure_details(card, business=business, card_business=card_business)
     metrics = plan.metrics
@@ -192,7 +205,7 @@ def card_candidate(card: SolveCard, plan: SolvePlan, *, key: str, sequence: int,
                     "completion": {"incomplete_batch_ids": sorted(
                         bid for bid in business.batches if bid not in business.closed_out_batch_ids
                         and bid not in complete)}},
-        "results": [{"op_id": row.op_id, "seed_source": seed_sources.get(row.op_id)} for row in payload.schedule_rows],
+        "results": results,
         "validated_payload": validated_payload_record(scheduled),
     }
     return ComputedCandidate(key, sequence, card.role, label, artifact, payload, card_business, operation_efforts)
